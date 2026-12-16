@@ -1,6 +1,6 @@
 ---
 name: bearbot-middleware
-description: 用 bearbot SDK 编写处理 IM 消息的扩展时使用：订阅者、入站与出站中间件（防抖、合并、过滤、改写、补充上下文、不经过模型的命令）、回合事件、prompt() 定时任务、主动发送消息、扩展之间的约定。包括消息的类型定义、处理顺序与完整示例。
+description: 用 bearbot SDK 编写处理 IM 消息与交互按钮的扩展时使用：订阅者、按钮点击事件（onAction）与发送带按钮卡片、入站与出站中间件（防抖、合并、过滤、改写、补充上下文、不经过模型的命令）、回合事件、prompt() 定时任务、主动发送消息、扩展之间的约定。包括消息与按钮事件的类型定义、处理顺序与完整示例。
 ---
 
 # bearbot 中间件与订阅者
@@ -81,7 +81,7 @@ export interface Attachment {
 
 export interface InboundMessage {
   seq: number[];              // 合并后包含多条原始消息的 seq
-  kind: "message" | "command" | "action" | "reaction";
+  kind: "message" | "command" | "reaction";
   id: string;
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
@@ -94,13 +94,23 @@ export interface InboundMessage {
   stale: boolean;
   replyTo?: { id: string; sender: string; name: string; text: string };
   command?: { name: string; args: string };
-  action?: { actionId: string; value?: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: Attachment[];
   trigger: boolean;           // 是否触发 agent；gateway 给出初始值，中间件可以修改
   steer?: true;               // 管理员的 `!steer`：不论绑定的 interrupt，插入这个发送者自己的回合
   context: { from: string; text: string }[];   // 追加给模型的内容
   meta: Record<string, unknown>;               // 中间件之间传递数据
+}
+
+export interface ActionEvent {
+  platform: string;
+  channel: { id: string; name?: string; isDM: boolean };
+  thread: string;             // 会话串 id；`${thread}|${messageId}` 即按钮所在消息的 ref
+  messageId: string;          // 带有按钮的那条消息在平台上的 id
+  actionId: string;           // 按钮的 id
+  value?: string;             // 按钮携带的值
+  sender: Sender;
+  time: string;               // ISO 8601
 }
 
 export type Next = (msg: InboundMessage) => void;
@@ -118,6 +128,7 @@ export interface OutboundReply {
   target: string;
   markdown: string;
   files: string[];
+  replyTo?: string;           // 要引用回复的消息 id（Telegram、QQ），由 im_send 或 post() 给出
   turn: TurnInfo | null;      // im_send 与 post() 发起的发送为 null
 }
 
@@ -154,6 +165,7 @@ export interface BearbotApi {
   readonly trial: boolean;
 
   onMessage(listener: (msg: Readonly<InboundMessage>) => void | Promise<void>): Unsubscribe;
+  onAction(listener: (event: Readonly<ActionEvent>) => void | Promise<void>): Unsubscribe;
   onTurnStart(listener: (turn: TurnInfo) => void): Unsubscribe;
   onTurnEnd(listener: (turn: TurnInfo, result: { text: string; aborted: boolean; error?: string }) => void): Unsubscribe;
   onBindingsChange(listener: (bindings: Binding[]) => void): Unsubscribe;
@@ -162,7 +174,7 @@ export interface BearbotApi {
   useOutbound(middleware: OutboundMiddleware, options: { order: number }): Unsubscribe;
 
   prompt(request: PromptRequest): Promise<void>;          // 进入派发队列，与聊天消息同样排队
-  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown }): Promise<{ ref: string }>;
+  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string }>;
   edit(ref: string, message: { markdown?: string; card?: unknown }): Promise<void>;
   delete(ref: string): Promise<void>;
   react(ref: string, emoji: string, remove?: boolean): Promise<void>;
@@ -180,7 +192,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 字段说明：
 
 - `user()`、`avatar()`：一个发送者的平台资料与头像，`identity` 与 `Sender.id` 相同；没有资料或没有头像时为 `null`。`avatar()` 的图片由 gateway 下载并保存在工作区 `inbox/` 中，`path` 相对工作区目录。
-- `kind`：`message` 普通消息；`command` 以 `/` 开头的命令（`/bb` 除外，它由 gateway 处理），`command = {name, args}`，例如 `{name: "/weather", args: "上海"}`，初始 `trigger` 为 `true`；`action` 卡片按钮；`reaction` 表情。`action`、`reaction` 的初始 `trigger` 为 `false`。
+- `kind`：`message` 普通消息；`command` 以 `/` 开头的命令（`/bb` 除外，它由 gateway 处理），`command = {name, args}`，例如 `{name: "/weather", args: "上海"}`，初始 `trigger` 为 `true`；`reaction` 表情，初始 `trigger` 为 `false`。按钮点击事件独立通过 `onAction` 投递，不进入 `InboundMessage`。
 - `trigger` 的初始值由绑定的触发方式决定：`mention` 时为“提及了 bot 或者是私聊”，`all` 时为 `true`，`prefix` 时为文本是否以前缀开头（前缀已去掉）。管理员的 `!steer <文本>` 不看触发方式，为 `true`，正文为 `!steer` 之后的文本。被编辑的消息为 `false`。
 - `steer`：只出现在管理员用 `!steer` 发送、没有被编辑的消息上，表示这条消息可以插入这个管理员自己正在进行的回合，不受绑定的 `interrupt` 限制。`ctl.merge` 合并的消息中任一条带有它时，合并结果也带有它。
 - `stale`：bot 长时间不可用后补发的过期消息，`trigger` 已改为 `false`，只作为旁观上下文。
@@ -202,9 +214,14 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 
 `useOutbound(middleware, {order})` 按同样的规则执行，作用于 agent 的最终回复、`im_send` 和 `post()`。`reply.turn` 是产生这条回复的回合，`im_send` 与 `post()` 发起的发送为 `null`。中间件可以修改 `reply.markdown`、`reply.files`、`reply.target` 后调用 `next(reply)`，或者调用 `ctl.drop(reason)` 不发送。
 
-## 6. 订阅者与回合事件
+## 6. 订阅者、按钮事件与回合事件
 
 - `onMessage(listener)`：在中间件之前调用，收到的是只读的原始消息，用于记录、统计、触发外部动作。全部订阅者完成后消息才进入中间件，所以监听函数中不要做耗时的工作。
+- `onAction(listener)`：独立订阅交互卡片或内联键盘的按钮点击事件，收到只读的 `ActionEvent`（包含 `platform`、`channel`、`thread`、`messageId`、`actionId`、`value?`、`sender`、`time`）。
+  - 按钮事件独立于消息流：不写入 `message_log`，不会出现在 `history()`、`<observed>` 中，也不会进入 `onMessage` 订阅者与 `use` 入站中间件，不会阻塞普通消息处理。
+  - 已绑定频道与管理员的通知会话串（`notify_thread`）上的按钮点击都会投递；只在 agent 运行并连接 gateway 时实时推送，断线或重启期间发生的点击不会重放。
+  - 监听函数可以是同步或异步函数，抛出的异常与被拒绝的 Promise 都会被捕获并记为诊断，不会终止 agent 进程。
+  - `${event.thread}|${event.messageId}` 即按钮所在消息的 `ref`，可直接传给 `bearbot.edit(ref, ...)` 或 `bearbot.delete(ref)`；如果需要让模型响应这次点击，在回调中调用 `bearbot.prompt({ text, role: event.sender.role, origin: event.thread })`。
 - `onTurnStart(listener)`：一轮开始，`TurnInfo` 中有回复目标 `origin`、本轮角色、发送者与消息。
 - `onTurnEnd(listener)`：一轮结束，`result` 中有最终文本、是否被中止、错误信息。
 - `onBindingsChange(listener)`：管理员绑定或解除绑定频道之后调用。
@@ -212,10 +229,18 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 ## 7. 发起回合与主动发送
 
 - `prompt({text, role, origin?, images?})`：进入派发队列，与聊天消息同样排队。`role` 决定本轮角色（`member` 回合的工具调用经过 classifier）；`origin` 是最终回复的目标，不填时最终回复不发送。
-- `post(target, {markdown?, files?, card?})`：直接发送，不经过模型。`target` 必须是已绑定频道的会话串或频道 id，或者某个管理员的通知会话串；`files` 是工作区中的文件；`card` 是 chat-sdk 的 `CardElement` JSON，按钮被点击后以 `kind = "action"` 的消息送回。返回的 `ref` 用于 `edit`、`delete`、`react`。
+- `post(target, {markdown?, files?, card?, replyTo?})`：直接发送，不经过模型。`target` 必须是已绑定频道的会话串或频道 id，或者某个管理员的通知会话串；`files` 是工作区中的文件；返回的 `ref` 用于 `edit`、`delete`、`react`。
+- **发送带按钮的卡片（`card`）**：`card` 是 chat-sdk 的 `CardElement` JSON（根对象必须带 `type: "card"` 与 `children` 数组）。同时传入 `markdown` 和 `card` 时，gateway 会先发文本再把 `card` 作为另一条消息发出；要把正文和按钮合并在一条消息中，把正文放进 `card.children`（例如 `{ type: "text", content: "..." }`）并只传 `{ card }`。
+  - 按钮放在 `{ type: "actions", children: [...] }` 中，支持两种按钮：
+    - 回调按钮：`{ type: "button", id: "<actionId>", label: "<显示文字>", value?: "<载荷>", style?: "primary" | "danger" }`，点击后通过 `onAction` 送回。
+    - 链接按钮：`{ type: "link-button", label: "<显示文字>", url: "https://..." }`，点击直接打开链接。
+  - 各平台差异：
+    - **Telegram**：渲染为内联键盘（`inline_keyboard`），每行最多 8 个按钮（超出自动换行）；适配器将 `id` 与 `value` 编码进 `callback_data`，总长度上限 **64 字节（UTF-8）**，请保持简短；支持 `bearbot.edit(ref, { card })` 原地更新文案与按钮；点击后适配器自动调用 `answerCallbackQuery`。
+    - **QQ**：以原生 Markdown（`msg_type: 2`）附带 `keyboard` 发送，需要机器人在 QQ 开放平台开通原生 Markdown 与自定义按钮权限；最多 25 个按钮、每 5 个自动换行；不支持 `edit()`；不能对卡片使用 `replyTo`；点击后适配器自动应答 `INTERACTION_CREATE`。
+    - **Slack**：渲染为 Block Kit 卡片与按钮，支持 `bearbot.edit(ref, { card })`。
 - `history(target, {limit?, before?})`：gateway 记录的聊天历史，包括 bot 自己发出的消息。
 - 这些方法都返回 Promise。没有 `await` 的调用要加 `.catch(...)`，并用 `diagnostic()` 报告失败：未处理的 Promise 拒绝会终止 agent 进程。
-- 试运行中（`bearbot.trial` 为 `true`）`post`、`edit`、`delete`、`react`、`history`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；注册类方法照常工作。
+- 试运行中（`bearbot.trial` 为 `true`）`post`、`edit`、`delete`、`react`、`history`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；注册类方法（含 `onAction`）照常工作。
 
 ## 8. 示例
 
@@ -337,6 +362,53 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
+### 交互卡片与按钮（`post` + `onAction`）
+
+```ts
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { useBearbot } from "/opt/bearbot/sdk/index.ts";
+
+export default function (pi: ExtensionAPI) {
+  const bearbot = useBearbot(pi, { name: "confirm-card" });
+
+  bearbot.use(async (msg, next, ctl) => {
+    if (msg.kind !== "command" || msg.command?.name !== "/confirm") return next(msg);
+    await bearbot.post(msg.thread, {
+      card: {
+        type: "card",
+        title: "确认操作",
+        children: [
+          { type: "text", content: "是否执行本次任务？" },
+          {
+            type: "actions",
+            children: [
+              { type: "button", id: "task_ok", label: "同意", value: "42", style: "primary" },
+              { type: "button", id: "task_no", label: "取消", value: "42", style: "danger" },
+            ],
+          },
+        ],
+      },
+    });
+    ctl.drop(msg, "已发送确认卡片");
+  }, { order: 10 });
+
+  bearbot.onAction(async (event) => {
+    if (event.actionId !== "task_ok" && event.actionId !== "task_no") return;
+    const summary = event.actionId === "task_ok"
+      ? `${event.sender.name} 同意了任务 ${event.value ?? ""}`
+      : `${event.sender.name} 取消了任务 ${event.value ?? ""}`;
+    if (event.platform === "qq") {
+      await bearbot.post(event.thread, { markdown: summary });
+    } else {
+      await bearbot.edit(`${event.thread}|${event.messageId}`, { markdown: summary });
+    }
+    if (event.actionId === "task_ok") {
+      await bearbot.prompt({ text: `用户通过按钮确认执行任务 ${event.value ?? ""}`, role: event.sender.role, origin: event.thread });
+    }
+  });
+}
+```
+
 ### 定时任务
 
 用 `croner` 安排定时任务，用 `prompt()` 发起回合。扩展放在子目录中，按技能 `bearbot-extension-dev` 第 5 节写 `package.json`，在该目录执行 `npm install croner`：
@@ -392,5 +464,5 @@ export default function (pi: ExtensionAPI) {
 | 回复改写（格式转换、敏感词处理、翻译） | 出站中间件 |
 | 定时任务、周期报告 | 扩展内的定时器加 `prompt()` |
 | 外部系统推送到群（接收 webhook、轮询外部 API） | 扩展内启动 HTTP 服务或定时请求，用 `post()` 发送；对外端口需要在 `docker run` 中映射；试运行中不启动 |
-| 交互卡片与按钮 | `post()` 发送 `card`，订阅者或中间件处理 `kind = "action"` 的消息 |
+| 交互卡片与按钮 | `post()` 发送 `card`，`onAction()` 订阅按钮点击事件 |
 | 统计与记录 | 订阅者（`onMessage`、`onTurnEnd`） |

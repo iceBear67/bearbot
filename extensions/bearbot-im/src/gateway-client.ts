@@ -26,7 +26,7 @@ export type WireAttachment = {
 
 export type WireMessage = {
   seq: number[];
-  kind: "message" | "command" | "action" | "reaction";
+  kind: "message" | "command" | "reaction";
   id: string;
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
@@ -39,12 +39,22 @@ export type WireMessage = {
   stale: boolean;
   replyTo?: { id: string; sender: string; name: string; text: string };
   command?: { name: string; args: string };
-  action?: { actionId: string; value?: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: WireAttachment[];
   trigger: boolean;
   steer?: true;
   direction?: "in" | "out";
+};
+
+export type WireActionEvent = {
+  platform: string;
+  channel: { id: string; name?: string; isDM: boolean };
+  thread: string;
+  messageId: string;
+  actionId: string;
+  value?: string;
+  sender: { id: string; name: string; role: "admin" | "member"; isBot: boolean };
+  time: string;
 };
 
 /** `user` of gateway.sock (DESIGN 6.8). */
@@ -117,6 +127,7 @@ type JsonRpcIncoming = {
 export interface GatewayClientEvents {
   hello: [result: HelloResult, reconnect: boolean];
   message: [message: WireMessage];
+  action: [event: WireActionEvent];
   bindings: [bindings: WireBinding[]];
   admins: [admins: string[]];
   classifier: [settings: ClassifierSettings];
@@ -294,6 +305,9 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
     switch (method) {
       case "message":
         this.emit("message", params as WireMessage);
+        return;
+      case "action":
+        this.emit("action", params as WireActionEvent);
         return;
       case "bindings.changed":
         this.emit("bindings", (params as { bindings: WireBinding[] }).bindings);

@@ -17,6 +17,7 @@ import type {
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type {
+  ActionEvent,
   BearbotApi,
   BearbotConnectRequest,
   Binding,
@@ -36,6 +37,7 @@ import {
   GatewayClient,
   type HelloResult,
   type PostParams,
+  type WireActionEvent,
   type WireAvatar,
   type WireBinding,
   type WireMessage,
@@ -145,6 +147,22 @@ function toUserProfile(wire: WireUserInfo | null): UserProfile | null {
   };
 }
 
+export type ActionListener = (event: Readonly<ActionEvent>) => void | Promise<void>;
+
+function freezeAction(wire: WireActionEvent): Readonly<ActionEvent> {
+  const copy: ActionEvent = {
+    platform: wire.platform,
+    channel: Object.freeze({ ...wire.channel }),
+    thread: wire.thread,
+    messageId: wire.messageId,
+    actionId: wire.actionId,
+    ...(wire.value !== undefined ? { value: wire.value } : {}),
+    sender: Object.freeze({ ...wire.sender }),
+    time: wire.time,
+  };
+  return Object.freeze(copy);
+}
+
 /** Module-level state of bearbot-im. It survives pi's runtime replacement; each factory call attaches a new pi. */
 export class Bridge {
   readonly config: BridgeConfig;
@@ -154,6 +172,7 @@ export class Bridge {
   readonly gateway: GatewayClient;
   readonly agent: AgentClient;
   readonly subscribers = new Registry<Subscriber>();
+  readonly actionListeners = new Registry<ActionListener>();
   readonly middleware = new Registry<InboundMiddleware>();
   readonly outboundMiddleware = new Registry<OutboundMiddleware>();
   readonly turnStartListeners = new Registry<TurnStartListener>();
@@ -313,7 +332,7 @@ export class Bridge {
     this.activePi = null;
     this.activeCtx = null;
     this.staleGenerations.add(generation);
-    for (const registry of [this.subscribers, this.middleware, this.outboundMiddleware, this.turnStartListeners, this.turnEndListeners, this.bindingListeners]) {
+    for (const registry of [this.subscribers, this.actionListeners, this.middleware, this.outboundMiddleware, this.turnStartListeners, this.turnEndListeners, this.bindingListeners]) {
       (registry as Registry<unknown>).removeGeneration(generation);
     }
   }
@@ -380,6 +399,7 @@ export class Bridge {
     this.ack.onChange((state) => this.sendAck(state));
     this.gateway.on("hello", (result, reconnect) => this.onHello(result, reconnect));
     this.gateway.on("message", (wire: WireMessage) => this.pipeline.receive(wire));
+    this.gateway.on("action", (event: WireActionEvent) => this.dispatchAction(event));
     this.gateway.on("bindings", (bindings) => this.setBindings(bindings));
     this.gateway.on("admins", (admins) => {
       this.admins = admins;
@@ -429,6 +449,28 @@ export class Bridge {
       if (!this.gateway.connected) return;
       this.diagnostics.add({ source: "gateway", level: "warning", message: `ack ${state.acked ?? 0} 失败`, detail: error.message });
     });
+  }
+
+  private dispatchAction(wire: WireActionEvent): void {
+    const report = (name: string, error: unknown) => {
+      this.diagnostics.add({
+        source: `listener:${name}`,
+        level: "error",
+        message: `扩展 ${name} 的 onAction 监听函数处理按钮 ${wire.actionId} 时抛出异常`,
+        detail: errorDetail(error),
+      });
+    };
+    for (const entry of [...this.actionListeners.list()]) {
+      if (!entry.active) continue;
+      try {
+        const result = entry.fn(freezeAction(wire));
+        if (result !== null && result !== undefined && typeof (result as PromiseLike<void>).then === "function") {
+          result.then(undefined, (error: unknown) => report(entry.owner.name, error));
+        }
+      } catch (error) {
+        report(entry.owner.name, error);
+      }
+    }
   }
 
   private setBindings(bindings: WireBinding[]): void {
@@ -666,6 +708,10 @@ export class Bridge {
         live();
         return this.subscribers.add(listener, 0, owner);
       },
+      onAction: (listener) => {
+        live();
+        return this.actionListeners.add(listener, 0, owner);
+      },
       onTurnStart: (listener) => {
         live();
         return this.turnStartListeners.add(listener, 0, owner);
@@ -788,7 +834,7 @@ export class Bridge {
     lines.push(`入站中间件：${names(this.middleware, true)}`);
     lines.push(`出站中间件：${names(this.outboundMiddleware, true)}`);
     lines.push(`订阅者：${names(this.subscribers, false)}`);
-    lines.push(`onTurnStart：${names(this.turnStartListeners, false)}；onTurnEnd：${names(this.turnEndListeners, false)}；onBindingsChange：${names(this.bindingListeners, false)}`);
+    lines.push(`onAction：${names(this.actionListeners, false)}；onTurnStart：${names(this.turnStartListeners, false)}；onTurnEnd：${names(this.turnEndListeners, false)}；onBindingsChange：${names(this.bindingListeners, false)}`);
     const held = this.pipeline.held();
     lines.push(`处理中的入站消息：${held.length === 0 ? "无" : held.map((item) => `seq ${item.seq} 在 ${item.stage}（${Math.round((Date.now() - item.since) / 1000)} 秒）`).join("、")}`);
     const outboundHeld = this.outbound.held();

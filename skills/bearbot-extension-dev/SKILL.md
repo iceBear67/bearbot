@@ -22,7 +22,7 @@ pi 安装在 `/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/`：
 | `examples/extensions/` | 扩展示例：`hello.ts`（最小的工具与命令）、`todo.ts`（工具与状态）、`permission-gate.ts`（`tool_call`）、`prompt-customizer.ts`（`before_agent_start` 修改系统提示）、`dynamic-tools.ts`、`truncated-tool.ts`（截断过长的工具输出）、`event-bus.ts`（`pi.events`）、`with-deps/`（带 npm 依赖的扩展目录） |
 | `dist/core/extensions/types.d.ts`、`dist/index.d.ts` | `ExtensionAPI`、事件、`ToolDefinition`、`ExtensionContext` 等全部类型 |
 
-编写之前完整阅读相关的文档与示例，并按其中的链接继续阅读。bearbot 的 API 在 `/opt/bearbot/sdk/index.ts` 中；中间件、订阅者、`prompt()` 的语义与示例见技能 `bearbot-middleware`。
+编写之前完整阅读相关的文档与示例，并按其中的链接继续阅读。bearbot 的 API 在 `/opt/bearbot/sdk/index.ts` 中；中间件、订阅者、交互按钮与 `prompt()` 的语义与示例见技能 `bearbot-middleware`。
 
 ## 2. 写入位置
 
@@ -111,7 +111,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-- `useBearbot(pi, { name })` 立即返回一个句柄，`name` 是扩展的名称，出现在诊断（来源 `extension:<name>`）、`bearbot_status` 列出的中间件与订阅者，以及扩展发起的 `kind="prompt"` 回合的 `extension` 属性中。中间件写入 `msg.context` 的条目要自己把 `from` 填成这个名称（技能 `bearbot-middleware`）。它在工厂函数中注册了自己的 `session_start` 处理函数，在其中通过 `pi.events` 向 `bearbot-im` 取得 API；在此之前对句柄的注册调用（`use`、`onMessage` 等）先缓存，取得 API 后按顺序生效。`bearbot-im` 没有加载时，`session_start` 中抛出错误“bearbot-im 未加载”。
+- `useBearbot(pi, { name })` 立即返回一个句柄，`name` 是扩展的名称，出现在诊断（来源 `extension:<name>`）、`bearbot_status` 列出的中间件与订阅者，以及扩展发起的 `kind="prompt"` 回合的 `extension` 属性中。中间件写入 `msg.context` 的条目要自己把 `from` 填成这个名称（技能 `bearbot-middleware`）。它在工厂函数中注册了自己的 `session_start` 处理函数，在其中通过 `pi.events` 向 `bearbot-im` 取得 API；在此之前对句柄的注册调用（`use`、`onMessage`、`onAction` 等）先缓存，取得 API 后按顺序生效。`bearbot-im` 没有加载时，`session_start` 中抛出错误“bearbot-im 未加载”。
 - 在工厂函数开头调用 `useBearbot`，再注册自己的 `session_start` 处理函数：同一个扩展的处理函数按注册顺序执行，这样在你的 `session_start` 中 API 已经可用。注册类方法以外的成员（`trial`、`workspace`、`prompt`、`post`、`bindings()`、`isAdmin()`、`diagnostic()` 等）在取得 API 之前使用会抛出错误“bearbot-im 尚未连接：除注册类方法外，bearbot API 要在 session_start 之后使用”，所以只在 `session_start` 及之后使用它们，不要在工厂函数中使用。
 - API（完整类型见 `/opt/bearbot/sdk/index.ts`）：
 
@@ -119,11 +119,12 @@ export default function (pi: ExtensionAPI) {
 |---|---|
 | `apiVersion`、`workspace.dir`、`trial` | API 版本（1）、工作区目录、是否在试运行中 |
 | `onMessage(listener)` | 订阅者：每条入站消息在中间件之前交给它，只读 |
+| `onAction(listener)` | 按钮点击监听：接收独立的 `ActionEvent`（只读），不经过 `onMessage`、中间件、旁观缓冲区与历史记录；支持已绑定频道与管理员通知会话串（技能 `bearbot-middleware`） |
 | `onTurnStart(listener)`、`onTurnEnd(listener)` | 每一轮开始与结束；结束时带最终文本、是否中止、错误 |
 | `onBindingsChange(listener)` | 绑定的频道变化 |
 | `use(middleware, { order })`、`useOutbound(middleware, { order })` | 入站与出站中间件（技能 `bearbot-middleware`） |
 | `prompt({ text, role, origin?, images? })` | 发起一轮：进入派发队列，与聊天消息同样排队；`role` 为 `admin` 或 `member`，`origin` 为回复目标，不填时最终回复不发送 |
-| `post(target, { markdown?, files?, card? })` | 直接发送消息，返回 `{ ref }`；`target` 必须是已绑定频道的会话串或频道，或者某个管理员的通知会话串；`files` 是工作区中的文件路径 |
+| `post(target, { markdown?, files?, card?, replyTo? })` | 直接发送消息，返回 `{ ref }`；`target` 必须是已绑定频道的会话串或频道，或者某个管理员的通知会话串；`files` 是工作区中的文件路径；`card` 是带按钮的 `CardElement` JSON（格式与各平台说明见技能 `bearbot-middleware`） |
 | `edit(ref, …)`、`delete(ref)`、`react(ref, emoji, remove?)` | 编辑、删除已发送的消息，添加或移除表情 |
 | `history(target, { limit?, before? })` | gateway 记录的聊天历史 |
 | `user(identity)`、`avatar(identity)` | 一个发送者的平台资料（名字、用户名、是否机器人，Slack 上还有邮箱与头像地址）与头像：`{ path, mimeType, size }`，图片由 gateway 保存在工作区 `inbox/` 中，`path` 相对工作区目录；没有资料或没有头像时得到 `null` |
@@ -222,7 +223,7 @@ export default function (pi: ExtensionAPI) {
 
 ### 其他限制
 
-- **试运行**：检查时以与正式运行相同的参数启动一个临时的 agent 进程（`BEARBOT_TRIAL=1`），它加载你的全部扩展，但不连接 gateway、不派发任何回合。扩展在启动时有对外动作的（发送消息、启动 HTTP 服务、安排定时任务、连接外部服务、写入文件），先检查 `bearbot.trial`，为 `true` 时不执行。试运行中注册类方法（`onMessage`、`use` 等）照常工作；`post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；`diagnostic()` 写到 stderr，进入检查报告。正式运行的进程同时存在，试运行中启动的服务会与它争用端口。
+- **试运行**：检查时以与正式运行相同的参数启动一个临时的 agent 进程（`BEARBOT_TRIAL=1`），它加载你的全部扩展，但不连接 gateway、不派发任何回合。扩展在启动时有对外动作的（发送消息、启动 HTTP 服务、安排定时任务、连接外部服务、写入文件），先检查 `bearbot.trial`，为 `true` 时不执行。试运行中注册类方法（`onMessage`、`onAction`、`use` 等）照常工作；`post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；`diagnostic()` 写到 stderr，进入检查报告。正式运行的进程同时存在，试运行中启动的服务会与它争用端口。
 - **对话框**：agent 进程没有用户界面，`ctx.ui.select`、`ctx.ui.input`、`ctx.ui.editor` 立即得到 `undefined`，`ctx.ui.confirm` 得到 `false`；`ctx.ui.notify` 只写入 daemon 的日志。
 - **会话与重新加载**：不要调用 `ctx.reload()`、`ctx.newSession()`、`ctx.switchSession()`、`ctx.fork()`。进程内重新加载不会读取修改过的扩展代码，加载错误也不会报告；改动一律通过检查与应用生效。
 - **系统提示**：`before_agent_start` 中可以修改 `event.systemPromptOptions`。新增的 `sections` 名称必须匹配 `^[a-z][a-z0-9_-]*$` 且不能是 `preamble`，否则每一轮都会在开始前失败。不要修改 `sections.bearbot`，它属于 `bearbot-im`。

@@ -4,6 +4,7 @@
 // port, so getMe, polling and replies fail and are only logged.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { encodeCallbackData } from "@chat-adapter/shared";
 import type { TelegramMessage, TelegramUpdate, TelegramUser } from "@chat-adapter/telegram";
 import { Chat, type WebhookOptions } from "chat";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
@@ -23,6 +24,7 @@ import { UserProfiles } from "../src/profiles.ts";
 import { Repo } from "../src/repo.ts";
 import { createSqliteState } from "../src/state/sqlite-state.ts";
 import { Tokens } from "../src/tokens.ts";
+import { RpcPeer, sleep } from "./helpers.ts";
 
 type UpdateFeed = { processUpdate(update: TelegramUpdate, options?: WebhookOptions): Promise<void>[] | void };
 
@@ -32,6 +34,9 @@ let repo: Repo;
 let log: MessageLog;
 let tokens: Tokens;
 let platforms: Platforms;
+let agentState: AgentState;
+let bridge: BridgeServer;
+let peer: RpcPeer;
 let bot: Chat;
 let updateId = 1;
 let messageId = 1;
@@ -70,11 +75,11 @@ beforeAll(async () => {
   platforms = new Platforms(cfg, logger, chatLogger);
   repo = new Repo(db, { consoleEnabled: false, classifierEnabledDefault: true, platforms: platforms.names() });
   tokens = new Tokens(db);
-  const agentState = new AgentState(repo);
+  agentState = new AgentState(repo);
   agentState.update("running", null);
   const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
   const profiles = new UserProfiles({ cfg, platforms, log, logger });
-  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
+  bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
   const ctl = new CtlServer({
     cfg,
     repo,
@@ -94,10 +99,16 @@ beforeAll(async () => {
   bot.onNewMention((thread, message) => ingest.message(thread, message));
   bot.onNewMessage(/[\s\S]*/, (thread, message) => ingest.message(thread, message));
   bot.onSlashCommand((event) => ingest.command(event));
+  bot.onAction((event) => ingest.action(event));
   await bot.initialize();
+  await bridge.listen();
+  peer = await RpcPeer.connect(cfg.gatewaySocket);
+  await peer.request("hello", {});
 });
 
 afterAll(async () => {
+  await peer.close();
+  await bridge.close();
   await platforms.stopReceiving();
   await bot.shutdown();
   db.$client.close();
@@ -268,4 +279,78 @@ test("a message sent on behalf of a chat has the chat as sender, not the shared 
   const row = log.inboundAfter(0, 10).find((r) => r.payload.text === "大家好")!;
   expect(row.payload.sender).toEqual({ id: "telegram:chat:-100111", name: "legit", role: "admin", isBot: false });
   expect(row.payload.replyTo).toEqual({ id: "-100111:40", sender: "telegram:chat:-100999", name: "公告频道", text: "频道公告" });
+});
+
+test("Telegram callback_query emits a standalone action notification without writing to message_log", async () => {
+  const group = { id: -100555, type: "supergroup" as const, title: "buttons" };
+  const unbound = { id: -100556, type: "supergroup" as const, title: "unbound-buttons" };
+  const dm = { id: ALICE.id, type: "private" as const, first_name: "Alice" };
+  repo.putBinding({
+    channelId: "telegram:-100555",
+    platform: "telegram",
+    channelName: "buttons",
+    trigger: "mention",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+  });
+  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+
+  const feedCallback = async (chat: TelegramMessage["chat"], from: TelegramUser, msgId: number, actionId: string, value?: string) => {
+    const tasks = (platforms.telegram as unknown as UpdateFeed).processUpdate(
+      {
+        update_id: updateId++,
+        callback_query: {
+          id: `cb-${updateId}`,
+          from,
+          chat_instance: "inst",
+          data: encodeCallbackData(actionId, value),
+          message: { message_id: msgId, date: Math.floor(Date.now() / 1000), chat, text: "确认卡片" },
+        },
+      },
+      { deduplicate: false },
+    );
+    await Promise.all(tasks ?? []);
+  };
+
+  const countBefore = log.inboundAfter(0, 1000).length;
+
+  // Bound group channel: delivered as standalone action notification.
+  await feedCallback(group, BOB, 77, "approve", "42");
+  const groupAction = await peer.waitNotification("action", (a) => a.actionId === "approve" && a.thread === "telegram:-100555");
+  expect(groupAction).toMatchObject({
+    platform: "telegram",
+    channel: { id: "telegram:-100555", name: "buttons", isDM: false },
+    thread: "telegram:-100555",
+    messageId: "-100555:77",
+    actionId: "approve",
+    value: "42",
+    sender: { id: "telegram:555", name: "Bob", role: "member", isBot: false },
+  });
+
+  // Unbound admin notify_thread: also delivered.
+  await feedCallback(dm, ALICE, 88, "ack_alert");
+  const dmAction = await peer.waitNotification("action", (a) => a.actionId === "ack_alert");
+  expect(dmAction).toMatchObject({
+    platform: "telegram",
+    channel: { id: "telegram:111", name: "Alice", isDM: true },
+    thread: "telegram:111",
+    messageId: "111:88",
+    actionId: "ack_alert",
+    sender: { id: "telegram:111", name: "Alice", role: "admin", isBot: false },
+  });
+  expect(dmAction.value).toBeUndefined();
+
+  // Unbound non-notify channel is ignored, and non-running agent state drops live actions.
+  await feedCallback(unbound, BOB, 99, "ignored_unbound", "1");
+  agentState.update("draining", null);
+  await feedCallback(group, BOB, 100, "ignored_draining", "2");
+  agentState.update("running", null);
+  await sleep(50);
+
+  const actions = peer.notifications.filter((n) => n.method === "action").map((n) => n.params.actionId);
+  expect(actions).not.toContain("ignored_unbound");
+  expect(actions).not.toContain("ignored_draining");
+  expect(log.inboundAfter(0, 1000).length).toBe(countBefore);
 });

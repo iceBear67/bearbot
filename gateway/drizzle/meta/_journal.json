@@ -29,6 +29,13 @@
       "when": 1793257191377,
       "tag": "0003_bridge_done",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795755833745,
+      "tag": "0004_drop_action_message_kind",
+      "breakpoints": true
     }
   ]
 }

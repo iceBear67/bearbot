@@ -71,7 +71,7 @@ export type AdminInfo = {
 export type Trigger = "mention" | "all" | "prefix";
 export type ReplyMode = "final" | "each";
 export type Interrupt = "queue" | "steer";
-export type MessageKind = "message" | "command" | "action" | "reaction";
+export type MessageKind = "message" | "command" | "reaction";
 export type AttachmentType = "image" | "file" | "audio" | "video";
 export type Role = "admin" | "member";
 
@@ -110,13 +110,24 @@ export type WireMessage = {
   stale: boolean;
   replyTo?: { id: string; sender: string; name: string; text: string };
   command?: { name: string; args: string };
-  action?: { actionId: string; value?: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: WireAttachment[];
   trigger: boolean;
   /** `!steer`: inserted into the sender's own turn whatever the binding's interrupt is (DESIGN 6.10). */
   steer?: true;
   direction?: "in" | "out";
+};
+
+/** Standalone button-click event delivered via the gateway.sock `action` notification (DESIGN 6.5, 6.8). */
+export type WireActionEvent = {
+  platform: string;
+  channel: { id: string; name?: string; isDM: boolean };
+  thread: string;
+  messageId: string;
+  actionId: string;
+  value?: string;
+  sender: { id: string; name: string; role: Role; isBot: boolean };
+  time: string;
 };
 
 /** One sender's profile from the platform (DESIGN 6.8 `user`): the chat-sdk UserInfo fields plus the identity. */

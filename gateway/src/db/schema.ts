@@ -47,7 +47,7 @@ export const messageLog = sqliteTable(
     // AUTOINCREMENT keeps seq monotonic even after the retention purge removed every row.
     seq: integer("seq").primaryKey({ autoIncrement: true }),
     direction: text("direction", { enum: ["in", "out"] }).notNull(),
-    kind: text("kind", { enum: ["message", "command", "action", "reaction"] }).notNull(),
+    kind: text("kind", { enum: ["message", "command", "reaction"] }).notNull(),
     threadId: text("thread_id").notNull(),
     channelId: text("channel_id").notNull(),
     messageId: text("message_id").notNull(),
@@ -58,7 +58,7 @@ export const messageLog = sqliteTable(
   },
   (t) => [
     check("message_log_direction", sql`${t.direction} in ('in', 'out')`),
-    check("message_log_kind", sql`${t.kind} in ('message', 'command', 'action', 'reaction')`),
+    check("message_log_kind", sql`${t.kind} in ('message', 'command', 'reaction')`),
     index("message_log_created_at").on(t.createdAt),
     index("message_log_channel").on(t.channelId, t.seq),
     index("message_log_thread").on(t.threadId, t.seq),

@@ -17,11 +17,14 @@ import {
 import { connect } from "node:net";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import Database from "better-sqlite3";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
 import { openDb } from "../src/db/index.ts";
+import { MessageLog } from "../src/message-log.ts";
 import { Repo } from "../src/repo.ts";
 import {
   CLOCK,
+  GATEWAY_DIR,
   GatewayProcess,
   RpcPeer,
   connectBridge,
@@ -1091,5 +1094,74 @@ describe("console disabled", () => {
     expect(await ctl.request("admin.list", {})).toEqual({ admins: [] });
     expect(await ctl.request("platforms.status", {})).toEqual({ platforms: [] });
     expect(await peer.request("origin", { requesters: null, thread: null })).toEqual({ target: null });
+  });
+});
+
+describe("migration 0004", () => {
+  test("drops legacy kind=action rows while preserving message rows and sqlite_sequence", () => {
+    const env = makeEnv();
+    cleanups.push(() => removeEnv(env));
+    const raw = new Database(env.database);
+    const drizzleDir = join(GATEWAY_DIR, "drizzle");
+    const journal = JSON.parse(readFileSync(join(drizzleDir, "meta", "_journal.json"), "utf8")) as {
+      entries: { tag: string; when: number }[];
+    };
+    raw.exec(`CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)`);
+    for (const entry of journal.entries.filter((e) => !e.tag.startsWith("0004_"))) {
+      const sqlText = readFileSync(join(drizzleDir, `${entry.tag}.sql`), "utf8");
+      for (const stmt of sqlText.split("--> statement-breakpoint")) {
+        if (stmt.trim() !== "") raw.exec(stmt);
+      }
+      raw.prepare(`INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)`).run(entry.tag, entry.when);
+    }
+    const insert = raw.prepare(
+      `INSERT INTO message_log (direction, kind, thread_id, channel_id, message_id, payload, created_at, quote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insert.run("in", "message", "telegram:1", "telegram:1", "m1", JSON.stringify({ kind: "message", text: "hi" }), 1000, null);
+    insert.run("in", "action", "telegram:1", "telegram:1", "m1", JSON.stringify({ kind: "action", text: "ok" }), 2000, null);
+    raw.close();
+
+    const db = openDb(env.database);
+    try {
+      const log = new MessageLog(db);
+      const rows = log.history({ threadId: "telegram:1" }, 10);
+      expect(rows.map((r) => [r.seq, r.kind])).toEqual([[1, "message"]]);
+
+      // The next seq stays above the deleted action row's seq (2).
+      const nextSeq = log.insertInbound({
+        kind: "message",
+        threadId: "telegram:1",
+        channelId: "telegram:1",
+        messageId: "m2",
+        payload: {
+          kind: "message",
+          id: "m2",
+          platform: "telegram",
+          channel: { id: "telegram:1", isDM: true },
+          thread: "telegram:1",
+          sender: { id: "telegram:1", name: "Alice", role: "member", isBot: false },
+          time: "2026-10-26T14:02:11+08:00",
+          text: "after",
+          mentionsBot: false,
+          edited: false,
+          attachments: [],
+          trigger: true,
+        },
+        createdAt: 3000,
+        quoteId: null,
+      });
+      expect(nextSeq).toBe(3);
+
+      // The updated CHECK constraint rejects kind = 'action'.
+      expect(() =>
+        db.$client
+          .prepare(
+            `INSERT INTO message_log (direction, kind, thread_id, channel_id, message_id, payload, created_at, quote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run("in", "action", "telegram:1", "telegram:1", "m3", "{}", 4000, null),
+      ).toThrow();
+    } finally {
+      db.$client.close();
+    }
   });
 });

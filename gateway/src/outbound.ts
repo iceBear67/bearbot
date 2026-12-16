@@ -8,6 +8,7 @@ import mime from "mime";
 import type { PinoLogger } from "./log.ts";
 import type { MessageLog } from "./message-log.ts";
 import { GatewayQQAdapter, type Platforms } from "./platforms.ts";
+import { formatQQOutboundMentions, qqMentionLookup } from "./qq-mentions.ts";
 import type { Repo } from "./repo.ts";
 import { openNoFollow, type OpenedFile } from "./safe-open.ts";
 import type { AttachmentType, OutboundPayload, WireAttachment } from "./types.ts";
@@ -345,6 +346,7 @@ export class Outbound {
         }
         slackTarget = adapter.encodeThreadId({ channel: adapter.decodeThreadId(target).channel, threadTs: content.replyTo });
       }
+      const qqLookup = adapter instanceof GatewayQQAdapter ? qqMentionLookup(adapter, this.log) : null;
       let first: string | null = null;
       for (const [i, part] of parts.entries()) {
         let sent: RawMessage<unknown>;
@@ -355,9 +357,18 @@ export class Outbound {
         } else if (i === 0 && quote !== null && adapter instanceof QQAdapter) {
           // Like Telegram's allow_sending_without_reply: a quoted message QQ no longer finds does not stop the send.
           // The quoting message is plain text: QQ clients show the text of a quoting markdown message twice.
-          sent = await adapter.postQQMessage(target, { raw: part.text, files: part.files.map(toUpload) }, {
+          const rawText = qqLookup ? formatQQOutboundMentions(part.text, "plain", qqLookup) : part.text;
+          sent = await adapter.postQQMessage(target, { raw: rawText, files: part.files.map(toUpload) }, {
             messageReference: { message_id: quote, ignore_get_message_error: true },
           });
+        } else if (qqLookup && !part.card) {
+          const isPlain = content.markdown === undefined || qqPlain(adapter);
+          const mode = !channel.isDM && !isPlain ? "markdown" : "plain";
+          const formatted = formatQQOutboundMentions(part.text, mode, qqLookup);
+          const msg: AdapterPostableMessage = isPlain
+            ? { raw: formatted, files: part.files.map(toUpload) }
+            : { markdown: formatted, files: part.files.map(toUpload) };
+          sent = await adapter.postMessage(target, msg);
         } else {
           sent = await adapter.postMessage(target, part.message);
         }

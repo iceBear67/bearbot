@@ -60,7 +60,6 @@ export function messageFromWire(wire: WireMessage): InboundMessage {
   };
   if (wire.replyTo) message.replyTo = { ...wire.replyTo };
   if (wire.command) message.command = { ...wire.command };
-  if (wire.action) message.action = { ...wire.action };
   if (wire.reaction) message.reaction = { ...wire.reaction };
   if (wire.steer) message.steer = true;
   return message;
@@ -79,7 +78,6 @@ export function cloneMessage(message: InboundMessage): InboundMessage {
   };
   if (message.replyTo) copy.replyTo = { ...message.replyTo };
   if (message.command) copy.command = { ...message.command };
-  if (message.action) copy.action = { ...message.action };
   if (message.reaction) copy.reaction = { ...message.reaction };
   return copy;
 }
@@ -118,10 +116,6 @@ export function renderMessage(message: InboundMessage, extraAttrs: Record<string
   if (message.kind === "command" && message.command) {
     open += `${attr("command", message.command.name)}${attr("args", message.command.args)}`;
   }
-  if (message.kind === "action" && message.action) {
-    open += `${attr("kind", "action")}${attr("action-id", message.action.actionId)}`;
-    if (message.action.value !== undefined) open += attr("value", message.action.value);
-  }
   if (message.kind === "reaction" && message.reaction) {
     open += `${attr("kind", "reaction")}${attr("emoji", message.reaction.emoji)}`;
     open += `${attr("added", message.reaction.added)}${attr("message-id", message.reaction.messageId)}`;
@@ -138,10 +132,6 @@ export function renderMessage(message: InboundMessage, extraAttrs: Record<string
 }
 
 function observedBody(message: InboundMessage): string {
-  if (message.kind === "action" && message.action) {
-    const value = message.action.value === undefined ? "" : `，值 ${message.action.value}`;
-    return `[点击了按钮 ${message.action.actionId}${value}]${message.text === "" ? "" : ` ${message.text}`}`;
-  }
   if (message.kind === "reaction" && message.reaction) {
     const verb = message.reaction.added ? "添加了表情" : "移除了表情";
     return `[${verb} ${message.reaction.emoji}，消息 ${message.reaction.messageId}]`;
@@ -155,7 +145,7 @@ function observedBody(message: InboundMessage): string {
  */
 export function renderObservedLine(message: InboundMessage, refDate: string, queued = false): string {
   const marks: string[] = [];
-  // The id lets the agent quote the message with im_send replyTo; action and reaction ids belong to other messages.
+  // The id lets the agent quote the message with im_send replyTo; reaction ids belong to other messages.
   if ((message.kind === "message" || message.kind === "command") && message.id !== "") marks.push(`（消息 ${message.id}）`);
   if (message.sender.isBot) marks.push("（机器人）");
   if (message.edited) marks.push("（已编辑）");

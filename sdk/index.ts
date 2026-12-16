@@ -38,7 +38,7 @@ export interface Attachment {
 
 export interface InboundMessage {
   seq: number[];              // seq numbers of every original message (several after a merge)
-  kind: "message" | "command" | "action" | "reaction";
+  kind: "message" | "command" | "reaction";
   id: string;
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
@@ -51,13 +51,24 @@ export interface InboundMessage {
   stale: boolean;
   replyTo?: { id: string; sender: string; name: string; text: string };
   command?: { name: string; args: string };
-  action?: { actionId: string; value?: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: Attachment[];
   trigger: boolean;           // whether the message triggers the agent; the gateway sets it, middleware may change it
   steer?: true;               // an admin's `!steer`: inserted into the sender's own turn whatever the binding's interrupt is
   context: { from: string; text: string }[];   // extra content for the model
   meta: Record<string, unknown>;               // data passed between middleware
+}
+
+/** A button click from an interactive card or inline keyboard; delivered independently of InboundMessage. */
+export interface ActionEvent {
+  platform: string;
+  channel: { id: string; name?: string; isDM: boolean };
+  thread: string;             // thread id, reply target (`${thread}|${messageId}` is the ref of the button message)
+  messageId: string;          // platform id of the message carrying the button
+  actionId: string;
+  value?: string;
+  sender: Sender;
+  time: string;               // ISO 8601
 }
 
 export type Next = (msg: InboundMessage) => void;
@@ -112,6 +123,7 @@ export interface BearbotApi {
   readonly trial: boolean;
 
   onMessage(listener: (msg: Readonly<InboundMessage>) => void | Promise<void>): Unsubscribe;
+  onAction(listener: (event: Readonly<ActionEvent>) => void | Promise<void>): Unsubscribe;
   onTurnStart(listener: (turn: TurnInfo) => void): Unsubscribe;
   onTurnEnd(listener: (turn: TurnInfo, result: { text: string; aborted: boolean; error?: string }) => void): Unsubscribe;
   onBindingsChange(listener: (bindings: Binding[]) => void): Unsubscribe;
@@ -207,6 +219,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
       return connected().trial;
     },
     onMessage: (listener) => register((target) => target.onMessage(listener)),
+    onAction: (listener) => register((target) => target.onAction(listener)),
     onTurnStart: (listener) => register((target) => target.onTurnStart(listener)),
     onTurnEnd: (listener) => register((target) => target.onTurnEnd(listener)),
     onBindingsChange: (listener) => register((target) => target.onBindingsChange(listener)),

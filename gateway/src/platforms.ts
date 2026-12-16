@@ -213,11 +213,15 @@ export class GatewayTelegramAdapter extends TelegramAdapter {
   }
 }
 
+const QQ_USER_CACHE_MAX = 10_000;
+
 export class GatewayQQAdapter extends QQAdapter {
   readonly status: StatusRecorder;
   /** `[platforms.qq] markdown`: text goes out as native markdown messages, which need a platform permission. */
   readonly markdown: boolean;
   private readonly loop: ConnectLoop;
+  /** Seen QQ openids mapped to their latest known display name (null when seen without a distinct nickname). */
+  private readonly userNames = new Map<string, string | null>();
 
   constructor(config: QQSocketModeAdapterConfig, markdown: boolean, status: StatusRecorder, logger: PinoLogger) {
     super(config);
@@ -233,6 +237,28 @@ export class GatewayQQAdapter extends QQAdapter {
   /** drain: stop socket mode (contracts 4.1). */
   async stopReceiving(): Promise<void> {
     await this.loop.stop(() => this.stopSocketMode());
+  }
+
+  rememberUser(openId: string, name: string | null): void {
+    const existing = this.userNames.get(openId) ?? null;
+    const next = name !== null && name !== "" && name !== openId ? name : existing;
+    if (this.userNames.has(openId)) {
+      this.userNames.delete(openId);
+    } else if (this.userNames.size >= QQ_USER_CACHE_MAX) {
+      const oldest = this.userNames.keys().next().value;
+      if (oldest !== undefined) {
+        this.userNames.delete(oldest);
+      }
+    }
+    this.userNames.set(openId, next);
+  }
+
+  cachedUserName(openId: string): string | null {
+    return this.userNames.get(openId) ?? null;
+  }
+
+  hasUser(openId: string): boolean {
+    return this.userNames.has(openId);
   }
 }
 

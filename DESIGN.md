@@ -965,6 +965,7 @@ await bot.initialize();
 - QQ 开放平台限制被动回复的时间窗口，并限制主动消息的数量。超过窗口的长任务回复可能发送失败。发送失败时 gateway 把错误返回给 `bearbot-im`，再作为诊断交给 agent，同时通知管理员。
 - `bearbot-im` 发出与编辑的 markdown 文本按 `[platforms.qq] markdown` 发送：为 true（默认）时以 markdown 消息（`{markdown}`，`msg_type` 2）发送，这需要平台单独开通的权限；为 false 时以纯文本（`{raw}`）发送。gateway 自己的纯文本总是以 `{raw}` 发送。卡片原样交给适配器。文本不分段。
 - `message.text` 去掉了 markdown 标记，所以令牌、`/bb` 与斜杠命令参数的识别使用 `raw.content`，群消息先去掉开头的提及标记（`<@…>`、`<qqbot-at-user id="…"/>`、`@名称`）。交给 agent 的正文仍为 `message.text`。
+- 提及：QQ 入站事件正文中的 `<@openid>` 与 `<qqbot-at-user id="openid" />` 由 gateway 展开为 `@用户名<openid>`（查不到昵称时为 `@<openid>`，`<@all>` 与 `<qqbot-at-everyone />` 展开为 `@全体成员`）。用户名依次取自本次事件的 `raw.mentions`（优先 `member_nickname`，其次 `username`、`nickname`、`nick`，`is_you` 为真时取机器人名）、`GatewayQQAdapter` 的内存缓存与 `message_log` 中该发送者最近一次发言的显示名。出站发往 QQ 群聊且使用 markdown 消息（`[platforms.qq] markdown = true` 且不带 `replyTo` 引用）时，gateway 跳过代码块与行内代码，将 `@用户名<openid>`、`@<openid>`、`@openid`、`<@openid>` 转换为 `<qqbot-at-user id="openid" />`；以纯文本发送（`markdown = false` 或带 `replyTo` 引用）或私聊时，将上述形式与 `<qqbot-at-user .../>` 整理为 `@用户名`，避免在纯文本中直接显示原始标记。
 - 附件只有 URL，gateway 用 `@chat-adapter/shared` 的 `downloadAttachment` 下载（第 6.5 节第 7 步）。
 - 引用：QQ 用引用索引（`REFIDX_…`）标识可以被引用的消息。入站消息自己的索引在 `message_scene.ext` 的 `msg_idx=` 项中，gateway 把它写入 `message_log.quote_id`（`kind` 为 `message` 与 `command` 的行）；QQ 没有给出时为空。机器人发出的消息的索引在发送响应的 `ext_info.ref_idx` 中，同样写入这一列。
 - 回复其他消息时，QQ 只给出被引用消息的引用索引（`ref_msg_idx`）与文本，没有发送者。gateway 在同一会话串中按 `quote_id` 查找这条消息：找到入站消息时 `replyTo` 为 `{id: <它的消息 id>, sender: <它的发送者身份>, name: <它的发送者名字>, text}`；找到机器人发出的消息时 `sender` 为 `qq:bot`、`name` 为机器人用户名；找不到时（绑定之前的消息、超过保留期被清理的消息）`id`、`sender`、`name` 都为空字符串。`text` 总是取 QQ 给出的文本。
@@ -1108,7 +1109,7 @@ await bot.initialize();
 | `admin` | `identity` 主键，`display_name`，`notify_thread`（领取令牌时所在的会话串 id；用 `/bb admin add` 添加、还没有领取过令牌的管理员为空），`added_by`（领取令牌时为 `token`），`added_at` |
 | `admin_token` | `token_hash` 主键（令牌转为小写后的 SHA-256），`created_at`，`expires_at`，`used_by`，`used_at` |
 | `binding` | `channel_id` 主键，`platform`，`channel_name`，`trigger`（`mention`/`all`/`prefix`），`prefix`，`reply_mode`（`final`/`each`），`interrupt`（`queue`/`steer`），`created_by`，`created_at` |
-| `message_log` | `seq`（`INTEGER PRIMARY KEY AUTOINCREMENT`），`direction`（`in`/`out`），`kind`（`message`/`command`/`action`/`reaction`），`thread_id`，`channel_id`，`message_id`，`payload`（JSON），`created_at`，`quote_id`（QQ 消息的引用索引 `REFIDX_…`，其他平台以及 QQ 没有给出时为空，第 6.2.2 节）。入站与出站共用 `seq`。`AUTOINCREMENT` 保证保留期清理删除了全部行之后 `seq` 也不会重新从小数开始，否则新的 `seq` 可能小于 `bridge_cursor`，永远不会送达。附件还在下载的入站行在 `payload` 中带 `pending: true`。按 `created_at`、`(channel_id, seq)`、`(thread_id, seq)`、`(thread_id, message_id)`、`(thread_id, quote_id)` 建立索引 |
+| `message_log` | `seq`（`INTEGER PRIMARY KEY AUTOINCREMENT`），`direction`（`in`/`out`），`kind`（`message`/`command`/`reaction`），`thread_id`，`channel_id`，`message_id`，`payload`（JSON），`created_at`，`quote_id`（QQ 消息的引用索引 `REFIDX_…`，其他平台以及 QQ 没有给出时为空，第 6.2.2 节）。入站与出站共用 `seq`。`AUTOINCREMENT` 保证保留期清理删除了全部行之后 `seq` 也不会重新从小数开始，否则新的 `seq` 可能小于 `bridge_cursor`，永远不会送达。附件还在下载的入站行在 `payload` 中带 `pending: true`。按 `created_at`、`(channel_id, seq)`、`(thread_id, seq)`、`(thread_id, message_id)`、`(thread_id, quote_id)` 建立索引 |
 | `bridge_cursor` | 只有一行（`id = 1`）：`acked_seq` |
 | `bridge_done` | `seq` 主键：`bearbot-im` 已经完成、但在 `acked_seq` 之后的入站 `seq`（第 6.8 节）。补发时跳过；`acked_seq` 越过它们时删除 |
 | `classifier_setting` | 只有一行（`id = 1`）：`enabled`，`updated_by`，`updated_at`。没有这一行时使用 `[classifier] enabled` |
@@ -1138,7 +1139,9 @@ gateway 重启时，上一个进程中断的附件下载记为错误“gateway �
 
 `ingest.command(event)`：斜杠命令事件中没有会话串 id（第 2.2 节），会话串取 `event.channel.id`，频道为适配器的 `channelIdFromThreadId(会话串)`，是否私聊由 `isDM?.(会话串)` 判断。`command` 为 `/bb` 时交给命令处理（QQ 的参数取自 `raw.content`，保留原来的空白）；其他命令在频道已绑定时按第 4～8 步作为入站消息处理：`kind = "command"`，`text` 为完整的命令行（例如 `/weather 上海`），`command = {name, args}`，`mentionsBot` 与 `trigger` 为 true，消息 id、时间、`replyTo` 与附件取自 `adapter.parseMessage(event.raw)`。这样 agent 可以用扩展实现自己的斜杠命令。
 
-`ingest.action(event)`、`ingest.reaction(event)`：按频道查找绑定，作为 `kind = "action"`、`"reaction"` 的入站事件处理，`trigger` 为 false。按钮事件的 `text` 为按钮的值，没有会话串 id 的按钮事件被忽略；表情事件的 `text` 为空，`emoji` 取原始表情（没有时取表情名称）。这两类事件的发送者为 `<平台>:<用户 id>`。
+`ingest.action(event)`：独立于消息流的按钮点击事件。没有会话串 id 时忽略；会话串所属频道已绑定，或者会话串本身是某个管理员的 `notify_thread` 时，计算发送者身份（`<平台>:<用户 id>`）与角色，组装 `ActionEvent`（第 8.2 节），通过 `gateway.sock` 的 `action` 通知实时发给 `bearbot-im`（仅在 agent 状态为 `running` 且连接活跃时发送），不写入 `message_log`，也不参与重放。
+
+`ingest.reaction(event)`：按频道查找绑定，作为 `kind = "reaction"` 的入站事件处理，`trigger` 为 false，`text` 为空，`emoji` 取原始表情（没有时取表情名称），发送者为 `<平台>:<用户 id>`。
 
 Telegram 消息的发送者：消息带有 `sender_chat` 时（匿名的群管理员、以频道身份发言、关联频道的自动转发），发送者身份为 `telegram:chat:<chat id>`，名字为这个聊天的标题、用户名或 id，`isBot` 为 false。令牌领取（第 6.6 节）、`/bb` 命令的权限判断、第 4 步的角色计算、消息中的 `sender` 与 `replyTo.sender` 都使用这个身份。Telegram 给这类消息填写的 `from` 是所有聊天共用的同一个占位用户，gateway 从不使用它。
 
@@ -1230,6 +1233,7 @@ gateway → `bearbot-im`：
 | 通知 | 内容 |
 |---|---|
 | `message` | 一条入站事件，内容为第 8.2 节 `InboundMessage` 中除 `context`、`meta` 以外的字段，`seq` 为只含一个元素的数组；附件可以另带 `data`（图片的 base64，第 6.5 节） |
+| `action` | 一条独立的按钮点击事件，内容为第 8.2 节 `ActionEvent`；仅在 agent 状态为 `running` 时实时发送，不写入 `message_log` |
 | `bindings.changed`、`admins.changed` | `{bindings}`、`{admins}`：新的完整列表 |
 | `classifier.changed` | `{enabled, rules}`：生效的开关状态与全部规则（规则为 `{pattern, action}`） |
 
@@ -1339,9 +1343,9 @@ gateway 通知 message
 
 - 用户文本中的 `&`、`<`、`>` 转义为 `&amp;`、`&lt;`、`&gt;`，属性值另外把 `"` 转义为 `&quot;`。角色只出现在 `bearbot-im` 生成的 `role`、`sender-role` 属性中，聊天文本无法伪造标签或属性；agent 按这些属性判断能否使用工具（第 7.4 节）。
 - `<channel>` 取本轮第一条消息的频道：`id`、`platform`、`name`（有名称时）、`type`（私聊为 `"dm"`，其他为 `"group"`）。
-- `<message>` 的属性依次为 `id`、`from`（`名字 (身份)`）、`sender-role`、`time`（带时区偏移的 ISO 8601）、`mention`，发送者是机器人时有 `bot="true"`，被编辑过的有 `edited="true"`。命令消息另有 `command="/weather" args="上海"`；按钮事件另有 `kind="action" action-id="…"`（有值时还有 `value`）；表情事件另有 `kind="reaction" emoji="…" added="true|false" message-id="…"`。
+- `<message>` 的属性依次为 `id`、`from`（`名字 (身份)`）、`sender-role`、`time`（带时区偏移的 ISO 8601）、`mention`，发送者是机器人时有 `bot="true"`，被编辑过的有 `edited="true"`。命令消息另有 `command="/weather" args="上海"`；表情事件另有 `kind="reaction" emoji="…" added="true|false" message-id="…"`。
 - `<message>` 的内容依次为 `<reply-to>`（有时）、正文（为空时省略）、每个附件一个 `<attachment>`：属性为 `type`、`path`（下载成功时）、`name`、`size`、`mime-type`、`error`（下载失败时），有值的才出现。
-- `<observed>` 中每条旁观消息一行：`[HH:MM] 名字 (身份)<标记>: 正文`，消息与本轮最新一条消息不在同一天时时间写成 `YYYY-MM-DD HH:MM`；标记依次为“（消息 <消息id>）”（`kind` 为 `message` 或 `command` 且 id 不为空时，供 `im_send` 的 `replyTo` 使用）、“（机器人）”“（已编辑）”“（过期）”“（排队中）”。同一会话串中其他发送者正在排队的触发消息（第 7.2 节）排在其他旁观消息之后，带“（排队中）”标记；提示中说明它们之后会单独成轮，本轮不要回答。它们被压缩时（第 7.2 节）换成一行 `[排队中的 N 条消息的摘要，来自 名字 (身份)、…]: 摘要`，发送者按第一次出现的顺序各列一次，名字与摘要都经过转义。插入当前回合的文本中没有排队中的消息。按钮事件的正文写成 `[点击了按钮 <id>，值 <值>]`，表情事件写成 `[添加了表情 <表情>，消息 <消息id>]` 或“移除了表情”。旁观消息的附件只给出 `<attachment>`，图片不作为 `ImageContent` 附上，agent 可以用 `read` 读取。
+- `<observed>` 中每条旁观消息一行：`[HH:MM] 名字 (身份)<标记>: 正文`，消息与本轮最新一条消息不在同一天时时间写成 `YYYY-MM-DD HH:MM`；标记依次为“（消息 <消息id>）”（`kind` 为 `message` 或 `command` 且 id 不为空时，供 `im_send` 的 `replyTo` 使用）、“（机器人）”“（已编辑）”“（过期）”“（排队中）”。同一会话串中其他发送者正在排队的触发消息（第 7.2 节）排在其他旁观消息之后，带“（排队中）”标记；提示中说明它们之后会单独成轮，本轮不要回答。它们被压缩时（第 7.2 节）换成一行 `[排队中的 N 条消息的摘要，来自 名字 (身份)、…]: 摘要`，发送者按第一次出现的顺序各列一次，名字与摘要都经过转义。插入当前回合的文本中没有排队中的消息。表情事件的正文写成 `[添加了表情 <表情>，消息 <消息id>]` 或“移除了表情”。旁观消息的附件只给出 `<attachment>`，图片不作为 `ImageContent` 附上，agent 可以用 `read` 读取。
 - `<context>` 来自中间件写入的 `msg.context`，排在全部 `<message>` 之后，`from` 原样使用中间件写入的值，约定为中间件所属扩展的名称（第 8.3 节）。
 - `stale="true"` 的消息只出现在 `<observed>` 中。
 - 本轮发送者插入当前回合的消息写成 `<bearbot-turn role="…" origin="…" kind="steer">`，结构与上面相同（第 7.2 节）。
@@ -1589,7 +1593,7 @@ export interface Attachment {
 
 export interface InboundMessage {
   seq: number[];              // 合并后包含多条原始消息的 seq
-  kind: "message" | "command" | "action" | "reaction";
+  kind: "message" | "command" | "reaction";
   id: string;
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
@@ -1602,13 +1606,23 @@ export interface InboundMessage {
   stale: boolean;
   replyTo?: { id: string; sender: string; name: string; text: string };
   command?: { name: string; args: string };
-  action?: { actionId: string; value?: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: Attachment[];
   trigger: boolean;           // 是否触发 agent；gateway 给出初始值，中间件可以修改
   steer?: true;               // 管理员的 `!steer`：不论绑定的 interrupt，插入这个发送者自己的回合
   context: { from: string; text: string }[];   // 追加给模型的内容
   meta: Record<string, unknown>;               // 中间件之间传递数据
+}
+
+export interface ActionEvent {
+  platform: string;
+  channel: { id: string; name?: string; isDM: boolean };
+  thread: string;             // 会话串 id；`${thread}|${messageId}` 即按钮所在消息的 ref
+  messageId: string;          // 带有按钮的那条消息在平台上的 id
+  actionId: string;
+  value?: string;
+  sender: Sender;
+  time: string;               // ISO 8601
 }
 
 export type Next = (msg: InboundMessage) => void;
@@ -1663,6 +1677,7 @@ export interface BearbotApi {
   readonly trial: boolean;
 
   onMessage(listener: (msg: Readonly<InboundMessage>) => void | Promise<void>): Unsubscribe;
+  onAction(listener: (event: Readonly<ActionEvent>) => void | Promise<void>): Unsubscribe;
   onTurnStart(listener: (turn: TurnInfo) => void): Unsubscribe;
   onTurnEnd(listener: (turn: TurnInfo, result: { text: string; aborted: boolean; error?: string }) => void): Unsubscribe;
   onBindingsChange(listener: (bindings: Binding[]) => void): Unsubscribe;
@@ -1697,6 +1712,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 
 各方法的行为：
 
+- `onAction()` 注册按钮点击监听函数，收到只读的 `ActionEvent`，不经过 `onMessage`、入站中间件与旁观缓冲区，也不进入 `message_log`。监听函数抛出的异常或被拒绝的 Promise 记为诊断（来源 `listener:<name>`）。
 - `prompt()` 返回的 Promise 在这一轮派发给 pi（调用 `sendUserMessage`）时完成，不等这一轮结束。`text` 不能为空，`role` 只能是 `admin` 或 `member`，`origin` 给出时不能为空。
 - `post()` 经过出站中间件；被出站中间件丢弃时 Promise 以“出站中间件 <名称> 丢弃了这条消息：<原因>”被拒绝。`files` 为相对工作区目录或绝对的路径。
 - `history()` 返回的每条消息的 `meta.direction` 为 `"in"` 或 `"out"`，`limit` 默认 20，`before` 为 `seq`。
@@ -1972,7 +1988,7 @@ rpc 事件最后 50 条：
 | 回复改写（格式转换、敏感词处理、翻译） | 出站中间件 |
 | 定时任务、周期报告 | 扩展内的定时器 + `prompt()`（第 8.6 节） |
 | 外部系统推送到群（webhook 接收、轮询外部 API） | 扩展内启动 HTTP 服务或定时请求，用 `post()` 发送；对外端口需在 `docker run` 中映射 |
-| 交互卡片与按钮 | `post()` 发送 `card`，订阅者或中间件处理 `kind = "action"` 的消息 |
+| 交互卡片与按钮 | `post()` 发送 `card`，`onAction()` 订阅按钮点击事件 |
 | 统计与记录 | 订阅者（`onMessage`、`onTurnEnd`） |
 | 新的模型工具 | 扩展 `pi.registerTool()`；`member` 回合能否调用由 classifier 判断，管理员可以用 `/bb classifier allow\|deny` 为它设置规则，或者让 agent 在 `CLASSIFIER.md` 中写明它的判断标准 |
 | 接入外部服务 | `.pi/mcp.json` |

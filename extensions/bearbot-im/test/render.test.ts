@@ -112,11 +112,9 @@ describe("turn text of DESIGN 7.3", () => {
     expect(collectImages([message])).toEqual([{ type: "image", data: "aGk=", mimeType: "image/png" }]);
   });
 
-  test("observed reactions and actions are described in text", () => {
+  test("observed reactions are described in text", () => {
     const reaction = messageFromWire(wire({ kind: "reaction", text: "", reaction: { emoji: "👍", added: true, messageId: "42" }, trigger: false }));
     expect(renderObservedLine(reaction, "2026-10-26")).toBe("[14:02] Alice (telegram:123): [添加了表情 👍，消息 42]");
-    const action = messageFromWire(wire({ kind: "action", text: "", action: { actionId: "approve", value: "1" }, trigger: false }));
-    expect(renderObservedLine(action, "2026-10-26")).toBe("[14:02] Alice (telegram:123): [点击了按钮 approve，值 1]");
   });
 
   test("steer text is marked with kind steer", () => {

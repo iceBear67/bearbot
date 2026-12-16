@@ -16,17 +16,19 @@ import { safeFileName, type ConsoleRaw } from "./console-adapter.ts";
 import { errorText, type PinoLogger } from "./log.ts";
 import type { MessageLog } from "./message-log.ts";
 import type { Outbound } from "./outbound.ts";
-import type { GatewaySlackAdapter } from "./platforms.ts";
+import { GatewayQQAdapter, type GatewaySlackAdapter } from "./platforms.ts";
+import { expandQQInboundMentions, qqMentionLookup, rememberQQUsers } from "./qq-mentions.ts";
 import { CONSOLE_CHANNEL_NAME, CONSOLE_OPERATOR, type BindingRow, type Repo } from "./repo.ts";
 import { openNoFollow } from "./safe-open.ts";
 import { isoLocal, localDate } from "./time.ts";
 import { TOKEN_LIKE, type Tokens } from "./tokens.ts";
-import type { InboundPayload, MessageKind, Role, WireAttachment, WireMessage } from "./types.ts";
+import type { InboundPayload, MessageKind, Role, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
-/** Sends finished message_log rows to bearbot-im (implemented by the bridge server). */
+/** Sends finished message_log rows and standalone events to bearbot-im (implemented by the bridge server). */
 export interface Delivery {
   pump(): void;
   adminsChanged(): void;
+  action(event: WireActionEvent): void;
 }
 
 class DownloadTimeout extends Error {}
@@ -302,7 +304,11 @@ export class Ingest {
     if (!quoted) {
       return undefined;
     }
-    const text = quoted.content ?? "";
+    const rawQuoted = quoted.content ?? "";
+    const text =
+      adapter instanceof GatewayQQAdapter
+        ? expandQQInboundMentions(rawQuoted, message.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log))
+        : rawQuoted;
     const row = this.deps.log.findByQuoteId(threadId, quoted.msgIdx);
     if (!row) {
       return { id: "", sender: "", name: "", text };
@@ -319,6 +325,9 @@ export class Ingest {
     const adapter = thread.adapter;
     const platform = adapter.name;
     const sender = senderOf(platform, message.author, message.raw);
+    if (adapter instanceof GatewayQQAdapter) {
+      rememberQQUsers(adapter, message.raw as QQRawMessage, message.author.userId, sender.name, adapter.userName);
+    }
     const identity = sender.identity;
     const rawText = rawTextOf(platform, message).trim();
 
@@ -420,6 +429,9 @@ export class Ingest {
     if (edited) {
       trigger = false;
     }
+    if (adapter instanceof GatewayQQAdapter) {
+      text = expandQQInboundMentions(text, message.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log));
+    }
 
     const payload: InboundPayload = {
       kind: "message",
@@ -453,6 +465,9 @@ export class Ingest {
     const channelId = adapter.channelIdFromThreadId(threadId);
     const isDM = adapter.isDM?.(threadId) ?? false;
     const sender = senderOf(platform, event.user, event.raw);
+    if (adapter instanceof GatewayQQAdapter) {
+      rememberQQUsers(adapter, event.raw as QQRawMessage, event.user.userId, sender.name, adapter.userName);
+    }
     const identity = sender.identity;
     const args = this.commandArgs(event);
 
@@ -477,6 +492,10 @@ export class Ingest {
       return;
     }
     const parsed = this.parseRaw(adapter, event.raw);
+    const commandArgs =
+      adapter instanceof GatewayQQAdapter
+        ? expandQQInboundMentions(args, event.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log))
+        : args;
     const payload: InboundPayload = {
       kind: "command",
       id: parsed?.id ?? event.triggerId ?? "",
@@ -485,10 +504,10 @@ export class Ingest {
       thread: threadId,
       sender: { id: identity, name: sender.name, role: this.roleOf(identity), isBot: sender.isBot },
       time: isoLocal(parsed ? parsed.metadata.dateSent : new Date()),
-      text: args === "" ? event.command : `${event.command} ${args}`,
+      text: commandArgs === "" ? event.command : `${event.command} ${commandArgs}`,
       mentionsBot: true,
       edited: false,
-      command: { name: event.command, args },
+      command: { name: event.command, args: commandArgs },
       attachments: [],
       trigger: true,
     };
@@ -499,7 +518,7 @@ export class Ingest {
     this.record("command", payload, channelId, parsed?.attachments ?? [], platform === "qq" ? qqQuoteIdOf(event.raw) : null);
   }
 
-  /** onAction: kind "action", trigger false. */
+  /** onAction: standalone button-click event delivered directly to bearbot-im without entering message_log (DESIGN 6.5). */
   async action(event: ActionEvent): Promise<void> {
     if (!event.threadId) {
       return;
@@ -507,35 +526,31 @@ export class Ingest {
     const adapter = event.adapter;
     const channelId = adapter.channelIdFromThreadId(event.threadId);
     const binding = this.deps.repo.binding(channelId);
-    if (!binding) {
+    if (!binding && !this.deps.repo.notifyThreads().includes(event.threadId)) {
       return;
     }
     const identity = identityOf(adapter.name, event.user);
-    const action: NonNullable<WireMessage["action"]> = { actionId: event.actionId };
-    if (event.value !== undefined) {
-      action.value = event.value;
-    }
-    this.record(
-      "action",
-      {
-        kind: "action",
-        id: event.messageId,
-        platform: adapter.name,
-        channel: this.channelInfo(binding, adapter.isDM?.(event.threadId) ?? false, null),
-        thread: event.threadId,
-        sender: { id: identity, name: nameOf(event.user), role: this.roleOf(identity), isBot: event.user.isBot === true },
-        time: isoLocal(new Date()),
-        text: event.value ?? "",
-        mentionsBot: false,
-        edited: false,
-        action,
-        attachments: [],
-        trigger: false,
-      },
-      channelId,
-      [],
-      null,
-    );
+    const isDM = adapter.isDM?.(event.threadId) ?? false;
+    const telegramMessage = adapter.name === "telegram" ? (event.raw as { message?: TelegramMessage } | undefined)?.message : undefined;
+    const platformName =
+      adapter.name === "telegram"
+        ? telegramMessage?.chat !== undefined
+          ? channelNameOf("telegram", telegramMessage)
+          : null
+        : this.channelNameFor(adapter, event.threadId, event.raw);
+    const channelName = platformName ?? binding?.channelName ?? null;
+    const channel: WireActionEvent["channel"] = channelName !== null ? { id: channelId, name: channelName, isDM } : { id: channelId, isDM };
+    const payload: WireActionEvent = {
+      platform: adapter.name,
+      channel,
+      thread: event.threadId,
+      messageId: event.messageId,
+      actionId: event.actionId,
+      ...(event.value !== undefined ? { value: event.value } : {}),
+      sender: { id: identity, name: nameOf(event.user), role: this.roleOf(identity), isBot: event.user.isBot === true },
+      time: isoLocal(new Date()),
+    };
+    this.deps.delivery.action(payload);
   }
 
   /** onReaction: kind "reaction", trigger false. */

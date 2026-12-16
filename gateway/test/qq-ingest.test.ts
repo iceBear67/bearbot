@@ -2,7 +2,10 @@
 // socket loop makes for every gateway frame, on a real Chat with the gateway's Ingest, Repo, Outbound and database.
 // The credentials are made up, so the adapter's own connection attempts fail and are only logged.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import type { QQMessageMention } from "@amatsuka/chat-adapter-qq";
 import { Chat } from "chat";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { AgentState } from "../src/agent-state.ts";
@@ -21,6 +24,7 @@ import { UserProfiles } from "../src/profiles.ts";
 import { Repo } from "../src/repo.ts";
 import { createSqliteState } from "../src/state/sqlite-state.ts";
 import { Tokens } from "../src/tokens.ts";
+import { RpcPeer, sleep } from "./helpers.ts";
 
 const GROUP = "qq:group/G_BEARBOT_TEST";
 
@@ -31,6 +35,8 @@ let outbound: Outbound;
 let platforms: Platforms;
 let repo: Repo;
 let tokens: Tokens;
+let bridge: BridgeServer;
+let peer: RpcPeer;
 let bot: Chat;
 let frame = 1;
 
@@ -71,7 +77,7 @@ beforeAll(async () => {
   agentState.update("running", null);
   outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
   const profiles = new UserProfiles({ cfg, platforms, log, logger });
-  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
+  bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
   const ctl = new CtlServer({
     cfg,
     repo,
@@ -91,7 +97,11 @@ beforeAll(async () => {
   bot.onNewMention((thread, message) => ingest.message(thread, message));
   bot.onNewMessage(/[\s\S]*/, (thread, message) => ingest.message(thread, message));
   bot.onSlashCommand((event) => ingest.command(event));
+  bot.onAction((event) => ingest.action(event));
   await bot.initialize();
+  await bridge.listen();
+  peer = await RpcPeer.connect(cfg.gatewaySocket);
+  await peer.request("hello", {});
   repo.putBinding({
     channelId: GROUP,
     platform: "qq",
@@ -105,6 +115,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await peer.close();
+  await bridge.close();
   await platforms.stopReceiving();
   await bot.shutdown();
   db.$client.close();
@@ -112,19 +124,37 @@ afterAll(async () => {
 });
 
 /** `member` null: the author carries no openid. */
-type GroupMessage = { id: string; member: string | null; content: string; ext: string[]; quoted?: { msgIdx: string; content: string } };
+type GroupMessage = {
+  id: string;
+  member: string | null;
+  memberNickname?: string;
+  username?: string;
+  content: string;
+  ext: string[];
+  mentions?: QQMessageMention[];
+  quoted?: { msgIdx: string; content: string };
+};
 
 /** Feeds one GROUP_MESSAGE_CREATE frame as QQ sends it and waits for the handlers. */
 async function feed(m: GroupMessage): Promise<InboundRow> {
+  const author: Record<string, unknown> =
+    m.member === null
+      ? {}
+      : {
+          member_openid: m.member,
+          ...(m.memberNickname !== undefined ? { member_nickname: m.memberNickname } : {}),
+          ...(m.username !== undefined ? { username: m.username } : {}),
+        };
   const d: Record<string, unknown> = {
     id: m.id,
     content: m.content,
     timestamp: new Date().toISOString(),
     group_openid: GROUP.slice("qq:group/".length),
-    author: m.member === null ? {} : { member_openid: m.member },
+    author,
     message_scene: { source: "default", ext: m.ext },
     message_type: m.quoted ? 103 : 0,
   };
+  if (m.mentions) d.mentions = m.mentions;
   if (m.quoted) d.msg_elements = [{ msg_idx: m.quoted.msgIdx, content: m.quoted.content, message_type: 0 }];
   const tasks: Promise<unknown>[] = [];
   const s = frame++;
@@ -203,4 +233,232 @@ test("a QQ slash command keeps its quote index", async () => {
 test("replyTo to a QQ message that is not in message_log fails before anything is sent", async () => {
   await expect(outbound.post(GROUP, { text: "回答", replyTo: "ROBOT1.0_missing" })).rejects.toThrow("找不到要回复的消息：ROBOT1.0_missing");
   expect(log.history({ threadId: GROUP }, 100).filter((row) => row.direction === "out").map((row) => row.messageId)).toEqual(["ROBOT1.0_bot"]);
+});
+
+test("QQ INTERACTION_CREATE emits a standalone action notification without touching message_log or rejecting valid senders", async () => {
+  const countBefore = log.inboundAfter(0, 1000).length;
+  const feedInteraction = async (d: Record<string, unknown>) => {
+    const tasks: Promise<unknown>[] = [];
+    const s = frame++;
+    await platforms.qq!.handleSocketModePayload({ op: 0, s, t: "INTERACTION_CREATE", id: `INTERACTION_CREATE:${s}`, d }, {
+      waitUntil: (task) => tasks.push(task),
+    });
+    await Promise.all(tasks);
+  };
+
+  await feedInteraction({
+    id: "INT_1",
+    type: 11,
+    chat_type: 1,
+    scene: "group",
+    group_openid: GROUP.slice("qq:group/".length),
+    group_member_openid: "M_ALICE",
+    data: { resolved: { button_id: "confirm", button_data: "order-9", message_id: "ROBOT1.0_card" } },
+  });
+
+  const action = await peer.waitNotification("action", (a) => a.actionId === "confirm");
+  expect(action).toMatchObject({
+    platform: "qq",
+    channel: { id: GROUP, isDM: false },
+    thread: GROUP,
+    messageId: "ROBOT1.0_card",
+    actionId: "confirm",
+    value: "order-9",
+    sender: { id: "qq:M_ALICE", name: "M_ALICE", role: "member", isBot: false },
+  });
+
+  // Interaction without an openid gets rejected as qq:unknown and emits no action.
+  await feedInteraction({
+    id: "INT_ANON",
+    type: 11,
+    chat_type: 1,
+    scene: "group",
+    group_openid: GROUP.slice("qq:group/".length),
+    data: { resolved: { button_id: "anon_btn", button_data: "x", message_id: "ROBOT1.0_card" } },
+  });
+  await sleep(50);
+
+  expect(peer.notifications.filter((n) => n.method === "action").map((n) => n.params.actionId)).not.toContain("anon_btn");
+  expect(log.inboundAfter(0, 1000).length).toBe(countBefore);
+});
+
+test("QQ inbound mentions expand to @name<id> using mentions payload, cache and message_log", async () => {
+  const LI_SI = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D";
+  const WANG_WU = "11223344556677889900AABBCCDDEEFF";
+  const ZHAO_LIU = "AABBCCDDEEFF00112233445566778899";
+  const BOT_ID = "00000000000000000000000000000001";
+  const UNKNOWN_ID = "99999999999999999999999999999999";
+
+  // Zhao Liu speaks once so message_log records his display name.
+  await feed({
+    id: "ROBOT1.0_zhao",
+    member: ZHAO_LIU,
+    memberNickname: "赵六",
+    content: "大家好",
+    ext: ["msg_idx=REFIDX_zhao"],
+  });
+
+  const row = await feed({
+    id: "ROBOT1.0_mentions",
+    member: "M_ALICE",
+    content: `<@${BOT_ID}> 帮我问 <@${LI_SI}>、<qqbot-at-user id="${WANG_WU}" />、<@${ZHAO_LIU}>、<@${UNKNOWN_ID}> 和 <@all>`,
+    ext: ["msg_idx=REFIDX_mentions"],
+    mentions: [
+      { member_openid: BOT_ID, is_you: true },
+      { member_openid: LI_SI, member_nickname: "群里李四", username: "李四" },
+      { id: WANG_WU, username: "王五" },
+      { member_openid: ZHAO_LIU },
+    ],
+  });
+  expect(row.payload.mentionsBot).toBe(true);
+  expect(row.payload.text).toBe(
+    `@bearbot<${BOT_ID}> 帮我问 @群里李四<${LI_SI}>、@王五<${WANG_WU}>、@赵六<${ZHAO_LIU}>、@<${UNKNOWN_ID}> 和 @全体成员`,
+  );
+
+  // Quoted message content and slash command args expand mentions as well.
+  const quoted = await feed({
+    id: "ROBOT1.0_quote_mention",
+    member: "M_BOB",
+    content: "同意",
+    ext: ["msg_idx=REFIDX_qm", "ref_msg_idx=REFIDX_mentions"],
+    quoted: { msgIdx: "REFIDX_mentions", content: `问 <@${LI_SI}>` },
+  });
+  expect(quoted.payload.replyTo?.text).toBe(`问 @群里李四<${LI_SI}>`);
+
+  const cmd = await feed({
+    id: "ROBOT1.0_cmd_mention",
+    member: "M_BOB",
+    content: `/ask <@${LI_SI}> 怎么看`,
+    ext: ["msg_idx=REFIDX_cmd_m"],
+  });
+  expect(cmd.kind).toBe("command");
+  expect(cmd.payload.command).toEqual({ name: "/ask", args: `@群里李四<${LI_SI}> 怎么看` });
+  expect(cmd.payload.text).toBe(`/ask @群里李四<${LI_SI}> 怎么看`);
+});
+
+test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and readable @name in plain/quote/DM", async () => {
+  const LI_SI = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D";
+  const SPACE_USER = "1234567890ABCDEF1234567890ABCDEF";
+  const sentRequests: { url: string; body: Record<string, unknown> }[] = [];
+  let seq = 1;
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      if (req.url === "/app/getAppAccessToken") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
+        return;
+      }
+      sentRequests.push({ url: req.url ?? "", body: parsed });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: `SENT_${seq++}`, timestamp: new Date().toISOString() }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const logger = createLogger("silent");
+  const chatLogger = toChatLogger(logger);
+
+  const makeOutbound = (markdown: boolean) => {
+    const outCfg = parseConfig(
+      "qq-outbound",
+      JSON.stringify({
+        logLevel: "error",
+        userName: "bearbot",
+        gatewaySocket: join(root, "gw.sock"),
+        ctlSocket: join(root, "ctl.sock"),
+        socketGroupGid: process.getgid!(),
+        database: join(root, "gateway.db"),
+        consoleFilesDir: join(root, "console-files"),
+        workspaceDir: join(root, "ws"),
+        tokenTtlMs: 600000,
+        replayWindowMs: 600000,
+        messageRetentionMs: 2592000000,
+        attachmentTimeoutMs: 60000,
+        imageMaxBytes: 5242880,
+        maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
+        classifierEnabledDefault: true,
+        http: { listen: "" },
+        platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown } },
+      }),
+    );
+    const outPlatforms = new Platforms(outCfg, logger, chatLogger);
+    const qqEndpoints = outPlatforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
+    qqEndpoints.apiBaseUrl = baseUrl;
+    qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
+    outPlatforms.qq!.rememberUser(LI_SI, "李四");
+    outPlatforms.qq!.rememberUser(SPACE_USER, "Alice Smith");
+    return new Outbound(outPlatforms, log, repo, logger, join(root, "ws"));
+  };
+
+  try {
+    const mdOutbound = makeOutbound(true);
+    const original = [
+      `你好 @李四<${LI_SI}>、@${LI_SI}、@qq:${LI_SI}、@<${LI_SI}>、<@${LI_SI}>`,
+      `空格昵称 @Alice Smith<${SPACE_USER}> 与已有 <qqbot-at-user id="${LI_SI}" />`,
+      `行内代码 \`@${LI_SI}\`、邮箱 user@${LI_SI}.com、普通词 @bearbot 与 @amatsuka/chat-adapter-qq`,
+      "```ts",
+      `const x = "@${LI_SI}";`,
+      "```",
+    ].join("\n");
+
+    await mdOutbound.post(GROUP, { markdown: original });
+    const mdReq = sentRequests.at(-1)!;
+    expect(mdReq.url).toBe(`/v2/groups/${GROUP.slice("qq:group/".length)}/messages`);
+    expect(mdReq.body.msg_type).toBe(2);
+    const sentMd = (mdReq.body.markdown as { content: string }).content;
+    const tagLi = `<qqbot-at-user id="${LI_SI}" />`;
+    const tagSpace = `<qqbot-at-user id="${SPACE_USER}" />`;
+    expect(sentMd).toBe(
+      [
+        `你好 ${tagLi}、${tagLi}、${tagLi}、${tagLi}、${tagLi}`,
+        `空格昵称 ${tagSpace} 与已有 ${tagLi}`,
+        `行内代码 \`@${LI_SI}\`、邮箱 <user@${LI_SI}.com>、普通词 @bearbot 与 @amatsuka/chat-adapter-qq`,
+        "",
+        "```ts",
+        `const x = "@${LI_SI}";`,
+        "```",
+      ].join("\n"),
+    );
+    // Outbound message_log keeps the original readable text.
+    const logged = log.history({ threadId: GROUP }, 10).at(-1)!;
+    expect(logged.direction).toBe("out");
+    expect((logged.payload as { text: string }).text).toBe(original);
+
+    // Group replyTo uses msg_type=0 (plain text): tags and raw <id> must become readable @name.
+    await mdOutbound.post(GROUP, {
+      markdown: `回复 @李四<${LI_SI}> 和 <qqbot-at-user id="${SPACE_USER}" />`,
+      replyTo: "ROBOT1.0_alice",
+    });
+    const quoteReq = sentRequests.at(-1)!;
+    expect(quoteReq.body.msg_type).toBe(0);
+    expect(quoteReq.body.content).toBe("回复 @李四 和 @Alice Smith");
+    expect(quoteReq.body.message_reference).toEqual({ message_id: "REFIDX_alice", ignore_get_message_error: true });
+
+    // markdown = false sends msg_type=0 and never leaks raw <qqbot-at-user> tags.
+    const plainOutbound = makeOutbound(false);
+    await plainOutbound.post(GROUP, {
+      markdown: `通知 @李四<${LI_SI}> 与 @${LI_SI} 与 <qqbot-at-user id="${LI_SI}" />`,
+    });
+    const plainReq = sentRequests.at(-1)!;
+    expect(plainReq.body.msg_type).toBe(0);
+    expect(plainReq.body.content).toBe("通知 @李四 与 @李四 与 @李四");
+
+    // C2C (DM) does not emit <qqbot-at-user> tags even when markdown = true.
+    await mdOutbound.post(`qq:c2c/${LI_SI}`, {
+      markdown: `私聊提到 @李四<${LI_SI}>`,
+    });
+    const dmReq = sentRequests.at(-1)!;
+    expect(dmReq.url).toBe(`/v2/users/${LI_SI}/messages`);
+    expect(dmReq.body.msg_type).toBe(2);
+    expect((dmReq.body.markdown as { content: string }).content).toBe("私聊提到 @李四");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

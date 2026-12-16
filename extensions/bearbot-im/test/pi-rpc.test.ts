@@ -17,6 +17,7 @@ export default function (pi: ExtensionAPI) {
   const results: Record<string, unknown> = {};
   results.useReturned = typeof bearbot.use((msg, next) => next(msg), { order: 10 });
   results.onMessageReturned = typeof bearbot.onMessage(() => {});
+  results.onActionReturned = typeof bearbot.onAction(() => {});
   results.onTurnEndReturned = typeof bearbot.onTurnEnd(() => {});
   pi.on("session_start", async () => {
     results.trial = bearbot.trial;
@@ -146,6 +147,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
       apiVersion: 1,
       useReturned: "function",
       onMessageReturned: "function",
+      onActionReturned: "function",
       onTurnEndReturned: "function",
       lateUse: "function",
     });

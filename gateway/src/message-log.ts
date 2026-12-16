@@ -77,7 +77,7 @@ export class MessageLog {
     return this.db.select().from(messageLog).where(where).orderBy(desc(messageLog.seq)).limit(limit).all().reverse();
   }
 
-  /** The newest message or command row of a thread with this platform message id (action and reaction rows carry the id of the message they belong to). */
+  /** The newest message or command row of a thread with this platform message id (reaction rows carry the id of the message they belong to). */
   findMessage(threadId: string, messageId: string): MessageRow | undefined {
     return this.db
       .select()

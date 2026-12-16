@@ -31,7 +31,7 @@ import type { UserProfiles } from "./profiles.ts";
 import { openNoFollow, type OpenedFile } from "./safe-open.ts";
 import { closeServer, listenUnix } from "./sockets.ts";
 import { isoLocal } from "./time.ts";
-import type { InboundPayload, OutboundPayload, TurnInfo, WireAttachment, WireMessage } from "./types.ts";
+import type { InboundPayload, OutboundPayload, TurnInfo, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
 const PUMP_BATCH = 200;
 const TARGET_THREADS = 10;
@@ -83,6 +83,14 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
 
   classifierChanged(): void {
     this.active?.conn.notify("classifier.changed", this.deps.repo.classifier());
+  }
+
+  action(event: WireActionEvent): void {
+    const active = this.active;
+    if (!active || active.conn.closed || this.deps.agentState.state !== "running") {
+      return;
+    }
+    active.conn.notify("action", event);
   }
 
   // ---- requests ----
