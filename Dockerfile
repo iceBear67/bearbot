@@ -28,9 +28,10 @@ ARG BEARBOT_GID=1000
 ARG BEARBOT_GW_UID=1001
 
 # build-essential stays: agents compile native npm modules in their extension directories.
+# sudo is limited to apt and apt-get for temporary tools installed by the agent.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git jq ripgrep fd-find procps tini tmux build-essential \
+      bash ca-certificates curl git jq ripgrep fd-find procps sudo tini tmux build-essential \
       fontconfig fonts-noto-cjk fonts-noto-color-emoji unzip \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/fdfind /usr/local/bin/fd
@@ -60,7 +61,11 @@ RUN userdel --remove node \
  && useradd -M -u ${BEARBOT_GW_UID} -U -G bearbot -s /usr/sbin/nologin bearbot-gw \
  && mkdir -p /bearbot/profile /bearbot/workspace /bearbot/config \
  && chmod 0700 /bearbot/config \
- && chown -R root:root /opt/bearbot && chmod -R go-w /opt/bearbot
+ && chown -R root:root /opt/bearbot && chmod -R go-w /opt/bearbot \
+ && mkdir -p /etc/sudoers.d \
+ && printf '%s\n' 'bearbot ALL=(root) NOPASSWD: /usr/bin/apt, /usr/bin/apt-get' > /etc/sudoers.d/bearbot \
+ && chmod 0440 /etc/sudoers.d/bearbot \
+ && visudo -cf /etc/sudoers.d/bearbot
 
 ENV PI_CODING_AGENT_DIR=/bearbot/profile/agent \
     PI_SKIP_VERSION_CHECK=1

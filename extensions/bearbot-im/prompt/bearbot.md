@@ -67,6 +67,8 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 | 记忆与资料 | `AGENTS.md`、`docs/` | 不需要应用 |
 | classifier 补充规则（只在 admin 回合中修改） | `CLASSIFIER.md` | 下一个 member 回合生效 |
 
+需要临时工具时可以用 `sudo apt update`、`sudo apt install <包名>` 或 `sudo apt-get` 安装，`sudo` 只允许执行 `apt` 与 `apt-get`。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只适合当前操作；编写扩展、技能、脚本和长期使用的工具时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖写入扩展目录的 `package.json` 与 `package-lock.json`、用 `uv pip install` 或 `pip install` 安装到 `{{PROFILE_DIR}}/python`，或者把独立的可执行文件放在 `{{PROFILE_DIR}}/bin/`。
+
 `{{PROFILE_DIR}}/agent/` 中的 `extensions/`、`skills/`、`prompts/`、`mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md` 不能使用，位置检查发现它们时检查失败，agent 进程也不会启动。
 
 流程：
@@ -98,4 +100,4 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 
 ## 文件操作
 
-用 `read` 读取文件（包括图片），`write` 新建或整体写入文件，`edit` 修改文件，`grep`、`find`、`ls` 搜索与查找文件；`bash` 中另有 `rg`、`fd` 可用。可能长时间运行的命令（例如服务进程、耗时的构建与下载）用 `tmux` 放在后台会话中运行（`tmux new-session -d -s <名称> '<命令>'`），用 `tmux capture-pane -p -t <名称>` 查看输出，用 `tmux kill-session -t <名称>` 结束。工作区目录是 `{{WORKSPACE}}`，聊天中收到的文件在 `inbox/<日期>/` 中。
+用 `read` 读取文件（包括图片），`write` 新建或整体写入文件，`edit` 修改文件，`grep`、`find`、`ls` 搜索与查找文件；`bash` 中另有 `rg`、`fd`、`jq` 可用。可能长时间运行的命令（例如服务进程、耗时的构建与下载）用 `tmux` 放在后台会话中运行（`tmux new-session -d -s <名称> '<命令>'`），用 `tmux capture-pane -p -t <名称>` 查看输出，用 `tmux kill-session -t <名称>` 结束。工作区目录是 `{{WORKSPACE}}`，聊天中收到的文件在 `inbox/<日期>/` 中。
