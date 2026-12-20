@@ -1840,12 +1840,12 @@ agent 进程中的技能由 `bearbot-im` 的 `resources_discover` 交给 pi，�
    <bearbot-turn kind="applied" role="system" origin="telegram:-100123" snapshot="apply/12" requester="telegram:123">
    改动已生效（快照 apply/12）。摘要：……
    发起者：telegram:123，发起的会话串：telegram:-100123
-   当前已加载的工具：……  命令：……  中间件：……
+   当前已加载的工具：12 个  中间件：……
    请验证新功能是否按预期工作，并把结果告诉发起的用户。
    </bearbot-turn>
    ```
 
-   工具、命令与中间件的列表在这一轮派发时生成。
+   工具数量与中间件的列表在这一轮派发时生成，不列出工具名与命令。
 
    agent 可以在这一轮中调用新工具、查看 `bearbot_status`，再向用户报告。
 7. **观察期**：观察期内的意外退出直接建立故障，recovery 能拿到这次应用的全部信息。运行期的 `extension_error` 作为诊断进入后续的回合。

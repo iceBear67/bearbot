@@ -590,13 +590,12 @@ export class Bridge {
       attrs: [["snapshot", applied.snapshot], ["requester", applied.origin.requester]],
       body: () => {
         const pi = this.activePi;
-        const tools = pi ? pi.getAllTools().map((tool) => tool.name).join("、") : "（无法取得）";
-        const commands = pi ? pi.getCommands().map((command) => command.name).join("、") : "（无法取得）";
+        const tools = pi ? `${pi.getAllTools().length} 个` : "（无法取得）";
         const middleware = this.middleware.list().map((entry) => `${entry.owner.name}（order ${entry.order}）`).join("、") || "无";
         return [
           `改动已生效（快照 ${applied.snapshot}）。摘要：${applied.summary}`,
           `发起者：${applied.origin.requester ?? "无"}，发起的会话串：${applied.origin.thread ?? "无"}`,
-          `当前已加载的工具：${tools}  命令：${commands || "无"}  中间件：${middleware}`,
+          `当前已加载的工具：${tools}  中间件：${middleware}`,
           "请验证新功能是否按预期工作，并把结果告诉发起的用户。",
         ];
       },

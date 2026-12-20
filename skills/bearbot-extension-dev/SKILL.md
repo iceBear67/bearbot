@@ -242,7 +242,7 @@ export default function (pi: ExtensionAPI) {
    报告 `{id, passed, location, typecheck, trial, reportPath}` 中 `passed` 为 `true` 才算通过。不通过时根据位置检查结果、类型错误、启动 stderr 或 `extension_error` 修改，然后再次检查。
 4. **应用**：检查通过后调用 `bearbot_apply {summary}`，`summary` 写明改了什么、为什么改。daemon 重新执行一次完整的检查，通过后提交快照 `apply/<n>`，返回 `{accepted: true, snapshot}`，本轮结束后重启 agent 进程；检查不通过时返回 `{accepted: false, report}`，不做任何改动。只在 bot 正常运行时接受应用。在本轮的最终回复中告诉用户即将重启。
 5. **重启**：本轮结束后 daemon 按原来的会话 id 重启 agent 进程，会话继续。
-6. **结果确认**：新进程中 `bearbot-im` 发起一轮 `system` 角色的回合（`<bearbot-turn kind="applied" …>`），列出改动摘要与当前已加载的工具、命令、中间件。在这一轮中调用新工具、查看 `bearbot_status`，确认新功能按预期工作，再把结果告诉发起的用户。
+6. **结果确认**：新进程中 `bearbot-im` 发起一轮 `system` 角色的回合（`<bearbot-turn kind="applied" …>`），列出改动摘要、当前已加载的工具数量与全部中间件。在这一轮中调用新工具、查看 `bearbot_status`，确认新功能按预期工作，再把结果告诉发起的用户。
 7. **观察期**：应用后的观察期内进程意外退出会直接建立故障，由 recovery 修复；recovery 修复后你会收到一轮说明故障原因、修改与经验的回合，确认 recovery 的修改没有去掉用户需要的功能，必要时重新实现。运行期的 `extension_error`、中间件异常等作为诊断出现在后续的回合中，出现时优先处理。
 8. **记录经验**：发现并修复错误后，把原因和教训写入 `AGENTS.md` 的“经验记录”。
 
