@@ -172,6 +172,9 @@ export default function (pi: ExtensionAPI) {
     const appliedText = inputs(env).at(-1);
     expect(appliedText).toContain(`<bearbot-turn kind="applied" role="system" origin="console:main" snapshot="apply/1" requester="console:operator">`);
     expect(appliedText).toContain("e2e-good");
+    expect(appliedText).toContain("当前已加载的工具：无变化（共 ");
+    expect(appliedText).toContain("命令：新增 1 个：e2e-good（共 ");
+    expect(appliedText).toContain("中间件：");
   }, 400_000);
 
   test("member turns from prompt(): error_notice, CLASSIFIER.md reports, the channel type, and an extension error", async () => {

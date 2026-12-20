@@ -27,12 +27,20 @@ export type RollbackRecord = {
   notified: boolean;
 };
 
+export type ToolChanges = {
+  toolsAdded?: string[];
+  toolsRemoved?: string[];
+  commandsAdded?: string[];
+  commandsRemoved?: string[];
+};
+
 export type ReadyResult = {
   lastExit?: { code: number | null; signal: string | null; stderrTail: string; at: string };
   applied?: { snapshot: string; summary: string; origin: ApplyOrigin };
   incident?: IncidentNotice;
   rollback?: RollbackRecord;
   classifierRestore?: { restored: boolean; detail: string };
+  toolChanges?: ToolChanges;
 };
 
 export type BridgeEvent =

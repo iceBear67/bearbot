@@ -764,6 +764,10 @@ type ReadyResult = {                 // 没有内容的字段不出现
   incident?: IncidentNotice;
   rollback?: RollbackRecord;         // 第 5.12 节的回滚记录
   classifierRestore?: { restored: boolean; detail: string };
+  toolChanges?: {                    // 与上一个进程的基线相比；没有基线时不出现
+    toolsAdded?: string[]; toolsRemoved?: string[];
+    commandsAdded?: string[]; commandsRemoved?: string[];
+  };
 };
 
 type IncidentNotice = {
@@ -777,7 +781,7 @@ type BridgeEvent =
   | { type: "incident"; incident: IncidentNotice };
 ```
 
-`ReadyResult` 各字段的交付规则：`lastExit` 在意外退出后的下一次 `bridge/ready` 返回一次；`applied` 在应用生效的那次启动后返回一次（第 5.6 节）；`classifierRestore` 返回一次；`rollback` 在回滚记录存在期间每次都返回，第一次返回后 `notified` 改为 true（第 5.12 节）；`incident` 只在观察期结束时没能经事件连接推送的情况下由下一次 `bridge/ready` 返回一次（第 5.7 节第 6 步）。`AgentWireState` 为 `stopped`、`starting`、`running`、`draining`、`restarting`、`incident`、`repairing`、`maintenance`、`rolling_back` 之一。
+`ReadyResult` 各字段的交付规则：`lastExit` 在意外退出后的下一次 `bridge/ready` 返回一次；`applied` 在应用生效的那次启动后返回一次（第 5.6 节）；`classifierRestore` 返回一次；`rollback` 在回滚记录存在期间每次都返回，第一次返回后 `notified` 改为 true（第 5.12 节）；`incident` 只在观察期结束时没能经事件连接推送的情况下由下一次 `bridge/ready` 返回一次（第 5.7 节第 6 步）。`bridge/ready` 把传入的工具与命令名称排序去重后存入 `state.json` 的 `toolBaseline`；已有基线时，`toolChanges` 返回相对基线的名称增删（没有增删时为空对象），并更新基线，首次就绪没有基线时不返回这个字段。`AgentWireState` 为 `stopped`、`starting`、`running`、`draining`、`restarting`、`incident`、`repairing`、`maintenance`、`rolling_back` 之一。
 
 #### 5.10.2 `gateway-ctl.sock` 上由 gateway 发起的请求
 
@@ -1281,7 +1285,7 @@ gateway → `bearbot-im` 的请求：
 - `resources_discover`：返回 `{skillPaths: ["/opt/bearbot/skills/bearbot-extension-dev", "/opt/bearbot/skills/bearbot-middleware"]}`（按扩展目录的位置计算）。`bearbot-recovery` 技能只给 recovery 使用（第 9.1、10.2 节），不交给 agent。
 - 工厂函数中在 `pi.events` 上注册 `bearbot:connect` 处理函数（第 8.1 节）。
 - `session_start`：进程中的第一个 `session_start`（不论 `reason`）在未设置 `BEARBOT_TRIAL` 时开始建立连接，但不等待它们，处理函数立即返回：pi 要等全部 `session_start` 处理函数结束才响应 daemon 的第一个 `get_state`（第 2.1 节）。每个 `session_start` 都重新读取 `AGENTS.md`（第 7.5 节）。设置了 `BEARBOT_TRIAL` 时进入试运行模式（第 7.9 节）。
-- 连接的顺序：连接 gateway 并发送 `hello`（带上已确认的最大 `seq`）→ `hello` 成功后打开 `agent.sock` 的 `GET /v1/bridge/events`，等它第一次打开成功 → 调用 `POST /v1/bridge/ready`（参数为 `pi.getAllTools()` 与 `pi.getCommands()` 的名称列表）→ 处理返回的 `lastExit`、`classifierRestore`、`applied`、`incident`、`rollback`（第 7.8、7.10 节、第 9 节）→ 开始派发。`bridge/ready` 或这一步的处理失败时进程退出（退出码 1），daemon 按启动失败或意外退出处理。daemon 在 `bridge/ready` 之前不会把状态记为就绪，`ready_timeout` 覆盖这整个过程。
+- 连接的顺序：连接 gateway 并发送 `hello`（带上已确认的最大 `seq`）→ `hello` 成功后打开 `agent.sock` 的 `GET /v1/bridge/events`，等它第一次打开成功 → 调用 `POST /v1/bridge/ready`（参数为 `pi.getAllTools()` 与 `pi.getCommands()` 的名称列表）→ 处理返回的 `lastExit`、`classifierRestore`、`applied`（含 `toolChanges`）、`incident`、`rollback`（第 7.8、7.10 节、第 9 节）→ 开始派发。`bridge/ready` 或这一步的处理失败时进程退出（退出码 1），daemon 按启动失败或意外退出处理。daemon 在 `bridge/ready` 之前不会把状态记为就绪，`ready_timeout` 覆盖这整个过程。
 - gateway 连接断开时每秒重连一次，重新连接后不再调用 `bridge/ready`，只补发 `turn` 通知与已确认的 `seq`。gateway 拒绝 `hello`（已有其他连接）时也每秒重试，并记一条 `warning` 诊断。重连期间 agent 的发送操作等待连接恢复，最长 30 秒，超时后报错。事件流断开后每秒重新打开。
 - `bearbot-im` 不注册任何命令。
 
@@ -1844,12 +1848,14 @@ agent 进程中的技能由 `bearbot-im` 的 `resources_discover` 交给 pi，�
    <bearbot-turn kind="applied" role="system" origin="telegram:-100123" snapshot="apply/12" requester="telegram:123">
    改动已生效（快照 apply/12）。摘要：……
    发起者：telegram:123，发起的会话串：telegram:-100123
-   当前已加载的工具：12 个  中间件：……
+   当前已加载的工具：新增 1 个：weather_today（共 13 个）
+   命令：新增 1 个：weather（共 24 个）
+   中间件：……
    请验证新功能是否按预期工作，并把结果告诉发起的用户。
    </bearbot-turn>
    ```
 
-   工具数量与中间件的列表在这一轮派发时生成，不列出工具名与命令。
+   工具与命令的变化由 `bridge/ready` 的 `toolChanges` 提供，列出相对上一个进程新增或移除的名称；没有基线时只写工具数量，命令没有变化时不写命令行，中间件列表在这一轮派发时生成并完整列出。
 
    agent 可以在这一轮中调用新工具、查看 `bearbot_status`，再向用户报告。
 7. **观察期**：观察期内的意外退出直接建立故障，recovery 能拿到这次应用的全部信息。运行期的 `extension_error` 作为诊断进入后续的回合。

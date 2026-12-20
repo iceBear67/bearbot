@@ -475,6 +475,15 @@ func (s *Supervisor) Ready(tools, commands []string) (*wire.ReadyResult, error) 
 	res.Applied, d.Applied = d.Applied, nil
 	res.Incident, d.Incident = d.Incident, nil
 	res.ClassifierRestore, d.ClassifierRestore = d.ClassifierRestore, nil
+	toolNames := readyNames(tools)
+	commandNames := readyNames(commands)
+	if baseline := s.st.ToolBaseline; baseline != nil {
+		changes := &state.ToolChanges{}
+		changes.ToolsAdded, changes.ToolsRemoved = readyDiff(readyNames(baseline.Tools), toolNames)
+		changes.CommandsAdded, changes.CommandsRemoved = readyDiff(readyNames(baseline.Commands), commandNames)
+		res.ToolChanges = changes
+	}
+	s.st.ToolBaseline = &state.ToolBaseline{Tools: toolNames, Commands: commandNames}
 	if r := s.st.Rollback; r != nil {
 		c := *r
 		c.Reverted = slices.Clone(r.Reverted)
@@ -494,6 +503,32 @@ func (s *Supervisor) Ready(tools, commands []string) (*wire.ReadyResult, error) 
 		"lastExit", res.LastExit != nil, "applied", res.Applied != nil, "incident", res.Incident != nil,
 		"rollback", res.Rollback != nil, "classifierRestore", res.ClassifierRestore != nil)
 	return res, nil
+}
+
+// readyNames returns sorted unique names.
+func readyNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	out = append(out, names...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// readyDiff returns the names in current missing from previous and the names in previous missing from current.
+// Both lists must be sorted and unique.
+func readyDiff(previous, current []string) (added, removed []string) {
+	added = []string{}
+	removed = []string{}
+	for _, name := range current {
+		if _, ok := slices.BinarySearch(previous, name); !ok {
+			added = append(added, name)
+		}
+	}
+	for _, name := range previous {
+		if _, ok := slices.BinarySearch(current, name); !ok {
+			removed = append(removed, name)
+		}
+	}
+	return added, removed
 }
 
 // ClassifierTurnStart records CLASSIFIER.md at the start of a member turn (DESIGN 7.10).

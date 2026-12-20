@@ -27,7 +27,7 @@ import type {
   OutboundReply,
   UserProfile,
 } from "../../../sdk/index.ts";
-import { AgentClient, type AgentWireState, type BridgeEvent, type IncidentNotice, type ReadyResult, type StatusInfo } from "./agent-client.ts";
+import { AgentClient, type AgentWireState, type BridgeEvent, type IncidentNotice, type ReadyResult, type StatusInfo, type ToolChanges } from "./agent-client.ts";
 import { Btw, parseBtwRequest } from "./btw.ts";
 import { Classifier } from "./classifier.ts";
 import { type DiagnosticRecord, Diagnostics, diagnosticsFile, formatAdminNotice, formatDiagnosticsForTurn } from "./diagnostics.ts";
@@ -565,7 +565,7 @@ export class Bridge {
     if (result.applied) {
       const applied = result.applied;
       const origin = await this.origin(applied.origin.requester === null ? null : [applied.origin.requester], applied.origin.thread);
-      this.dispatcher.system(this.appliedTurn(applied, origin));
+      this.dispatcher.system(this.appliedTurn(applied, origin, result.toolChanges));
     }
     if (result.incident) await this.handleIncident(result.incident);
     if (result.rollback) {
@@ -583,21 +583,38 @@ export class Bridge {
     }
   }
 
-  private appliedTurn(applied: NonNullable<ReadyResult["applied"]>, origin: string | null): SystemTurnSpec {
+  private appliedTurn(applied: NonNullable<ReadyResult["applied"]>, origin: string | null, toolChanges?: ToolChanges): SystemTurnSpec {
     return {
       kind: "applied",
       origin,
       attrs: [["snapshot", applied.snapshot], ["requester", applied.origin.requester]],
       body: () => {
         const pi = this.activePi;
-        const tools = pi ? `${pi.getAllTools().length} 个` : "（无法取得）";
         const middleware = this.middleware.list().map((entry) => `${entry.owner.name}（order ${entry.order}）`).join("、") || "无";
-        return [
+        const lines = [
           `改动已生效（快照 ${applied.snapshot}）。摘要：${applied.summary}`,
           `发起者：${applied.origin.requester ?? "无"}，发起的会话串：${applied.origin.thread ?? "无"}`,
-          `当前已加载的工具：${tools}  中间件：${middleware}`,
-          "请验证新功能是否按预期工作，并把结果告诉发起的用户。",
         ];
+        if (toolChanges) {
+          const formatChanges = (added: string[], removed: string[], total: number | null): string => {
+            const parts: string[] = [];
+            if (added.length > 0) parts.push(`新增 ${added.length} 个：${added.join("、")}`);
+            if (removed.length > 0) parts.push(`移除 ${removed.length} 个：${removed.join("、")}`);
+            const changeText = parts.length > 0 ? parts.join("；") : "无变化";
+            return total === null ? changeText : `${changeText}（共 ${total} 个）`;
+          };
+          const toolsTotal = pi ? pi.getAllTools().length : null;
+          lines.push(`当前已加载的工具：${formatChanges(toolChanges.toolsAdded ?? [], toolChanges.toolsRemoved ?? [], toolsTotal)}`);
+          if ((toolChanges.commandsAdded?.length ?? 0) > 0 || (toolChanges.commandsRemoved?.length ?? 0) > 0) {
+            const commandsTotal = pi ? pi.getCommands().length : null;
+            lines.push(`命令：${formatChanges(toolChanges.commandsAdded ?? [], toolChanges.commandsRemoved ?? [], commandsTotal)}`);
+          }
+        } else {
+          lines.push(`当前已加载的工具：${pi ? `${pi.getAllTools().length} 个` : "（无法取得）"}`);
+        }
+        lines.push(`中间件：${middleware}`);
+        lines.push("请验证新功能是否按预期工作，并把结果告诉发起的用户。");
+        return lines;
       },
     };
   }

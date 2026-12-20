@@ -56,6 +56,10 @@ func TestReadyResultOmitsEmptyFields(t *testing.T) {
 	if err != nil || string(data) != `{"lastExit":{"code":1,"signal":null,"stderrTail":"x","at":"2026-10-27T08:30:00Z"}}` {
 		t.Fatalf("lastExit = %s %v", data, err)
 	}
+	data, err = json.Marshal(ReadyResult{ToolChanges: &state.ToolChanges{ToolsAdded: []string{"weather_today"}, CommandsRemoved: []string{"old"}}})
+	if err != nil || string(data) != `{"toolChanges":{"toolsAdded":["weather_today"],"commandsRemoved":["old"]}}` {
+		t.Fatalf("toolChanges = %s %v", data, err)
+	}
 }
 
 func TestAgentProcessExists(t *testing.T) {

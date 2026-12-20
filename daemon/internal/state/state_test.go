@@ -36,6 +36,7 @@ func TestRoundTrip(t *testing.T) {
 	s.Rollback = &Rollback{ID: 2, Target: "apply/3^", Saved: "rollback/2/before", Reverted: []Reverted{{Ref: "apply/3", Summary: "x"}}, Requesters: nil, Thread: nil}
 	s.OpenIncident = &OpenIncident{ID: "inc-20261027083000", Trigger: "启动失败", Attempts: 1, State: IncidentRepairing, LastApply: &Applied{Snapshot: "apply/3", Summary: "x"}}
 	s.ClassifierTurn = &ClassifierTurn{TurnID: "t1", StartedAt: at, Senders: []string{"telegram:1"}}
+	s.ToolBaseline = &ToolBaseline{Tools: []string{"bash", "weather_today"}, Commands: []string{"weather"}}
 	if err := Save(path, s); err != nil {
 		t.Fatal(err)
 	}

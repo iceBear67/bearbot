@@ -105,6 +105,7 @@ type ReadyResult struct {
 	Incident          *state.IncidentNotice    `json:"incident,omitempty"`
 	Rollback          *state.Rollback          `json:"rollback,omitempty"`
 	ClassifierRestore *state.ClassifierRestore `json:"classifierRestore,omitempty"`
+	ToolChanges       *state.ToolChanges       `json:"toolChanges,omitempty"`
 }
 
 // BridgeEvent is one record of GET /v1/bridge/events (contracts 6).

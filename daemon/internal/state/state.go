@@ -71,6 +71,20 @@ type ClassifierRestore struct {
 	Detail   string `json:"detail"`
 }
 
+// ToolBaseline is the sorted tool and command names reported by the last bridge/ready process.
+type ToolBaseline struct {
+	Tools    []string `json:"tools"`
+	Commands []string `json:"commands"`
+}
+
+// ToolChanges is ReadyResult.toolChanges: names added or removed against ToolBaseline.
+type ToolChanges struct {
+	ToolsAdded      []string `json:"toolsAdded,omitempty"`
+	ToolsRemoved    []string `json:"toolsRemoved,omitempty"`
+	CommandsAdded   []string `json:"commandsAdded,omitempty"`
+	CommandsRemoved []string `json:"commandsRemoved,omitempty"`
+}
+
 // Deliver holds the one-time items of the next bridge/ready (contracts 6 delivery rules).
 type Deliver struct {
 	LastExit          *LastExit          `json:"lastExit"`
@@ -141,6 +155,7 @@ type State struct {
 	Rollback        *Rollback       `json:"rollback"`
 	OpenIncident    *OpenIncident   `json:"openIncident"`
 	ClassifierTurn  *ClassifierTurn `json:"classifierTurn"`
+	ToolBaseline    *ToolBaseline   `json:"toolBaseline"`
 }
 
 // New returns an empty state of the current version.
