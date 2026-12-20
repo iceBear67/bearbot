@@ -39,7 +39,7 @@ gateway 通知 message
 - **旁观缓冲区**：每个会话串保留最近 `observe_limit`（默认 30）条 `trigger = false` 的消息，派发时随同一会话串的消息一起交给模型（`<observed>`），然后清空。
 - **本轮角色**：本轮发送者的角色；`prompt()` 发起的回合为请求中的角色。`member` 回合中的工具调用由 classifier 检查。
 - **回合进行中到达的触发消息**：同时满足以下条件时插入当前回合：当前回合由聊天消息组成；消息所在的会话串就是本轮的 `origin`；发送者就是本轮的发送者，并且角色与本轮角色相同；该频道绑定的 `interrupt` 为 `steer`，或者消息带有 `steer: true`（管理员用 `!steer <文本>` 发送的消息）。其他情况（包括其他人的消息、`prompt()` 发起的回合）留在队列中排队。
-- **回复**：绑定的 `reply_mode = final` 时发送本轮最后一条助手消息的文本，`each` 时每条包含文本的助手消息都发送；文本为空或等于 `NO_REPLY` 时不发送。发送前经过出站中间件。
+- **回复**：绑定的 `reply_mode = final` 时，每条不是 `toolUse`、`error`、`aborted` 的助手消息在 `message_end` 时发送其文本，steer 插入的消息让同一轮产生多条最终回答时每条都发送；`each` 时每条包含文本的助手消息都发送；文本为空或等于 `NO_REPLY` 时不发送。发送前经过出站中间件。
 - **交给模型的文本**：中间件写入 `msg.context` 的内容渲染为 `<context from="<from>">…</context>`，放在本轮的 `<bearbot-turn>` 中。`from` 原样取自中间件写入的条目，`bearbot-im` 不会填写或检查它，模型却把它当作中间件所属扩展的名称，所以中间件必须把 `from` 填成自己扩展的名称（传给 `useBearbot` 的 `name`）；`stale` 的消息只出现在 `<observed>` 中；命令消息带 `command`、`args` 属性。
 
 ## 3. 类型（`/opt/bearbot/sdk/index.ts`）

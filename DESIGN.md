@@ -1320,12 +1320,12 @@ gateway 通知 message
   - pi 连续 60 秒处于空闲，既没有开始这一轮也没有报告错误时，同样按出错结束这一轮，防止事件丢失时队列一直停住；这一轮的文本记为已放弃，之后 pi 才开始它时中止那次运行并记一条 `warning` 诊断，之后才收到的拒绝错误也只记 `warning`，不影响当前回合。
 - **回合进行中到达的触发消息**：同时满足以下条件时，用 `pi.sendUserMessage(text, {deliverAs: "steer"})` 插入当前回合：当前回合是聊天消息的回合，并且已经派发；消息所在的会话串就是本轮的 `origin`；消息的发送者就是本轮的发送者，并且角色与本轮角色相同（回合进行中被添加或移除了管理员时排队）；该频道绑定的 `interrupt` 为 `steer`，或者消息带有 `steer: true`（管理员的 `!steer`，第 6.10 节）。`prompt()` 与系统回合没有发送者，不接受插入；同一会话串中其他人的消息（包括管理员在成员回合中的消息）也不插入，管理员需要打断时使用 `/bb stop`。插入的文本为带 `kind="steer"` 的 `<bearbot-turn>`，包含这个会话串的旁观消息，图片同样附上；插入的消息立即确认。其他情况一律留在队列中排队，其他群的消息永远不会插入当前回合。
 - **回复**：
-  - `reply_mode = final`：在 `agent_settled` 时取本轮最后一条助手消息的文本；
+  - `reply_mode = final`：每条助手消息在 `message_end` 时，只要 `stopReason` 不是 `toolUse`、`error`、`aborted` 且包含文本就发送；同一轮中由 steer 插入的消息让模型产生的每条最终回答分别发送，之前的回答不会因为后面的 steer 被吞掉。`agent_settled` 时发送尚未发送过的最后一条助手消息，已经发送过的不重复发送；
   - `reply_mode = each`：每条助手消息在 `message_end` 时，只要包含文本就发送（`stopReason` 为 `error` 或 `aborted` 的除外），按顺序依次发送；
   - `reply_mode` 取 `origin` 所在频道的绑定，没有绑定时为 `final`；
   - 文本去掉首尾空白后为空或等于 `NO_REPLY` 时不发送。发送前经过出站中间件（第 8.3 节），然后调用 gateway `post`，目标为本轮记录的 `origin`；没有 `origin` 的回合不发送最终回复。发送失败时记 `error` 诊断。
-- **回合结束**：`agent_settled` 时，本轮角色为 `member` 的，调用 `POST /v1/classifier/turn {phase: "end"}`；然后发送出错提示或最终回复，等待 `each` 模式的发送完成，处理回滚记录的确认（第 9.6 节），调用 `onTurnEnd` 监听函数，向 gateway 发送 `turn {active: false}`，开始下一轮。`agent_settled` 处理中的失败（例如 `CLASSIFIER.md` 的回合结束请求失败）使进程退出：pi 会吞掉 `agent_settled` 处理函数返回的拒绝。
-- **被中止的回合**：`agent_settled.aborted` 为 true 时（`/bb stop`、排空超时、回滚），不发送最终回复，也不当作出错，即使最后一条助手消息的 `stopReason` 为 `error`（第 2.1 节）。
+- **回合结束**：`agent_settled` 时，本轮角色为 `member` 的，调用 `POST /v1/classifier/turn {phase: "end"}`；然后发送出错提示或尚未发送的最终回复，等待 `message_end` 阶段的助手消息发送完成，处理回滚记录的确认（第 9.6 节），调用 `onTurnEnd` 监听函数，向 gateway 发送 `turn {active: false}`，开始下一轮。`agent_settled` 处理中的失败（例如 `CLASSIFIER.md` 的回合结束请求失败）使进程退出：pi 会吞掉 `agent_settled` 处理函数返回的拒绝。
+- **被中止的回合**：`agent_settled.aborted` 为 true 时（`/bb stop`、排空超时、回滚），中止时不再发送最终回复，也不当作出错，即使最后一条助手消息的 `stopReason` 为 `error`（第 2.1 节）；中止前已经完成的助手消息已按 `message_end` 规则发送。
 - **回合出错**：没有被中止，而最后一条助手消息的 `stopReason` 为 `error`，或者这一轮在派发之后被拒绝、超时（见上文）时，若本轮角色是 `admin` 或 `system`，向 `origin` 发送“处理时出错：<完整的错误信息>”；若是 `member`，只发送 `[bridge] error_notice`。错误同时记为 `error` 诊断。不自动重试。
 - **`input` 事件**：只放行由 `bearbot-im` 自己发起的输入。`bearbot-im` 每次调用 `pi.sendUserMessage` 之前，把这次的文本内容登记到一个列表中；`input` 事件的 `source` 为 `"extension"` 并且文本与列表中的某一条相同时放行，并删除这一条（回合结束时删除这一轮剩下的条目）。其他输入一律返回 `{action: "handled"}` 并记一条 `warning` 诊断“请通过 bearbot SDK 的 `prompt()` 发起回合”。这样每一轮都有明确的角色与回复目标。
 - **外来的运行**：不经过 `input` 事件开始的运行（例如其他扩展调用 `pi.sendMessage` 并要求触发回合），以及文本被其他扩展的 `input` 处理函数改写过的运行，在 `before_agent_start` 中用 `ctx.abort()` 中止，并记一条 `warning` 诊断；它的 `agent_settled` 不影响 `bearbot-im` 的回合，结束后继续派发。

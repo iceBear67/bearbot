@@ -210,6 +210,8 @@ export interface ActiveTurn {
   listenersStarted: boolean;
   replyMode: "final" | "each";
   lastAssistant: AssistantMessage | null;
+  /** Whether the current lastAssistant message's final text was already sent (replyMode final). */
+  lastAssistantReplied: boolean;
   classifier: ClassifierTurn | null;
   eachChain: Promise<void>;
   typingTimer: NodeJS.Timeout | null;
@@ -367,6 +369,7 @@ export class Dispatcher implements RouteTarget {
       phase: "preparing" as TurnPhase,
       listenersStarted: false,
       lastAssistant: null,
+      lastAssistantReplied: false,
       classifier: null,
       eachChain: Promise.resolve(),
       typingTimer: null,
@@ -617,10 +620,15 @@ export class Dispatcher implements RouteTarget {
     const turn = this.current;
     if (this.foreignRun || !turn || turn.phase === "preparing" || turn.phase === "ending") return;
     turn.lastAssistant = message;
-    if (turn.replyMode !== "each" || turn.origin === null) return;
+    turn.lastAssistantReplied = false;
+    if (turn.origin === null) return;
     if (message.stopReason === "error" || message.stopReason === "aborted") return;
+    // each sends every assistant text; final sends each completed answer, so a steer message in the same run starts
+    // another answer without swallowing the previous one.
+    if (turn.replyMode !== "each" && message.stopReason === "toolUse") return;
     const text = assistantText(message.content);
     if (!shouldSendReply(text)) return;
+    if (turn.replyMode === "final") turn.lastAssistantReplied = true;
     const origin = turn.origin;
     turn.eachChain = turn.eachChain.then(() => this.sendThroughOutbound({ target: origin, markdown: text.trim(), files: [], turn: this.turnInfo(turn) }));
   }
@@ -766,7 +774,7 @@ export class Dispatcher implements RouteTarget {
           this.deps.diagnostics.add({ source: "outbound", level: "error", message: `向 ${turn.origin} 发送错误提示失败`, detail: (error as Error).message });
         }
       }
-    } else if (!result.aborted && turn.replyMode === "final" && turn.origin !== null && shouldSendReply(text)) {
+    } else if (!result.aborted && turn.replyMode === "final" && turn.origin !== null && !turn.lastAssistantReplied && shouldSendReply(text)) {
       await this.sendThroughOutbound({ target: turn.origin, markdown: text.trim(), files: [], turn: info });
     }
     await turn.eachChain;
