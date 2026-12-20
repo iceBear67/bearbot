@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+case "${0##*/}" in
+  apt) target=/usr/bin/apt ;;
+  apt-get) target=/usr/bin/apt-get ;;
+  *)
+    echo "apt wrapper: unsupported command name: $0" >&2
+    exit 2
+    ;;
+esac
+
+reject() {
+  echo "apt wrapper: option is not allowed: $1" >&2
+  exit 2
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --only-upgrade)
+      ;;
+    --*)
+      case "$arg" in
+        --o*|--c*) reject "$arg" ;;
+      esac
+      ;;
+    -?*)
+      opts=${arg#-}
+      case "$opts" in
+        *o*|*c*) reject "$arg" ;;
+      esac
+      ;;
+  esac
+done
+
+unset APT_CONFIG
+exec "$target" "$@"

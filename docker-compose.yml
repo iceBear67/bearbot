@@ -6,9 +6,9 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        PI_VERSION: latest
-        TYPESCRIPT_VERSION: latest
-        PYTHON_VERSION: '3.14'
+        PI_VERSION: 1.10.0
+        TYPESCRIPT_VERSION: 7.1.2
+        PYTHON_VERSION: 3.14.10
     container_name: bearbot
     restart: unless-stopped
     stop_grace_period: 120s

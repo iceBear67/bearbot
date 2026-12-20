@@ -37,7 +37,7 @@ pi 安装在 `/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/`：
 | 记忆与资料 | `/bearbot/workspace/AGENTS.md`、`/bearbot/workspace/docs/` | 不需要应用 |
 | classifier 补充规则（只在 `admin` 回合中修改） | `/bearbot/workspace/CLASSIFIER.md` | 不需要应用，下一个 `member` 回合生效 |
 
-需要临时工具时可以用 `sudo apt-get update`、`sudo apt install <包名>` 或 `sudo apt-get` 安装，`sudo` 只允许执行 `apt` 与 `apt-get`。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只用于当前操作；编写扩展、技能和长期使用的脚本时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖按上表写入扩展目录的 `package.json` 与 `package-lock.json`、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`，并在 `AGENTS.md` 中登记。
+需要临时工具时可以用 `sudo apt-get update`、`sudo apt install <包名>` 或 `sudo apt-get` 安装，`sudo` 只允许执行 `apt` 与 `apt-get`，并拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数。禁止尝试提权：不要修改 sudoers，不要通过其他命令、环境变量或 apt 配置参数获取 root 权限，也不要绕过这些限制。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只用于当前操作；编写扩展、技能和长期使用的脚本时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖按上表写入扩展目录的 `package.json` 与 `package-lock.json`、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`，并在 `AGENTS.md` 中登记。
 
 **位置检查**：`/bearbot/profile/agent/` 中存在非空的 `extensions/`、`skills/`、`prompts/`，或者存在 `mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md` 时，检查失败，agent 进程也不会启动。pi 会加载这些位置的内容，它们却不在快照与检查的范围内。这些内容一律写到工作区的对应位置。
 

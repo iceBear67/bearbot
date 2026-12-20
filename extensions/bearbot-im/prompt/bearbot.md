@@ -67,7 +67,7 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 | 记忆与资料 | `AGENTS.md`、`docs/` | 不需要应用 |
 | classifier 补充规则（只在 admin 回合中修改） | `CLASSIFIER.md` | 下一个 member 回合生效 |
 
-需要临时工具时可以用 `sudo apt update`、`sudo apt install <包名>` 或 `sudo apt-get` 安装，`sudo` 只允许执行 `apt` 与 `apt-get`。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只适合当前操作；编写扩展、技能、脚本和长期使用的工具时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖写入扩展目录的 `package.json` 与 `package-lock.json`、用 `uv pip install` 或 `pip install` 安装到 `{{PROFILE_DIR}}/python`，或者把独立的可执行文件放在 `{{PROFILE_DIR}}/bin/`。
+需要临时工具时可以用 `sudo apt update`、`sudo apt install <包名>` 或 `sudo apt-get` 安装，`sudo` 只允许执行 `apt` 与 `apt-get`，并拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数。禁止尝试提权：不要修改 sudoers，不要通过其他命令、环境变量或 apt 配置参数获取 root 权限，也不要绕过这些限制。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只适合当前操作；编写扩展、技能、脚本和长期使用的工具时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖写入扩展目录的 `package.json` 与 `package-lock.json`、用 `uv pip install` 或 `pip install` 安装到 `{{PROFILE_DIR}}/python`，或者把独立的可执行文件放在 `{{PROFILE_DIR}}/bin/`。
 
 `{{PROFILE_DIR}}/agent/` 中的 `extensions/`、`skills/`、`prompts/`、`mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md` 不能使用，位置检查发现它们时检查失败，agent 进程也不会启动。
 

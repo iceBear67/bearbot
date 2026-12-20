@@ -20,7 +20,7 @@ RUN npm run build -w gateway \
 FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
 
 FROM node:24-bookworm-slim
-ARG PI_VERSION=1.6.0
+ARG PI_VERSION=1.10.0
 ARG TYPESCRIPT_VERSION=7.1.2
 ARG PYTHON_VERSION=3.14.10
 ARG BEARBOT_UID=1000
@@ -53,6 +53,8 @@ COPY sdk/ /opt/bearbot/sdk/
 COPY skills/ /opt/bearbot/skills/
 COPY recovery-profile/ /opt/bearbot/recovery-profile/
 COPY --from=daemon /out/bearbotd /usr/local/bin/bearbotd
+COPY container/apt-wrapper /usr/local/bin/apt
+COPY container/apt-wrapper /usr/local/bin/apt-get
 
 # The node base image owns uid/gid 1000 as user and group "node"; userdel removes both.
 RUN userdel --remove node \
@@ -62,8 +64,9 @@ RUN userdel --remove node \
  && mkdir -p /bearbot/profile /bearbot/workspace /bearbot/config \
  && chmod 0700 /bearbot/config \
  && chown -R root:root /opt/bearbot && chmod -R go-w /opt/bearbot \
+ && chmod 0755 /usr/local/bin/apt /usr/local/bin/apt-get \
  && mkdir -p /etc/sudoers.d \
- && printf '%s\n' 'bearbot ALL=(root) NOPASSWD: /usr/bin/apt, /usr/bin/apt-get' > /etc/sudoers.d/bearbot \
+ && printf '%s\n' 'bearbot ALL=(root) NOPASSWD: /usr/local/bin/apt, /usr/local/bin/apt-get' > /etc/sudoers.d/bearbot \
  && chmod 0440 /etc/sudoers.d/bearbot \
  && visudo -cf /etc/sudoers.d/bearbot
 
