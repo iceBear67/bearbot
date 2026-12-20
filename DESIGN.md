@@ -47,7 +47,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 
 ### 0.3 实现约束
 
-- 使用的版本：Go 1.27、Node.js 24、`@earendil-works/pi-coding-agent` 1.6.0、`chat` 与 `@chat-adapter/*` 4.45.0、`@amatsuka/chat-adapter-qq` 0.3.1、TypeScript 7.0.2（gateway 的编译与第 5.6 节的类型检查）、Python 3.14（给 agent 使用）、uv 0.13.6。企业微信适配器计划使用 `@wecom/aibot-node-sdk` 1.0.7。
+- 使用的版本：Go 1.27、Node.js 24、`@earendil-works/pi-coding-agent` 1.6.0、`chat` 与 `@chat-adapter/*` 4.49.0、`@amatsuka/chat-adapter-qq` 0.3.1、TypeScript 7.1.2（gateway 的编译与第 5.6 节的类型检查）、Python 3.14（给 agent 使用）、uv 0.13.6。企业微信适配器计划使用 `@wecom/aibot-node-sdk` 1.0.7。
 - 出错时就地报错退出，不做静默的降级处理。
 - 测试全部使用真实组件，不使用 mock（第 16 节）。
 - 仓库中已有实现：Go 编写的 `bearbotd`（`daemon/`）、gateway（`gateway/`）、`bearbot-im` 扩展、bearbot SDK、recovery 扩展、三个技能、recovery profile 模板、示例配置与 Dockerfile（目录见第 14 节）。企业微信适配器（第 6.2.4 节，`packages/chat-adapter-wecom`）还没有实现：配置校验拒绝 `[platforms.wecom] enabled = true`，gateway 中也没有引用它的代码。
@@ -90,7 +90,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 
 ## 2. 调研结论
 
-版本以 2026-10-26 的 npm 为准。所有结论来自对已发布软件包源码与自带文档的阅读，标注“实测”的已在本机运行验证。
+版本以 2026-12-20 的 npm 为准，pi 固定在 1.6.0。所有结论来自对已发布软件包源码与自带文档的阅读，标注“实测”的已在本机运行验证。
 
 ### 2.1 pi（`@earendil-works/pi-coding-agent` 1.6.0）
 
@@ -125,7 +125,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | 关闭 stdin 后 pi 以退出码 0 退出，不等待当前运行；第一次 SIGTERM 的退出码为 143，SIGHUP 为 129（实测） | daemon 发起的停止不论退出码如何都不算意外退出 |
 | 环境变量 `PI_SKIP_VERSION_CHECK=1` 关闭版本检查；版本检查只在交互模式中进行，RPC 模式不受它影响 | agent 进程、recovery 与 `bearbotd login` 的环境中都设置；这个变量只对 `bearbotd login` 的交互式 pi 起作用 |
 
-### 2.2 chat-sdk（npm `chat` 4.45.0）
+### 2.2 chat-sdk（npm `chat` 4.49.0）
 
 纯 ESM，`engines.node >= 20`，在 Node 26 上实测导入、初始化、轮询、关闭正常。
 
@@ -152,9 +152,9 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 
 | 平台 | 使用的包 | 接入方式 | 斜杠命令 | 说明 |
 |---|---|---|---|---|
-| Telegram | `@chat-adapter/telegram` 4.45.0（官方） | 长轮询（`mode: "polling"`），不需要公网地址。轮询启动时调用 `deleteWebhook`，它失败时 `initialize()` 拒绝；轮询开始之后的请求错误由适配器自己按退避一直重试 | 支持：消息以 `bot_command` 实体开头时作为 `onSlashCommand` 事件发出，**不会**进入消息处理器；没有注册处理器时被丢弃（实测）。没有这个实体的纯文本 `/bb help` 不是命令 | 会话串 id：私聊 `telegram:<userId>`，群 `telegram:<chatId>`，论坛话题 `telegram:<chatId>:<topicId>`。群内要收到普通消息，需要在 BotFather 中用 `/setprivacy` 关闭隐私模式，或把机器人设为群管理员。适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（传入 `userName` 会使提及判断失效，实测）。超过 4096 字符的文本被截断并加上 `...`，不分段，文件的说明文字截断到 1024 字符，所以长文本由 gateway 分段（第 6.8 节）。以群组或频道名义发送的消息的发送者见第 6.5 节 |
+| Telegram | `@chat-adapter/telegram` 4.49.0（官方） | 长轮询（`mode: "polling"`），不需要公网地址。轮询启动时调用 `deleteWebhook`，它失败时 `initialize()` 拒绝；轮询开始之后的请求错误由适配器自己按退避一直重试 | 支持：消息以 `bot_command` 实体开头时作为 `onSlashCommand` 事件发出，**不会**进入消息处理器；没有注册处理器时被丢弃（实测）。没有这个实体的纯文本 `/bb help` 不是命令 | 会话串 id：私聊 `telegram:<userId>`，群 `telegram:<chatId>`，论坛话题 `telegram:<chatId>:<topicId>`。群内要收到普通消息，需要在 BotFather 中用 `/setprivacy` 关闭隐私模式，或把机器人设为群管理员。适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（传入 `userName` 会使提及判断失效，实测）。超过 4096 字符的文本被截断并加上 `...`，不分段，文件的说明文字截断到 1024 字符，所以长文本由 gateway 分段（第 6.8 节）。以群组或频道名义发送的消息的发送者见第 6.5 节 |
 | QQ 官方机器人 | `@amatsuka/chat-adapter-qq` 0.3.1（社区） | WebSocket（`mode: "socket"`），不需要公网地址。首次连接（取得 token、请求 `/gateway/bot`、打开 WebSocket）失败时 `initialize()` 拒绝，适配器不重试（实测），由 gateway 重试（第 6.1 节） | 支持：`/help` 与 `@bot /help` 都进入 `onSlashCommand` | 设置 `isDM`、`isMention`；支持群消息（`GROUP_AT_MESSAGE_CREATE`，开通后还有 `GROUP_MESSAGE_CREATE`）、单聊、文件发送与接收、按钮。会话串 id：`qq:c2c/<openid>`、`qq:group/<group_openid>`。`message.text` 去掉了 markdown 标记，原始文本在 `raw.content` 中；附件只有 URL，没有 `fetchData`；markdown 消息（`msg_type` 2）需要平台单独开通的权限；被回复的消息只给出它的文本与引用索引，没有发送者；`postQQMessage` 的 `messageReference` 原样映射为发送请求中的 `message_reference`（引用回复）。单个维护者，固定版本使用，已在真实 QQ 服务上验证 |
-| Slack | `@chat-adapter/slack` 4.45.0（官方） | Socket Mode（`mode: "socket"`），不需要公网地址。`initialize()` 在收到 `hello` 帧之后才返回，首次连接失败时拒绝，由 gateway 重试（第 6.1 节）；连接断开后 `@slack/socket-mode` 自己重连 | 不依赖平台注册的斜杠命令：Slack 不会把消息文本里的 `/bb` 当作命令，gateway 用 `raw.text` 识别（第 6.2.3 节）。应用在 Slack 中注册的斜杠命令进入 `onSlashCommand` | 设置 `isDM`（频道 id 以 `D` 开头）；支持群频道、私聊与线程、文件发送与接收、表情、按钮。会话串 id：`slack:<channelId>:<threadTs>`，私聊中顶层消息的 `threadTs` 为空（`slack:<channelId>:`），线程回复使用线程根消息的 `threadTs`。消息事件不带频道名称，由适配器在后台用 `conversations.info` 查询并缓存；机器人的用户 id 由 gateway 在连接前用 `auth.test` 取得，否则无法区分机器人自己的消息。令牌：`[platforms.slack] bot_token`（`xoxb-…`）与 `app_token`（`xapp-…`，需要 `connections:write`） |
+| Slack | `@chat-adapter/slack` 4.49.0（官方） | Socket Mode（`mode: "socket"`），不需要公网地址。`initialize()` 在收到 `hello` 帧之后才返回，首次连接失败时拒绝，由 gateway 重试（第 6.1 节）；连接断开后 `@slack/socket-mode` 自己重连 | 不依赖平台注册的斜杠命令：Slack 不会把消息文本里的 `/bb` 当作命令，gateway 用 `raw.text` 识别（第 6.2.3 节）。应用在 Slack 中注册的斜杠命令进入 `onSlashCommand` | 设置 `isDM`（频道 id 以 `D` 开头）；支持群频道、私聊与线程、文件发送与接收、表情、按钮。会话串 id：`slack:<channelId>:<threadTs>`，私聊中顶层消息的 `threadTs` 为空（`slack:<channelId>:`），线程回复使用线程根消息的 `threadTs`。消息事件不带频道名称，由适配器在后台用 `conversations.info` 查询并缓存；机器人的用户 id 由 gateway 在连接前用 `auth.test` 取得，否则无法区分机器人自己的消息。令牌：`[platforms.slack] bot_token`（`xoxb-…`）与 `app_token`（`xapp-…`，需要 `connections:write`） |
 
 QQ 平台的身份说明：QQ 开放平台在群内给出的是 `member_openid`，在单聊中给出的是 `user_openid`，两者不同。所以同一个人在 QQ 群和 QQ 单聊中是两个身份，要成为管理员需要分别领取令牌，或由已有管理员用 `/bb admin add` 添加。
 
@@ -352,7 +352,7 @@ daemon 启动时工作区目录为空，就写入以下模板（`bearbot:bearbot
 ├── sdk/index.ts                        bearbot SDK
 ├── skills/                             bearbot 自带技能：bearbot-extension-dev、bearbot-middleware、bearbot-recovery（第 9.1 节）
 ├── recovery-profile/settings.json      recovery profile 模板
-├── toolchain/                          typescript 7.0.2、@types/node 24（检查使用）
+├── toolchain/                          typescript 7.1.2、@types/node 24（检查使用）
 └── python/                             uv 安装的 CPython（第 4.7 节）
 /usr/local/bin/bearbotd
 /usr/local/bin/uv  /usr/local/bin/uvx
@@ -906,7 +906,7 @@ daemon 在启动顺序第 5 步（第 5.2 节）判断控制台是否启用：`[
 
 ## 6. gateway
 
-TypeScript（ESM），Node 24，用 TypeScript 7.0.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.45.0）、`@amatsuka/chat-adapter-qq`（0.3.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`hono` 与 `@hono/node-server`（只在配置了 webhook 模式时启用 HTTP 服务）、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
+TypeScript（ESM），Node 24，用 TypeScript 7.1.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.49.0）、`@amatsuka/chat-adapter-qq`（0.3.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`hono` 与 `@hono/node-server`（只在配置了 webhook 模式时启用 HTTP 服务）、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
 
 进程：`<node> dist/main.js --config <gateway.json>`，命令行只接受 `--config`。`gateway.json`（第 5.2 节）按字段严格校验，`platforms` 中只能有 `telegram`、`qq`、`slack`，`logLevel` 只能是 `debug`、`info`、`warn`、`error`，出错时退出。日志为 pino 的 JSON 行，写到 stdout（daemon 写入 `gateway.log`），每行带 `component: "gateway"`，chat-sdk 的子日志另带 `scope`。
 
@@ -2129,7 +2129,7 @@ FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
 
 FROM node:24-bookworm-slim
 ARG PI_VERSION=1.6.0
-ARG TYPESCRIPT_VERSION=7.0.2
+ARG TYPESCRIPT_VERSION=7.1.2
 ARG PYTHON_VERSION=3.14.10
 ARG BEARBOT_UID=1000
 ARG BEARBOT_GID=1000
@@ -2237,7 +2237,7 @@ bearbot/
 ├── DESIGN.md                             本文档；DESIGN_MULTI_WORKSPACE.md、DESIGN_STALE.md 不作为实现依据（第 0.3 节）
 ├── Dockerfile  .dockerignore             第 13 节
 ├── .github/workflows/docker.yml          推送 v* 标签时构建并发布镜像（第 13 节）
-├── package.json  package-lock.json       npm workspaces：gateway、packages/*；开发依赖 pi 1.6.0、typescript 7.0.2、@types/node、vitest；allowScripts
+├── package.json  package-lock.json       npm workspaces：gateway、packages/*；开发依赖 pi 1.6.0、typescript 7.1.2、@types/node、vitest；allowScripts
 ├── config/bearbot.example.toml           第 12 节
 ├── daemon/                               Go 模块 bearbot/daemon（第 5.1 节）
 │   ├── go.mod  go.sum
