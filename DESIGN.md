@@ -2251,7 +2251,7 @@ bearbot/
 ├── DESIGN.md                             本文档；DESIGN_MULTI_WORKSPACE.md、DESIGN_STALE.md 不作为实现依据（第 0.3 节）
 ├── Dockerfile  .dockerignore             第 13 节
 ├── .github/workflows/docker.yml          推送 v* 标签时构建并发布镜像（第 13 节）
-├── .github/workflows/ci.yml              推送与 PR 时运行类型检查、单元测试与端到端测试（第 16 节）
+├── .github/workflows/ci.yml              推送到 main 与 PR 时运行类型检查、单元测试与端到端测试（第 16 节）
 ├── container/apt-wrapper                 apt 与 apt-get 的包装脚本，拒绝配置参数（第 13 节）
 ├── package.json  package-lock.json       npm workspaces：gateway、packages/*；开发依赖 pi 1.10.0、typescript 7.1.2、@types/node、vitest；allowScripts
 ├── config/bearbot.example.toml           第 12 节
@@ -2365,7 +2365,7 @@ bearbot/
 
 `extensions/bearbot-im/test/daemon-env.ts` 是同一套环境的 TypeScript 版本，供 `bearbot-im` 的端到端测试使用（标准输入为 FIFO，标准输出为普通文件，因为 Node 以 `pipe` 方式提供的标准输入是 socket，daemon 不把它当作控制台）。两边的模板与符号链接要一起修改。测试编写的扩展从 `<目录>/opt/bearbot/sdk/index.ts` 导入 SDK。
 
-**测试与命令**（在仓库根目录执行；`.github/workflows/ci.yml` 在 push 与 pull request 上运行下面全部检查，运行时超时 45 分钟）：
+**测试与命令**（在仓库根目录执行；`.github/workflows/ci.yml` 在推送到 `main` 与 pull request 上运行下面全部检查，tag 不触发，运行时超时 45 分钟）：
 
 | 命令 | 内容 |
 |---|---|
