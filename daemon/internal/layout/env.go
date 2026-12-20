@@ -135,9 +135,10 @@ func (p Paths) RecoveryEnv(cfg *config.Config, incidentID string) []string {
 }
 
 // GatewayEnv returns the environment of the gateway (contracts 2.4).
-func (p Paths) GatewayEnv() []string {
+func (p Paths) GatewayEnv(cfg *config.Config) []string {
 	env := []string{"PATH=" + p.ChildPATH(), "HOME=" + p.GatewayDataDir, "NODE_ENV=production"}
-	return append(env, inherited()...)
+	env = append(env, inherited()...)
+	return appendMap(env, cfg.Gateway.Env)
 }
 
 // ToolEnv returns the environment of helper commands that run as bearbot on the agent's files (uv, python, npm,

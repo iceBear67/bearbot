@@ -67,6 +67,7 @@ func TestDefaults(t *testing.T) {
 		{"gateway.attachment_timeout", cfg.Gateway.AttachmentTimeout, 60 * time.Second},
 		{"gateway.image_max_bytes", cfg.Gateway.ImageMaxBytes, int64(5242880)},
 		{"gateway.maintenance_notice", cfg.Gateway.MaintenanceNotice, "bearbot 正在修复，暂时无法回复。"},
+		{"gateway.env", len(cfg.Gateway.Env), 0},
 		{"gateway.http.listen", cfg.Gateway.HTTP.Listen, ""},
 		{"platforms.telegram.enabled", cfg.Platforms.Telegram.Enabled, false},
 		{"platforms.qq.enabled", cfg.Platforms.QQ.Enabled, false},
@@ -112,6 +113,7 @@ func TestDesignExample(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-agent")
 	t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
 	t.Setenv("BEARBOT_RECOVERY_API_KEY", "sk-recovery")
+	t.Setenv("BEARBOT_GATEWAY_SECRET", "gw-secret")
 	cfg := mustLoad(t, `
 [daemon]
 log_level = "debug"
@@ -141,6 +143,8 @@ message_retention = "30d"
 attachment_timeout = "60s"
 image_max_bytes = 5242880
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"
+[gateway.env]
+GATEWAY_SECRET = "${BEARBOT_GATEWAY_SECRET}"
 [gateway.http]
 listen = "127.0.0.1:8080"
 
@@ -199,8 +203,8 @@ hook_timeout = "30s"
 	if got := cfg.Agent.Env["PLAIN"]; got != "prefix-sk-agent-suffix $NOT_A_REF" {
 		t.Errorf("agent env PLAIN = %q", got)
 	}
-	if cfg.Gateway.HTTP.Listen != "127.0.0.1:8080" {
-		t.Errorf("listen = %q", cfg.Gateway.HTTP.Listen)
+	if cfg.Gateway.HTTP.Listen != "127.0.0.1:8080" || cfg.Gateway.Env["GATEWAY_SECRET"] != "gw-secret" {
+		t.Errorf("listen = %q, gateway env = %q", cfg.Gateway.HTTP.Listen, cfg.Gateway.Env)
 	}
 	if cfg.Platforms.Telegram.BotToken != "123:abc" {
 		t.Errorf("bot token = %q", cfg.Platforms.Telegram.BotToken)
@@ -294,6 +298,7 @@ func TestErrors(t *testing.T) {
 		{"type mismatch", minimal + "[agent]\ncrash_limit = \"3\"\n", []string{"第 5 行"}},
 		{"missing var", minimal + "[agent.env]\nKEY = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\n", []string{"[agent.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR", "不存在"}},
 		{"missing var recovery", minimal + "[recovery.env]\nKEY = \"x${BEARBOT_TEST_SURELY_MISSING_VAR2}\"\n", []string{"[recovery.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR2"}},
+		{"missing var gateway", minimal + "[gateway.env]\nKEY = \"${BEARBOT_TEST_SURELY_MISSING_VAR3}\"\n", []string{"[gateway.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR3"}},
 		{"missing telegram var", "", []string{"[platforms.telegram] bot_token", "TELEGRAM_BOT_TOKEN"}},
 		{"bad reference", minimal + "[gateway]\nuser_name = \"${1abc}\"\n", []string{"[gateway] user_name", "无效的变量引用"}},
 		{"unterminated reference", minimal + "[gateway]\nuser_name = \"${abc\"\n", []string{"无效的变量引用"}},
@@ -416,6 +421,19 @@ func TestListenForms(t *testing.T) {
 	cfg := mustLoad(t, minimal+"[gateway]\ntoken_ttl = \"1ms\"\n[classifier]\ntimeout = \"1500us\"\n")
 	if cfg.Gateway.TokenTTL != time.Millisecond || cfg.Classifier.Timeout != 1500*time.Microsecond {
 		t.Fatalf("durations = %v %v", cfg.Gateway.TokenTTL, cfg.Classifier.Timeout)
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-agent")
+	t.Setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+	t.Setenv("BEARBOT_RECOVERY_API_KEY", "sk-recovery")
+	cfg, err := Load("../../../config/bearbot.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Gateway.Env) != 0 {
+		t.Errorf("gateway.env = %q, want empty", cfg.Gateway.Env)
 	}
 }
 

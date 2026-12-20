@@ -30,6 +30,8 @@ message_retention = "30d"       # 消息记录与控制台文件的保留时长
 attachment_timeout = "60s"      # 下载一个附件的最长时间，超时的附件记为下载失败
 image_max_bytes = 5242880       # 不超过这个大小的图片同时以 base64 交给模型
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"   # 故障、修复、回滚、维护期间对触发消息的回复，每个频道每次维护期间只回复一次
+[gateway.env]
+# gateway 进程中的环境变量，默认为空；例如 HTTP_PROXY = "${HTTP_PROXY}"
 [gateway.http]
 listen = ""                     # 非空时启动 HTTP 服务，用于 webhook 模式，例如 "0.0.0.0:8080"；需要在 docker run 中映射端口
 

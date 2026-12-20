@@ -88,7 +88,7 @@ Every node script, including pi, tsc and npm, starts as `<node> <script>`. `<nod
 
 ### Gateway (`gateway/src/`)
 
-- The daemon generates `/run/bearbot/gateway.json` from `bearbot.toml`; the gateway only reads that file.
+- The daemon generates `/run/bearbot/gateway.json` from `bearbot.toml` and passes `[gateway.env]` entries in the gateway's environment; the gateway reads that file for its configuration.
 - The gateway receives all messages through `onDirectMessage`, `onNewMention` and `onNewMessage(/[\s\S]*/)` with the `concurrent` strategy; Slack message edits arrive through `onMessageUpdated`. Handlers only write to SQLite and return; queueing, merging and debouncing happen in `bearbot-im`.
 - `platforms.ts` builds the adapters. Slack runs in socket mode through `GatewaySlackAdapter`, which looks up the bot user id and starts the socket inside the same 1 s to 60 s retry loop as Telegram and QQ, and caches channel names looked up in the background (DESIGN 6.2.3).
 - Data is stored in SQLite through drizzle (migrations in `gateway/drizzle/`), and `state/sqlite-state.ts` is the chat-sdk `StateAdapter` on the same database.

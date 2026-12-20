@@ -562,7 +562,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 
 ### 5.5 gateway 进程监管
 
-- 启动命令为 `<node> /opt/bearbot/gateway/dist/main.js --config /run/bearbot/gateway.json`（`<node>` 在 daemon 的 PATH 中查找），用户 `bearbot-gw`（附加组 `bearbot`），cwd `/opt/bearbot/gateway`，环境变量只有 `PATH`（与 agent 进程相同）、`HOME=/bearbot/profile/bearbot/gateway`、`NODE_ENV=production`，以及 daemon 设置了的 `TZ`、`LANG`。stdin 为 `/dev/null`，stdout 与 stderr 写入同一个管道，按原来的顺序写入 `logs/gateway.log`；每次启动前在日志中写入一行 `=== gateway 启动于 <时间> ===`。控制台启用时，daemon 的标准输入输出作为文件描述符 3、4 交给它（第 5.13 节）。
+- 启动命令为 `<node> /opt/bearbot/gateway/dist/main.js --config /run/bearbot/gateway.json`（`<node>` 在 daemon 的 PATH 中查找），用户 `bearbot-gw`（附加组 `bearbot`），cwd `/opt/bearbot/gateway`，环境变量只有 `PATH`（与 agent 进程相同）、`HOME=/bearbot/profile/bearbot/gateway`、`NODE_ENV=production`，daemon 设置了的 `TZ`、`LANG`，以及 `[gateway.env]` 中的变量（按名称排序）。stdin 为 `/dev/null`，stdout 与 stderr 写入同一个管道，按原来的顺序写入 `logs/gateway.log`；每次启动前在日志中写入一行 `=== gateway 启动于 <时间> ===`。控制台启用时，daemon 的标准输入输出作为文件描述符 3、4 交给它（第 5.13 节）。
 - 连接：gateway 启动后，daemon 每 100 毫秒尝试连接一次 `gateway-ctl.sock`，并发送 `hello`（最长 30 秒）。gateway 只在发现上一条连接关闭之后才接受新连接，所以刚重新连接时新连接可能在 `hello` 之前被关闭，这种情况下 daemon 重新连接；从启动开始 60 秒内没有完成 `hello`、或者 `hello` 以其他方式失败时，daemon 终止 gateway 的进程树，按一次意外退出计算。gateway 进程仍在运行而连接断开时，daemon 同样在 60 秒内重新连接。
 - 每次 `hello` 之后，daemon 发送 `agent.state`，然后按顺序发送排队的 `notify`（第 3 节）。gateway 因此在重启后立即知道 agent 是否在维护，维护提示照常回复。`notify` 没有时间上限，gateway 在发往每个管理员的通知会话串之后才响应；因连接断开而失败的 `notify` 留在队列中。daemon 发出的其他请求最长等待 30 秒。
 - gateway 代码只读，它的故障与 agent 的改动无关，所以不进入 recovery 流程：意外退出后按 1 秒到 60 秒的指数退避重启。gateway 连续保持连接 60 秒以上之后才退出的，之前的意外退出不再计入连续意外退出的次数，退避重新从 1 秒开始。计数超过 `[gateway] crash_limit` 时，这一串意外退出只执行一次 `[maintenance] on_enter` 中的命令（`BEARBOT_EVENT=gateway_crash`，第 5.8 节），排队一条给管理员的通知（gateway 恢复连接后才能送达），之后每 60 秒重启一次。
@@ -2001,7 +2001,7 @@ rpc 事件最后 50 条：
 
 ## 12. 配置文件 `bearbot.toml`
 
-下面是仓库中 `config/bearbot.example.toml` 的内容（注释有所精简）。除 `[agent.env]` 与 `[recovery.env]` 外，每一项的值都等于不写这一项时的默认值；这两个表默认为空，例子中的条目只是示例。
+下面是仓库中 `config/bearbot.example.toml` 的内容（注释有所精简）。除 `[agent.env]`、`[gateway.env]` 与 `[recovery.env]` 外，每一项的值都等于不写这一项时的默认值；这三个表默认为空，例子中的条目只是示例。
 
 ```toml
 [daemon]
@@ -2032,6 +2032,8 @@ message_retention = "30d"       # 消息记录与控制台文件的保留时长
 attachment_timeout = "60s"      # 下载一个附件的最长时间
 image_max_bytes = 5242880       # 不超过这个大小的图片同时以 base64 交给模型
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"   # 每个频道每次维护期间只回复一次
+[gateway.env]
+# gateway 进程中的环境变量，默认为空；例如 HTTP_PROXY = "${HTTP_PROXY}"
 [gateway.http]
 listen = ""                     # 非空时启动 HTTP 服务，用于 webhook 模式，例如 "0.0.0.0:8080"
 
@@ -2088,7 +2090,7 @@ hook_timeout = "30s"            # 每条命令的最长执行时间
 解析与校验（`daemon/internal/config`），任何一条不满足时 daemon 打印错误（带文件名；语法错误与未知的配置项另带行号）并以非零状态退出：
 
 - 未知的配置项是错误。
-- `${变量名}`：每个字符串值（包括 `[agent.env]`、`[recovery.env]` 中的值与 `[maintenance]` 中的命令行）中的 `${NAME}` 替换为容器环境变量的值，变量不存在时报错并写出变量名，不是 `${变量名}` 形式的 `${` 也是错误。没有启用的平台的配置节不替换，所以例子中的 `${QQ_BOT_APP_ID}` 等变量在 QQ 没有启用时不需要存在。`[agent.env]`、`[recovery.env]` 的名称必须是合法的环境变量名。
+- `${变量名}`：每个字符串值（包括 `[agent.env]`、`[gateway.env]`、`[recovery.env]` 中的值与 `[maintenance]` 中的命令行）中的 `${NAME}` 替换为容器环境变量的值，变量不存在时报错并写出变量名，不是 `${变量名}` 形式的 `${` 也是错误。没有启用的平台的配置节不替换，所以例子中的 `${QQ_BOT_APP_ID}` 等变量在 QQ 没有启用时不需要存在。`[agent.env]`、`[gateway.env]`、`[recovery.env]` 的名称必须是合法的环境变量名。
 - 时长用 Go `time.ParseDuration` 解析，另外可以以整天数开头（例如 `30d`、`1d12h`）；所有时长都必须大于 0。换算为整数毫秒交给 gateway 或 `bearbot-im` 的时长（`token_ttl`、`replay_window`、`message_retention`、`attachment_timeout`、`[classifier] timeout`、`[bridge] hold_warn_after`）不能小于 1 毫秒。
 - `log_level` 只能是 `debug`、`info`、`warn`、`error`。
 - `[agent] crash_limit`、`[gateway] crash_limit`、`[recovery] attempts`、`image_max_bytes`、`rules_max_bytes` 不小于 1；`observe_limit` 不小于 0。

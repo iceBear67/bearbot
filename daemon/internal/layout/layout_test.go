@@ -142,6 +142,7 @@ func testConfig(t *testing.T) *config.Config {
 	e := testenv.New(t)
 	c := testenv.DefaultConfig()
 	c.AgentEnv = map[string]string{"ZED": "z", "ANTHROPIC_API_KEY": "sk-1"}
+	c.GatewayEnv = map[string]string{"GW_B": "b", "GW_A": "a"}
 	c.RecoveryEnv = map[string]string{"ANTHROPIC_API_KEY": "sk-2"}
 	c.ClassifierTimeout = "15s"
 	c.HoldWarnAfter = "10m"
@@ -213,7 +214,7 @@ func TestAgentEnvAndArgs(t *testing.T) {
 	if got := p.RecoveryEnv(cfg, "inc-20261027083000"); strings.Join(got, "\n") != strings.Join(wantRecovery, "\n") {
 		t.Errorf("RecoveryEnv = %q", got)
 	}
-	if got := strings.Join(p.GatewayEnv(), " "); got != "PATH=/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin HOME=/bearbot/profile/bearbot/gateway NODE_ENV=production TZ=Asia/Shanghai LANG=zh_CN.UTF-8" {
+	if got := strings.Join(p.GatewayEnv(cfg), " "); got != "PATH=/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin HOME=/bearbot/profile/bearbot/gateway NODE_ENV=production TZ=Asia/Shanghai LANG=zh_CN.UTF-8 GW_A=a GW_B=b" {
 		t.Errorf("GatewayEnv = %q", got)
 	}
 	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im" {

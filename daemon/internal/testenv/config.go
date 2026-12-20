@@ -36,6 +36,7 @@ type Config struct {
 	AttachmentTimeout string
 	ImageMaxBytes     int64
 	MaintenanceNotice string
+	GatewayEnv        map[string]string
 	HTTPListen        string
 
 	TelegramEnabled  bool
@@ -92,6 +93,7 @@ func DefaultConfig() Config {
 		AttachmentTimeout:  "60s",
 		ImageMaxBytes:      5242880,
 		MaintenanceNotice:  "bearbot 正在修复，暂时无法回复。",
+		GatewayEnv:         map[string]string{},
 		HTTPListen:         "",
 		QQMarkdown:         true,
 		ConsoleEnabled:     true,
@@ -174,6 +176,9 @@ message_retention = {{q .MessageRetention}}
 attachment_timeout = {{q .AttachmentTimeout}}
 image_max_bytes = {{.ImageMaxBytes}}
 maintenance_notice = {{q .MaintenanceNotice}}
+[gateway.env]
+{{range $k, $v := .GatewayEnv}}{{$k}} = {{q $v}}
+{{end}}
 [gateway.http]
 listen = {{q .HTTPListen}}
 

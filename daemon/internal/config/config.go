@@ -1,7 +1,7 @@
 // Package config parses and validates bearbot.toml (DESIGN 12).
 //
-// Every key of DESIGN 12 has the default shown there, except the [agent.env] and [recovery.env] maps, which default
-// to empty maps (DESIGN gives their entries as examples). Unknown keys are an error. String values may reference
+// Every key of DESIGN 12 has the default shown there, except the [agent.env], [gateway.env] and [recovery.env] maps,
+// which default to empty maps (DESIGN gives their entries as examples). Unknown keys are an error. String values may reference
 // process environment variables as "${NAME}"; a missing variable is an error that names it. The sections of disabled
 // platforms are not expanded, because their values are never used.
 package config
@@ -66,6 +66,7 @@ type Gateway struct {
 	ImageMaxBytes     int64
 	MaintenanceNotice string
 	HTTP              GatewayHTTP
+	Env               map[string]string
 }
 
 // GatewayHTTP is the [gateway.http] section.
@@ -188,15 +189,16 @@ type rawAgent struct {
 }
 
 type rawGateway struct {
-	UserName          string         `toml:"user_name"`
-	CrashLimit        int            `toml:"crash_limit"`
-	TokenTTL          string         `toml:"token_ttl"`
-	ReplayWindow      string         `toml:"replay_window"`
-	MessageRetention  string         `toml:"message_retention"`
-	AttachmentTimeout string         `toml:"attachment_timeout"`
-	ImageMaxBytes     int64          `toml:"image_max_bytes"`
-	MaintenanceNotice string         `toml:"maintenance_notice"`
-	HTTP              rawGatewayHTTP `toml:"http"`
+	UserName          string            `toml:"user_name"`
+	CrashLimit        int               `toml:"crash_limit"`
+	TokenTTL          string            `toml:"token_ttl"`
+	ReplayWindow      string            `toml:"replay_window"`
+	MessageRetention  string            `toml:"message_retention"`
+	AttachmentTimeout string            `toml:"attachment_timeout"`
+	ImageMaxBytes     int64             `toml:"image_max_bytes"`
+	MaintenanceNotice string            `toml:"maintenance_notice"`
+	Env               map[string]string `toml:"env"`
+	HTTP              rawGatewayHTTP    `toml:"http"`
 }
 
 type rawGatewayHTTP struct {
@@ -446,6 +448,7 @@ func expandAll(raw *rawConfig) error {
 	str("[gateway] message_retention", &raw.Gateway.MessageRetention)
 	str("[gateway] attachment_timeout", &raw.Gateway.AttachmentTimeout)
 	str("[gateway] maintenance_notice", &raw.Gateway.MaintenanceNotice)
+	envMap("gateway.env", raw.Gateway.Env)
 	str("[gateway.http] listen", &raw.Gateway.HTTP.Listen)
 
 	if raw.Platforms.Telegram.Enabled {
@@ -597,6 +600,7 @@ func build(raw *rawConfig) (*Config, error) {
 		AttachmentTimeout: durMs("[gateway] attachment_timeout", raw.Gateway.AttachmentTimeout),
 		ImageMaxBytes:     raw.Gateway.ImageMaxBytes,
 		MaintenanceNotice: raw.Gateway.MaintenanceNotice,
+		Env:               copyMap(raw.Gateway.Env),
 		HTTP:              GatewayHTTP{Listen: raw.Gateway.HTTP.Listen},
 	}
 

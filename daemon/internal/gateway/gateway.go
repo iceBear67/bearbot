@@ -372,7 +372,7 @@ func (g *Supervisor) start() (*proc.Process, error) {
 	p, err := proc.Start(proc.Spec{
 		Path:           g.node,
 		Args:           o.Paths.GatewayArgs(),
-		Env:            o.Paths.GatewayEnv(),
+		Env:            o.Paths.GatewayEnv(o.Config),
 		Dir:            o.Paths.GatewayCwd(),
 		Credential:     o.Users.Credential(o.Users.Gateway),
 		ExtraFiles:     extra,

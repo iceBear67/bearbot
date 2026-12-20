@@ -68,6 +68,7 @@ func TestConfigTemplateRoundTrip(t *testing.T) {
 	c := DefaultConfig()
 	c.Probation = "1s"
 	c.AgentEnv = map[string]string{"ANTHROPIC_API_KEY": "sk-\"quoted\"\\x", "B": "${HOME}"}
+	c.GatewayEnv = map[string]string{"G": "gw-\"quoted\""}
 	c.RecoveryEnv = map[string]string{"K": "v"}
 	c.OnEnter = []string{"/hooks/a.sh", "/hooks/b \"c\".sh"}
 	c.ErrorNotice = "多行\n文字\t制表"
@@ -84,8 +85,8 @@ func TestConfigTemplateRoundTrip(t *testing.T) {
 	if cfg.Agent.Env["ANTHROPIC_API_KEY"] != "sk-\"quoted\"\\x" || cfg.Agent.Env["B"] != os.Getenv("HOME") {
 		t.Errorf("agent env = %q", cfg.Agent.Env)
 	}
-	if cfg.Recovery.Env["K"] != "v" {
-		t.Errorf("recovery env = %q", cfg.Recovery.Env)
+	if cfg.Recovery.Env["K"] != "v" || cfg.Gateway.Env["G"] != "gw-\"quoted\"" {
+		t.Errorf("recovery env = %q, gateway env = %q", cfg.Recovery.Env, cfg.Gateway.Env)
 	}
 	if len(cfg.Maintenance.OnEnter) != 2 || cfg.Maintenance.OnEnter[1] != "/hooks/b \"c\".sh" {
 		t.Errorf("on_enter = %q", cfg.Maintenance.OnEnter)
