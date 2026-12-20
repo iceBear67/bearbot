@@ -9,12 +9,13 @@ import type { DiagnosticRecord } from "./diagnostics.ts";
 import type { ActiveTurn } from "./dispatch.ts";
 import type { GatewayClient, TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
 import type { OutboundResult } from "./pipeline.ts";
-import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage } from "./render.ts";
+import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage, type SenderIdDisplay } from "./render.ts";
 
 // Tools of DESIGN 7.7.
 
 export interface ToolsHost {
   turn(): ActiveTurn | null;
+  senderIds(): SenderIdDisplay;
   /** Workspace dir: avatar files from the gateway are relative to it. */
   workspaceDir: string;
   gateway: GatewayClient;
@@ -74,7 +75,7 @@ export function formatCheckReport(report: CheckReport): string {
   return lines.join("\n");
 }
 
-function formatHistory(target: string, messages: WireMessage[]): string {
+function formatHistory(target: string, messages: WireMessage[], senderIds: SenderIdDisplay): string {
   if (messages.length === 0) return `${target} 没有聊天记录`;
   const lines = [`<history target="${escapeAttr(target)}">`];
   for (const wire of messages) {
@@ -82,7 +83,7 @@ function formatHistory(target: string, messages: WireMessage[]): string {
       seq: wire.seq.join(","),
       direction: wire.direction ?? "in",
       ...(wire.direction === "out" ? { ref: `${wire.thread}|${wire.id}` } : {}),
-    }));
+    }, senderIds));
   }
   lines.push("</history>");
   return lines.join("\n");
@@ -179,7 +180,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolsHost): void {
         limit: params.limit ?? 20,
         ...(params.before === undefined ? {} : { before: params.before }),
       });
-      return text(formatHistory(target, result.messages), { count: result.messages.length });
+      return text(formatHistory(target, result.messages, host.senderIds()), { count: result.messages.length });
     },
   });
 
@@ -187,7 +188,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolsHost): void {
     name: "im_user",
     label: "IM 用户资料",
     description:
-      "查询一个发送者的平台资料：名字、用户名、是否机器人，Slack 上还有邮箱（应用有 users:read.email 时）与头像地址。identity 是身份（<message> 的 from 括号里、旁观消息、replyTo 的 sender，例如 telegram:123、telegram:chat:-100123、slack:U123、qq:group/<group openid>）。QQ 没有用户资料接口，返回最近一次发言的名字；平台查不到时返回 null。头像的大小固定取 640 像素，用 im_avatar 取得图片。",
+      "查询一个发送者的平台资料：名字、用户名、是否机器人，Slack 上还有邮箱（应用有 users:read.email 时）与头像地址。identity 是完整身份（<message> 的 from 括号里、旁观消息、replyTo 的 sender，例如 telegram:123、telegram:chat:-100123、slack:U123、qq:group/<group openid>）；QQ 身份在提示中出现过一个完整身份后可能缩写成 qq:前三位..后三位，查询时仍写完整身份。QQ 没有用户资料接口，返回最近一次发言的名字；平台查不到时返回 null。头像的大小固定取 640 像素，用 im_avatar 取得图片。",
     promptSnippet: "查询发送者的平台资料",
     parameters: Type.Object({
       identity: Type.String({ description: "发送者身份，例如 telegram:123" }),

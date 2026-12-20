@@ -11,6 +11,7 @@ import {
   renderObservedLine,
   renderPromptTurn,
   renderSystemTurn,
+  SenderIdDisplay,
   timeLabel,
 } from "../src/render.ts";
 import { buildQueuedSummaryRequest } from "../src/queued.ts";
@@ -117,6 +118,38 @@ describe("turn text of DESIGN 7.3", () => {
     expect(renderObservedLine(reaction, "2026-10-26")).toBe("[14:02] Alice (telegram:123): [添加了表情 👍，消息 42]");
   });
 
+  test("a QQ identity is full once in a turn and abbreviated afterwards", () => {
+    const sender = { id: "qq:03EC4E61221C2854AA0C5D3D4A6C095D", name: "群主", role: "member" as const, isBot: false };
+    const first = messageFromWire(wire({ id: "qq:group/G1:1", sender, text: "第一条", trigger: false, time: "2026-10-26T21:47:00+08:00" }));
+    const second = messageFromWire(wire({ id: "qq:group/G1:2", sender, text: "第二条", trigger: false, time: "2026-10-26T21:47:30+08:00" }));
+    const trigger = messageFromWire(wire({ id: "qq:group/G1:3", sender, text: "核心", time: "2026-10-26T21:48:00+08:00" }));
+    const text = renderMessageTurn({ role: "member", origin: "qq:group/G1", messages: [trigger], observed: [first, second], queued: [] });
+    expect(text).toContain(`[21:47] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)（消息 qq:group/G1:1）: 第一条`);
+    expect(text).toContain(`[21:47] 群主 (qq:03E..95D)（消息 qq:group/G1:2）: 第二条`);
+    expect(text).toContain(`from="群主 (qq:03E..95D)"`);
+    expect(text.match(/qq:03EC4E61221C2854AA0C5D3D4A6C095D/g)).toHaveLength(1);
+  });
+
+  test("other platforms keep full identities on every occurrence", () => {
+    const sender = { id: "telegram:123", name: "Alice", role: "member" as const, isBot: false };
+    const first = messageFromWire(wire({ sender, text: "第一条", trigger: false }));
+    const second = messageFromWire(wire({ sender, text: "第二条", trigger: false }));
+    const trigger = messageFromWire(wire({ sender, text: "第三条" }));
+    const text = renderMessageTurn({ role: "member", origin: "telegram:-100123", messages: [trigger], observed: [first, second], queued: [] });
+    expect(text.match(/Alice \(telegram:123\)/g)).toHaveLength(3);
+  });
+
+  test("a shared display abbreviates in later turns and a reset restores the full identity", () => {
+    const sender = { id: "qq:03EC4E61221C2854AA0C5D3D4A6C095D", name: "群主", role: "member" as const, isBot: false };
+    const trigger = messageFromWire(wire({ id: "qq:group/G1:1", sender, text: "在吗", time: "2026-10-26T21:48:00+08:00" }));
+    const ids = new SenderIdDisplay();
+    const input = { role: "member" as const, origin: "qq:group/G1", messages: [trigger], observed: [], queued: [], senderIds: ids };
+    expect(renderMessageTurn(input)).toContain(`from="群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)"`);
+    expect(renderMessageTurn(input)).toContain(`from="群主 (qq:03E..95D)"`);
+    ids.reset();
+    expect(renderMessageTurn(input)).toContain(`from="群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)"`);
+  });
+
   test("steer text is marked with kind steer", () => {
     const message = messageFromWire(wire({ text: "补充一句" }));
     const text = renderMessageTurn({ role: "member", origin: "telegram:-100123", messages: [message], observed: [], queued: [], kind: "steer" });
@@ -168,6 +201,17 @@ describe("turn text of DESIGN 7.3", () => {
       "</queued>",
       "请按说明写出摘要。",
     ].join("\n"));
+  });
+
+  test("the summary request abbreviates repeated QQ identities", () => {
+    const sender = { id: "qq:03EC4E61221C2854AA0C5D3D4A6C095D", name: "群主", role: "member" as const, isBot: false };
+    const queued = [
+      messageFromWire(wire({ id: "qq:group/G1:1", sender, text: "第一条" })),
+      messageFromWire(wire({ id: "qq:group/G1:2", sender, text: "第二条" })),
+    ];
+    const request = buildQueuedSummaryRequest(queued, "2026-10-26");
+    expect(request).toContain(`[14:02] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)（消息 qq:group/G1:1）: 第一条`);
+    expect(request).toContain(`[14:02] 群主 (qq:03E..95D)（消息 qq:group/G1:2）: 第二条`);
   });
 
   test("queued messages alone open an observed block", () => {

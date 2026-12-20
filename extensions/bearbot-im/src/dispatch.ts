@@ -22,6 +22,7 @@ import {
   renderMessageTurn,
   renderPromptTurn,
   renderSystemTurn,
+  SenderIdDisplay,
   userContent,
 } from "./render.ts";
 import { QUEUED_SUMMARY_TIMEOUT_MS, summarizeQueued } from "./queued.ts";
@@ -267,6 +268,8 @@ export class Dispatcher implements RouteTarget {
   private readonly expectedInputs: { text: string; turnId: string }[] = [];
   /** Texts of turns the watchdog ended while pi may still hold them; pi can still start or reject them later. */
   private readonly abandoned: string[] = [];
+  /** QQ identities already written in full in the current session context (DESIGN 7.3). */
+  private readonly senderIdDisplay = new SenderIdDisplay();
 
   constructor(private readonly deps: DispatcherDeps) {}
 
@@ -276,6 +279,14 @@ export class Dispatcher implements RouteTarget {
 
   get busyWithForeignRun(): boolean {
     return this.foreignRun;
+  }
+
+  senderIds(): SenderIdDisplay {
+    return this.senderIdDisplay;
+  }
+
+  resetSenderIds(): void {
+    this.senderIdDisplay.reset();
   }
 
   turnInfo(turn: ActiveTurn): TurnInfo {
@@ -442,6 +453,7 @@ export class Dispatcher implements RouteTarget {
           observed: batch.observed,
           queued: batch.queued,
           ...(queuedSummary === null ? {} : { queuedSummary }),
+          senderIds: this.senderIdDisplay,
         }),
         images: collectImages(batch.messages),
       };
@@ -533,7 +545,7 @@ export class Dispatcher implements RouteTarget {
 
   private steer(pi: ExtensionAPI, turn: ActiveTurn, msg: InboundMessage): void {
     const observed = this.deps.queue.takeObserved(msg.thread);
-    const text = renderMessageTurn({ role: turn.role, origin: msg.thread, messages: [msg], observed, queued: [], kind: "steer" });
+    const text = renderMessageTurn({ role: turn.role, origin: msg.thread, messages: [msg], observed, queued: [], kind: "steer", senderIds: this.senderIdDisplay });
     const images = collectImages([msg]);
     turn.texts.push(text);
     this.expectInput(text, turn.id);

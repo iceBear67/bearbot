@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage } from "../../../sdk/index.ts";
-import { assistantText, renderObservedLine } from "./render.ts";
+import { assistantText, renderObservedLine, SenderIdDisplay } from "./render.ts";
 
 // Summary of the queued messages of other senders shown in a turn (DESIGN 7.2, 7.3).
 
@@ -12,7 +12,8 @@ export type QueuedSummary = { kind: "summary"; text: string } | { kind: "failed"
 
 /** The user message of the summary request: the queued messages as observed lines (escaped) inside `<queued>`. */
 export function buildQueuedSummaryRequest(queued: InboundMessage[], refDate: string): string {
-  return ["<queued>", ...queued.map((message) => renderObservedLine(message, refDate)), "</queued>", "请按说明写出摘要。"].join("\n");
+  const ids = new SenderIdDisplay();
+  return ["<queued>", ...queued.map((message) => renderObservedLine(message, refDate, false, ids)), "</queued>", "请按说明写出摘要。"].join("\n");
 }
 
 /** One summary through ctx.modelRegistry with the session's current model. */

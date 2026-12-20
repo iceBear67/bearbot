@@ -86,8 +86,41 @@ function attr(name: string, value: string | number | boolean): string {
   return ` ${name}="${escapeAttr(String(value))}"`;
 }
 
-function who(name: string, id: string): string {
-  return `${name} (${id})`;
+const QQ_PREFIX = "qq:";
+const QQ_SHORT_CHARS = 3;
+
+function qqShortenable(id: string): boolean {
+  if (!id.startsWith(QQ_PREFIX)) return false;
+  const body = id.slice(QQ_PREFIX.length);
+  return body.length > QQ_SHORT_CHARS * 2 + 2 && !body.includes("/");
+}
+
+function qqShorthand(id: string): string {
+  const body = id.slice(QQ_PREFIX.length);
+  return `${QQ_PREFIX}${body.slice(0, QQ_SHORT_CHARS)}..${body.slice(-QQ_SHORT_CHARS)}`;
+}
+
+/**
+ * Writes sender identities into text given to the model. A QQ identity is written in full the first time this
+ * display sees it and as `qq:<first 3>..<last 3>` afterwards; other platforms always keep the full identity.
+ */
+export class SenderIdDisplay {
+  private readonly seen = new Set<string>();
+
+  reset(): void {
+    this.seen.clear();
+  }
+
+  format(name: string, id: string): string {
+    if (!qqShortenable(id)) return `${name} (${id})`;
+    if (this.seen.has(id)) return `${name} (${qqShorthand(id)})`;
+    this.seen.add(id);
+    return `${name} (${id})`;
+  }
+}
+
+function who(name: string, id: string, ids: SenderIdDisplay): string {
+  return ids.format(name, id);
 }
 
 export function renderChannel(message: Pick<InboundMessage, "channel" | "platform">): string {
@@ -108,8 +141,8 @@ function renderAttachment(attachment: WireAttachment | InboundMessage["attachmen
 }
 
 /** One `<message>` element. */
-export function renderMessage(message: InboundMessage, extraAttrs: Record<string, string> = {}): string {
-  let open = `<message${attr("id", message.id)}${attr("from", who(message.sender.name, message.sender.id))}`;
+export function renderMessage(message: InboundMessage, extraAttrs: Record<string, string> = {}, ids: SenderIdDisplay = new SenderIdDisplay()): string {
+  let open = `<message${attr("id", message.id)}${attr("from", who(message.sender.name, message.sender.id, ids))}`;
   open += `${attr("sender-role", message.sender.role)}${attr("time", message.time)}${attr("mention", message.mentionsBot)}`;
   if (message.sender.isBot) open += attr("bot", true);
   if (message.edited) open += attr("edited", true);
@@ -123,7 +156,7 @@ export function renderMessage(message: InboundMessage, extraAttrs: Record<string
   for (const [name, value] of Object.entries(extraAttrs)) open += attr(name, value);
   const lines = [`${open}>`];
   if (message.replyTo) {
-    lines.push(`<reply-to${attr("from", who(message.replyTo.name, message.replyTo.sender))}>${escapeText(message.replyTo.text)}</reply-to>`);
+    lines.push(`<reply-to${attr("from", who(message.replyTo.name, message.replyTo.sender, ids))}>${escapeText(message.replyTo.text)}</reply-to>`);
   }
   if (message.text !== "") lines.push(escapeText(message.text));
   for (const attachment of message.attachments) lines.push(renderAttachment(attachment));
@@ -143,7 +176,7 @@ function observedBody(message: InboundMessage): string {
  * One line (plus attachment lines) inside `<observed>`. `queued` marks a trigger message of another sender that
  * waits in the dispatch queue for its own turn.
  */
-export function renderObservedLine(message: InboundMessage, refDate: string, queued = false): string {
+export function renderObservedLine(message: InboundMessage, refDate: string, queued = false, ids: SenderIdDisplay = new SenderIdDisplay()): string {
   const marks: string[] = [];
   // The id lets the agent quote the message with im_send replyTo; reaction ids belong to other messages.
   if ((message.kind === "message" || message.kind === "command") && message.id !== "") marks.push(`（消息 ${message.id}）`);
@@ -151,30 +184,30 @@ export function renderObservedLine(message: InboundMessage, refDate: string, que
   if (message.edited) marks.push("（已编辑）");
   if (message.stale) marks.push("（过期）");
   if (queued) marks.push("（排队中）");
-  const head = `[${timeLabel(message.time, refDate)}] ${escapeText(who(message.sender.name, message.sender.id))}${marks.join("")}`;
+  const head = `[${timeLabel(message.time, refDate)}] ${escapeText(who(message.sender.name, message.sender.id, ids))}${marks.join("")}`;
   const lines = [`${head}: ${escapeText(observedBody(message))}`];
   for (const attachment of message.attachments) lines.push(renderAttachment(attachment));
   return lines.join("\n");
 }
 
 /** The line that replaces the queued messages when the model compressed them. */
-export function renderQueuedSummary(queued: InboundMessage[], summary: string): string {
+export function renderQueuedSummary(queued: InboundMessage[], summary: string, ids: SenderIdDisplay = new SenderIdDisplay()): string {
   const senders: string[] = [];
   for (const message of queued) {
-    const name = who(message.sender.name, message.sender.id);
+    const name = who(message.sender.name, message.sender.id, ids);
     if (!senders.includes(name)) senders.push(name);
   }
   return `[排队中的 ${queued.length} 条消息的摘要，来自 ${escapeText(senders.join("、"))}]: ${escapeText(summary)}`;
 }
 
-function renderObserved(observed: InboundMessage[], queued: InboundMessage[], queuedSummary: string | null, refDate: string): string[] {
+function renderObserved(observed: InboundMessage[], queued: InboundMessage[], queuedSummary: string | null, refDate: string, ids: SenderIdDisplay): string[] {
   if (observed.length === 0 && queued.length === 0) return [];
   return [
     "<observed>",
-    ...observed.map((message) => renderObservedLine(message, refDate)),
+    ...observed.map((message) => renderObservedLine(message, refDate, false, ids)),
     ...(queuedSummary !== null && queued.length > 0
-      ? [renderQueuedSummary(queued, queuedSummary)]
-      : queued.map((message) => renderObservedLine(message, refDate, true))),
+      ? [renderQueuedSummary(queued, queuedSummary, ids)]
+      : queued.map((message) => renderObservedLine(message, refDate, true, ids))),
     "</observed>",
   ];
 }
@@ -210,6 +243,8 @@ export interface MessageTurnInput {
   queuedSummary?: string;         // the model's summary of `queued`, rendered in place of them
   kind?: "steer";
   now?: Date;
+  /** Session-wide QQ identity display; omitted by standalone calls that render one turn. */
+  senderIds?: SenderIdDisplay;
 }
 
 /** `<bearbot-turn>` for chat messages; stale messages are always rendered as observed. */
@@ -219,11 +254,12 @@ export function renderMessageTurn(input: MessageTurnInput): string {
   const refDate = refDateOf(fresh.length > 0 ? fresh : observed, input.now ?? new Date());
   const first = input.messages[0] ?? input.observed[0];
   if (!first) throw new Error("回合中没有任何消息");
+  const ids = input.senderIds ?? new SenderIdDisplay();
   const lines = [
     turnOpen([["role", input.role], ["origin", input.origin], ["kind", input.kind ?? null]]),
     renderChannel(first),
-    ...renderObserved(observed, input.queued, input.queuedSummary ?? null, refDate),
-    ...fresh.map((message) => renderMessage(message)),
+    ...renderObserved(observed, input.queued, input.queuedSummary ?? null, refDate, ids),
+    ...fresh.map((message) => renderMessage(message, {}, ids)),
     ...renderContexts(input.messages),
     "</bearbot-turn>",
   ];

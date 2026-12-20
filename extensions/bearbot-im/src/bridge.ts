@@ -287,6 +287,7 @@ export class Bridge {
     });
     this.toolsHost = {
       turn: () => this.dispatcher.turn,
+      senderIds: () => this.dispatcher.senderIds(),
       workspaceDir: config.workspaceReal,
       gateway: this.gateway,
       agent: this.agent,
@@ -314,6 +315,7 @@ export class Bridge {
     if (generation !== this.generation) return;
     this.activePi = pi;
     this.activeCtx = ctx;
+    this.dispatcher.resetSenderIds();
     // Connections are set up once per process, on the first session_start whatever its reason; later
     // session_start events (runtime replacement, the duplicate emission of RPC mode) only rebind pi.
     if (!this.connectionsStarted) {
@@ -378,6 +380,7 @@ export class Bridge {
   }
 
   onSessionCompact(event: SessionCompactEvent): void {
+    this.dispatcher.resetSenderIds();
     this.memory.reload();
     const turn = this.dispatcher.turn;
     const pi = this.activePi;
