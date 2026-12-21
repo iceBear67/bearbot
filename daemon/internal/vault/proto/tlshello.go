@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 )
 
 const (
@@ -258,12 +259,16 @@ func parseClientHelloHandshake(msg []byte) (*clientHello, error) {
 		return nil, errors.New("TLS ClientHello 扩展长度不匹配")
 	}
 	end := pos + extLen
-	var seenSNI, seenALPN bool
+	seenExts := make(map[uint16]struct{})
 	for pos < end {
 		if pos+4 > end {
 			return nil, errors.New("TLS 扩展头不完整")
 		}
 		extType := binary.BigEndian.Uint16(body[pos : pos+2])
+		if _, dup := seenExts[extType]; dup {
+			return nil, errors.New("TLS 扩展类型重复")
+		}
+		seenExts[extType] = struct{}{}
 		l := int(binary.BigEndian.Uint16(body[pos+2 : pos+4]))
 		pos += 4
 		if pos+l > end {
@@ -273,10 +278,6 @@ func parseClientHelloHandshake(msg []byte) (*clientHello, error) {
 		pos += l
 		switch extType {
 		case 0: // server_name
-			if seenSNI {
-				return nil, errors.New("TLS SNI 扩展重复")
-			}
-			seenSNI = true
 			if len(data) < 2 {
 				return nil, errors.New("TLS SNI 扩展过短")
 			}
@@ -285,6 +286,7 @@ func parseClientHelloHandshake(msg []byte) (*clientHello, error) {
 				return nil, errors.New("TLS SNI 列表长度不合法")
 			}
 			p := 2
+			seenHostName := false
 			for p < len(data) {
 				if p+3 > len(data) {
 					return nil, errors.New("TLS SNI 条目不完整")
@@ -295,8 +297,16 @@ func parseClientHelloHandshake(msg []byte) (*clientHello, error) {
 				if nameLen == 0 || p+nameLen > len(data) {
 					return nil, errors.New("TLS SNI 主机名长度不合法")
 				}
-				if nameType == 0 && h.sni == "" {
-					h.sni = string(data[p : p+nameLen])
+				if nameType == 0 {
+					if seenHostName {
+						return nil, errors.New("TLS SNI 主机名条目重复")
+					}
+					seenHostName = true
+					name := string(data[p : p+nameLen])
+					if strings.HasSuffix(name, ".") {
+						return nil, errors.New("TLS SNI 主机名包含尾点")
+					}
+					h.sni = name
 				}
 				p += nameLen
 			}
@@ -304,10 +314,6 @@ func parseClientHelloHandshake(msg []byte) (*clientHello, error) {
 				return nil, errors.New("TLS SNI 列表越界")
 			}
 		case 16: // ALPN
-			if seenALPN {
-				return nil, errors.New("TLS ALPN 扩展重复")
-			}
-			seenALPN = true
 			if len(data) < 2 {
 				return nil, errors.New("TLS ALPN 扩展过短")
 			}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -38,13 +39,22 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
+type agentGenKey struct{}
+
+func agentGenFromContext(ctx context.Context) int {
+	v, _ := ctx.Value(agentGenKey{}).(int)
+	return v
+}
+
 // gate accepts the request only in the given states (contracts 6: 409 "当前状态为 <state>，不接受这个请求").
 func (s *Server) gate(states []wire.AgentState, h func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := s.Sup.Require("", states...); err != nil {
+		gen, err := s.Sup.RequireGen("", states...)
+		if err != nil {
 			s.writeError(w, r, err)
 			return
 		}
+		r = r.WithContext(context.WithValue(r.Context(), agentGenKey{}, gen))
 		if err := h(w, r); err != nil {
 			s.writeError(w, r, err)
 		}
@@ -234,15 +244,16 @@ func (s *Server) classifierTurn(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(r.Body, &body); err != nil {
 		return err
 	}
+	gen := agentGenFromContext(r.Context())
 	switch body.Phase {
 	case "start":
-		res, err := s.Sup.ClassifierTurnStart(body.TurnID, body.Senders)
+		res, err := s.Sup.ClassifierTurnStart(gen, body.TurnID, body.Senders)
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
 	case "end":
-		res, err := s.Sup.ClassifierTurnEnd(body.TurnID)
+		res, err := s.Sup.ClassifierTurnEnd(gen, body.TurnID)
 		if err != nil {
 			return err
 		}

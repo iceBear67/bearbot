@@ -44,7 +44,7 @@ const SnapshotParams = Type.Object({
 	paths: Type.Optional(
 		Type.Array(Type.String(), {
 			description:
-				"restore 时只恢复这些路径，路径相对 /bearbot，例如 workspace/.pi/extensions/foo.ts，不接受绝对路径；只能是重启生效路径（workspace/.pi/ 下的路径、profile/agent/settings.json、profile/agent/models.json）。不填时恢复全部重启生效路径",
+				"restore 时只恢复这些路径，路径相对 /bearbot，例如 workspace/.pi/extensions/foo.ts，不接受绝对路径；只能是重启生效路径（workspace/.pi/ 下的路径、profile/agent/settings.json、profile/agent/models.json）。不填时恢复全部重启生效路径，传入空数组 [] 时不恢复任何路径",
 		}),
 	),
 });
@@ -214,7 +214,7 @@ export default function bearbotRecovery(pi: ExtensionAPI): void {
 		name: "recovery_snapshot",
 		label: "recovery snapshot",
 		description:
-			"查看与恢复快照。list 列出快照，diff 比较两个快照（git diff --stat），restore 把重启生效路径（workspace/.pi/**、profile/agent/settings.json、profile/agent/models.json）恢复到指定快照；AGENTS.md 与 CLASSIFIER.md 不会被恢复。",
+			"查看与恢复快照。list 列出快照，diff 比较两个快照（git diff --stat），restore 把重启生效路径（workspace/.pi/**、profile/agent/settings.json、profile/agent/models.json）恢复到指定快照，传入空数组 paths: [] 时不执行恢复；AGENTS.md 与 CLASSIFIER.md 不会被恢复。",
 		promptSnippet: "列出、比较快照，把重启生效路径恢复到某个快照",
 		parameters: SnapshotParams,
 		async execute(_toolCallId, params, signal) {

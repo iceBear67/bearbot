@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
 import { readConfig, renderPromptTemplate } from "../src/bridge.ts";
-import { Diagnostics, diagnosticsFile, formatDiagnosticsForTurn } from "../src/diagnostics.ts";
+import { Diagnostics, diagnosticsFile, formatAdminNotice, formatDiagnosticsForTurn } from "../src/diagnostics.ts";
 import { Memory, shouldSteerMemory } from "../src/memory.ts";
 import { rollbackAckAllowed, rollbackReminder, rollbackTurnBody } from "../src/rollback.ts";
 import { agentEnv, EXTENSION_DIR, removeTempDirs, tempDir } from "./helpers.ts";
@@ -50,6 +50,41 @@ describe("memory (AGENTS.md)", () => {
     const workspace = tempDir("bbim-mem-dir-");
     mkdirSync(join(workspace, "AGENTS.md"));
     expect(() => new Memory(workspace).reload()).toThrow();
+  });
+
+  test("symlinked workspaceDir replaces and removes context files loaded via lexical path", () => {
+    const base = tempDir("bbim-mem-sym-");
+    const realWs = join(base, "real-ws");
+    const linkWs = join(base, "link-ws");
+    mkdirSync(realWs, { recursive: true });
+    symlinkSync(realWs, linkWs);
+    writeFileSync(join(realWs, "AGENTS.md"), "# 真实记忆\n");
+
+    const memory = new Memory(realWs, linkWs);
+    memory.reload();
+
+    const files = [
+      { path: "/nonexistent-dir/AGENTS.md", content: "missing" },
+      { path: join(linkWs, "AGENTS.override.md"), content: "override" },
+    ];
+    memory.applyToContextFiles(files);
+    expect(files).toEqual([
+      { path: "/nonexistent-dir/AGENTS.md", content: "missing" },
+      { path: join(realWs, "AGENTS.md"), content: "# 真实记忆\n" },
+    ]);
+
+    const realNoAgents = join(base, "real-empty");
+    const linkNoAgents = join(base, "link-empty");
+    mkdirSync(realNoAgents, { recursive: true });
+    symlinkSync(realNoAgents, linkNoAgents);
+    const emptyMem = new Memory(realNoAgents, linkNoAgents);
+    emptyMem.reload();
+    const removed = [
+      { path: "/other/AGENTS.md", content: "keep" },
+      { path: join(linkNoAgents, "CLAUDE.md"), content: "drop" },
+    ];
+    emptyMem.applyToContextFiles(removed);
+    expect(removed).toEqual([{ path: "/other/AGENTS.md", content: "keep" }]);
   });
 
   test("memory is steered after a compaction only when the round continues", () => {
@@ -135,6 +170,26 @@ describe("diagnostics file", () => {
     const third = new Diagnostics(file);
     expect(third.pending().map((record) => record.source)).toEqual(["input"]);
     expect(third.tail(10).map((record) => record.delivered)).toEqual([true, false]);
+  });
+
+  test("invalid record field types throw on load and formatAdminNotice caps total length to 1500", () => {
+    const workspace = tempDir("bbim-diag-bad-");
+    const file = diagnosticsFile(workspace);
+    new Diagnostics(file);
+    writeFileSync(file, `${JSON.stringify({ id: "1", time: "2026-01-01T00:00:00Z", source: 123, level: "error", message: "m", delivered: false })}\n`);
+    expect(() => new Diagnostics(file)).toThrow();
+
+    const longNotice = formatAdminNotice({
+      id: "2",
+      time: "2026-01-01T00:00:00Z",
+      source: "s".repeat(500),
+      level: "error",
+      message: "m".repeat(1200),
+      detail: "d".repeat(2000),
+      delivered: false,
+    });
+    expect(longNotice.length).toBeLessThanOrEqual(1500);
+    expect(longNotice).toContain("…（已截断）");
   });
 });
 

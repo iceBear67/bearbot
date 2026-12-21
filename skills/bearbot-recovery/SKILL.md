@@ -115,7 +115,7 @@ rpc 事件最后 50 条：…
 
 - `list`：最近 20 个快照引用，带提交时间、摘要、发起者；同时列出 `last-good`、`runningSnapshot` 指向的提交，以及不指定快照回滚时的默认目标（例如 `apply/12^`）。
 - `diff`：两个快照之间的 `git diff --stat`；只给 `ref` 时与它的父提交比较。
-- `restore`：把重启生效路径恢复到 `ref`。`paths` 是相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/weather.ts`；绝对路径和相对工作区的 `.pi/...` 写法都会被拒绝），只能是重启生效路径；不填 `paths` 时恢复全部重启生效路径。恢复后 `package.json` 有变化的扩展目录由 daemon 执行 `npm ci` 或 `npm install`。
+- `restore`：把重启生效路径恢复到 `ref`。`paths` 是相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/weather.ts`；绝对路径和相对工作区的 `.pi/...` 写法都会被拒绝），只能是重启生效路径；不填 `paths` 时恢复全部重启生效路径，传入空数组 `[]` 时不改动任何文件。恢复后目录中仍有 `package.json`，并且 `package.json`、`package-lock.json` 或 `npm-shrinkwrap.json` 相对当前内容有变化的每个目录，由 daemon 执行 `npm ci`（存在 lock 文件时）或 `npm install`。
 
 快照引用只接受这些形式，末尾可以加 `^` 表示父提交：
 

@@ -114,6 +114,12 @@ describe("built-in rules", () => {
     const result = builtinDecision("read", { path: "docs/missing.md" }, workspace, workspace, tool("read"));
     expect(result).toMatchObject({ kind: "deny" });
     if (result.kind === "deny") expect(result.reason).toContain("ENOENT");
+
+    for (const bad of ["file://bad/path", "file://host/x", "file:///%ZZ"]) {
+      const badRes = builtinDecision("read", { path: bad }, workspace, workspace, tool("read"));
+      expect(badRes).toMatchObject({ kind: "deny" });
+      if (badRes.kind === "deny") expect(badRes.reason).toContain("无法解析");
+    }
   });
 
   test("write, edit and bearbot tools are denied, codemode is allowed, other tools go to the model", () => {

@@ -104,6 +104,47 @@ function stripSlackMentions(text: string): string {
   return out;
 }
 
+function countLeadingSlackMentions(rawText: string): number {
+  let count = 0;
+  let rest = rawText.trimStart();
+  while (true) {
+    const m = /^(?:<@[^>\s|]+(?:\|[^>]*)?>|<![^>\s]+>)\s*/u.exec(rest);
+    if (!m) {
+      break;
+    }
+    count += 1;
+    rest = rest.slice(m[0].length);
+  }
+  return count;
+}
+
+function stripLeadingSlackMentionsFromParsed(parsedText: string, rawSlackText: string): string {
+  const count = countLeadingSlackMentions(rawSlackText);
+  if (count === 0) {
+    return parsedText;
+  }
+  let out = parsedText.trimStart();
+  for (let i = 0; i < count; i += 1) {
+    const m = /^@\S+\s*/u.exec(out);
+    if (!m) {
+      break;
+    }
+    out = out.slice(m[0].length);
+  }
+  if (/^!steer(?:@\S+)?(?:\s|$)/i.test(out)) {
+    return out;
+  }
+  // Display names may contain spaces (e.g. "@My Bot !steer text"): locate the first unformatted !steer token.
+  const trimmed = parsedText.trimStart();
+  if (trimmed.startsWith("@")) {
+    const match = /(?:^|\s)(!steer(?:@\S+)?(?:\s[\s\S]*)?$)/i.exec(trimmed);
+    if (match) {
+      return match[1]!;
+    }
+  }
+  return parsedText;
+}
+
 /** The text part of a Slack message event; `app_mention` and `message` events both carry `text`. */
 type SlackMessage = { text?: string };
 
@@ -195,6 +236,9 @@ export const STEER_USAGE = "用法：!steer <文本>，把这条消息插入自�
 function parsedTextOf(platform: string, message: Message): string {
   if (platform === "qq" && (message.raw as QQRawMessage)._chat_is_mention === true) {
     return stripQQMentions(message.text);
+  }
+  if (platform === "slack") {
+    return stripLeadingSlackMentionsFromParsed(message.text, (message.raw as SlackMessage).text ?? "");
   }
   return message.text;
 }

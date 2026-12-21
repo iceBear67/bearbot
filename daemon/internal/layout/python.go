@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"bearbot/daemon/internal/proc"
@@ -143,15 +145,50 @@ type Package struct {
 	Version string
 }
 
-// venvVersion reads version_info (uv) or version (python -m venv) from pyvenv.cfg.
+const maxPyvenvCfgBytes = 1 << 20
+
+var (
+	validPythonVersionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]*$`)
+	validPkgNameRe       = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+	validPkgVersionRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+!_-]*$`)
+)
+
+func validatePythonVersion(v string) error {
+	if v == "" || len(v) > 128 || v == "." || v == ".." ||
+		strings.ContainsAny(v, "/\\\x00") || !validPythonVersionRe.MatchString(v) {
+		return fmt.Errorf("pyvenv.cfg 中的 Python 版本 %q 不合法", v)
+	}
+	return nil
+}
+
+// venvVersion reads version_info (uv) or version (python -m venv) from pyvenv.cfg
+// without following symlinks or blocking on special files.
 func venvVersion(venv string) (string, error) {
-	f, err := os.Open(filepath.Join(venv, "pyvenv.cfg"))
+	cfgPath := filepath.Join(venv, "pyvenv.cfg")
+	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", fmt.Errorf("无法读取 %s：%w", filepath.Join(venv, "pyvenv.cfg"), err)
+		return "", fmt.Errorf("无法读取 %s：%w", cfgPath, err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("无法检查 %s：%w", cfgPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s 应当是普通文件，实际是 %s", cfgPath, describeMode(info.Mode()))
+	}
+	if info.Size() > maxPyvenvCfgBytes {
+		return "", fmt.Errorf("%s 大小超过 %d 字节", cfgPath, maxPyvenvCfgBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPyvenvCfgBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("无法读取 %s：%w", cfgPath, err)
+	}
+	if len(data) > maxPyvenvCfgBytes {
+		return "", fmt.Errorf("%s 大小超过 %d 字节", cfgPath, maxPyvenvCfgBytes)
+	}
 	values := map[string]string{}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), "=")
 		if ok {
@@ -163,10 +200,13 @@ func venvVersion(venv string) (string, error) {
 	}
 	for _, k := range []string{"version_info", "version"} {
 		if v := values[k]; v != "" {
+			if err := validatePythonVersion(v); err != nil {
+				return "", err
+			}
 			return v, nil
 		}
 	}
-	return "", fmt.Errorf("%s 中没有 version_info 或 version", filepath.Join(venv, "pyvenv.cfg"))
+	return "", fmt.Errorf("%s 中没有 version_info 或 version", cfgPath)
 }
 
 // PythonRebuild rebuilds the virtual environment (DESIGN 4.7, `bearbotd python rebuild`): list the packages of the
@@ -192,9 +232,20 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	if len(sites) != 1 {
 		return fmt.Errorf("在 %s 中找到 %d 个 site-packages 目录，应当正好有一个：%v", p.PythonVenv, len(sites), sites)
 	}
+	venvReal, err := filepath.EvalSymlinks(p.PythonVenv)
+	if err != nil {
+		return fmt.Errorf("解析虚拟环境路径 %s 失败：%w", p.PythonVenv, err)
+	}
+	siteReal, err := filepath.EvalSymlinks(sites[0])
+	if err != nil {
+		return fmt.Errorf("解析 site-packages 路径 %s 失败：%w", sites[0], err)
+	}
+	if !strings.HasPrefix(siteReal, venvReal+string(filepath.Separator)) {
+		return fmt.Errorf("site-packages 路径 %s 超出虚拟环境 %s", siteReal, venvReal)
+	}
 	fmt.Fprintf(out, "旧虚拟环境：%s（Python %s）\n", p.PythonVenv, oldVersion)
 
-	spec := p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, sites[0]}, p.ToolEnv(nil), PythonVersionTimeout)
+	spec := p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, siteReal}, p.ToolEnv(nil), PythonVersionTimeout)
 	res, err := proc.RunChecked(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("列出旧虚拟环境中的包失败：%w", err)
@@ -205,6 +256,9 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	}
 	packages := make([]Package, 0, len(pairs))
 	for _, pr := range pairs {
+		if !validPkgNameRe.MatchString(pr[0]) || !validPkgVersionRe.MatchString(pr[1]) {
+			return fmt.Errorf("旧虚拟环境包含不合法的包标识：%q==%q", pr[0], pr[1])
+		}
 		packages = append(packages, Package{Name: pr[0], Version: pr[1]})
 	}
 	fmt.Fprintf(out, "旧虚拟环境中有 %d 个包（不含 pip）\n", len(packages))
@@ -213,6 +267,13 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	}
 
 	backup := filepath.Join(p.ProfileDir, "python."+oldVersion+".old")
+	base := filepath.Base(backup)
+	if filepath.Dir(backup) != filepath.Clean(p.ProfileDir) ||
+		!strings.HasPrefix(base, "python.") ||
+		!strings.HasSuffix(base, ".old") ||
+		strings.ContainsAny(base, "/\\") {
+		return fmt.Errorf("备份路径 %s 超出允许范围", backup)
+	}
 	if _, err := os.Lstat(backup); err == nil {
 		return fmt.Errorf("%s 已经存在，请先移走它", backup)
 	} else if !errors.Is(err, os.ErrNotExist) {

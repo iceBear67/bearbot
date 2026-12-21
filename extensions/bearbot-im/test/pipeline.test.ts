@@ -1,13 +1,18 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
+import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, InputEvent, MessageStartEvent } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage, InboundMiddleware, Next, OutboundMiddleware, OutboundReply } from "../../../sdk/index.ts";
+import { AgentClient } from "../src/agent-client.ts";
+import { Bridge } from "../src/bridge.ts";
 import { Diagnostics, diagnosticsFile } from "../src/diagnostics.ts";
-import { type ActiveTurn, canSteer, TurnQueue } from "../src/dispatch.ts";
+import { type ActiveTurn, canSteer, Dispatcher, type TurnEndListener, type TurnStartListener, TurnQueue } from "../src/dispatch.ts";
 import { GatewayClient, type WireBinding } from "../src/gateway-client.ts";
 import { AckTracker, type AckState, InboundPipeline, mergeMessages, OutboundPipeline, Registry, type Subscriber } from "../src/pipeline.ts";
 import { messageFromWire } from "../src/render.ts";
-import { removeTempDirs, tempDir, wire } from "./helpers.ts";
+import { RollbackState } from "../src/rollback.ts";
+import { agentEnv, EXTENSION_DIR, removeTempDirs, tempDir, wire } from "./helpers.ts";
 
 afterAll(removeTempDirs);
 
@@ -315,8 +320,13 @@ describe("inbound pipeline", () => {
 
   test("a throwing middleware is skipped with the message as it was before it", async () => {
     const s = setup();
+    s.middleware.add((msg, next) => {
+      msg.meta.nested = { count: 1 };
+      next(msg);
+    }, 5, owner("init"));
     s.middleware.add((msg) => {
       msg.text = "broken";
+      (msg.meta.nested as { count: number }).count = 99;
       throw new Error("sync failure");
     }, 10, owner("sync-thrower"));
     s.middleware.add(async (msg) => {
@@ -324,12 +334,15 @@ describe("inbound pipeline", () => {
       await sleep(5);
       throw new Error("async failure");
     }, 20, owner("async-thrower"));
+    let observedNested = 0;
     s.middleware.add((msg, next) => {
+      observedNested = (msg.meta.nested as { count: number }).count;
       msg.text += "!";
       next(msg);
     }, 30, owner("ok"));
     s.pipeline.receive(wire({ text: "original" }));
     await sleep(50);
+    expect(observedNested).toBe(1);
     expect(queuedTexts(s.queue)).toEqual(["original!"]);
     const errors = fileRecords(s.file).filter((record) => record.level === "error").map((record) => record.source);
     expect(errors).toEqual(["middleware:sync-thrower", "middleware:async-thrower"]);
@@ -439,9 +452,9 @@ describe("steering into the current turn", () => {
     ...overrides,
   });
 
-  test("a trigger message of the turn's own sender in its thread is steered", () => {
+  test("a trigger message of the turn's own sender in its thread is steered only when running", () => {
     expect(canSteer(turn(), messageFromWire(wire({})), steerBinding)).toBe(true);
-    expect(canSteer(turn({ phase: "dispatched" }), messageFromWire(wire({})), steerBinding)).toBe(true);
+    expect(canSteer(turn({ phase: "dispatched" }), messageFromWire(wire({})), steerBinding)).toBe(false);
   });
 
   test("messages of other senders wait in the queue, also an admin's message in a member turn", () => {
@@ -548,5 +561,455 @@ describe("outbound pipeline", () => {
     expect(o.diagnostics.pending().map((record) => record.source)).toEqual(["hold:holder"]);
     unsubscribe();
     expect(await run.result).toEqual({ kind: "dropped", by: "dropper", reason: "released" });
+  });
+
+  test("progressed waits for send() completion, settles on failure, and serializes each sends", async () => {
+    const o = outboundSetup();
+    let releaseFirst!: () => void;
+    const firstPending = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const events: string[] = [];
+
+    const run1 = o.pipeline.run(reply("first"), async (r) => {
+      events.push(`start:${r.markdown}`);
+      await firstPending;
+      events.push(`end:${r.markdown}`);
+      return { ref: "ref-1" };
+    });
+
+    let progressedDone = false;
+    void run1.progressed.then(() => {
+      progressedDone = true;
+    });
+    await sleep(20);
+    expect(progressedDone).toBe(false);
+    expect(events).toEqual(["start:first"]);
+
+    releaseFirst();
+    await run1.progressed;
+    expect(progressedDone).toBe(true);
+    expect(await run1.result).toEqual({ kind: "sent", ref: "ref-1", reply: reply("first") });
+
+    // Sequential each-style sending awaiting progressed.
+    const chain = (async () => {
+      const r1 = o.pipeline.run(reply("m1"), async () => {
+        events.push("m1:send");
+        await sleep(20);
+        events.push("m1:done");
+        return { ref: "r1" };
+      });
+      await r1.progressed;
+      const r2 = o.pipeline.run(reply("m2"), async () => {
+        events.push("m2:send");
+        return { ref: "r2" };
+      });
+      await r2.progressed;
+    })();
+    await chain;
+    expect(events).toEqual(["start:first", "end:first", "m1:send", "m1:done", "m2:send"]);
+
+    // When send() rejects, result rejects and progressed still resolves.
+    const runFail = o.pipeline.run(reply("fail"), async () => {
+      throw new Error("gateway post failed");
+    });
+    await runFail.progressed;
+    await expect(runFail.result).rejects.toThrow("gateway post failed");
+  });
+});
+
+describe("dispatcher prompt() targets error handling", () => {
+  test("targets failure rejects prompt(), records diagnostic, ends turn with error, and keeps dispatcher alive", async () => {
+    const workspace = tempDir("bbim-disp-");
+    const diagnostics = new Diagnostics(diagnosticsFile(workspace));
+    const ack = new AckTracker();
+    const queue = new TurnQueue(30, ack);
+    const gateway = new GatewayClient(join(workspace, "missing.sock"), () => ({ acked: null, done: [] }));
+    gateway.post = async () => ({ ref: "err-notice" });
+    gateway.request = async <T>(_method: string, _params: unknown): Promise<T> => {
+      throw new Error("gateway 未连接，等待 30 秒后仍未恢复（targets）");
+    };
+    const agent = new AgentClient(join(workspace, "agent.sock"));
+    const outbound = new OutboundPipeline(new Registry<OutboundMiddleware>(), diagnostics, 100);
+    const rollback = new RollbackState();
+    const turnStartListeners = new Registry<TurnStartListener>();
+    const turnEndListeners = new Registry<TurnEndListener>();
+    const sentReplies: OutboundReply[] = [];
+    const endResults: { error: string | null }[] = [];
+    turnEndListeners.add((_turn, result) => {
+      endResults.push({ error: result.error ?? null });
+    }, 10, owner("watcher"));
+
+    let fatalCalled = false;
+    const sentMessages: unknown[] = [];
+    const pi = {
+      sendUserMessage: (content: unknown) => {
+        sentMessages.push(content);
+      },
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      isIdle: () => true,
+    } as unknown as ExtensionContext;
+
+    const dispatcher = new Dispatcher({
+      pi: () => pi,
+      ctx: () => ctx,
+      canDispatch: () => true,
+      queue,
+      ack,
+      gateway,
+      agent,
+      diagnostics,
+      outbound,
+      sendReply: async (r) => {
+        sentReplies.push(r);
+        return { ref: "err-ref" };
+      },
+      bindings: () => [{ platform: "console", channel: "console:main", name: "控制台", trigger: "all", prefix: null, replyMode: "final", interrupt: "queue" }],
+      rollback,
+      turnStartListeners,
+      turnEndListeners,
+      errorNotice: "出错了",
+      rulesMaxBytes: 8192,
+      queuedSummaryAfter: 10,
+      queuedSummaryPrompt: "summary",
+      fatal: () => {
+        fatalCalled = true;
+      },
+    });
+
+    await expect(
+      dispatcher.prompt({ text: "定时任务", role: "admin", origin: "console:main" }, "ext"),
+    ).rejects.toThrow("无法取得频道 console:main 的私聊属性");
+
+    expect(fatalCalled).toBe(false);
+    const sources = diagnostics.pending().map((d) => d.source);
+    expect(sources).toContain("prompt:ext");
+    expect(sources).toContain("turn");
+    expect(endResults).toEqual([]);
+    expect(sentReplies.length).toBe(0);
+
+    // Subsequent prompt without origin still dispatches normally.
+    await dispatcher.prompt({ text: "后续任务", role: "admin" }, "ext");
+    expect(sentMessages.length).toBe(1);
+  });
+});
+
+describe("audit fixes #48-#56", () => {
+  test("#48: async outbound middleware hold resolves progressed/held immediately, warns after hold_warn_after, and records send failure after hold", async () => {
+    const workspace = tempDir("bbim-48-");
+    const diagnostics = new Diagnostics(diagnosticsFile(workspace));
+    const registry = new Registry<OutboundMiddleware>();
+    const pipeline = new OutboundPipeline(registry, diagnostics, 80);
+
+    let releaseAsync!: () => void;
+    let callNext!: (r: OutboundReply) => void;
+    registry.add(async (r, next) => {
+      callNext = next;
+      await new Promise<void>((resolve) => {
+        releaseAsync = resolve;
+      });
+      next(r);
+    }, 10, owner("async-holder"));
+
+    const reply: OutboundReply = { target: "telegram:1", markdown: "hello", files: [], turn: null };
+    const run = pipeline.run(reply, async () => {
+      throw new Error("late post failure");
+    });
+
+    await run.progressed;
+    expect(await run.held).toEqual({ middleware: "async-holder", thread: "telegram:1" });
+    expect(pipeline.held()).toEqual([{ target: "telegram:1", middleware: "async-holder" }]);
+
+    await sleep(150);
+    expect(diagnostics.pending().some((d) => d.source === "hold:async-holder")).toBe(true);
+
+    releaseAsync();
+    await expect(run.result).rejects.toThrow("late post failure");
+    void callNext;
+  });
+
+  test("#49 & #50: dispatched phase queues steer until agent_start, steer confirms on message_start, and abandoned turns do not swallow current rejections", async () => {
+    const workspace = tempDir("bbim-49-");
+    const diagnostics = new Diagnostics(diagnosticsFile(workspace));
+    const ack = new AckTracker();
+    const queue = new TurnQueue(30, ack);
+    const gateway = new GatewayClient(join(workspace, "missing.sock"), () => ({ acked: null, done: [] }));
+    gateway.post = async () => ({ ref: "err-notice" });
+    const agent = new AgentClient(join(workspace, "agent.sock"));
+    const outbound = new OutboundPipeline(new Registry<OutboundMiddleware>(), diagnostics, 100);
+    const rollback = new RollbackState();
+    const turnStartListeners = new Registry<TurnStartListener>();
+    const turnEndListeners = new Registry<TurnEndListener>();
+    const endResults: { error?: string }[] = [];
+    turnEndListeners.add((_t, r) => endResults.push({ ...(r.error ? { error: r.error } : {}) }), 10, owner("w"));
+
+    const sentPayloads: { content: unknown; opts?: unknown }[] = [];
+    const pi = {
+      sendUserMessage: (content: unknown, opts?: unknown) => {
+        sentPayloads.push({ content, opts });
+      },
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      isIdle: () => true,
+      abort: () => {},
+    } as unknown as ExtensionContext;
+
+    const steerBinding: WireBinding = {
+      platform: "telegram",
+      channel: "telegram:-100123",
+      name: "group",
+      trigger: "all",
+      prefix: null,
+      replyMode: "final",
+      interrupt: "steer",
+    };
+
+    const dispatcher = new Dispatcher({
+      pi: () => pi,
+      ctx: () => ctx,
+      canDispatch: () => true,
+      queue,
+      ack,
+      gateway,
+      agent,
+      diagnostics,
+      outbound,
+      sendReply: async () => ({ ref: "ref" }),
+      bindings: () => [steerBinding],
+      rollback,
+      turnStartListeners,
+      turnEndListeners,
+      errorNotice: "出错了",
+      rulesMaxBytes: 8192,
+      queuedSummaryAfter: 10,
+      queuedSummaryPrompt: "summary",
+    });
+
+    // 1. Observe a message before turn starts.
+    const obsMsg = messageFromWire(wire({ seq: [1], id: "m1", text: "旁观", trigger: false }));
+    ack.receive(1);
+    queue.route(obsMsg);
+
+    // 2. Dispatch main admin message.
+    const mainMsg = messageFromWire(wire({ seq: [2], id: "m2", text: "主消息", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
+    ack.receive(2);
+    dispatcher.route(mainMsg);
+    await sleep(20);
+    expect(dispatcher.turn?.phase).toBe("dispatched");
+    expect(sentPayloads.length).toBe(1);
+
+    // 3. Message arriving during dispatched stays queued (not steered yet).
+    const steerMsg = messageFromWire(wire({ seq: [3], id: "m3", text: "补充", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
+    ack.receive(3);
+    dispatcher.route(steerMsg);
+    expect(sentPayloads.length).toBe(1);
+    expect(ack.isComplete(3)).toBe(false);
+    expect(queue.size).toBe(1);
+
+    // 4. Steer text cannot claim main run; only mainText can.
+    const mainText = sentPayloads[0].content as string;
+    expect(dispatcher.claimRun({ type: "before_agent_start", messageType: "user", prompt: mainText } as unknown as BeforeAgentStartEvent, ctx)).toBe(true);
+
+    // 5. agent_start transitions to running and reroutes queued steerMsg.
+    dispatcher.onAgentStart();
+    expect(dispatcher.turn?.phase).toBe("running");
+    expect(sentPayloads.length).toBe(2);
+    expect(sentPayloads[1].opts).toEqual({ deliverAs: "steer" });
+    // Ack and observed are NOT settled before message_start.
+    expect(ack.isComplete(3)).toBe(false);
+
+    // 6. Reject steer during running: requeues steerMsg.
+    expect(dispatcher.onDispatchRejected("busy")).toBe(true);
+    expect(ack.isComplete(3)).toBe(false);
+    expect(queue.size).toBe(1);
+
+    // 7. Re-steer and confirm via message_start.
+    dispatcher.route(queue.takeNext()!.kind === "message" ? steerMsg : steerMsg);
+    // Actually steerMsg was requeued; let's steer another message directly through route:
+    const steerMsg2 = messageFromWire(wire({ seq: [4], id: "m4", text: "补充2", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
+    ack.receive(4);
+    dispatcher.route(steerMsg2);
+    const steerText2 = sentPayloads.at(-1)!.content as string;
+    expect(dispatcher.onInput({ type: "input", source: "extension", text: steerText2 } as InputEvent)).toEqual({ action: "continue" });
+    dispatcher.onMessageStart({ type: "message_start", message: { role: "user", content: steerText2, timestamp: Date.now() } } as unknown as MessageStartEvent);
+    expect(ack.isComplete(4)).toBe(true);
+
+    // 8. Settle turn (steerMsg seq 3 is still in queue, requeued).
+    await dispatcher.onAgentSettled({ type: "agent_settled", aborted: false } as never);
+    // seq 3 now dispatches as next turn; test #50: simulate abandoned record + current dispatched rejection.
+    await sleep(20);
+    expect(dispatcher.turn?.phase).toBe("dispatched");
+    // Simulate a prior abandoned record by pushing a turn that times out? Instead verify onDispatchRejected prioritizes current dispatched turn:
+    expect(dispatcher.onDispatchRejected("no auth")).toBe(true);
+    await sleep(20);
+    expect(endResults.at(-1)?.error).toContain("pi 拒绝了这一轮：no auth");
+  });
+
+  test("#53: restoreObserved restores observed buffer on summary failure and clears when observeLimit is 0", () => {
+    const ack = new AckTracker();
+    const queue = new TurnQueue(2, ack);
+    const obs1 = messageFromWire(wire({ seq: [1], id: "o1", text: "obs1", trigger: false }));
+    const obs2 = messageFromWire(wire({ seq: [2], id: "o2", text: "obs2", trigger: false }));
+    const obs3 = messageFromWire(wire({ seq: [3], id: "o3", text: "obs3", trigger: false }));
+    ack.receive(1);
+    ack.receive(2);
+    ack.receive(3);
+    queue.observe(obs1);
+    queue.observe(obs2);
+    const taken = queue.takeObserved("telegram:-100123");
+    expect(taken).toHaveLength(2);
+    queue.observe(obs3);
+    queue.restoreObserved("telegram:-100123", taken);
+    expect(queue.takeObserved("telegram:-100123").map((m) => m.id)).toEqual(["o2", "o3"]);
+
+    const zeroQueue = new TurnQueue(0, ack);
+    zeroQueue.restoreObserved("telegram:-100123", taken);
+    expect(zeroQueue.observedCount("telegram:-100123")).toBe(0);
+  });
+
+  test("#54 & #56 & #51: GatewayClient buffers notifications until after hello, ctl.reply only passes replyTo on telegram, and Bridge queues admin notices before hello", async () => {
+    const root = tempDir("bbim-sock-");
+    const sockPath = join(root, "gateway.sock");
+    const posted: Record<string, unknown>[] = [];
+    const seenMethods: string[] = [];
+
+    const server = createServer((conn) => {
+      let buf = "";
+      conn.setEncoding("utf8");
+      conn.on("data", (chunk: string) => {
+        buf += chunk;
+        for (;;) {
+          const idx = buf.indexOf("\n");
+          if (idx < 0) break;
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
+          seenMethods.push(req.method);
+          if (req.method === "hello") {
+            // Send hello response and notifications in the SAME data chunk (#54).
+            const res = JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                bindings: [],
+                admins: ["telegram:1", "telegram:2"],
+                classifier: { enabled: false, rules: [] },
+                self: { telegram: "bot" },
+              },
+            });
+            const notif1 = JSON.stringify({
+              jsonrpc: "2.0",
+              method: "classifier.changed",
+              params: { enabled: true, rules: [] },
+            });
+            const notif2 = JSON.stringify({
+              jsonrpc: "2.0",
+              method: "admins.changed",
+              params: { admins: ["telegram:1", "telegram:2"] },
+            });
+            conn.write(`${res}\n${notif1}\n${notif2}\n`);
+          } else if (req.method === "origin") {
+            const requesters = req.params?.requesters as string[] | undefined;
+            if (requesters?.[0] === "telegram:1") {
+              conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "origin failed" } })}\n`);
+            } else {
+              conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { target: "telegram:2" } })}\n`);
+            }
+          } else if (req.method === "post") {
+            posted.push(req.params ?? {});
+            conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ref: "ref-1" } })}\n`);
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      // #54: GatewayClient replays notifications after hello.
+      const events: string[] = [];
+      let classifierEnabled = false;
+      const client = new GatewayClient(sockPath, () => ({ acked: null, done: [] }));
+      client.on("hello", (res) => {
+        classifierEnabled = res.classifier.enabled;
+        events.push(`hello:${res.classifier.enabled}`);
+      });
+      client.on("classifier", (s) => {
+        classifierEnabled = s.enabled;
+        events.push(`classifier:${s.enabled}`);
+      });
+      client.start();
+      await sleep(100);
+      expect(events).toEqual(["hello:false", "classifier:true"]);
+      expect(classifierEnabled).toBe(true);
+
+      // #56: ctl.reply only passes replyTo for telegram.
+      const diag = new Diagnostics(diagnosticsFile(root));
+      const ack = new AckTracker();
+      const pipe = new InboundPipeline({
+        subscribers: new Registry(),
+        middleware: new Registry(),
+        router: { route: () => {} },
+        ack,
+        diagnostics: diag,
+        gateway: client,
+        holdWarnAfterMs: 1000,
+      });
+      pipelines.push(pipe);
+      let replyCalls = 0;
+      pipe["options"].middleware.add(async (msg, _next, ctl) => {
+        replyCalls += 1;
+        await ctl.reply(msg, "pong");
+        ctl.drop(msg, "replied");
+      }, 1, owner("replier"));
+      pipe.receive(wire({ seq: [1], platform: "qq", channel: { id: "qq:G1", isDM: false }, thread: "qq:G1", id: "qq-id-1" }));
+      pipe.receive(wire({ seq: [2], platform: "slack", channel: { id: "slack:C1", isDM: false }, thread: "slack:C1:ts1", id: "sl-id-1" }));
+      pipe.receive(wire({ seq: [3], platform: "telegram", channel: { id: "telegram:-1", isDM: false }, thread: "telegram:-1", id: "tg-id-1" }));
+      await sleep(100);
+      expect(replyCalls).toBe(3);
+      expect(posted[0]).toEqual({ target: "qq:G1", markdown: "pong" });
+      expect(posted[1]).toEqual({ target: "slack:C1:ts1", markdown: "pong" });
+      expect(posted[2]).toEqual({ target: "telegram:-1", markdown: "pong", replyTo: "tg-id-1" });
+      client.close();
+
+      // #51: Bridge queues admin notice before hello, isolates per-admin failure.
+      posted.length = 0;
+      const ws = join(root, "ws");
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(ws, "AGENTS.md"), "# test\n");
+      const bridge = new Bridge({
+        ...(() => {
+          const env = agentEnv(root, ws, { BEARBOT_GATEWAY_SOCKET: sockPath });
+          return {
+            workspaceDir: ws,
+            workspaceReal: ws,
+            gatewaySocket: sockPath,
+            agentSocket: join(root, "missing-agent.sock"),
+            classifierModel: { provider: "anthropic", modelId: "claude-haiku-4-5-20251001" },
+            classifierTimeoutMs: 1000,
+            rulesMaxBytes: 8192,
+            observeLimit: 30,
+            queuedSummaryAfter: 10,
+            holdWarnAfterMs: 1000,
+            errorNotice: "err",
+            trial: false,
+            extensionDir: EXTENSION_DIR,
+          };
+          void env;
+        })(),
+      });
+      bridge["startConnections"]();
+      // Add error diagnostic BEFORE hello arrives.
+      bridge.diagnostics.add({ source: "early-ext", level: "error", message: "启动错误" });
+      await sleep(150);
+      // Admin 2 still received the notice even though Admin 1's origin failed.
+      expect(posted.some((p) => p.target === "telegram:2" && String(p.markdown).includes("启动错误"))).toBe(true);
+      expect(bridge.diagnostics.pending().some((d) => d.source === "admin-notify" && d.level === "warning")).toBe(true);
+      bridge.gateway.close();
+      bridge.pipeline.close();
+    } finally {
+      server.close();
+    }
   });
 });

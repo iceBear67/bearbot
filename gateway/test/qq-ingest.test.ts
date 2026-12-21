@@ -476,3 +476,140 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames (#39) and logs each part (#43)", async () => {
+  const UNKNOWN_HEX = "ABCDEF0123456789ABCDEF0123456789";
+  const RENAMED_HEX = "11112222333344445555666677778888";
+  const LONG_NAME = "A".repeat(80);
+  const sentRequests: { url: string; body: Record<string, unknown> }[] = [];
+  let seq = 1;
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      if (req.url === "/app/getAppAccessToken") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
+        return;
+      }
+      if ((req.url ?? "").endsWith("/files")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ file_info: `FILE_INFO_${seq++}` }));
+        return;
+      }
+      const id = `SENT_${seq}`;
+      const refIdx = `REF_OUT_${seq}`;
+      seq += 1;
+      sentRequests.push({ url: req.url ?? "", body: parsed });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id, timestamp: new Date().toISOString(), ext_info: { ref_idx: refIdx } }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const logger = createLogger("silent");
+  const chatLogger = toChatLogger(logger);
+
+  const makeOutbound = (markdown: boolean) => {
+    const outCfg = parseConfig(
+      "qq-outbound-39-43",
+      JSON.stringify({
+        logLevel: "error",
+        userName: "bearbot",
+        gatewaySocket: join(root, "gw.sock"),
+        ctlSocket: join(root, "ctl.sock"),
+        socketGroupGid: process.getgid!(),
+        database: join(root, "gateway.db"),
+        consoleFilesDir: join(root, "console-files"),
+        workspaceDir: join(root, "ws"),
+        tokenTtlMs: 600000,
+        replayWindowMs: 600000,
+        messageRetentionMs: 2592000000,
+        attachmentTimeoutMs: 60000,
+        imageMaxBytes: 5242880,
+        maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
+        classifierEnabledDefault: true,
+        http: { listen: "" },
+        platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown } },
+      }),
+    );
+    const outPlatforms = new Platforms(outCfg, logger, chatLogger);
+    const qqEndpoints = outPlatforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
+    qqEndpoints.apiBaseUrl = baseUrl;
+    qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
+    outPlatforms.qq!.rememberUser(RENAMED_HEX, "New Name");
+    return new Outbound(outPlatforms, log, repo, logger, join(root, "ws"));
+  };
+
+  try {
+    // Inbound nickname with < > and newline is sanitized.
+    const dirty = await feed({
+      id: "ROBOT1.0_dirty_nick",
+      member: UNKNOWN_HEX,
+      content: `hi <@${UNKNOWN_HEX}>`,
+      ext: ["msg_idx=REFIDX_dirty"],
+      mentions: [{ member_openid: UNKNOWN_HEX, member_nickname: "Alice<tag>\nBob" }],
+    });
+    expect(dirty.payload.text).toBe(`hi @Alice tag Bob<${UNKNOWN_HEX}>`);
+
+    const mdOutbound = makeOutbound(true);
+    const UNSEEN_HEX = "FEDCBA9876543210FEDCBA9876543210";
+    const text = `hi @Old Name<${RENAMED_HEX}> @Space Unmatched<${UNSEEN_HEX}> @foo@bar<${UNSEEN_HEX}> @${LONG_NAME}<${UNSEEN_HEX}>`;
+    await mdOutbound.post(GROUP, { markdown: text });
+    const mdReq = sentRequests.at(-1)!;
+    const tagRenamed = `<qqbot-at-user id="${RENAMED_HEX}" />`;
+    const tagUnseen = `<qqbot-at-user id="${UNSEEN_HEX}" />`;
+    expect((mdReq.body.markdown as { content: string }).content).toBe(
+      `hi ${tagRenamed} ${tagUnseen} ${tagUnseen} ${tagUnseen}`,
+    );
+
+    // Plain mode prefers current lookup name over stale displayName and never leaks <id>.
+    const plainOutbound = makeOutbound(false);
+    await plainOutbound.post(GROUP, { markdown: text });
+    const plainReq = sentRequests.at(-1)!;
+    expect(plainReq.body.content).toBe(`hi @New Name @Space Unmatched @foo@bar @${LONG_NAME}`);
+
+    // DM mode also uses readable @name without leaking <id>.
+    await mdOutbound.post(`qq:c2c/${UNSEEN_HEX}`, { markdown: `dm @Space Unmatched<${UNSEEN_HEX}>` });
+    expect((sentRequests.at(-1)!.body.markdown as { content: string }).content).toBe("dm @Space Unmatched");
+
+    // Quote reply mode also uses readable @name without leaking <id>.
+    await mdOutbound.post(GROUP, {
+      markdown: `quote @Old Name<${RENAMED_HEX}> @Space Unmatched<${UNSEEN_HEX}>`,
+      replyTo: "ROBOT1.0_alice",
+    });
+    expect(sentRequests.at(-1)!.body.content).toBe("quote @New Name @Space Unmatched");
+
+    // #43: QQ text + 2 files splits into 3 outbound sends and 3 message_log rows; ref points to the first.
+    const beforeCount = sentRequests.length;
+    const ref = await mdOutbound.post(GROUP, {
+      markdown: "附带两个文件",
+      files: [
+        { data: Buffer.from("one"), filename: "a.txt", mimeType: "text/plain" },
+        { data: Buffer.from("two"), filename: "b.txt", mimeType: "text/plain" },
+      ],
+      replyTo: "ROBOT1.0_alice",
+    });
+    const newReqs = sentRequests.slice(beforeCount);
+    expect(newReqs).toHaveLength(3);
+    expect(newReqs[0]!.body.message_reference).toEqual({ message_id: "REFIDX_alice", ignore_get_message_error: true });
+    expect(newReqs[1]!.body.message_reference).toBeUndefined();
+    expect(newReqs[2]!.body.message_reference).toBeUndefined();
+
+    const outRows = log.history({ threadId: GROUP }, 20).filter((r) => r.direction === "out").slice(-3);
+    expect(outRows).toHaveLength(3);
+    expect(ref).toBe(`${GROUP}|${outRows[0]!.messageId}`);
+    expect(outRows[0]!.quoteId).not.toBe(outRows[2]!.quoteId);
+    expect((outRows[0]!.payload as { text: string; attachments: unknown[] }).text).toBe("附带两个文件");
+    expect((outRows[0]!.payload as { attachments: unknown[] }).attachments).toHaveLength(0);
+    expect((outRows[1]!.payload as { attachments: { name: string }[] }).attachments[0]!.name).toBe("a.txt");
+    expect((outRows[2]!.payload as { attachments: { name: string }[] }).attachments[0]!.name).toBe("b.txt");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

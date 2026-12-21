@@ -20,6 +20,7 @@ import (
 )
 
 const testExtension = `
+import fs from "node:fs";
 export default function (pi: any) {
   pi.on("session_start", async () => {
     if (process.env.PIRPC_TEST_THROW_START === "1") throw new Error("session_start boom");
@@ -51,6 +52,30 @@ export default function (pi: any) {
     description: "throws",
     handler: async () => {
       throw new Error("command boom");
+    },
+  });
+  pi.registerCommand("huge_stdout", {
+    description: "writes huge line without newline",
+    handler: async () => {
+      const chunk = Buffer.alloc(64 * 1024, "a");
+      let written = 0;
+      while (written < 65 * 1024 * 1024) {
+        try {
+          written += fs.writeSync(1, chunk);
+        } catch (e: any) {
+          if (e?.code === "EAGAIN") {
+            await new Promise((r) => setTimeout(r, 1));
+            continue;
+          }
+          throw e;
+        }
+      }
+    },
+  });
+  pi.registerCommand("huge_error", {
+    description: "throws huge error",
+    handler: async () => {
+      throw new Error("x".repeat(65 * 1024 * 1024));
     },
   });
   // Like bearbot-im with a queued turn: the next run starts from the agent_settled handler of an aborted run.
@@ -495,5 +520,32 @@ func TestClose(t *testing.T) {
 	}
 	if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrClosed) {
 		t.Fatalf("after close = %v", err)
+	}
+}
+
+func TestRecordSizeLimit(t *testing.T) {
+	for _, cmd := range []string{"/huge_stdout", "/huge_error"} {
+		t.Run(cmd, func(t *testing.T) {
+			pi := startPi(t)
+			if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
+				t.Fatal(err)
+			}
+			// Send prompt without waiting if stdout closes mid-call; Prompt may return ErrStreamEnded or succeed before stdout closes.
+			go func() {
+				_, _ = pi.client.Prompt(ctxTimeout(t, 30*time.Second), cmd)
+			}()
+			select {
+			case <-pi.client.Done():
+			case <-time.After(30 * time.Second):
+				t.Fatalf("client did not close on oversized record for %s", cmd)
+			}
+			err := pi.client.Err()
+			if err == nil || !strings.Contains(err.Error(), "超过上限") {
+				t.Fatalf("Err() = %v, want 超过上限", err)
+			}
+			if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrStreamEnded) {
+				t.Fatalf("call after end = %v, want ErrStreamEnded", err)
+			}
+		})
 	}
 }

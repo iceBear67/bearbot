@@ -451,9 +451,10 @@ func (m *Matcher) ReplaceBasicAuthorization(authorization, requestPath string, r
 	full = append(full, ':')
 	full = append(full, password...)
 	encoded := base64.StdEncoding.EncodeToString(full)
-	for _, name := range local.Names() {
-		cc := m.snapshot.byName[name]
-		local.addBasic(encoded, cc.info.Dummy)
+	if names := local.Names(); len(names) == 1 {
+		local.addBasic(encoded, m.snapshot.byName[names[0]].info.Dummy)
+	} else if len(names) > 1 {
+		local.addBasic(encoded, base64.StdEncoding.EncodeToString(decoded))
 	}
 	if err := replaced.absorb(local); err != nil {
 		return "", false, err

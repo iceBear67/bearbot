@@ -297,13 +297,15 @@ func TestErrors(t *testing.T) {
 		{"unknown key", minimal + "[agent]\nstart_timout = \"1s\"\n", []string{"未知的配置项", "agent.start_timout", "第 5 行"}},
 		{"unknown section", minimal + "[nonsense]\na = 1\n", []string{"未知的配置项", "nonsense"}},
 		{"unknown platform", minimal + "[platforms.discord]\nenabled = true\n", []string{"未知的配置项", "platforms.discord"}},
-		{"slack missing app token", minimal + "[platforms.slack]\nenabled = true\nbot_token = \"xoxb-x\"\n", []string{"[platforms.slack] app_token", "不能为空"}},
+		{"slack missing app token", minimal + "[platforms.slack]\nenabled = true\nbot_token = \"xoxb-x\"\napp_token = \"\"\n", []string{"[platforms.slack] app_token", "不能为空"}},
 		{"syntax", minimal + "[agent\n", []string{"第 4 行"}},
 		{"type mismatch", minimal + "[agent]\ncrash_limit = \"3\"\n", []string{"第 5 行"}},
 		{"missing var", minimal + "[agent.env]\nKEY = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\n", []string{"[agent.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR", "不存在"}},
 		{"missing var recovery", minimal + "[recovery.env]\nKEY = \"x${BEARBOT_TEST_SURELY_MISSING_VAR2}\"\n", []string{"[recovery.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR2"}},
 		{"missing var gateway", minimal + "[gateway.env]\nKEY = \"${BEARBOT_TEST_SURELY_MISSING_VAR3}\"\n", []string{"[gateway.env] KEY", "BEARBOT_TEST_SURELY_MISSING_VAR3"}},
 		{"missing telegram var", "", []string{"[platforms.telegram] bot_token", "TELEGRAM_BOT_TOKEN"}},
+		{"missing slack bot var", minimal + "[platforms.slack]\nenabled = true\napp_token = \"xapp-x\"\n", []string{"[platforms.slack] bot_token", "SLACK_BOT_TOKEN"}},
+		{"missing slack app var", minimal + "[platforms.slack]\nenabled = true\nbot_token = \"xoxb-x\"\n", []string{"[platforms.slack] app_token", "SLACK_APP_TOKEN"}},
 		{"bad reference", minimal + "[gateway]\nuser_name = \"${1abc}\"\n", []string{"[gateway] user_name", "无效的变量引用"}},
 		{"unterminated reference", minimal + "[gateway]\nuser_name = \"${abc\"\n", []string{"无效的变量引用"}},
 		{"bad env name", minimal + "[agent.env]\n\"BAD-NAME\" = \"x\"\n", []string{"BAD-NAME", "环境变量名"}},
@@ -402,6 +404,18 @@ app_token = "${BB_SLACK_APP}"
 	}
 }
 
+func TestSlackDefaultsExpanded(t *testing.T) {
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb-default")
+	t.Setenv("SLACK_APP_TOKEN", "xapp-default")
+	cfg := mustLoad(t, minimal+`
+[platforms.slack]
+enabled = true
+`)
+	if !cfg.Platforms.Slack.Enabled || cfg.Platforms.Slack.BotToken != "xoxb-default" || cfg.Platforms.Slack.AppToken != "xapp-default" {
+		t.Fatalf("slack = %+v", cfg.Platforms.Slack)
+	}
+}
+
 // TestDisabledSlackNotExpanded: a disabled [platforms.slack] is not substituted and its tokens are dropped.
 func TestDisabledSlackNotExpanded(t *testing.T) {
 	cfg := mustLoad(t, minimal+`
@@ -471,15 +485,23 @@ func TestVaultUpstreamProxyConfig(t *testing.T) {
 		"http://host:3128/path",
 		"http://host:3128?x=1",
 		" http://host:3128",
+		"http://user:supersecret${bad@host:3128",
 	}
 	for _, raw := range bad {
 		msg := loadErr(t, minimal+"[vault]\nupstream_proxy = \""+raw+"\"\n")
 		if !strings.Contains(msg, "upstream_proxy") {
 			t.Fatalf("error for %q = %q, want upstream_proxy mention", raw, msg)
 		}
-		if strings.Contains(msg, "supersecret") {
+		if strings.Contains(msg, "supersecret") || strings.Contains(msg, "${bad") {
 			t.Fatalf("error leaked proxy password: %q", msg)
 		}
+	}
+	envMsg := loadErr(t, minimal+"[agent.env]\nTOKEN = \"secret${bad\"\n")
+	if !strings.Contains(envMsg, "[agent.env] TOKEN") || !strings.Contains(envMsg, "无效的变量引用") {
+		t.Fatalf("unexpected error = %q", envMsg)
+	}
+	if strings.Contains(envMsg, "secret") || strings.Contains(envMsg, "${bad") {
+		t.Fatalf("error leaked env secret: %q", envMsg)
 	}
 }
 

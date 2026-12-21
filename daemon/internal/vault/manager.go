@@ -15,8 +15,10 @@ const defaultSyncTimeout = 5 * time.Second
 // complete new snapshot after each committed change; its failure or timeout
 // does not roll back the commit. OnRemove notifies the control layer to close
 // idle upstream connections for the removed credential. Audit provides the host
-// audit operations. Callbacks run while Manager serializes mutations and must
-// not call Manager methods.
+// audit operations. Callbacks run while Manager serializes mutations and
+// ClearHosts and are serialized across timeouts; they must not call Manager
+// methods. Close waits for any active callback to return before closing the
+// store and audit log.
 type ManagerOptions struct {
 	Now          func() time.Time
 	SyncTimeout  time.Duration
@@ -66,6 +68,7 @@ type Manager struct {
 	syncTimeout time.Duration
 
 	mu           sync.Mutex
+	callbackGate chan struct{}
 	snap         atomic.Pointer[Snapshot]
 	vaultVersion atomic.Int64
 
@@ -89,9 +92,10 @@ func NewManager(store *Store, opts ManagerOptions) (*Manager, error) {
 		return nil, fmt.Errorf("加载凭据快照失败：%w", err)
 	}
 	m := &Manager{
-		store:       store,
-		opts:        opts,
-		syncTimeout: opts.SyncTimeout,
+		store:        store,
+		opts:         opts,
+		syncTimeout:  opts.SyncTimeout,
+		callbackGate: make(chan struct{}, 1),
 	}
 	m.snap.Store(snap)
 	return m, nil
@@ -140,6 +144,14 @@ func (m *Manager) Update(name string, hosts, pathPrefixes, placements []string, 
 	}, "")
 }
 
+// UpdateFields atomically merges non-nil fields into the current credential
+// inside Manager's serialized critical section and a single SQLite transaction.
+func (m *Manager) UpdateFields(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP *bool) (ChangeResult, error) {
+	return m.mutate(func(now time.Time) (int64, error) {
+		return m.store.UpdateFields(name, hosts, pathPrefixes, placements, applyToHTTP, now)
+	}, "")
+}
+
 // Rotate replaces the real secret while keeping the placeholder token.
 func (m *Manager) Rotate(name, secret string) (ChangeResult, error) {
 	return m.mutate(func(now time.Time) (int64, error) {
@@ -170,7 +182,11 @@ func (m *Manager) mutate(change func(now time.Time) (int64, error), removedName 
 	}
 	m.snap.Store(snap)
 	if removedName != "" && m.opts.OnRemove != nil {
-		m.opts.OnRemove(removedName, version)
+		m.callbackGate <- struct{}{}
+		func() {
+			defer func() { <-m.callbackGate }()
+			m.opts.OnRemove(removedName, version)
+		}()
 	}
 	result := ChangeResult{Version: version}
 	syncErr := m.pushSnapshot(snap)
@@ -180,9 +196,15 @@ func (m *Manager) mutate(change func(now time.Time) (int64, error), removedName 
 		return result, nil
 	}
 	if m.opts.Sync != nil {
-		result.Synced = true
-		m.vaultVersion.Store(version)
-		m.clearLastSyncError()
+		m.stateMu.Lock()
+		if version > m.vaultVersion.Load() {
+			m.vaultVersion.Store(version)
+		}
+		if version == m.Version() {
+			m.lastSyncErr = nil
+			result.Synced = true
+		}
+		m.stateMu.Unlock()
 	}
 	return result, nil
 }
@@ -195,6 +217,8 @@ func (m *Manager) pushSnapshot(snap *Snapshot) error {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
+		m.callbackGate <- struct{}{}
+		defer func() { <-m.callbackGate }()
 		done <- m.opts.Sync(ctx, snap)
 	}()
 	select {
@@ -231,10 +255,14 @@ func (m *Manager) NoteVaultSynced(version int64) error {
 	if version > current {
 		return fmt.Errorf("vault 版本 %d 超过 daemon 当前版本 %d", version, current)
 	}
-	m.vaultVersion.Store(version)
-	if version == current {
-		m.clearLastSyncError()
+	m.stateMu.Lock()
+	if version > m.vaultVersion.Load() {
+		m.vaultVersion.Store(version)
 	}
+	if version == m.Version() {
+		m.lastSyncErr = nil
+	}
+	m.stateMu.Unlock()
 	return nil
 }
 
@@ -268,39 +296,42 @@ func (m *Manager) Hosts() ([]string, error) {
 	return m.opts.Audit.Hosts()
 }
 
-// ClearHosts clears the audit database and notifies the vault process to clear
-// its in-memory report state.
+// ClearHosts notifies the vault process to clear its in-process report state
+// and then clears the audit database.
 func (m *Manager) ClearHosts() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.opts.Audit == nil {
 		return ErrAuditNotConfigured
 	}
-	if err := m.opts.Audit.ClearHosts(); err != nil {
-		return err
-	}
-	if m.opts.OnClearHosts == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.syncTimeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- m.opts.OnClearHosts(ctx)
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("通知 vault 清空主机上报状态失败：%w", err)
+	if m.opts.OnClearHosts != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), m.syncTimeout)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			m.callbackGate <- struct{}{}
+			defer func() { <-m.callbackGate }()
+			done <- m.opts.OnClearHosts(ctx)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				return fmt.Errorf("通知 vault 清空主机上报状态失败：%w", err)
+			}
+		case <-ctx.Done():
+			return fmt.Errorf("通知 vault 清空主机上报状态超时（%s）：%w", m.syncTimeout, ctx.Err())
 		}
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("通知 vault 清空主机上报状态超时（%s）：%w", m.syncTimeout, ctx.Err())
 	}
+	return m.opts.Audit.ClearHosts()
 }
 
-// Close closes the credential store and the audit log when configured.
+// Close waits for any active callback to finish, then closes the credential
+// store and the audit log when configured.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.callbackGate <- struct{}{}
+	<-m.callbackGate
 	var errs []error
 	if err := m.store.Close(); err != nil {
 		errs = append(errs, err)

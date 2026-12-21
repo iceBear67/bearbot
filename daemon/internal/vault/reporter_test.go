@@ -567,3 +567,67 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	})
 	waitQueueDrained(t, reporter, 5*time.Second)
 }
+
+func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
+	inReport := make(chan struct{})
+	releaseReport := make(chan struct{})
+	var mu sync.Mutex
+	var reported []struct {
+		hosts []string
+		gen   uint64
+	}
+
+	reporter, err := NewAuditReporter(AuditReporterOptions{
+		InitialGeneration: 2,
+		RetryInitial:      10 * time.Millisecond,
+		RetryMax:          50 * time.Millisecond,
+		ReportWithGeneration: func(ctx context.Context, hosts []string, generation uint64) error {
+			if generation == 2 {
+				close(inReport)
+				<-ctx.Done()
+				<-releaseReport
+				return ctx.Err()
+			}
+			mu.Lock()
+			reported = append(reported, struct {
+				hosts []string
+				gen   uint64
+			}{hosts: append([]string(nil), hosts...), gen: generation})
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+
+	reporter.Observe("inflight.example.com")
+	<-inReport
+
+	clearDone := make(chan struct{})
+	go func() {
+		reporter.ClearToGeneration(3)
+		close(clearDone)
+	}()
+
+	select {
+	case <-clearDone:
+		t.Fatal("ClearToGeneration returned before in-flight Report finished")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(releaseReport)
+	<-clearDone
+
+	reporter.Observe("inflight.example.com")
+	waitFor(t, 5*time.Second, "new generation report", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reported) == 1
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if reported[0].gen != 3 || len(reported[0].hosts) != 1 || reported[0].hosts[0] != "inflight.example.com" {
+		t.Fatalf("reported after ClearToGeneration = %+v", reported)
+	}
+}

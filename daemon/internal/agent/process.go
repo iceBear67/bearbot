@@ -175,7 +175,7 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 	}
 	loc, err := check.CheckLocation(s.paths)
 	if err != nil {
-		return err
+		return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: fmt.Sprintf("启动前的位置检查出错：%v", err)}
 	}
 	if !loc.Passed {
 		return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: "启动前的位置检查没有通过：" + loc.Message}
@@ -258,7 +258,11 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 		}
 		return s.failStart(ap, fmt.Sprintf("bearbot-im 没有在 ready_timeout（%s）内调用 /v1/bridge/ready（它要先连接 gateway）", s.cfg.Agent.ReadyTimeout))
 	case <-ctx.Done():
-		return errors.Join(ctx.Err(), s.stopAgent(ap, false))
+		err := s.stopAgent(ap, false)
+		if errors.Is(err, errAlreadyExited) {
+			err = s.afterExit(ap)
+		}
+		return errors.Join(ctx.Err(), err)
 	}
 	readyAt := time.Now()
 	inProbation, err := s.probationAtReady(probation, readyAt)
@@ -322,26 +326,32 @@ func (s *Supervisor) failStart(ap *agentProc, detail string) error {
 	return f
 }
 
+var errAlreadyExited = errors.New("agent 进程已经自行退出")
+
 // stopAgent runs the daemon initiated stop of DESIGN 5.3: get_state to record the newest session id (when
 // preGetState), close stdin, SIGTERM, SIGKILL; then the exit bookkeeping.
 func (s *Supervisor) stopAgent(ap *agentProc, preGetState bool) error {
-	ap.expected.Store(true)
-	if !ap.p.Exited() {
-		if preGetState {
-			ctx, cancel := s.rpcCtx(context.Background())
-			st, err := ap.rpc.GetState(ctx, "")
-			cancel()
-			if err == nil {
-				if err := s.recordSession(st); err != nil {
-					return err
-				}
-			} else {
-				s.log.Warn("get_state before stop failed; the last recorded session id stays", "pid", ap.p.PID(), "err", err)
+	if ap.p.Exited() {
+		return errAlreadyExited
+	}
+	if preGetState {
+		ctx, cancel := s.rpcCtx(context.Background())
+		st, err := ap.rpc.GetState(ctx, "")
+		cancel()
+		if err == nil {
+			if err := s.recordSession(st); err != nil {
+				return err
 			}
+		} else {
+			s.log.Warn("get_state before stop failed; the last recorded session id stays", "pid", ap.p.PID(), "err", err)
 		}
-		if err := ap.p.Stop(s.cfg.Daemon.TermGrace); err != nil {
-			return err
-		}
+	}
+	if ap.p.Exited() {
+		return errAlreadyExited
+	}
+	ap.expected.Store(true)
+	if err := ap.p.Stop(s.cfg.Daemon.TermGrace); err != nil {
+		return err
 	}
 	return s.afterExit(ap)
 }

@@ -285,3 +285,76 @@ func TestPeerCredentials(t *testing.T) {
 		t.Fatalf("peer credentials = %+v, want uid=%d pid=%d", cred, os.Getuid(), os.Getpid())
 	}
 }
+
+func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
+	audit, err := OpenAuditLog(testDBPath(t, "vault-audit.db"), AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             func() time.Time { return time.Unix(1700000000, 0) },
+		CleanupInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audit.Close()
+
+	endpoint := newControlEndpoint(audit, discardSlog(), nil)
+	client, cleanup := startControlServer(t, endpoint)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Generation 0 accepted initially.
+	var ack AckResult
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"gen0.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+		t.Fatalf("gen0 report: %+v, %v", ack, err)
+	}
+
+	// Begin clear (pendingGen = 1): gen 0 must be discarded, gen 1 accepted.
+	gen, commit := endpoint.beginHostsClear()
+	if gen != 1 {
+		t.Fatalf("beginHostsClear gen = %d, want 1", gen)
+	}
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"stale.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+		t.Fatalf("stale report during clear: %+v, %v", ack, err)
+	}
+	hosts, err := audit.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(hosts, ",") != "gen0.example.com" {
+		t.Fatalf("stale host was written during clear: %v", hosts)
+	}
+
+	// Abort clear: gen 0 accepted again.
+	commit(false)
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"after-abort.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+		t.Fatalf("gen0 after abort: %+v, %v", ack, err)
+	}
+	hosts, err = audit.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(hosts, ",") != "after-abort.example.com,gen0.example.com" {
+		t.Fatalf("hosts after abort = %v", hosts)
+	}
+
+	// Commit clear: gen 0 discarded, gen 1 accepted.
+	gen, commit = endpoint.beginHostsClear()
+	commit(true)
+	if err := audit.ClearHosts(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"old.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+		t.Fatalf("old gen after commit: %+v, %v", ack, err)
+	}
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"new.example.com"}, AuditGeneration: gen}, &ack); err != nil || !ack.OK {
+		t.Fatalf("new gen after commit: %+v, %v", ack, err)
+	}
+	hosts, err = audit.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(hosts, ",") != "new.example.com" {
+		t.Fatalf("hosts after commit = %v, want [new.example.com]", hosts)
+	}
+}

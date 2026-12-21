@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -168,6 +170,54 @@ func TestLocalUnsafeRawPathsDisableReplacement(t *testing.T) {
 	}
 }
 
+func TestLocalBackslashPathDisablesReplacement(t *testing.T) {
+	pki := newTestPKI(t)
+	secret := "backslash-secret"
+	dummy := mustDummy(t)
+	cred := vault.Credential{
+		Name:         "bs",
+		Secret:       secret,
+		Dummy:        dummy,
+		Hosts:        []string{"bs.example.test"},
+		PathPrefixes: []string{"/api"},
+		ApplyToHTTP:  true,
+	}
+	snap := mustSnapshot(t, 1, cred)
+
+	capture, requests := startRawCaptureUpstream(t)
+	srv, _ := newProxyForTest(t, pki, snap, nil)
+	proxyAddr := startProxyFront(t, srv, capture.addr)
+
+	targets := []string{
+		"/api/..\\admin/" + dummy,
+		"/api/x\\..\\admin/" + dummy,
+		"http://bs.example.test/api/..\\admin/" + dummy,
+	}
+	before := len(requests())
+	for i, target := range targets {
+		conn := dialProxyPlain(t, proxyAddr)
+		body := "body-" + dummy
+		req := fmt.Sprintf("POST %s?q=%s HTTP/1.1\r\nHost: bs.example.test\r\nX-Token: %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", target, dummy, dummy, len(body), body)
+		writeAllTest(t, conn, []byte(req))
+		br := bufio.NewReader(conn)
+		resp, respBody := readHTTPResponseRaw(t, br, "POST")
+		if resp.StatusCode != 200 || string(respBody) != "ok" {
+			t.Fatalf("目标 %q 请求失败：%d %q", target, resp.StatusCode, respBody)
+		}
+		all := requests()
+		if len(all) != before+i+1 {
+			t.Fatalf("上游请求计数 %d，期望 %d", len(all), before+i+1)
+		}
+		raw := all[len(all)-1]
+		if strings.Contains(raw, secret) {
+			t.Fatalf("含反斜杠路径 %q 不应替换凭据：%q", target, raw)
+		}
+		if !strings.Contains(raw, "X-Token: "+dummy) {
+			t.Fatalf("含反斜杠路径 %q 应保留占位符：%q", target, raw)
+		}
+	}
+}
+
 func TestLocalInvalidRequestsRejected(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "reject-secret"
@@ -227,6 +277,30 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 	}
 	if upstreamHits.Load() != 1 {
 		t.Fatalf("超大请求头不应发往上游，命中数 = %d", upstreamHits.Load())
+	}
+
+	// Request line larger than 64 KiB on an intercepted H1 connection returns 431.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		_ = srv.serveH1(context.Background(), c2, c2, Addr{}, connParams{scheme: vault.SchemeHTTP})
+		_ = c2.Close()
+	}()
+	_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+	go func() {
+		_, _ = fmt.Fprintf(c1, "GET /%s HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n", huge)
+	}()
+	resp2, err := http.ReadResponse(bufio.NewReader(c1), &http.Request{Method: "GET"})
+	if err != nil {
+		t.Fatalf("超大请求行未返回错误响应：%v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+		t.Fatalf("超大请求行状态码 = %d，期望 431", resp2.StatusCode)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("超大请求行不应发往上游，命中数 = %d", upstreamHits.Load())
 	}
 }
 

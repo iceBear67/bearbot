@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -386,12 +387,15 @@ func TestVaultStatusLines(t *testing.T) {
 }
 
 func TestVaultUpdateBodyResolvesOmittedFields(t *testing.T) {
-	cur := vault.Credential{
-		Name:         "github",
-		Hosts:        []string{"github.com"},
-		PathPrefixes: []string{"/api"},
-		Placements:   []string{"body"},
-		ApplyToHTTP:  true,
+	dbPath := filepath.Join(t.TempDir(), "vault.db")
+	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mgr, err := vault.NewManager(store, vault.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
 	cases := []struct {
 		name      string
@@ -401,25 +405,165 @@ func TestVaultUpdateBodyResolvesOmittedFields(t *testing.T) {
 		wantPlace []string
 		wantApply bool
 	}{
-		{"omitted keeps current", `{"name":"github"}`, cur.Hosts, cur.PathPrefixes, cur.Placements, true},
-		{"null keeps current", `{"name":"github","hosts":null,"pathPrefixes":null,"placements":null,"applyToHttp":null}`, cur.Hosts, cur.PathPrefixes, cur.Placements, true},
+		{"omitted keeps current", `{"name":"github"}`, []string{"github.com"}, []string{"/api"}, []string{"body"}, true},
+		{"null keeps current", `{"name":"github","hosts":null,"pathPrefixes":null,"placements":null,"applyToHttp":null}`, []string{"github.com"}, []string{"/api"}, []string{"body"}, true},
 		{"empty arrays clear", `{"name":"github","hosts":[],"pathPrefixes":[],"placements":[],"applyToHttp":false}`, []string{}, []string{}, []string{}, false},
-		{"arrays replace", `{"name":"github","hosts":["example.com"],"placements":["header:authorization"]}`, []string{"example.com"}, cur.PathPrefixes, []string{"header:authorization"}, true},
-		{"apply only", `{"name":"github","applyToHttp":false}`, cur.Hosts, cur.PathPrefixes, cur.Placements, false},
+		{"arrays replace", `{"name":"github","hosts":["example.com"],"placements":["header:authorization"]}`, []string{"example.com"}, []string{"/api"}, []string{"header:authorization"}, true},
+		{"apply only", `{"name":"github","applyToHttp":false}`, []string{"github.com"}, []string{"/api"}, []string{"body"}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			_, _ = mgr.Remove("github")
+			if _, err := mgr.Add("github", "sec", []string{"github.com"}, []string{"/api"}, []string{"body"}, true); err != nil {
+				t.Fatal(err)
+			}
 			var body vaultUpdateBody
 			if err := decode(strings.NewReader(c.body), &body); err != nil {
 				t.Fatal(err)
 			}
-			hosts, paths, placements, apply := body.resolved(cur)
-			if !slices.Equal(hosts, c.wantHosts) || !slices.Equal(paths, c.wantPaths) ||
-				!slices.Equal(placements, c.wantPlace) || apply != c.wantApply {
-				t.Fatalf("resolved = %q %q %q %v, want %q %q %q %v",
-					hosts, paths, placements, apply, c.wantHosts, c.wantPaths, c.wantPlace, c.wantApply)
+			if _, err := mgr.UpdateFields(body.Name, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP); err != nil {
+				t.Fatal(err)
+			}
+			got, err := mgr.Get("github", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got.Hosts, c.wantHosts) || !slices.Equal(got.PathPrefixes, c.wantPaths) ||
+				!slices.Equal(got.Placements, c.wantPlace) || got.ApplyToHTTP != c.wantApply {
+				t.Fatalf("got = %q %q %q %v, want %q %q %q %v",
+					got.Hosts, got.PathPrefixes, got.Placements, got.ApplyToHTTP,
+					c.wantHosts, c.wantPaths, c.wantPlace, c.wantApply)
 			}
 		})
+	}
+}
+
+func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "vault.db")
+	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	firstSyncEntered := make(chan struct{})
+	releaseFirstSync := make(chan struct{})
+	var syncOnce sync.Once
+	mgr, err := vault.NewManager(store, vault.ManagerOptions{
+		Sync: func(ctx context.Context, snap *vault.Snapshot) error {
+			if snap.Version() == 2 {
+				syncOnce.Do(func() {
+					close(firstSyncEntered)
+					<-releaseFirstSync
+				})
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Add("github", "sec", nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		hosts := []string{"api.github.com"}
+		paths := []string{"/v1"}
+		_, err := mgr.UpdateFields("github", &hosts, &paths, nil, nil)
+		errCh <- err
+	}()
+	<-firstSyncEntered
+	go func() {
+		defer wg.Done()
+		placements := []string{"header:authorization"}
+		apply := false
+		_, err := mgr.UpdateFields("github", nil, nil, &placements, &apply)
+		errCh <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseFirstSync)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := mgr.Get("github", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Hosts, []string{"api.github.com"}) ||
+		!slices.Equal(got.PathPrefixes, []string{"/v1"}) ||
+		!slices.Equal(got.Placements, []string{"header:authorization"}) ||
+		got.ApplyToHTTP {
+		t.Fatalf("并发更新丢失字段：%#v", got)
+	}
+}
+
+func TestVaultConcurrentRemoveAddUpdateDoesNotRestoreOldFields(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "vault.db")
+	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	var once sync.Once
+	mgr, err := vault.NewManager(store, vault.ManagerOptions{
+		Sync: func(ctx context.Context, snap *vault.Snapshot) error {
+			if snap.Version() == 2 {
+				once.Do(func() {
+					close(removeEntered)
+					<-releaseRemove
+				})
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Add("dup", "old-sec", nil, nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.Remove("dup")
+	}()
+	<-removeEntered
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.Add("dup", "new-sec", []string{"narrow.example.com"}, []string{"/strict"}, []string{"header:x-api-key"}, false)
+	}()
+	go func() {
+		defer wg.Done()
+		apply := false
+		_, _ = mgr.UpdateFields("dup", nil, nil, nil, &apply)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseRemove)
+	wg.Wait()
+
+	got, err := mgr.Get("dup", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Hosts, []string{"narrow.example.com"}) ||
+		!slices.Equal(got.PathPrefixes, []string{"/strict"}) ||
+		!slices.Equal(got.Placements, []string{"header:x-api-key"}) ||
+		got.ApplyToHTTP {
+		t.Fatalf("同名重建与并发更新放宽了条件：%#v", got)
 	}
 }
 

@@ -70,27 +70,6 @@ type vaultUpdateBody struct {
 	ApplyToHTTP  *bool     `json:"applyToHttp"`
 }
 
-// resolved merges the request into cur.
-func (b vaultUpdateBody) resolved(cur vault.Credential) (hosts, pathPrefixes, placements []string, applyToHTTP bool) {
-	hosts = cur.Hosts
-	if b.Hosts != nil {
-		hosts = *b.Hosts
-	}
-	pathPrefixes = cur.PathPrefixes
-	if b.PathPrefixes != nil {
-		pathPrefixes = *b.PathPrefixes
-	}
-	placements = cur.Placements
-	if b.Placements != nil {
-		placements = *b.Placements
-	}
-	applyToHTTP = cur.ApplyToHTTP
-	if b.ApplyToHTTP != nil {
-		applyToHTTP = *b.ApplyToHTTP
-	}
-	return hosts, pathPrefixes, placements, applyToHTTP
-}
-
 func (s *Server) adminVaultEnabled(_ *http.Request, _ *stream) error {
 	_, err := s.vaultManager()
 	return err
@@ -135,12 +114,7 @@ func (s *Server) adminVaultUpdate(r *http.Request, out *stream) error {
 	if body.Name == "" {
 		return badRequest("缺少凭据名称")
 	}
-	cur, err := m.Get(body.Name, false)
-	if err != nil {
-		return err
-	}
-	hosts, pathPrefixes, placements, applyToHTTP := body.resolved(cur)
-	res, err := m.Update(body.Name, hosts, pathPrefixes, placements, applyToHTTP)
+	res, err := m.UpdateFields(body.Name, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP)
 	if err != nil {
 		return err
 	}

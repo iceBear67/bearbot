@@ -77,7 +77,7 @@ func TestNormalizeHostsAndHost(t *testing.T) {
 	if err != nil || host != "example.com" {
 		t.Fatalf("NormalizeHost trailing dot = %q, %v", host, err)
 	}
-	for _, bad := range []string{"", "example.com:", "example.com:abc", "example.com:70000", "[::1]:443", "::1", "bad host"} {
+	for _, bad := range []string{"", "example.com:", "example.com:abc", "example.com:70000", "example.com:+80", "example.com:-0", "example.com:0", "example.com:+0", "[::1]:443", "::1", "bad host"} {
 		if _, err := NormalizeHost(bad); err == nil {
 			t.Fatalf("NormalizeHost accepted %q", bad)
 		}

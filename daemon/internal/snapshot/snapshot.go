@@ -913,6 +913,27 @@ func (r *Repo) parentOrEmpty(ctx context.Context, commit string) (string, error)
 	return strings.TrimSpace(string(out)), nil
 }
 
+// SameTree reports whether refA and refB have identical trees.
+func (r *Repo) SameTree(ctx context.Context, refA, refB string) (bool, error) {
+	ca, err := r.Resolve(ctx, refA)
+	if err != nil {
+		return false, err
+	}
+	cb, err := r.Resolve(ctx, refB)
+	if err != nil {
+		return false, err
+	}
+	outA, err := r.run(ctx, "rev-parse", "--verify", "--end-of-options", ca+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	outB, err := r.run(ctx, "rev-parse", "--verify", "--end-of-options", cb+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(outA)) == strings.TrimSpace(string(outB)), nil
+}
+
 // DiffStat returns `git diff --stat` between two snapshots as text for users; with ref2 empty it compares ref with
 // its parent (DESIGN 5.11).
 func (r *Repo) DiffStat(ctx context.Context, ref, ref2 string) (string, error) {

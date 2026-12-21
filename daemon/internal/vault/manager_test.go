@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -426,8 +427,8 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if clearCalls != 1 {
 		t.Fatalf("clearCalls = %d", clearCalls)
 	}
-	if hosts, err := m.Hosts(); err != nil || len(hosts) != 0 {
-		t.Fatalf("Hosts after clear = %v, %v", hosts, err)
+	if hosts, err := m.Hosts(); err != nil || fmt.Sprint(hosts) != fmt.Sprint(want) {
+		t.Fatalf("Hosts after failed clear = %v, %v (want %v)", hosts, err, want)
 	}
 	clearErr = nil
 	if err := audit.Report([]string{"c.example.com"}); err != nil {
@@ -463,5 +464,105 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	}
 	if err := noAudit.ClearHosts(); !errors.Is(err, ErrAuditNotConfigured) {
 		t.Fatalf("ClearHosts without audit = %v", err)
+	}
+}
+
+func TestManagerCallbackSerializationAndClose(t *testing.T) {
+	audit, err := OpenAuditLog(testDBPath(t, "vault-audit.db"), AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             func() time.Time { return time.Unix(1700000000, 0) },
+		CleanupInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(testDBPath(t, "vault.db"), StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var active atomic.Int32
+	var overlap atomic.Bool
+	syncStarted := make(chan struct{})
+	syncRelease := make(chan struct{})
+	clearStarted := make(chan struct{})
+	clearRelease := make(chan struct{})
+	var syncCalls atomic.Int32
+	var clearCalls atomic.Int32
+
+	m, err := NewManager(store, ManagerOptions{
+		SyncTimeout: 30 * time.Millisecond,
+		Audit:       audit,
+		Sync: func(ctx context.Context, _ *Snapshot) error {
+			if active.Add(1) != 1 {
+				overlap.Store(true)
+			}
+			defer active.Add(-1)
+			if syncCalls.Add(1) == 1 {
+				close(syncStarted)
+				<-syncRelease
+			}
+			return nil
+		},
+		OnClearHosts: func(ctx context.Context) error {
+			if active.Add(1) != 1 {
+				overlap.Store(true)
+			}
+			defer active.Add(-1)
+			if clearCalls.Add(1) == 1 {
+				close(clearStarted)
+				<-clearRelease
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Add times out while Sync is still running in background.
+	res, err := m.Add("a", "sec-a", []string{"a.example.com"}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if res.SyncErr == nil {
+		t.Fatal("expected Sync timeout error")
+	}
+	<-syncStarted
+
+	// 2. Concurrent ClearHosts must wait for the timed-out Sync to finish before OnClearHosts runs.
+	clearDone := make(chan error, 1)
+	go func() {
+		clearDone <- m.ClearHosts()
+	}()
+	select {
+	case <-clearStarted:
+		t.Fatal("OnClearHosts started while Sync was still active")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(syncRelease)
+
+	// Now OnClearHosts starts and blocks until clearRelease.
+	<-clearStarted
+	if err := <-clearDone; err == nil {
+		t.Fatal("expected ClearHosts timeout error")
+	}
+
+	// 3. Close must wait for the timed-out OnClearHosts callback to finish.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- m.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before OnClearHosts finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(clearRelease)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if overlap.Load() {
+		t.Fatal("callbacks overlapped across timeout")
 	}
 }

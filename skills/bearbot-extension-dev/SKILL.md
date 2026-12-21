@@ -90,7 +90,7 @@ pi 按以下规则加载 `.pi/extensions/` 中的扩展：
 
 - pi 包与 `typebox` 写在 `peerDependencies` 中，值为 `"*"`，并且在 `peerDependenciesMeta` 中标为 `optional: true`。不写 `peerDependenciesMeta` 时，npm 会把一份完整的 pi（约 168 MB）和另一个版本的 typebox 装进扩展目录。运行时与类型检查使用的都是全局安装的 pi。
 - 没有 `pi` 字段时加载 `index.ts`；需要别的入口时写 `"pi": { "extensions": ["./main.ts"] }`。
-- `package.json` 与 `package-lock.json` 进入快照，`node_modules/` 不进入。从快照恢复后 `package.json` 有变化时，daemon 在该目录执行 `npm ci`（有 lock 文件时）或 `npm install`，所以保留 `package-lock.json`。
+- `package.json`、`package-lock.json` 与 `npm-shrinkwrap.json` 进入快照，`node_modules/` 不进入。恢复后目录中仍有 `package.json`，并且 `package.json`、`package-lock.json` 或 `npm-shrinkwrap.json` 相对当前内容有变化的每个目录，由 daemon 执行 `npm ci`（存在 lock 文件时）或 `npm install`，所以保留 `package-lock.json`。
 - 编译原生模块所需的 `build-essential` 与 Python 已经安装。
 
 ## 6. bearbot SDK
@@ -126,7 +126,7 @@ export default function (pi: ExtensionAPI) {
 | `onBindingsChange(listener)` | 绑定的频道变化 |
 | `use(middleware, { order })`、`useOutbound(middleware, { order })` | 入站与出站中间件（技能 `bearbot-middleware`） |
 | `prompt({ text, role, origin?, images? })` | 发起一轮：进入派发队列，与聊天消息同样排队；`role` 为 `admin` 或 `member`，`origin` 为回复目标，不填时最终回复不发送 |
-| `post(target, { markdown?, files?, card?, replyTo? })` | 直接发送消息，返回 `{ ref }`；`target` 必须是已绑定频道的会话串或频道，或者某个管理员的通知会话串；`files` 是工作区中的文件路径；`card` 是带按钮的 `CardElement` JSON（格式与各平台说明见技能 `bearbot-middleware`） |
+| `post(target, { markdown?, files?, card?, replyTo? })` | 直接发送消息，返回 `{ ref, held: false }`，被出站中间件扣留时返回 `{ held: true, middleware, thread }`；`target` 必须是已绑定频道的会话串或频道，或者某个管理员的通知会话串；`files` 是工作区中的文件路径；`card` 是带按钮的 `CardElement` JSON（格式与各平台说明见技能 `bearbot-middleware`） |
 | `edit(ref, …)`、`delete(ref)`、`react(ref, emoji, remove?)` | 编辑、删除已发送的消息，添加或移除表情 |
 | `history(target, { limit?, before? })` | gateway 记录的聊天历史 |
 | `user(identity)`、`avatar(identity)` | 一个发送者的平台资料（名字、用户名、是否机器人，Slack 上还有邮箱与头像地址）与头像：`{ path, mimeType, size }`，图片由 gateway 保存在工作区 `inbox/` 中，`path` 相对工作区目录；没有资料或没有头像时得到 `null` |
@@ -141,7 +141,7 @@ export default function (pi: ExtensionAPI) {
 - `pi.events` 上以 `bearbot:` 开头的事件名保留给 `bearbot-im`。
 - 扩展要向其他扩展提供接口时，使用 `<扩展名>:<事件>` 形式的事件名，请求与响应的方式与 `bearbot:connect` 相同：在载荷中放回调函数，处理方同步调用它。
 - 依赖其他扩展的扩展，在 `session_start` 中建立联系，这时所有扩展都已加载完毕。
-- `pi.events.on` 的处理函数抛出的异常只写到 stderr，不会成为诊断，处理函数内部自己处理错误。
+- `pi.events.on` 处理函数抛出的同步异常或被拒绝的 Promise 由 pi 捕获，作为 `extension_error`（`event` 为 `events:<事件名>`）上报并进入诊断；处理函数需要可读错误说明时自行捕获并用 `diagnostic()` 补充信息。
 
 ## 8. 会让 agent 进程无法启动或退出的写法
 
@@ -225,9 +225,9 @@ export default function (pi: ExtensionAPI) {
 
 ### 其他限制
 
-- **试运行**：检查时以与正式运行相同的参数启动一个临时的 agent 进程（`BEARBOT_TRIAL=1`），它加载你的全部扩展，但不连接 gateway、不派发任何回合。扩展在启动时有对外动作的（发送消息、启动 HTTP 服务、安排定时任务、连接外部服务、写入文件），先检查 `bearbot.trial`，为 `true` 时不执行。试运行中注册类方法（`onMessage`、`onAction`、`use` 等）照常工作；`post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；`diagnostic()` 写到 stderr，进入检查报告。正式运行的进程同时存在，试运行中启动的服务会与它争用端口。
+- **试运行**：检查时以与正式运行相同的参数启动一个临时的 agent 进程（`BEARBOT_TRIAL=1`），它加载你的全部扩展，但不连接 gateway、不派发任何回合。扩展在启动时有对外动作的（发送消息、启动 HTTP 服务、安排定时任务、连接外部服务、写入文件），先检查 `bearbot.trial`，为 `true` 时不执行。试运行中 `post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt` 返回被拒绝的 Promise，`bindings`、`isAdmin` 直接抛出错误，错误文本为“试运行中不能调用（<方法名>）”；注册类方法（`onMessage`、`onAction`、`use` 等）照常工作；`diagnostic()` 写到 stderr，进入检查报告。启动阶段对返回 Promise 的方法使用 `await` 或 `.catch` 处理拒绝。正式运行的进程同时存在，试运行中启动的服务会与它争用端口。
 - **对话框**：agent 进程没有用户界面，`ctx.ui.select`、`ctx.ui.input`、`ctx.ui.editor` 立即得到 `undefined`，`ctx.ui.confirm` 得到 `false`；`ctx.ui.notify` 只写入 daemon 的日志。
-- **会话与重新加载**：不要调用 `ctx.reload()`、`ctx.newSession()`、`ctx.switchSession()`、`ctx.fork()`。进程内重新加载不会读取修改过的扩展代码，加载错误也不会报告；改动一律通过检查与应用生效。
+- **会话与重新加载**：不要调用 `ctx.reload()`、`ctx.newSession()`、`ctx.switchSession()`、`ctx.fork()`。`ctx.reload()` 会清除扩展缓存并重新读取、执行修改后的扩展代码，绕过检查和快照；加载失败的扩展会被静默跳过且错误不会报告。改动一律通过检查与 `bearbot_apply` 生效。
 - **系统提示**：`before_agent_start` 中可以修改 `event.systemPromptOptions`。新增的 `sections` 名称必须匹配 `^[a-z][a-z0-9_-]*$` 且不能是 `preamble`，否则每一轮都会在开始前失败。不要修改 `sections.bearbot`，它属于 `bearbot-im`。
 - **`pi.sendMessage`** 的参数必须带 `display`。
 - **输出**：`console.log` 写入 agent 进程的 stderr 日志（`bearbot_logs {source: "stderr"}`）。工具返回的内容要截断过长的部分（`@earendil-works/pi-coding-agent` 的 `truncateHead`、`truncateTail`、`DEFAULT_MAX_BYTES`、`DEFAULT_MAX_LINES`，见 `examples/extensions/truncated-tool.ts`）。
@@ -266,7 +266,7 @@ recovery 修复故障时会阅读这一节来了解每个扩展的用途，保�
 
 ## 11. 快照、日志与诊断
 
-- `bearbot_snapshot {action: "list" | "diff" | "restore", ref?, ref2?, paths?}`：查看快照，比较两个快照（`git diff --stat`），把重启生效路径（`workspace/.pi/**`、`profile/agent/settings.json`、`profile/agent/models.json`）恢复到某个快照。恢复之后要再次应用才会生效。`paths` 是相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/weather.ts`；绝对路径和相对工作区的 `.pi/...` 写法都会被拒绝），只能是重启生效路径；不填 `paths` 时恢复全部重启生效路径。恢复后 `package.json` 有变化的扩展目录由 daemon 执行 `npm ci` 或 `npm install`。
+- `bearbot_snapshot {action: "list" | "diff" | "restore", ref?, ref2?, paths?}`：查看快照，比较两个快照（`git diff --stat`），把重启生效路径（`workspace/.pi/**`、`profile/agent/settings.json`、`profile/agent/models.json`）恢复到某个快照。恢复之后要再次应用才会生效。`paths` 是相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/weather.ts`；绝对路径和相对工作区的 `.pi/...` 写法都会被拒绝），只能是重启生效路径；不填 `paths` 时恢复全部重启生效路径，传入空数组 `[]` 时不改动任何文件。恢复后目录中仍有 `package.json`，并且 `package.json`、`package-lock.json` 或 `npm-shrinkwrap.json` 相对当前内容有变化的每个目录，由 daemon 执行 `npm ci`（存在 lock 文件时）或 `npm install`。
 - 快照历史：`git --git-dir=/bearbot/profile/bearbot/snapshots.git --work-tree=/bearbot log`，用 `diff`、`show` 对比与取回旧内容（例如 `git … show apply/3^:workspace/.pi/extensions/weather/index.ts`）。仓库只读。
 - `bearbot_logs {source: "stderr" | "rpc" | "exits" | "diagnostics", n?}`：agent 进程的 stderr、RPC 事件记录、退出记录、诊断记录。
 - `bearbot_status`：agent 状态、已加载的工具与命令、已注册的中间件与订阅者、待处理诊断、最近故障、尚未确认的回滚记录。

@@ -89,7 +89,7 @@ export class UserProfiles {
     let info: ProfileInfo | null = null;
     if (platform === "slack") {
       const adapter = this.deps.platforms.slack!;
-      info = this.slackInfo(await adapter.getUser(userId));
+      info = this.slackInfo(await adapter.getUserStrict(userId));
     } else if (platform === "telegram") {
       info = await this.telegramInfo(this.deps.platforms.telegram!, userId);
     }
@@ -145,7 +145,7 @@ export class UserProfiles {
     let data: Buffer | null;
     switch (platform) {
       case "slack":
-        data = await this.slackAvatar(await this.deps.platforms.slack!.getUser(userId));
+        data = await this.slackAvatar(await this.deps.platforms.slack!.getUserStrict(userId));
         break;
       case "telegram":
         data = await this.telegramAvatar(this.deps.platforms.telegram!, userId);

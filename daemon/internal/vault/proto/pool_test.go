@@ -114,6 +114,75 @@ func TestLocalUpstreamPoolKeyIsolationAndCloseIdleConnections(t *testing.T) {
 	}
 }
 
+func TestLocalPlainHTTPCloseIdleConnectionsForHosts(t *testing.T) {
+	pki := newTestPKI(t)
+	secret := "plain-pool-secret"
+	dummyA := mustDummy(t)
+	dummyB := mustDummy(t)
+	credA := vault.Credential{Name: "a", Secret: secret, Dummy: dummyA, Hosts: []string{"a.example.test"}, ApplyToHTTP: true}
+	credB := vault.Credential{Name: "b", Secret: secret, Dummy: dummyB, Hosts: []string{"b.example.test"}, ApplyToHTTP: true}
+	snap := mustSnapshot(t, 1, credA, credB)
+
+	var accepts atomic.Int64
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addr := netip.MustParseAddrPort(ln.Addr().String())
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "ok")
+		}),
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				accepts.Add(1)
+			}
+		},
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	srv, _ := newProxyForTest(t, pki, snap, nil)
+	proxyAddr := startProxyFront(t, srv, addr)
+
+	do := func(host, tok string) {
+		t.Helper()
+		conn := dialProxyPlain(t, proxyAddr)
+		req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nX-Token: " + tok + "\r\nConnection: close\r\n\r\n"
+		writeAllTest(t, conn, []byte(req))
+		br := bufio.NewReader(conn)
+		resp, body := readHTTPResponseRaw(t, br, "GET")
+		if resp.StatusCode != 200 || string(body) != "ok" {
+			t.Fatalf("%s 请求失败：%d %q", host, resp.StatusCode, body)
+		}
+	}
+
+	do("a.example.test", dummyA)
+	if accepts.Load() != 1 {
+		t.Fatalf("a 首次请求后上游连接数 = %d，期望 1", accepts.Load())
+	}
+	do("b.example.test", dummyB)
+	if accepts.Load() != 2 {
+		t.Fatalf("b 首次请求后上游连接数 = %d，期望 2", accepts.Load())
+	}
+	do("a.example.test", dummyA)
+	if accepts.Load() != 2 {
+		t.Fatalf("a 第二次请求应复用连接，连接数 = %d", accepts.Load())
+	}
+
+	srv.CloseIdleConnectionsForHosts([]string{"a.example.test"})
+	do("a.example.test", dummyA)
+	if accepts.Load() != 3 {
+		t.Fatalf("关闭 a 明文空闲连接后应新建连接，连接数 = %d", accepts.Load())
+	}
+	do("b.example.test", dummyB)
+	if accepts.Load() != 3 {
+		t.Fatalf("关闭 a 明文空闲连接不应影响 b 的复用，连接数 = %d", accepts.Load())
+	}
+}
+
 func TestLocalUpstreamPoolBounded(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "bounded-secret"

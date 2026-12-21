@@ -240,6 +240,10 @@ func lastApply(ctx context.Context, repo *snapshot.Repo) (*state.Applied, error)
 // under the lock, and the records run to the end even when the daemon is asked to stop meanwhile, so a stop during
 // the wait for the lock leaves no incident directory without incident.json.
 func (m *Manager) create(ctx context.Context, trigger, detail string, exit *proc.ExitStatus, stderr []string) (*Record, error) {
+	return m.createWithRepair(ctx, trigger, detail, exit, stderr, nil, false)
+}
+
+func (m *Manager) createWithRepair(ctx context.Context, trigger, detail string, exit *proc.ExitStatus, stderr []string, initialRepair *Repair, clearMaintenance bool) (*Record, error) {
 	h := m.h
 	p := h.Paths()
 	repo := h.Repo()
@@ -277,19 +281,19 @@ func (m *Manager) create(ctx context.Context, trigger, detail string, exit *proc
 	if err != nil {
 		return nil, err
 	}
-	var origin state.Origin
-	if applied != nil && st.RunningSnapshot != "" {
-		commit, err := repo.Resolve(ctx, applied.Snapshot)
-		if err != nil {
-			return nil, err
-		}
-		if commit == st.RunningSnapshot {
-			origin = applied.Origin
-		}
-	}
 	before := snapshot.IncidentBeforeTag(id)
 	if _, err := repo.Commit(ctx, before, snapshot.Message{Summary: fmt.Sprintf("故障 %s：%s", id, trigger)}); err != nil {
 		return nil, err
+	}
+	var origin state.Origin
+	if applied != nil {
+		same, err := repo.SameTree(ctx, applied.Snapshot, before)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			origin = applied.Origin
+		}
 	}
 	base := snapshot.InitTag
 	var lastGoodName *string
@@ -310,6 +314,10 @@ func (m *Manager) create(ctx context.Context, trigger, detail string, exit *proc
 	if len(stderr) > 200 {
 		stderr = stderr[len(stderr)-200:]
 	}
+	var repairs []Repair
+	if initialRepair != nil {
+		repairs = append(repairs, *initialRepair)
+	}
 	rec := &Record{
 		ID:         id,
 		CreatedAt:  time.Now(),
@@ -324,6 +332,7 @@ func (m *Manager) create(ctx context.Context, trigger, detail string, exit *proc
 		DiffStat:   diff,
 		Before:     before,
 		Status:     StatusRepairing,
+		Repairs:    repairs,
 	}
 	if err := rec.Save(p); err != nil {
 		return nil, err
@@ -338,6 +347,9 @@ func (m *Manager) create(ctx context.Context, trigger, detail string, exit *proc
 		// its data stays in OpenIncident.LastApply and incident.json.
 		s.PendingApply = nil
 		s.Deliver.Applied = nil
+		if clearMaintenance {
+			s.Maintenance = nil
+		}
 	}); err != nil {
 		return nil, err
 	}
@@ -384,22 +396,28 @@ func (m *Manager) Repair(ctx context.Context, note string) (Outcome, string, err
 	if st.Maintenance == nil {
 		return 0, "", errors.New("不在维护状态")
 	}
-	reason := st.Maintenance.Reason
-	if err := m.ExitMaintenance(ctx, "管理员执行 repair"); err != nil {
-		return 0, "", err
-	}
+	maint := *st.Maintenance
+	reason := maint.Reason
 	var rec *Record
 	var err error
-	maintenanceReason := ""
 	if st.OpenIncident != nil {
 		if rec, err = Load(h.Paths(), st.OpenIncident.ID); err != nil {
 			return 0, "", err
 		}
-		maintenanceReason = reason
-	} else if rec, err = m.create(ctx, TriggerAdmin, "管理员在维护状态下执行 repair，维护原因："+reason, nil, nil); err != nil {
+		if err := m.prepareRepair(rec, note, reason, true); err != nil {
+			return 0, "", err
+		}
+	} else {
+		entry := Repair{StartedAt: time.Now(), Note: note}
+		if rec, err = m.createWithRepair(ctx, TriggerAdmin, "管理员在维护状态下执行 repair，维护原因："+reason, nil, nil, &entry, true); err != nil {
+			return 0, "", err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
-	outcome, err := m.repair(ctx, rec, note, maintenanceReason)
+	m.runExitHooks(context.WithoutCancel(ctx), maint, "管理员执行 repair")
+	outcome, err := m.runRepair(ctx, rec)
 	if err != nil {
 		return 0, "", err
 	}
@@ -504,21 +522,49 @@ func (m *Manager) commitResume(ctx context.Context) (string, string, error) {
 
 // Resolve marks the open incident as resolved by kind (a rollback); it waits for the probation that follows.
 func (m *Manager) Resolve(kind, detail string) error {
+	return m.ResolveAndExitMaintenance(context.Background(), kind, detail, nil)
+}
+
+// ResolveAndExitMaintenance marks the open incident as resolved (saving incident.json first), atomically commits
+// probation and clears any maintenance mark in state.json, and then runs on_exit hooks if leaving maintenance.
+func (m *Manager) ResolveAndExitMaintenance(ctx context.Context, kind, detail string, exitHow *string) error {
 	h := m.h
 	st := h.State()
-	if st.OpenIncident == nil {
-		return nil
+	if st.OpenIncident != nil {
+		rec, err := Load(h.Paths(), st.OpenIncident.ID)
+		if err != nil {
+			return err
+		}
+		rec.Status = StatusProbation
+		rec.Resolution = &Resolution{Kind: kind, Detail: detail}
+		if err := rec.Save(h.Paths()); err != nil {
+			return err
+		}
 	}
-	rec, err := Load(h.Paths(), st.OpenIncident.ID)
-	if err != nil {
+	var maint *state.Maintenance
+	if exitHow != nil && st.Maintenance != nil {
+		cp := *st.Maintenance
+		maint = &cp
+	}
+	if st.OpenIncident != nil || maint != nil {
+		if err := h.Update(func(s *state.State) {
+			if s.OpenIncident != nil {
+				s.OpenIncident.State = state.IncidentProbation
+			}
+			if maint != nil {
+				s.Maintenance = nil
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rec.Status = StatusProbation
-	rec.Resolution = &Resolution{Kind: kind, Detail: detail}
-	if err := rec.Save(h.Paths()); err != nil {
-		return err
+	if maint != nil {
+		m.runExitHooks(context.WithoutCancel(ctx), *maint, *exitHow)
 	}
-	return h.Update(func(s *state.State) { s.OpenIncident.State = state.IncidentProbation })
+	return nil
 }
 
 // ProbationEnded closes the open incident when its probation ended (DESIGN 5.7 step 6): report.md, a notice to the
@@ -631,15 +677,21 @@ func (m *Manager) ExitMaintenance(ctx context.Context, how string) error {
 	if st.Maintenance == nil {
 		return nil
 	}
+	maint := *st.Maintenance
 	if err := h.Update(func(s *state.State) { s.Maintenance = nil }); err != nil {
 		return err
 	}
-	ev := HookEvent{Event: EventMaintenanceExit, Reason: st.Maintenance.Reason, Report: how}
-	if st.Maintenance.IncidentID != nil {
-		ev.IncidentID = *st.Maintenance.IncidentID
+	m.runExitHooks(context.WithoutCancel(ctx), maint, how)
+	return nil
+}
+
+func (m *Manager) runExitHooks(ctx context.Context, maint state.Maintenance, how string) {
+	h := m.h
+	ev := HookEvent{Event: EventMaintenanceExit, Reason: maint.Reason, Report: how}
+	if maint.IncidentID != nil {
+		ev.IncidentID = *maint.IncidentID
 	}
 	h.Logger().Info("maintenance state left", "how", how)
 	cfg := h.Config()
 	RunHooks(ctx, h.Paths(), cfg.Maintenance.OnExit, cfg.Maintenance.HookTimeout, ev, h.Logger())
-	return nil
 }

@@ -111,8 +111,10 @@ func (s *Server) handleH2Request(w http.ResponseWriter, r *http.Request, dst Add
 		return
 	}
 
+	reqCtx, cancelReq := context.WithCancel(r.Context())
+	defer cancelReq()
 	in := &incomingRequest{
-		ctx:           r.Context(),
+		ctx:           reqCtx,
 		scheme:        vault.SchemeHTTPS,
 		sni:           sni,
 		host:          r.Host,
@@ -127,7 +129,7 @@ func (s *Server) handleH2Request(w http.ResponseWriter, r *http.Request, dst Add
 		trailer:       r.Trailer,
 		upgrade:       false,
 	}
-	plan, err := s.buildUpstreamRequest(r.Context(), dst, in)
+	plan, err := s.buildUpstreamRequest(reqCtx, dst, in)
 	if err != nil {
 		w.WriteHeader(statusFromError(err, http.StatusInternalServerError))
 		return
@@ -146,12 +148,12 @@ func (s *Server) handleH2Request(w http.ResponseWriter, r *http.Request, dst Add
 		return
 	}
 	coding, codingOK := parseContentEncoding(resp.Header)
-	cleaning := !plan.replaced.Empty()
-	if cleaning && !codingOK {
+	bodyAllowed := responseBodyAllowed(r.Method, resp.StatusCode)
+	cleaning := !plan.replaced.Empty() || !plan.potential.Empty()
+	if bodyAllowed && cleaning && !codingOK {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	bodyAllowed := responseBodyAllowed(r.Method, resp.StatusCode)
 
 	hop := responseHopHeaders(resp.Header)
 	for k, vv := range resp.Header {
@@ -201,7 +203,8 @@ func (s *Server) handleH2Request(w http.ResponseWriter, r *http.Request, dst Add
 	}
 	if cleaning {
 		isSSE := isSSEContentType(getHeaderCI(resp.Header, "Content-Type"))
-		if err := s.streamCleanedBody(w, flush, resp.Body, coding, isSSE, plan.replaced); err != nil {
+		if err := s.streamCleanedBody(w, flush, resp.Body, coding, isSSE, plan.replaced, plan.potential); err != nil {
+			cancelReq()
 			panic(http.ErrAbortHandler)
 		}
 		if len(resp.Trailer) > 0 {

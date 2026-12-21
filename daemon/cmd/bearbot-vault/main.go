@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -106,6 +107,7 @@ type vaultApp struct {
 	conn   *jsonrpc2.Conn
 
 	initMu sync.Mutex
+	snapMu sync.Mutex
 
 	mu             sync.Mutex
 	closed         bool
@@ -174,7 +176,7 @@ func (a *vaultApp) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 		if err := vault.DecodeParams(req.Params, &params); err != nil {
 			return nil, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
 		}
-		if err := a.handleHostsClear(); err != nil {
+		if err := a.handleHostsClear(params); err != nil {
 			return nil, err
 		}
 		return vault.AckResult{OK: true}, nil
@@ -252,8 +254,9 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 		ports[uint16(port)] = struct{}{}
 	}
 	reporter, err := vault.NewAuditReporter(vault.AuditReporterOptions{
-		Report: func(rctx context.Context, hosts []string) error {
-			return vault.SendAuditReport(rctx, conn, hosts)
+		InitialGeneration: params.AuditGeneration,
+		ReportWithGeneration: func(rctx context.Context, hosts []string, generation uint64) error {
+			return vault.SendAuditReportWithGeneration(rctx, conn, hosts, generation)
 		},
 	})
 	if err != nil {
@@ -272,9 +275,11 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: err.Error()}
 	}
 
+	a.snapMu.Lock()
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
+		a.snapMu.Unlock()
 		_ = reporter.Close()
 		closeListeners(listeners)
 		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 正在关闭"}
@@ -285,6 +290,7 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 	a.interceptPorts = ports
 	a.listeners = listeners
 	a.mu.Unlock()
+	a.snapMu.Unlock()
 
 	readyCtx, cancel := context.WithTimeout(ctx, vaultReadyTimeout)
 	defer cancel()
@@ -352,13 +358,65 @@ func (a *vaultApp) handleSnapshotUpdate(params vault.SnapshotUpdateParams) (vaul
 	if err != nil {
 		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
 	}
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	a.mu.Lock()
+	stillInitialized := a.initialized && !a.closed
+	a.mu.Unlock()
+	if !stillInitialized {
+		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
+	}
+	cur := a.snapshot.Load()
+	if cur != nil {
+		switch {
+		case snap.Version() < cur.Version():
+			return vault.SnapshotResult{}, &vault.RPCError{
+				Code:    vault.CodeInvalidParams,
+				Message: fmt.Sprintf("快照版本 %d 已过期，当前版本为 %d", snap.Version(), cur.Version()),
+			}
+		case snap.Version() == cur.Version():
+			if !snapshotsEqual(cur, snap) {
+				return vault.SnapshotResult{}, &vault.RPCError{
+					Code:    vault.CodeInvalidParams,
+					Message: fmt.Sprintf("快照版本 %d 内容与当前快照不一致", snap.Version()),
+				}
+			}
+			return vault.SnapshotResult{Version: cur.Version()}, nil
+		}
+	}
 	// Snapshots are immutable: requests that already loaded the previous
 	// pointer keep using it while new connections see the replacement.
 	a.snapshot.Store(snap)
 	return vault.SnapshotResult{Version: snap.Version()}, nil
 }
 
-func (a *vaultApp) handleHostsClear() error {
+func snapshotsEqual(a, b *vault.Snapshot) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.Version() != b.Version() {
+		return false
+	}
+	ca := a.Credentials()
+	cb := b.Credentials()
+	if len(ca) != len(cb) {
+		return false
+	}
+	for i := range ca {
+		if ca[i].Name != cb[i].Name ||
+			ca[i].Secret != cb[i].Secret ||
+			ca[i].Dummy != cb[i].Dummy ||
+			ca[i].ApplyToHTTP != cb[i].ApplyToHTTP ||
+			!slices.Equal(ca[i].Hosts, cb[i].Hosts) ||
+			!slices.Equal(ca[i].PathPrefixes, cb[i].PathPrefixes) ||
+			!slices.Equal(ca[i].Placements, cb[i].Placements) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *vaultApp) handleHostsClear(params vault.HostsClearParams) error {
 	a.mu.Lock()
 	initialized := a.initialized
 	reporter := a.reporter
@@ -366,7 +424,7 @@ func (a *vaultApp) handleHostsClear() error {
 	if !initialized || reporter == nil {
 		return &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
 	}
-	reporter.Clear()
+	reporter.ClearToGeneration(params.AuditGeneration)
 	return nil
 }
 

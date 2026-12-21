@@ -309,14 +309,14 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 			_ = conn.SetReadDeadline(time.Now().Add(s.headerTimeout))
 		}, s.maxHeaderBytes)
 		if err != nil {
+			if errors.Is(err, errHeaderTooLarge) {
+				writeH1Error(bw, http.StatusRequestHeaderFieldsTooLarge)
+				return nil
+			}
 			if len(block) == 0 {
 				if errors.Is(err, io.EOF) || isTimeout(err) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) {
 					return nil
 				}
-				return nil
-			}
-			if errors.Is(err, errHeaderTooLarge) {
-				writeH1Error(bw, http.StatusRequestHeaderFieldsTooLarge)
 				return nil
 			}
 			writeH1Error(bw, http.StatusBadRequest)
@@ -332,8 +332,18 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 			writeH1Error(bw, http.StatusBadRequest)
 			return nil
 		}
-		reqReader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(block), br), 32*1024)
-		req, rerr := http.ReadRequest(reqReader)
+		var prefixReaders []io.Reader
+		prefixReaders = append(prefixReaders, bytes.NewReader(block))
+		if buffered := br.Buffered(); buffered > 0 {
+			pending := make([]byte, buffered)
+			if _, rerr := io.ReadFull(br, pending); rerr != nil {
+				return rerr
+			}
+			prefixReaders = append(prefixReaders, bytes.NewReader(pending))
+		}
+		prefixReaders = append(prefixReaders, reader)
+		br.Reset(io.MultiReader(prefixReaders...))
+		req, rerr := http.ReadRequest(br)
 		if rerr != nil {
 			writeH1Error(bw, http.StatusBadRequest)
 			return nil
@@ -345,14 +355,13 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 		if params.scheme == vault.SchemeHTTP {
 			s.auditHost(rawInfo.normHost)
 		}
-		res, herr := s.handleH1Request(ctx, conn, reqReader, bw, req, rawInfo, params, dst)
+		res, herr := s.handleH1Request(ctx, conn, br, bw, req, rawInfo, params, dst)
 		if herr != nil {
 			return herr
 		}
 		if res.hijacked || !res.keepAlive {
 			return nil
 		}
-		br = reqReader
 	}
 }
 

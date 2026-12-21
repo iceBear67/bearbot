@@ -458,25 +458,32 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
   // ---- wire messages ----
 
   private withImageData(a: WireAttachment): WireAttachment {
-    const { cfg } = this.deps;
+    const { cfg, logger } = this.deps;
     if (a.type !== "image" || !a.path || a.error !== undefined || a.size === undefined || a.size > cfg.imageMaxBytes) {
       return a;
     }
     // The agent can write the inbox: only the regular file at the saved path is read, never a symlink target.
-    const expected = join(realpathSync(cfg.workspaceDir), a.path);
+    let expected: string;
+    try {
+      expected = join(realpathSync(cfg.workspaceDir), a.path);
+    } catch (e) {
+      logger.warn({ path: a.path, err: e }, "failed to resolve workspace directory for image replay");
+      return { ...a, error: errorText(e) };
+    }
     let opened: OpenedFile;
     try {
       opened = openNoFollow(expected, constants.O_RDONLY);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       // The agent may have removed the inbox file before a replay.
-      if (code === "ENOENT") {
+      if (code === "ENOENT" || code === "ENOTDIR") {
         return { ...a, error: "文件已不存在" };
       }
-      if (code === "ELOOP") {
+      if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR") {
         return { ...a, error: INBOX_FILE_REPLACED };
       }
-      throw e;
+      logger.warn({ path: a.path, code, err: e }, "failed to open inbox image");
+      return { ...a, error: errorText(e) };
     }
     try {
       if (opened.path !== expected || !opened.stats.isFile()) {
@@ -486,6 +493,9 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
         return a;
       }
       return { ...a, data: readFileSync(opened.fd).toString("base64") };
+    } catch (e) {
+      logger.warn({ path: a.path, err: e }, "failed to read inbox image");
+      return { ...a, error: errorText(e) };
     } finally {
       closeSync(opened.fd);
     }

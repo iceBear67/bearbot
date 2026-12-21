@@ -12,8 +12,10 @@ const INBOUND_MENTION =
 const OUTBOUND_AT_USER_TAG = /^<qqbot-at-user\s+id=(?:"([^"]+)"|'([^']+)')[^>]*\/>/i;
 const OUTBOUND_ANGLE_MENTION = /^<@!?([^>\s]+)>/;
 const OUTBOUND_AT_ANGLE = /^@<([^>\s]+)>/;
-const OUTBOUND_AT_NAMED_ANGLE = /^@([^@\r\n<>]{1,64})<([^>\s]+)>/;
-const OUTBOUND_AT_BARE = /^@(?:qq:)?([A-Za-z0-9_-]+)(?![A-Za-z0-9._:/-])/;
+const OUTBOUND_AT_KNOWN_NAMED = /^@([^\r\n<>]+?)<([^>\s]+)>/;
+const OUTBOUND_AT_NAMED_ANGLE = /^@([^@\r\n<>]+)<([^>\s]+)>/;
+const OUTBOUND_AT_NOSPACE_NAMED = /^@([^\s\r\n<>]*[^\s\r\n<>@])<([^>\s]+)>/;
+const OUTBOUND_AT_BARE = /^@(?:qq:)?([A-Za-z0-9_-]+)(?![A-Za-z0-9._:/<-])/;
 const EMAIL_PREFIX_CHAR = /[A-Za-z0-9._+-]/;
 const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
 
@@ -42,7 +44,7 @@ export function qqMentionLookup(adapter: GatewayQQAdapter, log: MessageLog): QQM
 }
 
 function cleanDisplayName(value: string | undefined, openId: string): string | null {
-  const trimmed = value?.trim();
+  const trimmed = value?.replace(/[\r\n<>]+/g, " ").trim();
   if (!trimmed || trimmed === openId) {
     return null;
   }
@@ -137,7 +139,7 @@ function formatMention(id: string, displayName: string | null, mode: "markdown" 
   if (mode === "markdown") {
     return `<qqbot-at-user id="${id}" />`;
   }
-  const name = displayName ?? lookup.nameOf(id) ?? id;
+  const name = lookup.nameOf(id) ?? displayName ?? id;
   return `@${name}`;
 }
 
@@ -184,13 +186,13 @@ function rewriteSegment(segment: string, mode: "markdown" | "plain", lookup: QQM
           continue;
         }
       }
-      const named = OUTBOUND_AT_NAMED_ANGLE.exec(rest);
-      if (named) {
-        const namePart = named[1]!;
-        const id = stripQQPrefix(named[2]!);
-        if (isQQMemberId(id, lookup) && (!/\s/.test(namePart) || namePart === lookup.nameOf(id))) {
+      const knownNamed = OUTBOUND_AT_KNOWN_NAMED.exec(rest);
+      if (knownNamed) {
+        const namePart = knownNamed[1]!;
+        const id = stripQQPrefix(knownNamed[2]!);
+        if (isQQMemberId(id, lookup) && namePart === lookup.nameOf(id)) {
           out += formatMention(id, namePart, mode, lookup);
-          i += named[0].length;
+          i += knownNamed[0].length;
           continue;
         }
       }
@@ -200,6 +202,16 @@ function rewriteSegment(segment: string, mode: "markdown" | "plain", lookup: QQM
         if (isQQMemberId(id, lookup)) {
           out += formatMention(id, null, mode, lookup);
           i += bare[0].length;
+          continue;
+        }
+      }
+      const named = OUTBOUND_AT_NAMED_ANGLE.exec(rest) ?? OUTBOUND_AT_NOSPACE_NAMED.exec(rest);
+      if (named) {
+        const namePart = named[1]!;
+        const id = stripQQPrefix(named[2]!);
+        if (isQQMemberId(id, lookup)) {
+          out += formatMention(id, namePart, mode, lookup);
+          i += named[0].length;
           continue;
         }
       }

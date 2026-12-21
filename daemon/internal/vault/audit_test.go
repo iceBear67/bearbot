@@ -680,3 +680,56 @@ func TestAuditLogPeriodicRollingCleanupAndClearHosts(t *testing.T) {
 	}
 	checkAuditFileModes(t, path)
 }
+
+func TestAuditLogClearHostsSucceedsWhenTruncateFails(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             func() time.Time { return time.Unix(1700000000, 0) },
+		CleanupInterval: time.Hour,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	if err := log.Report([]string{"before.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := sql.Open("sqlite", sqliteDSN(path, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&count); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+
+	// ClearHosts commits the DELETE transaction, then checkpointTruncate fails due
+	// to the open read snapshot. AuditLog.ClearHosts must still succeed and resume
+	// accepting new reports.
+	err = log.ClearHosts()
+	_ = tx.Rollback()
+	if err != nil {
+		t.Fatalf("ClearHosts with blocked WAL truncate = %v, want nil", err)
+	}
+	hosts, err := log.Hosts()
+	if err != nil || len(hosts) != 0 {
+		t.Fatalf("hosts after clear = %v, %v", hosts, err)
+	}
+	if !log.Accepting() {
+		t.Fatal("AuditLog not accepting after ClearHosts")
+	}
+	if err := log.Report([]string{"after.example.com"}); err != nil {
+		t.Fatalf("Report after ClearHosts: %v", err)
+	}
+}

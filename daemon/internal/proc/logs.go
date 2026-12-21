@@ -195,6 +195,32 @@ type Subscription struct {
 	closed bool
 }
 
+// SubscribeTail atomically registers a subscription and returns the last n complete lines currently in the log file
+// (n <= 0: all complete lines). When the writer is already closed, it returns all tail lines (including any
+// unterminated final line) and a closed subscription.
+func (w *LogWriter) SubscribeTail(n int) ([]string, *Subscription, error) {
+	s := &Subscription{w: w, notify: make(chan struct{}, 1)}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		s.closed = true
+		lines, err := TailFile(w.Path(), n)
+		if err != nil {
+			return nil, nil, err
+		}
+		return lines, s, nil
+	}
+	lines, trailing, err := tailFile(w.Path(), n, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(w.subs) == 0 && len(trailing) > 0 {
+		w.carry = append(w.carry[:0], trailing...)
+	}
+	w.subs[s] = struct{}{}
+	return lines, s, nil
+}
+
 // Subscribe starts delivering new complete lines. The queue is unbounded, so writing never waits for subscribers.
 func (w *LogWriter) Subscribe() *Subscription {
 	s := &Subscription{w: w, notify: make(chan struct{}, 1)}
@@ -256,31 +282,46 @@ func (s *Subscription) Next(ctx context.Context) (string, error) {
 func (s *Subscription) Close() {
 	s.w.mu.Lock()
 	delete(s.w.subs, s)
+	if len(s.w.subs) == 0 {
+		s.w.carry = s.w.carry[:0]
+	}
 	s.w.mu.Unlock()
 	s.end()
 }
 
 // TailFile returns the last n lines of the file at path (n <= 0: all lines). A missing file has no lines.
 func TailFile(path string, n int) ([]string, error) {
+	lines, _, err := tailFile(path, n, false)
+	return lines, err
+}
+
+func tailFile(path string, n int, completeOnly bool) ([]string, []byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	size := info.Size()
 	if n <= 0 {
 		data, err := io.ReadAll(f)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return splitLines(data), nil
+		if completeOnly {
+			lastNL := bytes.LastIndexByte(data, '\n')
+			if lastNL < 0 {
+				return nil, bytes.Clone(data), nil
+			}
+			return splitLines(data[:lastNL+1]), bytes.Clone(data[lastNL+1:]), nil
+		}
+		return splitLines(data), nil, nil
 	}
 	const block = 64 * 1024
 	var buf []byte
@@ -293,13 +334,22 @@ func TailFile(path string, n int) ([]string, error) {
 		pos -= step
 		chunk := make([]byte, step)
 		if _, err := f.ReadAt(chunk, pos); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		buf = append(chunk, buf...)
 		// One more newline than n is needed when the file ends with a newline.
 		if bytes.Count(buf, []byte{'\n'}) > n {
 			break
 		}
+	}
+	var trailing []byte
+	if completeOnly {
+		lastNL := bytes.LastIndexByte(buf, '\n')
+		if lastNL < 0 {
+			return nil, bytes.Clone(buf), nil
+		}
+		trailing = bytes.Clone(buf[lastNL+1:])
+		buf = buf[:lastNL+1]
 	}
 	lines := splitLines(buf)
 	if pos > 0 && len(lines) > 0 {
@@ -309,7 +359,7 @@ func TailFile(path string, n int) ([]string, error) {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return lines, nil
+	return lines, trailing, nil
 }
 
 func splitLines(data []byte) []string {

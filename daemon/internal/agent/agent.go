@@ -196,6 +196,20 @@ func (s *Supervisor) Require(op string, allowed ...wire.AgentState) error {
 	return nil
 }
 
+// RequireGen returns the current agent process generation (0 if none) and a StateError unless the current
+// state is one of allowed.
+func (s *Supervisor) RequireGen(op string, allowed ...wire.AgentState) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Contains(allowed, s.wire) {
+		return 0, &StateError{State: s.wire, Op: op}
+	}
+	if s.cur != nil {
+		return s.cur.gen, nil
+	}
+	return 0, nil
+}
+
 func (s *Supervisor) setWire(st wire.AgentState, reason string) {
 	s.mu.Lock()
 	changed := s.wire != st || s.reason != reason

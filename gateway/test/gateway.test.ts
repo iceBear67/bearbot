@@ -2,6 +2,7 @@
 // The test connects to gateway-ctl.sock like bearbotd and to gateway.sock like bearbot-im.
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -533,6 +534,32 @@ describe("gateway.sock rules", () => {
     expect(statSync(m[2]!).size).toBe(2048);
   });
 
+  test("duplicate filenames in one console message do not overwrite each other (#40)", async () => {
+    const { env, gw } = await start();
+    const { peer } = await connectBridge(env);
+    track(peer);
+    mkdirSync(join(env.workspace, "dir1"), { recursive: true });
+    mkdirSync(join(env.workspace, "dir2"), { recursive: true });
+    writeFileSync(join(env.workspace, "dir1", "dup.txt"), "first");
+    writeFileSync(join(env.workspace, "dir2", "dup.txt"), "second");
+    const from = nthOf(gw);
+    const { ref } = await peer.request("post", {
+      target: "console:main",
+      markdown: "同名附件",
+      files: [{ path: "dir1/dup.txt" }, { path: "dir2/dup.txt" }],
+    });
+    const id = ref.split("|")[1];
+    const m = await gw.waitConsole(
+      new RegExp(`同名附件\\n  \\[文件\\] dup\\.txt，5 字节，text/plain → (\\S+)\\n  \\[文件\\] dup\\.txt，6 字节，text/plain → (\\S+)\\n`),
+      from,
+    );
+    expect(m[1]).not.toBe(m[2]);
+    expect(m[1]).toMatch(new RegExp(`^${env.consoleFilesDir}/\\d{4}-\\d{2}-\\d{2}/${id}-dup\\.txt$`));
+    expect(m[2]).toMatch(new RegExp(`^${env.consoleFilesDir}/\\d{4}-\\d{2}-\\d{2}/${id}-2-dup\\.txt$`));
+    expect(readFileSync(m[1]!, "utf8")).toBe("first");
+    expect(readFileSync(m[2]!, "utf8")).toBe("second");
+  });
+
   test("origin uses an IM admin's notify_thread before the console admin's (DESIGN 6.2.4)", async () => {
     const env = makeEnv();
     cleanups.push(() => removeEnv(env));
@@ -593,6 +620,42 @@ describe("gateway.sock rules", () => {
       withoutData(2, {}),
       withoutData(3, { error: "文件已不存在" }),
     ]);
+  });
+
+  test("an image whose inbox directory or file triggers ENOTDIR or EACCES replays with an attachment error and does not crash gateway", async () => {
+    const { env, gw } = await start({ imageMaxBytes: 1000 });
+    track(await connectDaemon(env));
+    writeFileSync(join(env.workspace, "p.png"), PNG);
+    const first = await connectBridge(env);
+    gw.type(":file p.png 权限测试");
+    await first.peer.waitMessage((x) => x.text === "权限测试");
+    const msg1 = first.peer.messages().find((x) => x.text === "权限测试");
+    await first.peer.close();
+
+    const file1 = join(env.workspace, msg1.attachments[0].path);
+    chmodSync(file1, 0o000);
+    const second = await connectBridge(env);
+    await second.peer.waitMessage((x) => x.text === "权限测试");
+    const replayed1 = second.peer.messages().find((x) => x.text === "权限测试").attachments[0];
+    expect(replayed1.data).toBeUndefined();
+    expect(typeof replayed1.error).toBe("string");
+    chmodSync(file1, 0o644);
+    await second.peer.close();
+
+    const dateDir = join(env.workspace, msg1.attachments[0].path, "..");
+    rmSync(dateDir, { recursive: true, force: true });
+    writeFileSync(dateDir, "regular-file-blocking-dir");
+
+    const third = await connectBridge(env);
+    track(third.peer);
+    await third.peer.waitMessage((x) => x.text === "权限测试");
+    const replayed2 = third.peer.messages().find((x) => x.text === "权限测试").attachments[0];
+    expect(replayed2.data).toBeUndefined();
+    expect(replayed2.error).toBe("文件已不存在");
+
+    rmSync(dateDir, { force: true });
+    gw.type("恢复后正常消息");
+    await third.peer.waitMessage((x) => x.text === "恢复后正常消息");
   });
 
   test("attachments are not written through symlinks the agent put into the inbox", async () => {
@@ -898,6 +961,10 @@ describe("/bb commands from the console", () => {
     await gw.waitConsole(/参数 --reply 只能给一次\n/);
     gw.type("/bb here --reply");
     await gw.waitConsole(/\/bb here 不接受参数 --reply\n/);
+    gw.type("/bb attach --trigger prefix --prefix --reply");
+    await gw.waitConsole(/已更新绑定 console:main（控制台）：trigger=prefix，prefix=--reply，reply=final，interrupt=queue\n/);
+    gw.type("/bb attach --prefix --reply --reply final");
+    await gw.waitConsole(/已更新绑定 console:main（控制台）：trigger=prefix，prefix=--reply，reply=final，interrupt=queue\n/);
     gw.type("/bb detach --prefix=x");
     await gw.waitConsole(/\/bb detach 不接受参数 --prefix\n/);
   });

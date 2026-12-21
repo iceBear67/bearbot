@@ -105,8 +105,11 @@ function answerText(message: AssistantMessage): string {
     .trim();
 }
 
+type BtwPending = { aborted: boolean };
+
 export class Btw {
   private readonly running = new Set<AgentSession>();
+  private readonly pending = new Set<BtwPending>();
 
   constructor(
     private readonly deps: {
@@ -121,19 +124,30 @@ export class Btw {
     if (!ctx) throw new Error("pi 的运行时当前不可用");
     const model = ctx.model;
     if (!model) throw new Error("agent 当前没有选择模型");
-    const sessionManager = SessionManager.inMemory(ctx.cwd);
-    for (const message of btwSeedMessages(ctx)) {
-      sessionManager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+    const reqState: BtwPending = { aborted: false };
+    this.pending.add(reqState);
+    let session: AgentSession;
+    try {
+      const sessionManager = SessionManager.inMemory(ctx.cwd);
+      for (const message of btwSeedMessages(ctx)) {
+        sessionManager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+      }
+      ({ session } = await createAgentSession({
+        cwd: ctx.cwd,
+        sessionManager,
+        model,
+        ...(ctx.thinkingLevel !== undefined ? { thinkingLevel: ctx.thinkingLevel } : {}),
+        ...(await modelRuntimeOptions(ctx, model.provider)),
+        tools: [...BTW_TOOLS],
+        resourceLoader: resourceLoader(ctx.getSystemPrompt(), this.deps.instructions),
+      }));
+    } finally {
+      this.pending.delete(reqState);
     }
-    const { session } = await createAgentSession({
-      cwd: ctx.cwd,
-      sessionManager,
-      model,
-      ...(ctx.thinkingLevel !== undefined ? { thinkingLevel: ctx.thinkingLevel } : {}),
-      ...(await modelRuntimeOptions(ctx, model.provider)),
-      tools: [...BTW_TOOLS],
-      resourceLoader: resourceLoader(ctx.getSystemPrompt(), this.deps.instructions),
-    });
+    if (reqState.aborted) {
+      session.dispose();
+      throw new Error("btw 会话被中止");
+    }
     this.running.add(session);
     try {
       // A question starting with "/" is text, never a command or prompt template.
@@ -154,6 +168,7 @@ export class Btw {
 
   /** The gateway connection closed: the answers could not be delivered any more. */
   abortAll(): void {
+    for (const req of this.pending) req.aborted = true;
     for (const session of this.running) void session.abort();
   }
 }

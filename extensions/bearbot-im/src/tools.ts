@@ -8,7 +8,7 @@ import type { AgentClient, CheckReport } from "./agent-client.ts";
 import type { DiagnosticRecord } from "./diagnostics.ts";
 import type { ActiveTurn } from "./dispatch.ts";
 import type { GatewayClient, TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
-import type { OutboundResult } from "./pipeline.ts";
+import type { OutboundOutcome } from "./pipeline.ts";
 import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage, type SenderIdDisplay } from "./render.ts";
 
 // Tools of DESIGN 7.7.
@@ -20,7 +20,7 @@ export interface ToolsHost {
   workspaceDir: string;
   gateway: GatewayClient;
   agent: AgentClient;
-  sendOutbound(reply: OutboundReply): Promise<OutboundResult>;
+  sendOutbound(reply: OutboundReply): Promise<OutboundOutcome>;
   statusText(): Promise<string>;
   diagnosticsTail(n: number): DiagnosticRecord[];
   applyAccepted(snapshot: string): void;
@@ -128,6 +128,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolsHost): void {
       if (params.replyTo !== undefined) reply.replyTo = params.replyTo;
       const result = await host.sendOutbound(reply);
       if (result.kind === "dropped") return text(`出站中间件 ${result.by} 丢弃了这条消息：${result.reason}`, result);
+      if (result.kind === "held") return text(`消息被出站中间件 ${result.middleware} 扣留，目标 ${result.thread}`, result);
       return text(`已发送到 ${result.reply.target}（ref ${result.ref}）`, { ref: result.ref });
     },
   });
@@ -302,7 +303,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolsHost): void {
   pi.registerTool({
     name: "bearbot_snapshot",
     label: "bearbot 快照",
-    description: "快照操作：list 列出快照；diff 比较两个快照（只给 ref 时与它的父提交比较）；restore 把 paths 中的重启生效路径恢复到 ref，不填 paths 时恢复全部重启生效路径，恢复后需要再次检查与应用才会生效。",
+    description: "快照操作：list 列出快照；diff 比较两个快照（只给 ref 时与它的父提交比较）；restore 把 paths 中的重启生效路径恢复到 ref，不填 paths 时恢复全部重启生效路径，传入空数组 paths: [] 时不执行恢复，恢复后需要再次检查与应用才会生效。",
     promptSnippet: "查看、比较、恢复快照",
     parameters: Type.Object({
       action: StringEnum(["list", "diff", "restore"] as const, { description: "操作" }),
@@ -310,7 +311,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolsHost): void {
       ref2: Type.Optional(Type.String({ description: "diff 的第二个引用" })),
       paths: Type.Optional(Type.Array(Type.String(), {
         description:
-          "restore 时只恢复这些路径。路径相对快照工作目录 /bearbot（工作区的上一级目录），例如 workspace/.pi/extensions/foo.ts，不接受绝对路径；只能是重启生效路径（workspace/.pi/ 下的路径、profile/agent/settings.json、profile/agent/models.json）。不填时恢复全部重启生效路径",
+          "restore 时只恢复这些路径。路径相对快照工作目录 /bearbot（工作区的上一级目录），例如 workspace/.pi/extensions/foo.ts，不接受绝对路径；只能是重启生效路径（workspace/.pi/ 下的路径、profile/agent/settings.json、profile/agent/models.json）。不填时恢复全部重启生效路径，传入空数组 [] 时不恢复任何路径",
       })),
     }),
     async execute(_id, params) {

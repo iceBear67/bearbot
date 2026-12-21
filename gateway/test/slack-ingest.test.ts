@@ -47,6 +47,7 @@ let log: MessageLog;
 let tokens: Tokens;
 let platforms: Platforms;
 let outbound: Outbound;
+let profiles: UserProfiles;
 let bot: Chat;
 let eventId = 1;
 
@@ -89,7 +90,7 @@ beforeAll(async () => {
   const agentState = new AgentState(repo);
   agentState.update("running", null);
   outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
-  const profiles = new UserProfiles({ cfg, platforms, log, logger });
+  profiles = new UserProfiles({ cfg, platforms, log, logger });
   const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
   const ctl = new CtlServer({
     cfg,
@@ -304,4 +305,139 @@ test("replyTo to a Slack message that is not in message_log fails before anythin
   );
   expect(log.inboundAfter(0, 1000).length).toBe(before);
   expect(log.history({ threadId: target }, 100).filter((r) => r.direction === "out")).toEqual([]);
+});
+
+test("Slack channel name cache is keyed by channel id and deduplicates concurrent loads (#37)", async () => {
+  const slack = platforms.slack!;
+  const internals = slack as unknown as {
+    channelNames: Map<string, string>;
+    channelNameLoads: Map<string, Promise<void>>;
+  };
+  internals.channelNames.set("slack:C_CACHED_TEST", "#general");
+  expect(slack.cachedChannelName("slack:C_CACHED_TEST:1720000000.000100")).toBe("#general");
+  expect(slack.cachedChannelName("slack:C_CACHED_TEST")).toBe("#general");
+  expect(slack.cachedChannelName("slack:C_CACHED_TEST:")).toBe("#general");
+
+  const p1 = slack.refreshChannelName("slack:C_MISS_CONCURRENT:1720000000.000100");
+  const p2 = slack.refreshChannelName("slack:C_MISS_CONCURRENT:1720000001.000200");
+  expect(internals.channelNameLoads.size).toBe(1);
+  await Promise.all([p1, p2]);
+  expect(internals.channelNameLoads.size).toBe(0);
+  expect(slack.cachedChannelName("slack:C_MISS_CONCURRENT")).toBeNull();
+  expect(slack.status.snapshot().lastError).toEqual(expect.any(String));
+});
+
+test("Slack replyTo resolves channel targets, thread replies, and DM top-level messages (#41)", async () => {
+  repo.putBinding({
+    channelId: "slack:C_REPLY_TARGET",
+    platform: "slack",
+    channelName: null,
+    trigger: "all",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+  });
+  repo.putBinding({
+    channelId: "slack:D_REPLY_DM",
+    platform: "slack",
+    channelName: null,
+    trigger: "all",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+  });
+
+  const rootTs = "1720000800.000100";
+  const replyTs = "1720000800.000200";
+  const dmTs = "1720000801.000100";
+  await feed({ type: "message", user: ALICE, channel: "C_REPLY_TARGET", channel_type: "channel", ts: rootTs, text: "顶层消息" });
+  await feed({ type: "message", user: BOB, channel: "C_REPLY_TARGET", channel_type: "channel", ts: replyTs, thread_ts: rootTs, text: "线程回复" });
+  await feed({ type: "message", user: ALICE, channel: "D_REPLY_DM", channel_type: "im", ts: dmTs, text: "私聊顶层" });
+
+  // Channel target finds both top-level and thread reply messages.
+  expect(log.findMessageInChannel("slack:C_REPLY_TARGET", rootTs)?.threadId).toBe(`slack:C_REPLY_TARGET:${rootTs}`);
+  expect(log.findMessageInChannel("slack:C_REPLY_TARGET", replyTs)?.threadId).toBe(`slack:C_REPLY_TARGET:${rootTs}`);
+
+  // Channel target with replyTo finds the message and proceeds to Web API (ECONNREFUSED, not 找不到要回复的消息).
+  await expect(outbound.post("slack:C_REPLY_TARGET", { text: "回复顶层", replyTo: rootTs })).rejects.toThrow(/ECONNREFUSED|request error/i);
+  await expect(outbound.post(`slack:C_REPLY_TARGET:${rootTs}`, { text: "回复线程内", replyTo: replyTs })).rejects.toThrow(
+    /ECONNREFUSED|request error/i,
+  );
+  await expect(outbound.post("slack:D_REPLY_DM:", { text: "回复私聊", replyTo: dmTs })).rejects.toThrow(/ECONNREFUSED|request error/i);
+  await expect(outbound.post("slack:C_REPLY_TARGET", { text: "不存在", replyTo: "1720000999.000000" })).rejects.toThrow(
+    "找不到要回复的消息：1720000999.000000",
+  );
+});
+
+test("Slack !steer with leading @bot mention preserves body and other @mentions (#42)", async () => {
+  repo.putBinding({
+    channelId: `slack:${CHANNEL}`,
+    platform: "slack",
+    channelName: null,
+    trigger: "mention",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+  });
+  repo.putAdmin({ identity: `slack:${ALICE}`, displayName: "Alice", notifyThread: "slack:D_ADMIN", addedBy: "test" });
+
+  await feed(message(`<@${BOT_USER_ID}> !steer 补充一句 <@${BOB}>`, { ts: "1720000900.000100" }));
+  const steered = rows().find((r) => r.payload.id === "1720000900.000100")!;
+  expect(steered).toBeDefined();
+  expect(steered.payload.steer).toBe(true);
+  expect(steered.payload.trigger).toBe(true);
+  expect(steered.payload.text).toBe(`补充一句 @${BOB}`);
+
+  // !steer@other_bot is ignored.
+  await feed(message(`<@${BOT_USER_ID}> !steer@other_bot 忽略这条`, { ts: "1720000900.000200" }));
+  expect(rows().some((r) => r.payload.id === "1720000900.000200")).toBe(false);
+
+  // Formatted *!steer* is not treated as steer.
+  await feed(message(`<@${BOT_USER_ID}> *!steer* 带格式`, { ts: "1720000900.000300" }));
+  expect(rows().find((r) => r.payload.id === "1720000900.000300")?.payload.steer).toBeUndefined();
+});
+
+test("Slack users.info failure is not swallowed as null in profiles.info/avatar (#44)", async () => {
+  await expect(profiles.info(`slack:${ALICE}`)).rejects.toThrow();
+  await expect(profiles.avatar(`slack:${ALICE}`)).rejects.toThrow();
+  expect(platforms.slack!.status.snapshot().lastError).toEqual(expect.any(String));
+});
+
+test("Slack registered slash command gets non-empty ts id and current timestamp (#46)", async () => {
+  repo.putBinding({
+    channelId: `slack:${CHANNEL}`,
+    platform: "slack",
+    channelName: null,
+    trigger: "all",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+  });
+  const tasks: Promise<unknown>[] = [];
+  await (platforms.slack as unknown as SocketFeed).routeSocketEvent(
+    {
+      command: "/ask",
+      text: "hello slash",
+      user_id: ALICE,
+      channel_id: CHANNEL,
+      trigger_id: "trig_slash_1",
+    },
+    "slash_commands",
+    async () => {},
+    { waitUntil: (task: Promise<unknown>) => void tasks.push(task) },
+  );
+  await Promise.all(tasks);
+
+  const cmd = rows().find((r) => r.kind === "command" && r.payload.text === "/ask hello slash");
+  expect(cmd).toBeDefined();
+  expect(cmd!.payload.id).toMatch(/^\d+\.\d{6}$/);
+  expect(new Date(cmd!.payload.time).getFullYear()).toBeGreaterThanOrEqual(2025);
+  expect(cmd!.payload.attachments).toEqual([]);
+  if (cmd!.payload.kind === "command") {
+    expect(cmd!.payload.command).toEqual({ name: "/ask", args: "hello slash" });
+  }
 });

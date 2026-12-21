@@ -40,7 +40,7 @@ func RunHooks(ctx context.Context, p layout.Paths, commands []string, timeout ti
 	)
 	for _, cmd := range commands {
 		log.Info("running maintenance hook", "event", ev.Event, "command", cmd)
-		res, err := proc.Run(ctx, proc.RunSpec{Path: "/bin/sh", Args: []string{"-c", cmd}, Env: env, Dir: p.ConfigDir, Timeout: timeout})
+		res, err := proc.Run(context.WithoutCancel(ctx), proc.RunSpec{Path: "/bin/sh", Args: []string{"-c", cmd}, Env: env, Dir: p.ConfigDir, Timeout: timeout})
 		if err != nil {
 			log.Error("maintenance hook could not run", "event", ev.Event, "command", cmd, "err", err)
 			continue

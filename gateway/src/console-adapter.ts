@@ -590,13 +590,24 @@ export class ConsoleAdapter implements Adapter<Record<string, never>, ConsoleRaw
     }
     const dir = join(this.options.filesDir, localDate(new Date()));
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    for (const item of items) {
+    const usedNames = new Set<string>();
+    for (const [i, item] of items.entries()) {
       const mimeType = item.mimeType ?? mime.getType(item.name) ?? "未知类型";
       if (!item.data) {
         lines.push(`  [文件] ${item.name}，${mimeType} → ${item.url ?? "没有内容"}`);
         continue;
       }
-      const path = join(dir, `${id}-${safeFileName(item.name)}`);
+      const base = safeFileName(item.name);
+      let fileName = `${id}-${base}`;
+      if (usedNames.has(fileName)) {
+        let seq = i + 1;
+        while (usedNames.has(`${id}-${seq}-${base}`)) {
+          seq += 1;
+        }
+        fileName = `${id}-${seq}-${base}`;
+      }
+      usedNames.add(fileName);
+      const path = join(dir, fileName);
       await writeFile(path, item.data, { mode: 0o600 });
       lines.push(`  [文件] ${item.name}，${item.data.length} 字节，${mimeType} → ${path}`);
     }

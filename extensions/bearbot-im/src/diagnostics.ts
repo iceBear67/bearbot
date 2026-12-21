@@ -49,9 +49,9 @@ export class Diagnostics {
     if (file === null) return;
     mkdirSync(dirname(file), { recursive: true });
     if (!existsSync(file)) return;
-    for (const line of readFileSync(file, "utf8").split("\n")) {
+    for (const [index, line] of readFileSync(file, "utf8").split("\n").entries()) {
       if (line.trim() === "") continue;
-      this.records.push(JSON.parse(line) as DiagnosticRecord);
+      this.records.push(parseDiagnosticRecord(JSON.parse(line), index + 1));
     }
   }
 
@@ -136,8 +136,55 @@ export function formatDiagnosticsForTurn(records: DiagnosticRecord[]): string {
   return lines.join("\n");
 }
 
+const ADMIN_NOTICE_LIMIT = 1500;
+const ADMIN_NOTICE_TRUNCATED = "…（已截断）";
+
+function fitNoticeText(text: string, max: number): string {
+  if (max <= 0) return "";
+  if (text.length <= max) return text;
+  if (max <= ADMIN_NOTICE_TRUNCATED.length) return text.slice(0, max);
+  return `${text.slice(0, max - ADMIN_NOTICE_TRUNCATED.length)}${ADMIN_NOTICE_TRUNCATED}`;
+}
+
+const DIAGNOSTIC_RECORD_KEYS = new Set(["id", "time", "source", "level", "message", "detail", "delivered"]);
+
+function parseDiagnosticRecord(raw: unknown, lineNo: number): DiagnosticRecord {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行不是 JSON 对象`);
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!DIAGNOSTIC_RECORD_KEYS.has(key)) {
+      throw new Error(`diagnostics.jsonl 第 ${lineNo} 行包含未知字段 ${key}`);
+    }
+  }
+  if (typeof obj.id !== "string" || typeof obj.time !== "string" || typeof obj.source !== "string" || typeof obj.message !== "string") {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行缺少合法的字符串字段`);
+  }
+  if (obj.level !== "error" && obj.level !== "warning") {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 level 不合法`);
+  }
+  if (typeof obj.delivered !== "boolean") {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 delivered 不是布尔值`);
+  }
+  if (obj.detail !== undefined && typeof obj.detail !== "string") {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 detail 不是字符串`);
+  }
+  return obj as unknown as DiagnosticRecord;
+}
+
 /** Text sent to the admins for an error diagnostic. */
 export function formatAdminNotice(record: DiagnosticRecord): string {
-  const detail = record.detail === undefined ? "" : `\n${record.detail.slice(0, 1500)}`;
-  return `bearbot 诊断（${record.level}）\n来源：${record.source}\n${record.message}${detail}\n同一来源每小时最多通知一次，完整内容会在下一轮交给 agent。`;
+  const head = `bearbot 诊断（${record.level}）\n来源：`;
+  const tail = "\n同一来源每小时最多通知一次，完整内容会在下一轮交给 agent。";
+  const hasDetail = record.detail !== undefined && record.detail !== "";
+  let budget = ADMIN_NOTICE_LIMIT - head.length - tail.length - 1 - (hasDetail ? 1 : 0);
+  const sourceCap = record.message.length > 0 ? Math.max(40, Math.floor(budget / 4)) : budget;
+  const source = fitNoticeText(record.source, Math.min(budget, Math.max(sourceCap, budget - record.message.length - (hasDetail ? record.detail!.length : 0))));
+  budget -= source.length;
+  const messageCap = hasDetail ? Math.max(80, Math.floor(budget / 2)) : budget;
+  const message = fitNoticeText(record.message, Math.min(budget, Math.max(messageCap, budget - (hasDetail ? record.detail!.length : 0))));
+  budget -= message.length;
+  const detail = hasDetail ? `\n${fitNoticeText(record.detail!, budget)}` : "";
+  return `${head}${source}\n${message}${detail}${tail}`;
 }

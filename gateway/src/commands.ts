@@ -95,7 +95,19 @@ type Parsed = {
 const MISSING_VALUE = /^Not enough arguments following: (\S+)$/;
 
 function parse(args: string): Parsed {
-  const detailed = yargsParser.detailed(parseArgsStringToArgv(args), {
+  const rawTokens = parseArgsStringToArgv(args);
+  const optionSet = new Set(OPTION_KEYS.map((k) => `--${k}`));
+  const tokens: string[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i]!;
+    if (optionSet.has(tok) && i + 1 < rawTokens.length) {
+      tokens.push(`${tok}=${rawTokens[i + 1]!}`);
+      i++;
+      continue;
+    }
+    tokens.push(tok);
+  }
+  const detailed = yargsParser.detailed(tokens, {
     string: [...OPTION_KEYS],
     // Each option takes the next word as its value, also when it starts with "-" ("--prefix -ai").
     narg: { trigger: 1, prefix: 1, reply: 1, interrupt: 1 },

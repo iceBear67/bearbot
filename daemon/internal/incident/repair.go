@@ -31,21 +31,34 @@ const reportReminder = "这一轮结束了，但 daemon 没有收到修复报告
 // run. The recovery profile with the recovery credentials exists only while a recovery process runs (DESIGN 15): it
 // is prepared before each recovery process starts and removed when the process is stopped and when the flow ends.
 func (m *Manager) repair(ctx context.Context, rec *Record, note, maintenanceReason string) (outcome Outcome, err error) {
+	if err := m.prepareRepair(rec, note, maintenanceReason, false); err != nil {
+		return 0, err
+	}
+	return m.runRepair(ctx, rec)
+}
+
+func (m *Manager) prepareRepair(rec *Record, note, maintenanceReason string, clearMaintenance bool) error {
+	h := m.h
+	p := h.Paths()
+	rec.Status, rec.Resolution, rec.MaintenanceReason = StatusRepairing, nil, ""
+	rec.Repairs = append(rec.Repairs, Repair{StartedAt: time.Now(), Note: note, MaintenanceReason: maintenanceReason})
+	if err := rec.Save(p); err != nil {
+		return err
+	}
+	return h.Update(func(s *state.State) {
+		s.OpenIncident.State = state.IncidentRepairing
+		s.OpenIncident.Attempts = 0
+		if clearMaintenance {
+			s.Maintenance = nil
+		}
+	})
+}
+
+func (m *Manager) runRepair(ctx context.Context, rec *Record) (outcome Outcome, err error) {
 	h := m.h
 	p := h.Paths()
 	cfg := h.Config()
 	h.SetWire(wire.Repairing, "故障 "+rec.ID)
-	rec.Status, rec.Resolution, rec.MaintenanceReason = StatusRepairing, nil, ""
-	rec.Repairs = append(rec.Repairs, Repair{StartedAt: time.Now(), Note: note, MaintenanceReason: maintenanceReason})
-	if err := rec.Save(p); err != nil {
-		return 0, err
-	}
-	if err := h.Update(func(s *state.State) {
-		s.OpenIncident.State = state.IncidentRepairing
-		s.OpenIncident.Attempts = 0
-	}); err != nil {
-		return 0, err
-	}
 	m.openLog(rec.ID)
 	defer m.closeLog(rec.ID)
 
@@ -69,6 +82,10 @@ func (m *Manager) repair(ctx context.Context, rec *Record, note, maintenanceReas
 			return 0, ctx.Err()
 		}
 		return m.toMaintenance(ctx, rec, "recovery 无法运行："+err.Error())
+	}
+	note, maintenanceReason := "", ""
+	if n := len(rec.Repairs); n > 0 {
+		note, maintenanceReason = rec.Repairs[n-1].Note, rec.Repairs[n-1].MaintenanceReason
 	}
 	prompt := m.initialPrompt(rec, note, maintenanceReason)
 	attempts := 0
@@ -106,7 +123,13 @@ func (m *Manager) repair(ctx context.Context, rec *Record, note, maintenanceReas
 		}
 		rep, err := h.Check(ctx)
 		if err != nil {
-			return 0, errors.Join(err, m.stopRecovery(rp))
+			if stopErr := m.stopRecovery(rp); stopErr != nil {
+				return 0, errors.Join(err, stopErr)
+			}
+			if ctx.Err() != nil {
+				return 0, err
+			}
+			return m.toMaintenance(ctx, rec, "检查失败："+err.Error())
 		}
 		a.Check = &CheckSummary{ID: rep.ID, Passed: rep.Passed, ReportPath: rep.ReportPath, Problems: checkProblems(rep)}
 		if err := m.saveAttempt(rec, *a); err != nil {
@@ -160,7 +183,7 @@ func (m *Manager) repair(ctx context.Context, rec *Record, note, maintenanceReas
 		}
 		var f *Failure
 		if !errors.As(startErr, &f) {
-			return 0, startErr
+			return m.toMaintenance(ctx, rec, "启动 agent 失败："+startErr.Error())
 		}
 		a.Start = &StartSummary{OK: false, Error: f.Text()}
 		rec.Status, rec.Resolution = StatusRepairing, nil

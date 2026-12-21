@@ -467,7 +467,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func (s *Store) mutate(apply func(tx *sql.Tx) error) (int64, error) {
+func (s *Store) mutate(apply func(tx *sql.Tx) error) (version int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -481,6 +481,9 @@ func (s *Store) mutate(apply func(tx *sql.Tx) error) (int64, error) {
 	defer func() {
 		if !committed {
 			tx.Rollback()
+			if herr := hardenSQLiteFiles(s.path, s.skipOwnerCheck); herr != nil {
+				err = errors.Join(err, herr)
+			}
 		}
 	}()
 	if err := apply(tx); err != nil {
@@ -497,7 +500,6 @@ func (s *Store) mutate(apply func(tx *sql.Tx) error) (int64, error) {
 	if affected != 1 {
 		return 0, errors.New("vault_meta 缺少 snapshot_version")
 	}
-	var version int64
 	if err := tx.QueryRow(`SELECT value FROM vault_meta WHERE key = 'snapshot_version'`).Scan(&version); err != nil {
 		return 0, fmt.Errorf("读取快照版本失败：%w", err)
 	}
@@ -505,6 +507,9 @@ func (s *Store) mutate(apply func(tx *sql.Tx) error) (int64, error) {
 		return 0, fmt.Errorf("提交数据库事务失败：%w", err)
 	}
 	committed = true
+	if err := hardenSQLiteFiles(s.path, s.skipOwnerCheck); err != nil {
+		return 0, err
+	}
 	return version, nil
 }
 
@@ -651,6 +656,112 @@ func (s *Store) Update(name string, hosts, pathPrefixes, placements []string, ap
 		for _, suffix := range normalizedHosts {
 			if _, err := tx.Exec(`INSERT INTO credential_hosts (credential, suffix) VALUES (?, ?)`, name, suffix); err != nil {
 				return fmt.Errorf("写入凭据主机后缀失败：%w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// UpdateFields atomically merges non-nil fields into the current credential
+// inside a single SQLite transaction (VAULT_DESIGN 5.3).
+func (s *Store) UpdateFields(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP *bool, now time.Time) (int64, error) {
+	if !validCredentialName(name) {
+		return 0, fmt.Errorf("凭据名称 %q 不合法", name)
+	}
+	updatedAt := now.Unix()
+	return s.mutate(func(tx *sql.Tx) error {
+		var secret, rawPaths, rawPlacements string
+		var applyInt int
+		err := tx.QueryRow(
+			`SELECT secret, path_prefixes, placements, apply_to_http FROM credentials WHERE name = ?`,
+			name,
+		).Scan(&secret, &rawPaths, &rawPlacements, &applyInt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("凭据 %q 不存在", name)
+		}
+		if err != nil {
+			return fmt.Errorf("读取凭据失败：%w", err)
+		}
+		curPaths, err := decodeStringList(rawPaths, "path_prefixes")
+		if err != nil {
+			return fmt.Errorf("解析凭据路径前缀失败：%w", err)
+		}
+		curPlacements, err := decodeStringList(rawPlacements, "placements")
+		if err != nil {
+			return fmt.Errorf("解析凭据替换位置失败：%w", err)
+		}
+		curApply := applyInt != 0
+		var curHosts []string
+		if hosts == nil {
+			rows, err := tx.Query(`SELECT suffix FROM credential_hosts WHERE credential = ? ORDER BY suffix`, name)
+			if err != nil {
+				return fmt.Errorf("读取凭据主机后缀失败：%w", err)
+			}
+			for rows.Next() {
+				var suffix string
+				if err := rows.Scan(&suffix); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("读取凭据主机后缀失败：%w", err)
+				}
+				curHosts = append(curHosts, suffix)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("读取凭据主机后缀失败：%w", err)
+			}
+			_ = rows.Close()
+		} else {
+			curHosts = *hosts
+		}
+		if pathPrefixes != nil {
+			curPaths = *pathPrefixes
+		}
+		if placements != nil {
+			curPlacements = *placements
+		}
+		if applyToHTTP != nil {
+			curApply = *applyToHTTP
+		}
+		normalizedHosts, normalizedPaths, normalizedPlacements, flags, err := normalizeCredentialFields(curHosts, curPaths, curPlacements)
+		if err != nil {
+			return err
+		}
+		if err := validateSecretForPlacements(secret, flags); err != nil {
+			return err
+		}
+		pathsJSON, err := encodeStringList(normalizedPaths)
+		if err != nil {
+			return err
+		}
+		placementsJSON, err := encodeStringList(normalizedPlacements)
+		if err != nil {
+			return err
+		}
+		apply := 0
+		if curApply {
+			apply = 1
+		}
+		res, err := tx.Exec(
+			`UPDATE credentials SET path_prefixes = ?, placements = ?, apply_to_http = ?, updated_at = ? WHERE name = ?`,
+			pathsJSON, placementsJSON, apply, updatedAt, name)
+		if err != nil {
+			return fmt.Errorf("更新凭据失败：%w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("更新凭据失败：%w", err)
+		}
+		if affected != 1 {
+			return fmt.Errorf("凭据 %q 不存在", name)
+		}
+		if hosts != nil {
+			if _, err := tx.Exec(`DELETE FROM credential_hosts WHERE credential = ?`, name); err != nil {
+				return fmt.Errorf("更新凭据主机后缀失败：%w", err)
+			}
+			for _, suffix := range normalizedHosts {
+				if _, err := tx.Exec(`INSERT INTO credential_hosts (credential, suffix) VALUES (?, ?)`, name, suffix); err != nil {
+					return fmt.Errorf("写入凭据主机后缀失败：%w", err)
+				}
 			}
 		}
 		return nil

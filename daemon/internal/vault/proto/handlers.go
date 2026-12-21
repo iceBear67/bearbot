@@ -113,13 +113,19 @@ type httpHandler struct {
 func (h *httpHandler) Name() string { return "http" }
 
 func (h *httpHandler) Detect(prefix []byte, dst Addr) bool {
-	line, _ := splitFirstLine(prefix)
+	line, hasNewline := splitFirstLine(prefix)
+	if !hasNewline {
+		return false
+	}
 	_, _, _, ok := parseRequestLine(line)
 	return ok
 }
 
 func (h *httpHandler) Serve(ctx Context, stream Stream) error {
-	line, _ := splitFirstLine(stream.Prefix())
+	line, hasNewline := splitFirstLine(stream.Prefix())
+	if !hasNewline {
+		return ErrNotHandled
+	}
 	if _, _, _, ok := parseRequestLine(line); !ok {
 		return ErrNotHandled
 	}

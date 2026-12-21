@@ -552,7 +552,7 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatal("audit.report not received")
 	}
 	var ack vault.AckResult
-	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{}, &ack); err != nil || !ack.OK {
+	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, &ack); err != nil || !ack.OK {
 		t.Fatalf("hosts.clear = %+v, %v", ack, err)
 	}
 	// hosts.clear resets the vault's LRU, so the same host observed again
@@ -588,5 +588,82 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatal("unknown method succeeded")
 	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeMethodNotFound {
 		t.Fatalf("unknown method error = %v", err)
+	}
+}
+
+func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
+	iv := startInProcessVault(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	params := testInitParams(t, 1, "sec-1", false)
+	var res vault.SnapshotResult
+	if err := iv.conn.Call(ctx, vault.MethodInit, params, &res); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	select {
+	case <-iv.peer.readyCh:
+	case <-ctx.Done():
+		t.Fatal("vault did not report ready")
+	}
+
+	d3 := "bbv1_" + strings.Repeat("a", 32)
+	snap3 := vault.SnapshotData{
+		Version: 3,
+		Credentials: []vault.Credential{{
+			Name:   "c3",
+			Secret: "sec-3",
+			Dummy:  d3,
+			Hosts:  []string{"v3.example.com"},
+		}},
+	}
+	if err := iv.conn.Call(ctx, vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: snap3}, &res); err != nil {
+		t.Fatalf("push v3: %v", err)
+	}
+	if res.Version != 3 || iv.app.snapshot.Load().Version() != 3 {
+		t.Fatalf("after v3: res=%+v app=%d", res, iv.app.snapshot.Load().Version())
+	}
+
+	// Same version with identical content is idempotent.
+	if err := iv.conn.Call(ctx, vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: snap3}, &res); err != nil {
+		t.Fatalf("repeat v3: %v", err)
+	}
+	if res.Version != 3 {
+		t.Fatalf("repeat v3 version = %d, want 3", res.Version)
+	}
+
+	// Same version with different content is rejected.
+	conflict3 := snap3
+	conflict3.Credentials = []vault.Credential{{
+		Name:   "c3",
+		Secret: "other-sec-3",
+		Dummy:  snap3.Credentials[0].Dummy,
+		Hosts:  []string{"other.example.com"},
+	}}
+	var rpcErr *jsonrpc2.Error
+	if err := iv.conn.Call(ctx, vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: conflict3}, &res); err == nil {
+		t.Fatal("conflicting v3 succeeded")
+	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+		t.Fatalf("conflicting v3 error = %v", err)
+	}
+
+	// Older version is rejected and snapshot stays at v3.
+	d2 := "bbv1_" + strings.Repeat("b", 32)
+	stale2 := vault.SnapshotData{
+		Version: 2,
+		Credentials: []vault.Credential{{
+			Name:   "c2",
+			Secret: "sec-2",
+			Dummy:  d2,
+			Hosts:  []string{"v2.example.com"},
+		}},
+	}
+	if err := iv.conn.Call(ctx, vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: stale2}, &res); err == nil {
+		t.Fatal("stale v2 succeeded")
+	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+		t.Fatalf("stale v2 error = %v", err)
+	}
+	if iv.app.snapshot.Load().Version() != 3 {
+		t.Fatalf("snapshot reverted to %d, want 3", iv.app.snapshot.Load().Version())
 	}
 }

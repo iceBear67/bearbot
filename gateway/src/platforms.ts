@@ -3,7 +3,7 @@ import { type TelegramChat, TelegramAdapter, type TelegramAdapterConfig } from "
 import { QQAdapter, type QQRawMessage, type QQSocketModeAdapterConfig } from "@amatsuka/chat-adapter-qq";
 import { AuthenticationError, NetworkError, ResourceNotFoundError, ValidationError } from "@chat-adapter/shared";
 import { SocketModeClient } from "@slack/socket-mode";
-import type { Adapter, ChatInstance, Logger as ChatLogger, Message } from "chat";
+import type { Adapter, ChatInstance, Logger as ChatLogger, Message, UserInfo } from "chat";
 import type { GatewayConfig } from "./config.ts";
 import { ConsoleAdapter } from "./console-adapter.ts";
 import { observedLogger, type LogObserver, type PinoLogger } from "./log.ts";
@@ -292,13 +292,21 @@ export class GatewaySlackAdapter extends SlackAdapter {
   readonly status: StatusRecorder;
   private readonly loop: ConnectLoop;
   private readonly channelNames = new Map<string, string>();
+  private readonly channelNameLoads = new Map<string, Promise<void>>();
   /** The client this subclass built in `startSocketMode`; the library keeps its own in a private field. */
   private socketClientForStop: SocketModeClient | null = null;
+  private lastSlashSec = 0;
+  private slashMicro = 0;
 
   constructor(config: SlackAdapterConfig, status: StatusRecorder, logger: PinoLogger) {
     super(config);
     this.status = status;
     this.loop = new ConnectLoop(status, logger);
+  }
+
+  protected override handleSlackError(error: unknown): never {
+    this.status.recordError(error);
+    return super.handleSlackError(error);
   }
 
   override async initialize(chat: ChatInstance): Promise<void> {
@@ -313,42 +321,165 @@ export class GatewaySlackAdapter extends SlackAdapter {
         }
         this._botUserId = auth.user_id;
         this._botId = typeof auth.bot_id === "string" ? auth.bot_id : null;
+        if (typeof auth.user === "string" && auth.user.trim() !== "") {
+          (this as unknown as { userName: string }).userName = auth.user;
+        }
       }
       await super.initialize(chat);
     });
   }
 
+  private nextSlackTs(): string {
+    const nowMs = Date.now();
+    const sec = Math.floor(nowMs / 1000);
+    let micro = (nowMs % 1000) * 1000;
+    if (sec < this.lastSlashSec) {
+      this.slashMicro += 1;
+      return `${this.lastSlashSec}.${String(this.slashMicro).padStart(6, "0")}`;
+    }
+    if (sec === this.lastSlashSec && micro <= this.slashMicro) {
+      micro = this.slashMicro + 1;
+      if (micro >= 1_000_000) {
+        this.lastSlashSec += 1;
+        this.slashMicro = 0;
+        return `${this.lastSlashSec}.000000`;
+      }
+    } else {
+      this.lastSlashSec = sec;
+    }
+    this.slashMicro = micro;
+    return `${this.lastSlashSec}.${String(this.slashMicro).padStart(6, "0")}`;
+  }
+
+  override parseMessage(raw: Parameters<SlackAdapter["parseMessage"]>[0]): Message<unknown> {
+    if (raw && typeof raw === "object") {
+      const r = raw as unknown as Record<string, unknown>;
+      if (typeof r.command === "string" && r.ts === undefined && r.channel === undefined) {
+        const cmd = r.command.startsWith("/") ? r.command : `/${r.command}`;
+        const textArg = typeof r.text === "string" ? r.text : "";
+        const text = textArg !== "" ? `${cmd} ${textArg}` : cmd;
+        return super.parseMessage({
+          type: "message",
+          channel: typeof r.channel_id === "string" ? r.channel_id : "",
+          user: typeof r.user_id === "string" ? r.user_id : "",
+          text,
+          ts: this.nextSlackTs(),
+        });
+      }
+    }
+    return super.parseMessage(raw);
+  }
+
+  private channelKey(id: string): string {
+    return `slack:${this.decodeThreadId(id).channel}`;
+  }
+
+  /**
+   * Looks up a Slack user via `users.info` with caching, returning `null` only when Slack confirms `user_not_found`.
+   * Platform/network/rate-limit errors are recorded on `status` and rethrown so callers can distinguish missing users
+   * from platform failures (DESIGN 6.8).
+   */
+  async getUserStrict(userId: string): Promise<UserInfo | null> {
+    type CachedSlackUser = {
+      avatarUrl?: string;
+      displayName: string;
+      email?: string;
+      isBot?: boolean;
+      realName: string;
+    };
+    const cacheKey = `slack:user:${this.installationCacheScope()}${userId}`;
+    if (this.chat) {
+      const cached = await this.chat.getState().get<CachedSlackUser>(cacheKey);
+      if (cached) {
+        return {
+          avatarUrl: cached.avatarUrl,
+          email: cached.email,
+          fullName: cached.realName,
+          isBot: cached.isBot ?? false,
+          userId,
+          userName: cached.displayName,
+        };
+      }
+    }
+    let result: Awaited<ReturnType<typeof this.webClient.users.info>>;
+    try {
+      result = await this.webClient.users.info({ user: userId });
+    } catch (e) {
+      if (isSlackUserNotFound(e)) {
+        return null;
+      }
+      this.status.recordError(e);
+      throw e;
+    }
+    const user = result.user;
+    if (!user) {
+      return null;
+    }
+    const displayName = user.profile?.display_name || user.profile?.real_name || user.real_name || user.name || userId;
+    const realName = user.real_name || user.profile?.real_name || displayName;
+    const cached: CachedSlackUser = {
+      avatarUrl: user.profile?.image_192,
+      displayName,
+      email: user.profile?.email,
+      isBot: user.is_bot,
+      realName,
+    };
+    if (this.chat) {
+      await this.chat.getState().set(cacheKey, cached, GatewaySlackAdapter.USER_CACHE_TTL_MS);
+    }
+    return {
+      avatarUrl: cached.avatarUrl,
+      email: cached.email,
+      fullName: cached.realName,
+      isBot: cached.isBot ?? false,
+      userId,
+      userName: cached.displayName,
+    };
+  }
+
   /** The channel name already looked up, without a Web API call (DESIGN 6.2.3). */
   cachedChannelName(channelId: string): string | null {
-    return this.channelNames.get(channelId) ?? null;
+    return this.channelNames.get(this.channelKey(channelId)) ?? null;
   }
 
   /**
    * Looks up the name of a channel ("#general", the other user's name in a DM) with `conversations.info` and caches
-   * it; Slack message events carry no name (DESIGN 6.2.3). Ingestion never waits for this: the call is started in
-   * the background and the name is used from the next message on. A failure is only recorded in the platform status.
+   * it by channel key; Slack message events carry no name (DESIGN 6.2.3). Ingestion never waits for this: the call is
+   * started in the background and the name is used from the next message on. A failure is only recorded in the
+   * platform status.
    */
   async refreshChannelName(channelId: string): Promise<void> {
-    if (this.channelNames.has(channelId)) {
+    const key = this.channelKey(channelId);
+    if (this.channelNames.has(key)) {
       return;
     }
-    const { channel } = this.decodeThreadId(channelId);
-    try {
-      const result = await this.webClient.conversations.info({ channel });
-      const info = result.channel as { name?: string; is_im?: boolean; user?: string } | undefined;
-      let name: string | null = null;
-      if (info?.is_im === true && info.user !== undefined) {
-        const user = await this.getUser(info.user);
-        name = user ? user.fullName : null;
-      } else if (info?.name !== undefined) {
-        name = `#${info.name}`;
-      }
-      if (name !== null) {
-        this.channelNames.set(channelId, name);
-      }
-    } catch (e) {
-      this.status.recordError(e);
+    const existing = this.channelNameLoads.get(key);
+    if (existing) {
+      return existing;
     }
+    const { channel } = this.decodeThreadId(channelId);
+    const load = (async () => {
+      try {
+        const result = await this.webClient.conversations.info({ channel });
+        const info = result.channel as { name?: string; is_im?: boolean; user?: string } | undefined;
+        let name: string | null = null;
+        if (info?.is_im === true && info.user !== undefined) {
+          const user = await this.getUserStrict(info.user);
+          name = user ? user.fullName : null;
+        } else if (info?.name !== undefined) {
+          name = `#${info.name}`;
+        }
+        if (name !== null) {
+          this.channelNames.set(key, name);
+        }
+      } catch (e) {
+        this.status.recordError(e);
+      } finally {
+        this.channelNameLoads.delete(key);
+      }
+    })();
+    this.channelNameLoads.set(key, load);
+    return load;
   }
 
   /**
@@ -363,6 +494,7 @@ export class GatewaySlackAdapter extends SlackAdapter {
     }
     const client = new SocketModeClient({
       appToken: this.appToken,
+      autoReconnectEnabled: false,
       clientOptions: {
         retryConfig: SLACK_RETRY_CONFIG,
         timeout: SLACK_REQUEST_TIMEOUT_MS,
@@ -376,6 +508,10 @@ export class GatewaySlackAdapter extends SlackAdapter {
     });
     this.socketClientForStop = client;
     await client.start();
+    // Pinned to @slack/socket-mode 2.0.7: autoReconnectEnabled stays false during the
+    // initial apps.connections.open/handshake so ConnectLoop owns bounded retries, and is
+    // enabled after hello so subsequent disconnects use the library's reconnection.
+    (client as unknown as { autoReconnectEnabled: boolean }).autoReconnectEnabled = true;
     this.logger.info("Slack socket mode connected");
   }
 
@@ -527,9 +663,30 @@ export class Platforms {
   stopReceiving(): Promise<void> {
     this.stopTask ??= (async () => {
       this.stopping = true;
-      await Promise.all([this.telegram?.stopReceiving(), this.qq?.stopReceiving(), this.slack?.stopReceiving()]);
       this.console?.stopInput();
+      const results = await Promise.allSettled([
+        this.telegram?.stopReceiving(),
+        this.qq?.stopReceiving(),
+        this.slack?.stopReceiving(),
+      ]);
+      const errors = results
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => r.reason);
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, "停止平台接收失败");
+      }
     })();
     return this.stopTask;
   }
+}
+
+function isSlackUserNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const e = error as { code?: unknown; data?: { error?: unknown } };
+  return e.code === "slack_webapi_platform_error" && e.data?.error === "user_not_found";
 }

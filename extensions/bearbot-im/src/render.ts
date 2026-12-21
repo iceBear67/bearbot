@@ -13,6 +13,11 @@ export function escapeAttr(text: string): string {
   return escapeText(text).replace(/"/g, "&quot;");
 }
 
+/** Folds CR/LF line breaks into literal `\\n` for single-line observed/summary fields. */
+export function foldLineBreaks(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, "\\n");
+}
+
 function pad(value: number, width = 2): string {
   return String(value).padStart(width, "0");
 }
@@ -65,7 +70,25 @@ export function messageFromWire(wire: WireMessage): InboundMessage {
   return message;
 }
 
-/** Copy of a message that shares no mutable structure with the original (meta values are copied one level deep). */
+function cloneMetaValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (const item of value) out.push(cloneMetaValue(item, seen));
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const out: Record<string, unknown> = {};
+    seen.set(value, out);
+    for (const [k, v] of Object.entries(value)) out[k] = cloneMetaValue(v, seen);
+    return out;
+  }
+  return value;
+}
+
 export function cloneMessage(message: InboundMessage): InboundMessage {
   const copy: InboundMessage = {
     ...message,
@@ -74,7 +97,7 @@ export function cloneMessage(message: InboundMessage): InboundMessage {
     sender: { ...message.sender },
     attachments: message.attachments.map((attachment) => ({ ...attachment })),
     context: message.context.map((entry) => ({ ...entry })),
-    meta: { ...message.meta },
+    meta: cloneMetaValue(message.meta) as Record<string, unknown>,
   };
   if (message.replyTo) copy.replyTo = { ...message.replyTo };
   if (message.command) copy.command = { ...message.command };
@@ -130,13 +153,14 @@ export function renderChannel(message: Pick<InboundMessage, "channel" | "platfor
   return out;
 }
 
-function renderAttachment(attachment: WireAttachment | InboundMessage["attachments"][number]): string {
+function renderAttachment(attachment: WireAttachment | InboundMessage["attachments"][number], singleLine = false): string {
+  const clean = (value: string): string => (singleLine ? foldLineBreaks(value) : value);
   let out = `<attachment${attr("type", attachment.type)}`;
-  if (attachment.path !== undefined) out += attr("path", attachment.path);
-  out += attr("name", attachment.name);
+  if (attachment.path !== undefined) out += attr("path", clean(attachment.path));
+  out += attr("name", clean(attachment.name));
   if (attachment.size !== undefined) out += attr("size", attachment.size);
-  if (attachment.mimeType !== undefined) out += attr("mime-type", attachment.mimeType);
-  if (attachment.error !== undefined) out += attr("error", attachment.error);
+  if (attachment.mimeType !== undefined) out += attr("mime-type", clean(attachment.mimeType));
+  if (attachment.error !== undefined) out += attr("error", clean(attachment.error));
   return `${out}/>`;
 }
 
@@ -184,20 +208,22 @@ export function renderObservedLine(message: InboundMessage, refDate: string, que
   if (message.edited) marks.push("（已编辑）");
   if (message.stale) marks.push("（过期）");
   if (queued) marks.push("（排队中）");
-  const head = `[${timeLabel(message.time, refDate)}] ${escapeText(who(message.sender.name, message.sender.id, ids))}${marks.join("")}`;
-  const lines = [`${head}: ${escapeText(observedBody(message))}`];
-  for (const attachment of message.attachments) lines.push(renderAttachment(attachment));
+  const head = foldLineBreaks(`[${timeLabel(message.time, refDate)}] ${escapeText(who(message.sender.name, message.sender.id, ids))}${marks.join("")}`);
+  const lines = [`${head}: ${escapeText(foldLineBreaks(observedBody(message)))}`];
+  for (const attachment of message.attachments) lines.push(renderAttachment(attachment, true));
   return lines.join("\n");
 }
 
 /** The line that replaces the queued messages when the model compressed them. */
 export function renderQueuedSummary(queued: InboundMessage[], summary: string, ids: SenderIdDisplay = new SenderIdDisplay()): string {
   const senders: string[] = [];
+  const seen = new Set<string>();
   for (const message of queued) {
-    const name = who(message.sender.name, message.sender.id, ids);
-    if (!senders.includes(name)) senders.push(name);
+    if (seen.has(message.sender.id)) continue;
+    seen.add(message.sender.id);
+    senders.push(who(message.sender.name, message.sender.id, ids));
   }
-  return `[排队中的 ${queued.length} 条消息的摘要，来自 ${escapeText(senders.join("、"))}]: ${escapeText(summary)}`;
+  return `[排队中的 ${queued.length} 条消息的摘要，来自 ${escapeText(foldLineBreaks(senders.join("、")))}]: ${escapeText(foldLineBreaks(summary))}`;
 }
 
 function renderObserved(observed: InboundMessage[], queued: InboundMessage[], queuedSummary: string | null, refDate: string, ids: SenderIdDisplay): string[] {

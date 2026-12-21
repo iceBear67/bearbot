@@ -118,7 +118,7 @@ export type Next = (msg: InboundMessage) => void;
 export interface MiddlewareControl {
   drop(msg: InboundMessage, reason: string): void;      // 丢弃，不再交给后续中间件
   merge(msgs: InboundMessage[]): InboundMessage;         // 合并同一个发送者、同一角色的消息为一条：seq 合并，文本按时间顺序拼接，附件合并
-  reply(msg: InboundMessage, text: string): Promise<void>; // 直接回复，不经过模型
+  reply(msg: InboundMessage, text: string): Promise<void>; // 直接回复，不经过模型（在 Telegram 上引用 msg.id，其他平台直接发往 msg.thread）
 }
 
 export type InboundMiddleware =
@@ -174,7 +174,7 @@ export interface BearbotApi {
   useOutbound(middleware: OutboundMiddleware, options: { order: number }): Unsubscribe;
 
   prompt(request: PromptRequest): Promise<void>;          // 进入派发队列，与聊天消息同样排队
-  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string }>;
+  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string; held: false } | { held: true; middleware: string; thread: string }>;
   edit(ref: string, message: { markdown?: string; card?: unknown }): Promise<void>;
   delete(ref: string): Promise<void>;
   react(ref: string, emoji: string, remove?: boolean): Promise<void>;
@@ -207,12 +207,12 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 - 合并：`ctl.merge(msgs)` 产生的消息带有所有原始消息的 `seq`。合并后的消息到达路由时，这些 `seq` 一起完成。被合并的消息各自的 `next` 不需要再调用。只能合并同一个发送者、同一角色（`sender.id` 与 `sender.role` 都相同）的消息，否则抛出异常：每一轮只代表一个发送者，合并后的文字不能记在没有写它的人名下，也不能得到写它时没有的角色。同一个人在两条消息之间可能被添加或移除管理员，所以按发送者分组时要同时按角色分组。
 - 中间件抛出异常（同步，或者返回的 Promise 被拒绝）时，`bearbot-im` 记录诊断，并以进入该中间件之前的消息调用下一个中间件，一个扩展的错误不会让 bot 不再响应。
 - 中间件可以修改 `msg.text`、`msg.trigger`，向 `msg.context` 追加内容，在 `msg.meta` 中给后面的中间件留下数据。追加到 `msg.context` 的条目中，`from` 必须是扩展自己的名称（传给 `useBearbot` 的 `name`）：模型把 `from` 当作中间件所属扩展的名称，`bearbot-im` 不会填写或检查这个字段。
-- `ctl.reply(msg, text)` 直接回复到 `msg.thread`，不经过模型；回复之后通常再调用 `ctl.drop`，或者把消息交给 `next` 让模型继续处理。
+- `ctl.reply(msg, text)` 直接回复到 `msg.thread`，不经过模型（只在 Telegram 上把 `msg.id` 作为引用回复，其他平台发送普通消息）；回复之后通常再调用 `ctl.drop`，或者把消息交给 `next` 让模型继续处理。
 - 返回 `Unsubscribe` 函数，调用后移除这个中间件。
 
 ## 5. 出站中间件
 
-`useOutbound(middleware, {order})` 按同样的规则执行，作用于 agent 的最终回复、`im_send` 和 `post()`。`reply.turn` 是产生这条回复的回合，`im_send` 与 `post()` 发起的发送为 `null`。中间件可以修改 `reply.markdown`、`reply.files`、`reply.target` 后调用 `next(reply)`，或者调用 `ctl.drop(reason)` 不发送。
+`useOutbound(middleware, {order})` 按同样的规则执行，作用于 agent 的最终回复、`im_send` 和 `post()`。`reply.turn` 是产生这条回复的回合，`im_send` 与 `post()` 发起的发送为 `null`。中间件可以修改 `reply.markdown`、`reply.files`、`reply.target` 后调用 `next(reply)`，或者调用 `ctl.drop(reason)` 不发送。同步或异步中间件调用返回后既未调用 `next` 也未调用 `ctl.drop` 时即进入扣留，调用方停止等待（`im_send` 与 `post()` 不再等待最终发送），超过 `hold_warn_after` 产生诊断。
 
 ## 6. 订阅者、按钮事件与回合事件
 
@@ -229,7 +229,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 ## 7. 发起回合与主动发送
 
 - `prompt({text, role, origin?, images?})`：进入派发队列，与聊天消息同样排队。`role` 决定本轮角色（`member` 回合的工具调用经过 classifier）；`origin` 是最终回复的目标，不填时最终回复不发送。
-- `post(target, {markdown?, files?, card?, replyTo?})`：直接发送，不经过模型。`target` 必须是已绑定频道的会话串或频道 id，或者某个管理员的通知会话串；`files` 是工作区中的文件；返回的 `ref` 用于 `edit`、`delete`、`react`。
+- `post(target, {markdown?, files?, card?, replyTo?})`：直接发送，不经过模型。`target` 必须是已绑定频道的会话串或频道 id，或者某个管理员的通知会话串；`files` 是工作区中的文件；发送完成返回 `{ ref, held: false }`（`ref` 用于 `edit`、`delete`、`react`），被出站中间件扣留时返回 `{ held: true, middleware, thread }`。
 - **发送带按钮的卡片（`card`）**：`card` 是 chat-sdk 的 `CardElement` JSON（根对象必须带 `type: "card"` 与 `children` 数组）。同时传入 `markdown` 和 `card` 时，gateway 会先发文本再把 `card` 作为另一条消息发出；要把正文和按钮合并在一条消息中，把正文放进 `card.children`（例如 `{ type: "text", content: "..." }`）并只传 `{ card }`。
   - 按钮放在 `{ type: "actions", children: [...] }` 中，支持两种按钮：
     - 回调按钮：`{ type: "button", id: "<actionId>", label: "<显示文字>", value?: "<载荷>", style?: "primary" | "danger" }`，点击后通过 `onAction` 送回。
@@ -240,7 +240,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
     - **Slack**：渲染为 Block Kit 卡片与按钮，支持 `bearbot.edit(ref, { card })`。
 - `history(target, {limit?, before?})`：gateway 记录的聊天历史，包括 bot 自己发出的消息。
 - 这些方法都返回 Promise。没有 `await` 的调用要加 `.catch(...)`，并用 `diagnostic()` 报告失败：未处理的 Promise 拒绝会终止 agent 进程。
-- 试运行中（`bearbot.trial` 为 `true`）`post`、`edit`、`delete`、`react`、`history`、`prompt`、`bindings`、`isAdmin` 抛出错误“试运行中不能调用”；注册类方法（含 `onAction`）照常工作。
+- 试运行中 `post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt` 返回被拒绝的 Promise，`bindings`、`isAdmin` 直接抛出错误，错误文本为“试运行中不能调用（<方法名>）”；注册类方法（含 `onAction`）照常工作。启动阶段先检查 `bearbot.trial`，对返回 Promise 的方法使用 `await` 或 `.catch` 处理拒绝。
 
 ## 8. 示例
 

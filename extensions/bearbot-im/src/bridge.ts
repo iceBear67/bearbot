@@ -10,6 +10,7 @@ import type {
   InputEvent,
   InputEventResult,
   MessageEndEvent,
+  MessageStartEvent,
   ProjectTrustEventResult,
   SessionCompactEvent,
   SessionShutdownEvent,
@@ -44,7 +45,7 @@ import {
   type WireUserInfo,
 } from "./gateway-client.ts";
 import { Memory, shouldSteerMemory } from "./memory.ts";
-import { AckTracker, type AckState, InboundPipeline, type Owner, OutboundPipeline, Registry, type Subscriber } from "./pipeline.ts";
+import { AckTracker, type AckState, DROPS_KEPT, InboundPipeline, type Owner, OutboundPipeline, Registry, type Subscriber } from "./pipeline.ts";
 import { messageFromWire } from "./render.ts";
 import { RollbackState, rollbackReminder, rollbackTurnBody } from "./rollback.ts";
 import type { ToolsHost } from "./tools.ts";
@@ -201,6 +202,8 @@ export class Bridge {
   private bindingList: WireBinding[] = [];
   private bindingsKnown = false;
   private admins: string[] = [];
+  private adminsKnown = false;
+  private readonly pendingAdminNotices: DiagnosticRecord[] = [];
   private classifierSettings: ClassifierSettings = { enabled: true, rules: [] };
   private self: Record<string, string> = {};
   private lastIncident: IncidentNotice | null = null;
@@ -211,7 +214,7 @@ export class Bridge {
   constructor(config: BridgeConfig) {
     this.config = config;
     this.diagnostics = new Diagnostics(config.trial ? null : diagnosticsFile(config.workspaceDir));
-    this.memory = new Memory(config.workspaceReal);
+    this.memory = new Memory(config.workspaceReal, config.workspaceDir);
     this.gateway = new GatewayClient(config.gatewaySocket, () => this.ack.state());
     this.agent = new AgentClient(config.agentSocket);
     const skillsDir = resolve(config.extensionDir, "..", "..", "skills");
@@ -260,6 +263,7 @@ export class Bridge {
       rulesMaxBytes: config.rulesMaxBytes,
       queuedSummaryAfter: config.queuedSummaryAfter,
       queuedSummaryPrompt: readFileSync(join(config.extensionDir, "prompt", "queued-summary.md"), "utf8"),
+      fatal: (context, error) => this.fatal(context, error),
     });
     this.pipeline = new InboundPipeline({
       subscribers: this.subscribers,
@@ -291,7 +295,19 @@ export class Bridge {
       workspaceDir: config.workspaceReal,
       gateway: this.gateway,
       agent: this.agent,
-      sendOutbound: (reply) => this.outbound.run(reply, (current) => this.postReply(current)).result,
+      sendOutbound: (reply) => {
+        const run = this.outbound.run(reply, (current) => this.postReply(current));
+        let wasHeld = false;
+        void run.held.then(() => {
+          wasHeld = true;
+        });
+        run.result.then(undefined, (error: Error) => {
+          if (wasHeld) {
+            this.diagnostics.add({ source: "outbound", level: "error", message: `发送到 ${reply.target} 失败`, detail: error.message });
+          }
+        });
+        return Promise.race([run.result, run.held.then((held) => ({ kind: "held" as const, ...held }))]);
+      },
       statusText: () => this.statusText(),
       diagnosticsTail: (n) => this.diagnostics.tail(n),
       applyAccepted: () => {
@@ -354,8 +370,9 @@ export class Bridge {
     options.sections.bearbot = this.bearbotSection();
     const pending = this.diagnostics.pending();
     if (pending.length === 0) return undefined;
+    const content = formatDiagnosticsForTurn(pending);
     this.diagnostics.markDelivered(pending.map((record) => record.id));
-    return { message: { customType: "bearbot-diagnostics", content: formatDiagnosticsForTurn(pending), display: true } };
+    return { message: { customType: "bearbot-diagnostics", content, display: true } };
   }
 
   bearbotSection(): string {
@@ -367,6 +384,10 @@ export class Bridge {
 
   onAgentStart(): void {
     this.dispatcher.onAgentStart();
+  }
+
+  onMessageStart(event: MessageStartEvent): void {
+    this.dispatcher.onMessageStart(event);
   }
 
   onMessageEnd(event: MessageEndEvent): void {
@@ -406,6 +427,7 @@ export class Bridge {
     this.gateway.on("bindings", (bindings) => this.setBindings(bindings));
     this.gateway.on("admins", (admins) => {
       this.admins = admins;
+      this.flushPendingAdminNotices();
     });
     this.gateway.on("classifier", (settings) => {
       this.classifierSettings = settings;
@@ -432,9 +454,11 @@ export class Bridge {
   private onHello(result: HelloResult, reconnect: boolean): void {
     this.lastProblem = null;
     this.admins = result.admins;
+    this.adminsKnown = true;
     this.classifierSettings = result.classifier;
     this.self = result.self;
     if (!this.bindingsKnown || JSON.stringify(result.bindings) !== JSON.stringify(this.bindingList)) this.setBindings(result.bindings);
+    this.flushPendingAdminNotices();
     if (!reconnect) {
       this.runReady().then(undefined, (error: unknown) => this.fatal("连接 daemon（bridge/ready）", error));
       return;
@@ -526,6 +550,15 @@ export class Bridge {
   private async origin(requesters: string[] | null, thread: string | null): Promise<string | null> {
     try {
       const result = await this.gateway.request<{ target: string | null }>("origin", { requesters, thread });
+      if (result.target === null) {
+        this.diagnostics.add({
+          source: "gateway",
+          level: "error",
+          message: "系统回合取不到回复目标，这一轮的最终回复不会发送",
+          detail: `requesters=${JSON.stringify(requesters)} thread=${JSON.stringify(thread)}`,
+        });
+        return null;
+      }
       return result.target;
     } catch (error) {
       this.diagnostics.add({
@@ -667,15 +700,46 @@ export class Bridge {
     }
   }
 
+  private flushPendingAdminNotices(): void {
+    if (!this.adminsKnown || this.admins.length === 0 || this.pendingAdminNotices.length === 0) return;
+    for (const record of this.pendingAdminNotices.splice(0)) {
+      this.notifyAdmins(record);
+    }
+  }
+
   private notifyAdmins(record: DiagnosticRecord): void {
+    if (!this.adminsKnown || this.admins.length === 0) {
+      this.pendingAdminNotices.push(record);
+      return;
+    }
     const text = formatAdminNotice(record);
     const run = async () => {
       const targets = new Set<string>();
+      const errors: string[] = [];
       for (const admin of this.admins) {
-        const result = await this.gateway.request<{ target: string | null }>("origin", { requesters: [admin], thread: null });
-        if (result.target !== null) targets.add(result.target);
+        try {
+          const result = await this.gateway.request<{ target: string | null }>("origin", { requesters: [admin], thread: null });
+          if (result.target !== null) targets.add(result.target);
+        } catch (error) {
+          errors.push(`查询管理员 ${admin} 的回复目标失败：${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-      for (const target of targets) await this.gateway.post({ target, markdown: text });
+      for (const target of targets) {
+        try {
+          await this.gateway.post({ target, markdown: text });
+        } catch (error) {
+          errors.push(`发送到 ${target} 失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        this.diagnostics.add({
+          source: "admin-notify",
+          level: "warning",
+          message: "错误诊断没有发给全部管理员",
+          detail: errors.join("\n"),
+          notifyAdmins: false,
+        });
+      }
     };
     run().then(undefined, (error: Error) => {
       this.diagnostics.add({ source: "admin-notify", level: "warning", message: "错误诊断没有发给管理员", detail: error.message, notifyAdmins: false });
@@ -761,9 +825,20 @@ export class Bridge {
         assertNotTrial(trial, "post");
         const reply: OutboundReply = { target, markdown: message.markdown ?? "", files: message.files ?? [], turn: null };
         if (message.replyTo !== undefined) reply.replyTo = message.replyTo;
-        const result = await this.outbound.run(reply, (current) => this.postReply(current, message.card)).result;
-        if (result.kind === "dropped") throw new Error(`出站中间件 ${result.by} 丢弃了这条消息：${result.reason}`);
-        return { ref: result.ref };
+        const run = this.outbound.run(reply, (current) => this.postReply(current, message.card));
+        let wasHeld = false;
+        void run.held.then(() => {
+          wasHeld = true;
+        });
+        run.result.then(undefined, (error: Error) => {
+          if (wasHeld) {
+            this.diagnostics.add({ source: "outbound", level: "error", message: `发送到 ${target} 失败`, detail: error.message });
+          }
+        });
+        const outcome = await Promise.race([run.result, run.held.then((held) => ({ kind: "held" as const, ...held }))]);
+        if (outcome.kind === "dropped") throw new Error(`出站中间件 ${outcome.by} 丢弃了这条消息：${outcome.reason}`);
+        if (outcome.kind === "held") return { held: true, middleware: outcome.middleware, thread: outcome.thread };
+        return { ref: outcome.ref, held: false };
       },
       edit: async (ref, message) => {
         live();
@@ -861,7 +936,7 @@ export class Bridge {
     lines.push(...this.dispatcher.status());
     const drops = this.pipeline.drops;
     lines.push(`最近丢弃的消息：${drops.length === 0 ? "无" : ""}`);
-    for (const drop of drops.slice(-10)) lines.push(`  seq ${drop.seq.join(",")}（${drop.thread}）被 ${drop.by} 丢弃：${drop.reason}`);
+    for (const drop of drops.slice(-DROPS_KEPT)) lines.push(`  seq ${drop.seq.join(",")}（${drop.thread}）被 ${drop.by} 丢弃：${drop.reason}`);
     const pending = this.diagnostics.pending();
     lines.push(`待处理的诊断：${pending.length} 条`);
     for (const record of pending.slice(-20)) lines.push(`  [${record.time}] ${record.level} ${record.source}：${record.message}`);

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,5 +191,61 @@ func TestStopBeforeStart(t *testing.T) {
 	}
 	if info := g.Info(); info.Starts != 0 || info.PID != nil {
 		t.Fatalf("a gateway process was started after Stop: %+v", info)
+	}
+}
+
+func TestConnectRespectsDeadline(t *testing.T) {
+	e := testenv.New(t)
+	if err := os.MkdirAll(filepath.Dir(e.Paths.GatewayCtlSock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", e.Paths.GatewayCtlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	cfg, err := config.Load(e.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Options{Paths: e.Paths, Users: e.Users(t), Config: cfg, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Expired deadline fails immediately without dialing.
+	if _, err := g.connect(nil, time.Now().Add(-time.Millisecond)); err == nil {
+		t.Fatal("connect with expired deadline succeeded")
+	}
+	select {
+	case c := <-accepted:
+		c.Close()
+		t.Fatal("dialed socket after deadline expired")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Short deadline bounds hello instead of waiting RequestTimeout (30s).
+	start := time.Now()
+	if _, err := g.connect(nil, time.Now().Add(150*time.Millisecond)); err == nil {
+		t.Fatal("connect without hello response succeeded")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("connect took %v, expected <= 2s", elapsed)
+	}
+	select {
+	case c := <-accepted:
+		c.Close()
+	default:
 	}
 }

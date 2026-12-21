@@ -125,6 +125,14 @@ export function splitText(text: string, limit: number, measure: (s: string) => n
       openFence = nextFence;
       continue;
     }
+    if (openFence !== null && nextFence === null) {
+      if (cur.length > 0) {
+        flush();
+      }
+      startFence = null;
+      openFence = null;
+      continue;
+    }
     if (cur.length > 0) {
       flush();
       if (measure(render([line], nextFence)) <= limit) {
@@ -285,6 +293,22 @@ export class Outbound {
     return segments.map((t, i) => make(t, i === 0 ? files : []));
   }
 
+  private qqParts(text: string, plain: boolean, files: LoadedFile[]): Part[] {
+    const make = (t: string, f: LoadedFile[]): Part => ({
+      message: plain ? { raw: t, files: f.map(toUpload) } : { markdown: t, files: f.map(toUpload) },
+      text: t,
+      files: f,
+    });
+    const parts: Part[] = [];
+    if (text !== "") {
+      parts.push(make(text, []));
+    }
+    for (const file of files) {
+      parts.push(make("", [file]));
+    }
+    return parts;
+  }
+
   private parts(adapter: Adapter, content: PostContent): Part[] {
     const plain = content.markdown === undefined;
     const text = content.markdown ?? content.text ?? "";
@@ -294,6 +318,8 @@ export class Outbound {
       parts = this.telegramParts(text, plain, files);
     } else if (adapter.name === "slack") {
       parts = this.slackParts(text, plain, files);
+    } else if (adapter.name === "qq") {
+      parts = this.qqParts(text, plain || qqPlain(adapter), files);
     } else if (text !== "" || files.length > 0) {
       const message: AdapterPostableMessage =
         plain || qqPlain(adapter) ? { raw: text, files: files.map(toUpload) } : { markdown: text, files: files.map(toUpload) };
@@ -341,10 +367,16 @@ export class Outbound {
       // uses that thread (DESIGN 6.2.3, 6.8).
       let slackTarget: string | null = null;
       if (content.replyTo && adapter instanceof SlackAdapter) {
-        if (!this.log.findMessage(target, content.replyTo)) {
+        const isChannelTarget = adapter.channelIdFromThreadId(target) === target;
+        const row = isChannelTarget
+          ? this.log.findMessageInChannel(target, content.replyTo)
+          : this.log.findMessage(target, content.replyTo);
+        if (!row) {
           throw new OutboundError(`找不到要回复的消息：${content.replyTo}`);
         }
-        slackTarget = adapter.encodeThreadId({ channel: adapter.decodeThreadId(target).channel, threadTs: content.replyTo });
+        const decoded = adapter.decodeThreadId(row.threadId);
+        const threadTs = decoded.threadTs !== "" ? decoded.threadTs : row.messageId;
+        slackTarget = adapter.encodeThreadId({ channel: decoded.channel, threadTs });
       }
       const qqLookup = adapter instanceof GatewayQQAdapter ? qqMentionLookup(adapter, this.log) : null;
       let first: string | null = null;

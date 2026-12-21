@@ -103,13 +103,13 @@ export function builtinDecision(
   if (toolName === "tool_search" && isPiTool(tool, "builtin:tool-search")) return { kind: "allow", reason: `内置规则放行 ${toolName}` };
   if (PATH_TOOLS.has(toolName) && isPiTool(tool, `builtin:${toolName}`)) {
     const raw = typeof input.path === "string" && input.path !== "" ? input.path : ".";
-    const resolved = resolveToolPath(raw, cwd);
     let real: string;
     try {
+      const resolved = resolveToolPath(raw, cwd);
       real = realpathSync(resolved);
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? "unknown";
-      return { kind: "deny", reason: `路径 ${raw} 无法经 realpath 解析（${code}），无法确认它在工作区目录内` };
+      const code = (error as NodeJS.ErrnoException).code ?? (error as Error).message ?? "unknown";
+      return { kind: "deny", reason: `路径 ${raw} 无法解析（${code}），无法确认它在工作区目录内` };
     }
     if (isInside(real, workspaceReal)) return { kind: "allow", reason: `内置规则放行：路径 ${real} 位于工作区目录内` };
     return { kind: "deny", reason: `路径 ${raw} 经 realpath 后为 ${real}，不在工作区目录 ${workspaceReal} 内` };

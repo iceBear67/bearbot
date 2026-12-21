@@ -121,7 +121,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | 默认启用的内置工具是 `read`、`bash`、`edit`、`write`，`grep`、`find`、`ls` 默认不启用；`--tools` 只含 `+name`/`-name` 条目时在默认选择上增减工具，扩展工具不受影响 | agent 进程与 recovery 用 `--tools +grep,+find,+ls` 启用全部七个内置文件工具 |
 | `tool_call` 处理函数可以返回 `{block: true, reason}` 阻止工具调用，处理函数是异步的；codemode 脚本发起的嵌套调用与 MCP 工具调用同样经过它（嵌套调用带 `parentToolCallId`）。处理函数抛出异常时调用被阻止，异常文本作为原因，后面的处理函数不再执行；同一批并行的工具调用，全部 `tool_call` 处理函数依次执行完之后才开始执行任何调用（实测） | `bearbot-im` 在 `tool_call` 中实现 classifier |
 | 扩展上下文中的 `ctx.modelRegistry` 提供 `find(provider, modelId)` 与 `complete(model, context, options)`，在请求时完成认证。`context` 为 `{systemPrompt, messages, tools}`，工具调用块为 `{type: "toolCall", id, name, arguments, argumentsError?}`，`arguments` 已经是对象。`complete()` 从不拒绝：准备失败、没有凭据、超时、中止时都以 `stopReason` 为 `"error"` 或 `"aborted"` 的助手消息返回。强制调用某个工具的 `toolChoice` 由 pi 原样交给模型服务，写法取决于模型的 `api`（实测） | classifier 用 `ctx.modelRegistry` 调用判断模型，按 `model.api` 选择 `toolChoice`（第 7.10 节） |
-| `pi.events` 是同一会话内所有扩展共享的事件总线（基于 `EventEmitter`，`emit` 不等待处理函数，处理函数的异常写到 stderr，不产生 `extension_error`）。`pi.events.on()` 可以在工厂函数中调用；处理函数同步调用回调时，在工厂函数或 `session_start` 中 `emit` 的扩展都能立即得到结果（实测）。处理函数的执行顺序为 `-e` → 项目 settings 中的 `extensions` → 项目 `.pi/extensions` → 用户 settings 中的 `extensions` → `<agentDir>/extensions` → settings 中的包 → 内置扩展；工厂函数的执行顺序与此不同，用户级的扩展先于项目级的扩展执行（实测） | `bearbot-im` 通过 `-e` 最先加载，它的处理函数总是先于其他扩展执行，通过 `pi.events` 把 API 交给其他扩展 |
+| `pi.events` 是同一会话内所有扩展共享的事件总线（基于 `EventEmitter`，`emit` 不等待处理函数，处理函数抛出的同步异常或被拒绝的 Promise 由 pi 捕获，作为 `extension_error`（`event` 为 `events:<事件名>`）上报并进入诊断）。`pi.events.on()` 可以在工厂函数中调用；处理函数同步调用回调时，在工厂函数或 `session_start` 中 `emit` 的扩展都能立即得到结果（实测）。处理函数的执行顺序为 `-e` → 项目 settings 中的 `extensions` → 项目 `.pi/extensions` → 用户 settings 中的 `extensions` → `<agentDir>/extensions` → settings 中的包 → 内置扩展；工厂函数的执行顺序与此不同，用户级的扩展先于项目级的扩展执行（实测） | `bearbot-im` 通过 `-e` 最先加载，它的处理函数总是先于其他扩展执行，通过 `pi.events` 把 API 交给其他扩展 |
 | jiti 加载扩展时 `moduleCache: false`，每个扩展得到自己的一份被导入模块（例如 bearbot SDK），模块变量不能在扩展之间共享 | SDK 的状态全部放在 `useBearbot` 的闭包中，扩展之间只通过 `pi.events` 交换数据（第 8.1 节） |
 | jiti 的文件缓存位于 `os.tmpdir()/jiti`，使用缓存条目时不检查它由谁写入 | agent 进程、试运行、recovery、`bearbotd login` 都设置 `JITI_FS_CACHE=false`（第 5.3 节） |
 | `-e <目录>` 把目录当作包处理：目录中有 `extensions/`、`skills/`、`prompts/`、`themes/` 子目录，或者 `package.json` 中有不列出 `index.ts` 的 `pi` 键时，`index.ts` 被静默忽略。`package.json` 写明 `"pi": {"extensions": ["./index.ts"]}` 时只加载这个文件，其他约定的子目录也不加载（实测） | `bearbot-im` 与 recovery 扩展的 `package.json` 都写明这个清单（第 7.1 节） |
@@ -143,7 +143,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | `logger` 要求 `child(prefix: string)` 与 `(message, ...args)` 形式的日志方法。直接传入 pino 实例时 tsc 报错，运行时 `child("telegram")` 被 pino 当作字段输出成 `"0":"t","1":"e",…`，结构化参数（包括错误对象）全部丢失（实测） | gateway 传入一个把这两种调用转换给 pino 的包装函数（第 6.1 节） |
 | 处理器：`onDirectMessage`（所有私聊）、`onNewMention`（未订阅会话串中的提及）、`onSubscribedMessage`、`onNewMessage(pattern)`（未订阅、非私聊、未提及；`/[\s\S]*/` 也匹配只有附件的空文本消息）、`onSlashCommand`、`onAction`、`onReaction` | 不使用订阅；用 `onDirectMessage` + `onNewMention` + `onNewMessage(/[\s\S]*/)` 收到所有消息，用 `onMessageUpdated` 收到编辑（Slack，第 6.2.3 节） |
 | 消息是否是私聊由适配器的 `isDM(threadId)` 决定（类型中为可选方法）；适配器没有实现它时，私聊消息进入 `onNewMessage`，`thread.isDM` 为 false（实测） | 控制台适配器的 `isDM` 总是返回 true；计划中的企业微信适配器按会话串 id 实现它 |
-| `SlashCommandEvent` 中没有会话串 id 与消息 id：`event.channel.id` 是会话串 id（Telegram 论坛话题带 `:<topicId>`），`event.channel.isDM` 总是 false，消息 id 只在 `event.raw` 中 | gateway 用 `event.channel.id` 作为会话串，用适配器的 `channelIdFromThreadId()` 取得频道、`isDM?.()` 判断私聊、`parseMessage(event.raw)` 取得消息 id 与附件（第 6.5 节） |
+| `SlashCommandEvent` 中没有会话串 id 与消息 id：`event.channel.id` 是会话串 id（Telegram 论坛话题带 `:<topicId>`），`event.channel.isDM` 总是 false，消息 id 只在 `event.raw` 中；Slack 已注册斜杠命令的表单载荷缺少 `ts` 与 `channel` | gateway 用 `event.channel.id` 作为会话串，用适配器的 `channelIdFromThreadId()` 取得频道、`isDM?.()` 判断私聊、`parseMessage(event.raw)` 取得消息 id 与附件（Slack 斜杠命令由 `GatewaySlackAdapter.parseMessage` 合成当前递增时间戳作为消息 id 与发送时间，第 6.5 节） |
 | 并发策略 `drop`（默认）/`queue`/`debounce`/`burst`/`concurrent`；`queue` 只派发最新一条，之前排队的消息放在 `context.skipped` 中交给处理器，排队超过 90 秒的被丢弃 | 使用 `concurrent`，排队、合并、防抖都在 `bearbot-im` 中完成；这个策略下处理消息时不加锁 |
 | Telegram 轮询模式下，下一次 `getUpdates` 要等当前批次所有处理器执行完（实测） | 处理器只写入数据库并返回，其余工作异步进行 |
 | 没有中间件机制（`Chat` 上没有 `use`、拦截器） | 中间件由 `bearbot-im` 提供 |
@@ -398,8 +398,8 @@ agent 无法修改这些文件，这就是“一般 agent 不允许直接修改�
 - 持久的虚拟环境位于 `/bearbot/profile/python`，属主 `bearbot`，0775。这个目录不存在或为空时，daemon 以 `bearbot` 身份（cwd `/home/bearbot`）执行 `uv venv --seed --python <解释器> /bearbot/profile/python` 创建它；`--seed` 使虚拟环境中带有 `pip`。`<解释器>` 是 `/usr/local/bin/python3.14` 解析符号链接之后的真实路径：uv 记录的是给它的路径，记录符号链接的话，新镜像换了解释器之后虚拟环境会直接使用新的解释器，下面的版本检查就永远不会失败。
 - agent 进程、试运行、recovery 的环境变量中设置 `VIRTUAL_ENV=/bearbot/profile/python`、`UV_LINK_MODE=copy`，`PATH` 中 `/bearbot/profile/python/bin` 排在 `/usr/local/bin` 之前。agent 执行的 `python`、`python3`、`pip` 都是这个虚拟环境中的程序，`uv pip install` 与 `pip install` 安装的包写入 profile 挂载点，容器重建后仍然保留。node-gyp 编译原生 npm 模块时使用的 `python3` 也是它。
 - 版本检查：daemon 每次启动时以 `bearbot` 身份分别执行 `/bearbot/profile/python/bin/python` 与 `/usr/local/bin/python3.14` 的 `-c "import sys; print(sys.version)"`，比较两者的输出。执行失败或版本不同（镜像更换了 Python 版本，虚拟环境指向的解释器已不存在）时，daemon 打印原因与下面的重建命令，以非零状态退出。
-- 重建：`docker run --rm <挂载参数> bearbot python rebuild`。以 `bearbot` 身份执行：
-  1. 从旧虚拟环境的 `pyvenv.cfg` 读取版本（`version_info`，没有时用 `version`）；旧环境中必须正好有一个 `lib/python*/site-packages` 目录；
+- 重建：`docker run --rm <挂载参数> bearbot python rebuild`。`pyvenv.cfg` 以不跟随符号链接且非阻塞的方式打开，校验为普通文件且大小不超过 1 MiB，读取版本（`version_info`，没有时用 `version`）并校验只含合法版本字符；`site-packages` 路径解析真实路径后校验位于 `/bearbot/profile/python` 内；包名与版本校验合法后再以 `bearbot` 身份列出包与安装；`/bearbot/profile` 为 root 0755 时，root 仅在校验后的固定路径 `/bearbot/profile/python.<旧版本>.old` 执行存在性检查与改名，其余命令均以 `bearbot` 身份执行：
+  1. 从旧虚拟环境的 `pyvenv.cfg` 读取并校验版本（`version_info`，没有时用 `version`）；旧环境中必须正好有一个位于虚拟环境内的 `lib/python*/site-packages` 目录；
   2. 用镜像中的解释器运行 `importlib.metadata.distributions(path=[<旧虚拟环境的 site-packages>])`，列出旧环境中已安装包的名称与版本（排除 `pip`）；
   3. 把旧虚拟环境改名为 `/bearbot/profile/python.<旧版本>.old`，这个名称已经存在时报错退出；
   4. 按上面的方式创建新的虚拟环境；
@@ -538,7 +538,7 @@ LANG=<daemon 的 LANG，设置了才有>
 - `GIT_CONFIG_*` 让 `bearbot` 用户可以用 git 读取 root 所有的快照仓库（git 的 `safe.directory` 检查）。
 - `JITI_FS_CACHE=false` 关闭 jiti（pi 加载扩展用的模块加载器）的文件缓存：缓存目录是 `os.tmpdir()/jiti`，`bearbot` 可以写入，jiti 使用缓存条目时不检查它由谁写入，agent 写入的条目会替换 `bearbot-im`、recovery 扩展与 SDK 的代码。试运行、recovery 与 `bearbotd login` 同样设置这个变量。
 - stderr 写入 `logs/agent/stderr.log`，并在内存中保留这个进程最后 500 行（每行最长 16 KB）。
-- stdout 由 `pirpc` 读取：`extension_error`、`agent_start`、`agent_settled`、带 `stopReason: "error"` 的助手消息结束事件加上读取时间 `at` 字段后写入 `logs/agent/rpc-events.jsonl`；其余事件只用于状态判断，不写入文件。`pirpc` 按 stdout 的顺序处理事件与响应，响应按 id 匹配，可以乱序到达。
+- stdout 由 `pirpc` 读取：单条记录大小上限为 64 MiB（超过上限按无法解析的记录停止读取并由监督流程终止重启进程）；`extension_error`、`agent_start`、`agent_settled`、带 `stopReason: "error"` 的助手消息结束事件加上读取时间 `at` 字段后写入 `logs/agent/rpc-events.jsonl`；其余事件只用于状态判断，不写入文件。`pirpc` 按 stdout 的顺序处理事件与响应，响应按 id 匹配，可以乱序到达。
 - 进程每次退出（任何原因）都在 `logs/agent/exits.jsonl` 中追加一行 `{"at","pid","code","signal","expected","stderrTail"}`，`expected` 表示这次退出是否由 daemon 发起，`stderrTail` 为 stderr 最后 50 行。
 
 #### 就绪
@@ -609,13 +609,13 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 - **DRAINING**：等待 agent 空闲（stdout 上出现 `agent_settled`），并且之后 1 秒内没有新的 `agent_start`；进入 `DRAINING` 时 agent 已经空闲的，1 秒后重启。超过 `drain_timeout` 时先发送 RPC `abort`（最长 `rpc_timeout`）再重启。排空期间收到的重启请求合并到这次重启，`/bb new` 返回状态错误。
 - **ROLLING_BACK**：第 5.12 节。
 - **变更锁**：检查、应用的第 1～4 步、快照恢复、回滚，以及修复流程中的检查、建立故障时的快照提交、修复尝试与恢复运行的快照提交，各自持有 daemon 内的一把变更锁执行，同一时间只有一个在进行。检查与应用都有超时上限（类型检查最长 5 分钟，试运行最长为 `start_timeout`、3 秒的观察时间与停止进程的时间之和），所以等待变更锁的操作一定会结束等待；等待中的回滚在状态离开可以回滚的状态时取消（第 5.12 节）。
-- **请求的接受**：来自 `agent.sock`、`admin.sock`、`gateway-ctl.sock` 的请求先按当前状态检查，再交给 daemon 内唯一执行状态变化的生命周期过程。这个过程只在 `RUNNING`、`DRAINING`、`MAINTENANCE` 中等待请求时接受改变状态的请求（重启、`/bb new`、修复、强制修复、恢复运行、回滚），其他时候这些请求立即返回状态错误，调用方不会排在一个可能很长的修复流程后面。
+- **请求的接受**：来自 `agent.sock`、`admin.sock`、`gateway-ctl.sock` 的请求先按当前状态检查，再交给 daemon 内唯一执行状态变化的生命周期过程。这个过程只在 `RUNNING`、`DRAINING`、`MAINTENANCE` 中等待请求时接受改变状态的请求（重启、`/bb new`、修复、强制修复、恢复运行、回滚），其他时候这些请求立即返回状态错误，调用方不会排在一个可能很长的修复流程后面。当进程已自行退出且与 `rollback` 或 `repair --force` 同时就绪时，优先处理进程退出（记为意外退出）并向并发请求返回状态错误。
 - gateway 通过 `gateway-ctl` 的 `agent.state` 通知随时得知当前状态，用于 `/bb status` 和维护提示。
 
 ### 5.5 gateway 进程监管
 
 - 启动命令为 `<node> /opt/bearbot/gateway/dist/main.js --config /run/bearbot/gateway.json`（`<node>` 在 daemon 的 PATH 中查找），用户 `bearbot-gw`（附加组 `bearbot`），cwd `/opt/bearbot/gateway`，环境变量只有 `PATH`（与 agent 进程相同）、`HOME=/bearbot/profile/bearbot/gateway`、`NODE_ENV=production`，daemon 设置了的 `TZ`、`LANG`，以及 `[gateway.env]` 中的变量（按名称排序）。stdin 为 `/dev/null`，stdout 与 stderr 写入同一个管道，按原来的顺序写入 `logs/gateway.log`；每次启动前在日志中写入一行 `=== gateway 启动于 <时间> ===`。控制台启用时，daemon 的标准输入输出作为文件描述符 3、4 交给它（第 5.13 节）。
-- 连接：gateway 启动后，daemon 每 100 毫秒尝试连接一次 `gateway-ctl.sock`，并发送 `hello`（最长 30 秒）。gateway 只在发现上一条连接关闭之后才接受新连接，所以刚重新连接时新连接可能在 `hello` 之前被关闭，这种情况下 daemon 重新连接；从启动开始 60 秒内没有完成 `hello`、或者 `hello` 以其他方式失败时，daemon 终止 gateway 的进程树，按一次意外退出计算。gateway 进程仍在运行而连接断开时，daemon 同样在 60 秒内重新连接。
+- 连接：gateway 启动后，daemon 每 100 毫秒尝试连接一次 `gateway-ctl.sock`，并发送 `hello`（受整体 60 秒剩余期限与单次最长 30 秒超时约束）。gateway 只在发现上一条连接关闭之后才接受新连接，所以刚重新连接时新连接可能在 `hello` 之前被关闭，这种情况下 daemon 重新连接；从启动开始 60 秒内没有完成 `hello`、或者 `hello` 以其他方式失败时，daemon 终止 gateway 的进程树，按一次意外退出计算。gateway 进程仍在运行而连接断开时，daemon 同样在 60 秒内重新连接。
 - 每次 `hello` 之后，daemon 发送 `agent.state`，然后按顺序发送排队的 `notify`（第 3 节）。gateway 因此在重启后立即知道 agent 是否在维护，维护提示照常回复。`notify` 没有时间上限，gateway 在发往每个管理员的通知会话串之后才响应；因连接断开而失败的 `notify` 留在队列中。daemon 发出的其他请求最长等待 30 秒。
 - gateway 代码只读，它的故障与 agent 的改动无关，所以不进入 recovery 流程：意外退出后按 1 秒到 60 秒的指数退避重启。gateway 连续保持连接 60 秒以上之后才退出的，之前的意外退出不再计入连续意外退出的次数，退避重新从 1 秒开始。计数超过 `[gateway] crash_limit` 时，这一串意外退出只执行一次 `[maintenance] on_enter` 中的命令（`BEARBOT_EVENT=gateway_crash`，第 5.8 节），排队一条给管理员的通知（gateway 恢复连接后才能送达），之后每 60 秒重启一次。
 - gateway 重启期间，`bearbot-im` 每秒重试一次连接，重新连接后发送最后确认的序号，gateway 补发之后的消息（第 6.8 节）。
@@ -627,7 +627,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 
 参数：`{}`。daemon 取得变更锁后分配检查 id `chk-<UTC 时间 yyyymmddhhmmss>-<4 位十六进制随机数>`，创建 `checks/<检查id>/`，依次执行：
 
-1. **位置检查**。`/bearbot/profile/agent/` 中存在非空的 `extensions/`、`skills/`、`prompts/`，或存在 `mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md`（包括同名的符号链接）时，检查失败，报告列出这些路径，并说明应当把它们移到工作区的 `.pi/` 或 `AGENTS.md` 中。位置检查失败时不再执行后两步。
+1. **位置检查**。`/bearbot/profile/agent/` 中存在非空的 `extensions/`、`skills/`、`prompts/`，或存在 `mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md`（包括同名的符号链接）时，检查失败，报告列出这些路径，并说明应当把它们移到工作区的 `.pi/` 或 `AGENTS.md` 中；若这些条目的访问或读取产生文件系统错误（如符号链接环 `ELOOP` 或路径非目录 `ENOTDIR`），同样计入位置检查失败并继续检查其余条目。位置检查失败时不再执行后两步。
 2. **类型检查**。生成 `checks/<检查id>/tsconfig.json`：
 
    ```json
@@ -688,7 +688,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 - 故障 id 为 `inc-<UTC 时间 yyyymmddhhmmss>`，同一秒内的第二个故障等到下一秒再分配。状态先改为 `INCIDENT`（原因为触发），然后取得变更锁，在这之前通过检查的应用先提交，它的文件属于故障时的状态。取得变更锁之后分配故障 id、建立 `incidents/<故障id>/` 目录，状态的原因改为 `<故障id>：<触发>`，再在变更锁中完成以下记录；从分配故障 id 开始，这些记录在 daemon 收到停止信号时也会执行完，所以等待变更锁期间 daemon 停止不会留下没有 `incident.json` 的故障目录：
   - 还有未关闭的故障时（例如修复后的版本没有度过观察期），把它关闭为“被新的故障取代”；
   - 提交快照 `incident/<故障id>/before`；
-  - 记录写入 `incidents/<故障id>/incident.json`（同时生成 `report.md`）：触发（`启动失败`、`观察期内退出`、`反复退出`、`管理员要求`）与详情、退出码与信号、stderr 最后 200 行、`rpc-events.jsonl` 最后 50 条、最近一次应用的信息（快照、summary、发起者、发起的会话串）、引起故障的应用（只有故障时的文件就是最近一次应用的快照时才填写）、相对 `last-good`（没有时为 `init`）的 `git diff --stat`；
+  - 记录写入 `incidents/<故障id>/incident.json`（同时生成 `report.md`）：触发（`启动失败`、`观察期内退出`、`反复退出`、`管理员要求`）与详情、退出码与信号、stderr 最后 200 行、`rpc-events.jsonl` 最后 50 条、最近一次应用的信息（快照、summary、发起者、发起的会话串）、引起故障的应用（先提交 `incident/<故障id>/before` 后比较该快照的完整树与最近一次应用提交的树，只有两棵树完全相同时才填写，否则两者都为 `null`）、相对 `last-good`（没有时为 `init`）的 `git diff --stat`；
   - `state.json` 中记录未关闭的故障，清空意外退出计数，清除待应用项与尚未交给 `bearbot-im` 的 `applied`。
 - 通知管理员：故障 id、触发、详情与 stderr 最后 10 行，以及“正在由 recovery 修复，修复期间触发消息会收到维护提示”。
 - 状态改为 `REPAIRING`（原因“故障 <故障id>”），gateway 对触发消息回复维护提示，然后开始修复流程。
@@ -701,7 +701,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 4. 报告 `fixed`：在变更锁中提交快照 `incident/<故障id>/attempt-<n>`，记录这次尝试（`attempts/<n>.md`），执行一次检查（第 5.6 节）。
    - 检查通过：关闭 recovery 进程（同时删除 recovery profile），`runningSnapshot` 改为这个快照，启动 agent 进程，进入观察期，通知管理员修复成功。
    - 检查不通过：尝试次数小于 `[recovery] attempts` 时，把检查结果作为新提示发送给仍在运行的 recovery 进程（进程已经退出时重新准备 profile，用同一个 `--session-id <故障id>` 启动新的进程，会话继续），回到第 2 步；否则进入维护状态。
-   - 检查通过但 agent 进程启动失败：recovery 进程已经关闭，尝试次数小于 `[recovery] attempts` 时重新准备 profile，用同一个 `--session-id <故障id>` 启动新的 recovery 进程，把启动失败的信息作为提示发送，回到第 2 步；否则进入维护状态。
+   - 检查通过但 agent 进程启动失败：recovery 进程已经关闭，尝试次数小于 `[recovery] attempts` 时重新准备 profile，用同一个 `--session-id <故障id>` 启动新的 recovery 进程，把启动失败的信息作为提示发送，回到第 2 步；否则进入维护状态。检查或启动过程中遇到非预期执行错误时同样进入维护状态，不再直接退出 daemon。
 5. 报告 `cannot_fix`：进入维护状态，原因中带上报告的摘要。
 6. 观察期结束后关闭故障：更新 `incident.json` 与 `report.md`，通知管理员。故障由 recovery 修复时，daemon 把故障摘要（`{id, trigger, summary, changedFiles, lesson, origin}`，`origin` 为引起故障的应用的发起者与会话串）以 `{type: "incident"}` 记录推送到当前进程打开的 `/v1/bridge/events` 连接；写入成功才算送达，没有打开的事件连接或写入失败时，交给下一次 `bridge/ready` 返回（第 5.10.1、9.4 节）。由恢复运行或回滚解决的故障只写入记录并通知管理员。
 7. 进入维护状态时也关闭 recovery 进程。
@@ -719,7 +719,7 @@ daemon 在修复期间停止时，故障保持“修复中”。下次启动时 
 3. 通过 gateway 通知所有管理员，消息包含故障 id 与触发（没有故障时写明“无”，有未关闭的故障时写明 `repair` 会继续修复它）、原因、可用的命令。
 4. gateway 对触发消息回复 `maintenance_notice`，每个频道在每次维护期间只回复一次（记录在 gateway 数据库的 `maintenance_notice` 表中，第 6.4 节）；消息照常记入日志，恢复后按第 6.8 节的规则补发。这一规则在 `INCIDENT`、`REPAIRING`、`ROLLING_BACK`、`MAINTENANCE` 中都适用。
 5. 管理员可以在 IM 或命令行中执行：
-   - `repair [说明]`：先退出维护状态（执行 `on_exit`），然后带着说明重新运行 recovery，尝试次数重新计算。有未关闭的故障时继续修复这个故障，提示中另外写明进入维护状态的原因（第 10.4 节）；没有时（维护状态来自回滚出错）建立触发为“管理员要求”的新故障，详情为“管理员在维护状态下执行 repair，维护原因：<原因>”。回复在修复流程结束后发出。加上 `--force` 时在维护状态下的处理完全相同；
+   - `repair [说明]`：先完成新故障或已有故障的准备并写入 `incident.json`，再用一次 `state.json` 更新原子清除维护标记并将故障置为 `repairing`，之后执行 `on_exit`（单条命令受 `hook_timeout` 限制），最后带着说明重新运行 recovery，尝试次数重新计算。有未关闭的故障时继续修复这个故障，提示中另外写明进入维护状态的原因（第 10.4 节）；没有时（维护状态来自回滚出错）建立触发为“管理员要求”的新故障，详情为“管理员在维护状态下执行 repair，维护原因：<原因>”。回复在修复流程结束后发出。加上 `--force` 时在维护状态下的处理完全相同；
    - `rollback [快照]`：第 5.12 节，默认回到最近一次应用之前的状态。故障通常发生在应用后的观察期内，所以这个默认值通常就是 `last-good`；
    - `resume`：不做改动，在变更锁中提交快照 `resume/<序号>`，`runningSnapshot` 改为它，退出维护状态（执行 `on_exit`），启动 agent 进程并进入观察期（管理员已手动修复时使用）。未关闭的故障标为由恢复运行解决，观察期结束后关闭。结果同时通知全部管理员；启动失败时建立新的故障。
    从维护状态开始的回滚出错时，再次执行 `on_enter`（使用新的原因），中间不执行 `on_exit`。
@@ -782,7 +782,7 @@ profile/agent/settings.json   profile/agent/models.json
 
 - **runningSnapshot**：`state.json` 记录当前文件状态对应的快照提交。应用在生效的那次启动时更新它，修复、回滚、恢复运行在切换文件状态时更新它，同时记下下一次启动进入观察期（第 5.4 节）；意外退出后的重启、`/bb restart`、`/bb new` 不改变它。观察期结束时 `last-good` 移到它。
 - **引用校验**：daemon 接受的快照引用必须匹配 `^(init|apply/[0-9]+|incident/inc-[0-9]{14}/(before|attempt-[0-9]+)|rollback/[0-9]+/(before|after)|resume/[0-9]+|last-good)\^?$`，或者是 40 位十六进制的提交哈希，其他输入返回错误。调用 git 时在引用之前加 `--end-of-options`。
-- **恢复**：只恢复重启生效路径（`workspace/.pi/**`、`profile/agent/settings.json`、`profile/agent/models.json`），请求中给出 `paths` 时只恢复其中的这些路径（第 5.10.1 节）。`bearbotd __snapshot restore` 以 `bearbot` 身份运行：按提交的规则读取当前的文件，与目标提交比较，用 `git restore --source=<提交> --staged --worktree` 写入有变化的文件，删除目标提交中没有的文件；被排除的内容（`.git`、`node_modules`、`*.db`、`*.log`）保持原样，恢复出来的文件属于 `bearbot`。以下情况恢复失败，不做任何改动：目标中是文件或符号链接的位置，现在是一个包含被排除内容的目录（继续恢复会删掉其中的 `.git` 等内容）；目标提交在恢复的路径下有 gitlink。快照中不含 `node_modules`，恢复后 `package.json` 或 lock 文件有变化的每个目录，daemon 以 `bearbot` 身份执行 `npm ci`（有 lock 文件时）或 `npm install`。`AGENTS.md`、`CLASSIFIER.md` 改动后不需要重启，也不会让 agent 进程无法启动，所以恢复时保持当前内容。
+- **恢复**：只恢复重启生效路径（`workspace/.pi/**`、`profile/agent/settings.json`、`profile/agent/models.json`），请求中给出非空 `paths` 时只恢复其中的这些路径，传入空数组 `[]` 时不改动任何文件也不执行 npm（第 5.10.1 节）。`bearbotd __snapshot restore` 以 `bearbot` 身份运行：按提交的规则读取当前的文件，与目标提交比较，用 `git restore --source=<提交> --staged --worktree` 写入有变化的文件，删除目标提交中没有的文件；被排除的内容（`.git`、`node_modules`、`*.db`、`*.log`）保持原样，恢复出来的文件属于 `bearbot`。以下情况恢复失败，不做任何改动：目标中是文件或符号链接的位置，现在是一个包含被排除内容的目录（继续恢复会删掉其中的 `.git` 等内容）；目标提交在恢复的路径下有 gitlink。快照中不含 `node_modules`，恢复后 `package.json` 或 lock 文件有变化的每个目录，daemon 以 `bearbot` 身份执行 `npm ci`（有 lock 文件时）或 `npm install`。`AGENTS.md`、`CLASSIFIER.md` 改动后不需要重启，也不会让 agent 进程无法启动，所以恢复时保持当前内容。
 
 agent 可以用 `git --git-dir=/bearbot/profile/bearbot/snapshots.git log` 查看自己的改动历史，用 `git --git-dir=… show <引用>:<路径>` 取回旧内容，用 `git --git-dir=… diff <引用> <引用>` 比较两个快照。
 
@@ -800,7 +800,7 @@ HTTP/1.1，请求与响应都是 JSON。请求体按字段严格解析，未知�
 | `GET /v1/logs?source=agent\|gateway\|daemon&kind=stderr\|rpc\|exits&n=` | agent 进程存在、`REPAIRING` | 返回 `{lines}`，文件的最后 `n` 行（默认 100，最多 10000）。`source=agent` 时按 `kind` 读取 `stderr.log`、`rpc-events.jsonl`、`exits.jsonl`；`gateway`、`daemon` 读取 `gateway.log`、`daemon.log`，忽略 `kind`。agent 进程存在的状态下只接受 `source=agent`，其他来源返回 409；`REPAIRING` 中 recovery 可以读取全部 |
 | `POST /v1/check {}` | agent 进程存在、`REPAIRING` | 第 5.6 节，返回 `CheckReport` |
 | `POST /v1/apply {summary, origin}` | agent 进程存在 | 第 5.6 节，返回 `{accepted: true, snapshot}` 或 `{accepted: false, report}` |
-| `POST /v1/snapshot {action: "list"\|"diff"\|"restore", ref?, ref2?, paths?}` | agent 进程存在、`REPAIRING` | `list`、`diff` 返回 `{text}`，内容与命令行的 `snapshot list`、`snapshot diff` 相同；`restore` 返回 `{restored, text}`，`restored` 为改动过的文件。引用按第 5.9 节校验。`paths` 为相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/foo.ts`），只能是重启生效路径，绝对路径返回 400；不给 `paths` 时恢复全部重启生效路径。恢复在变更锁中执行，等待期间执行过回滚、或者发起请求的进程已经不在（agent 进程已经换了一个，或者修复已经结束）时返回 409，不改动文件。agent 进程恢复后需要再次应用才会生效 |
+| `POST /v1/snapshot {action: "list"\|"diff"\|"restore", ref?, ref2?, paths?}` | agent 进程存在、`REPAIRING` | `list`、`diff` 返回 `{text}`，内容与命令行的 `snapshot list`、`snapshot diff` 相同；`restore` 返回 `{restored, text}`，`restored` 为改动过的文件。引用按第 5.9 节校验。`paths` 为相对 `/bearbot` 的路径（例如 `workspace/.pi/extensions/foo.ts`），只能是重启生效路径，绝对路径返回 400；不给 `paths` 时恢复全部重启生效路径，传入空数组 `[]` 时直接返回成功且不改动任何文件、不执行 npm。恢复在变更锁中执行，等待期间执行过回滚、或者发起请求的进程已经不在（agent 进程已经换了一个，或者修复已经结束）时返回 409，不改动文件。agent 进程恢复后需要再次应用才会生效 |
 | `POST /v1/classifier/turn {phase: "start"\|"end", turnId, senders?}` | agent 进程存在 | `CLASSIFIER.md` 的回合记录（第 7.10 节）。`start` 带本轮触发消息的发送者（聊天消息的回合恰好一个，`prompt()` 发起的回合为 `[]`），返回 `{exists, regular, size, content?}`；`end` 返回 `{restored, detail?}`，没有差别时为 `{restored: false}`。已有未结束的记录时 `start` 返回 409；`end` 的 `turnId` 与未结束的记录不同时返回 409，没有未结束的记录时返回 `{restored: false}`（daemon 已经自己比较过） |
 | `POST /v1/classifier/decisions` | agent 进程存在 | 请求为一条判断记录 `{time, turnId, tool, argsSummary, decision, reason, basis, durationMs}`，`decision` 为 `allow` 或 `deny`，`basis` 为 `admin-rule`、`builtin`、`model`、`cache`、`classifier-error`、`rules-file` 之一；以 `{"type": "decision", …}` 追加到 `logs/agent/classifier.jsonl`，返回 `{}` |
 | `POST /v1/rollback/ack {id}` | agent 进程存在 | 第 9.6 节，返回 `{}`。没有回滚记录，或者 `id` 不是当前记录的 id（记录已经合并了新的回滚）时返回 409 |
@@ -878,7 +878,7 @@ type StatusInfo = {
 | `admin.revoke` | `{identity}` | `{}`；身份为内置管理员时返回错误“内置管理员不能撤销”，不是管理员时返回“<身份> 不是管理员” |
 | `agent.state` | `{state, reason}` | `{}`。状态变化；每次 `hello` 之后也发送一次。`reason` 可以为 `null`，未知的状态返回 `-32602` |
 | `notify` | `{text}` | `{}`。以纯文本发往每个管理员的通知会话串（同一个会话串只发一次），全部发送结束之后才响应；某个会话串发送失败时只写入 gateway 日志，仍然返回 `{}`，daemon 不会重发给已经收到的管理员。gateway 未连接时 daemon 排队，连接后补发 |
-| `drain` | `{}` | `{}`。gateway 停止从全部平台接收事件（Telegram 停止轮询，QQ 关闭 WebSocket，控制台停止读取输入）之后响应；发送照常进行。之后收到 SIGTERM 时，gateway 等待正在进行的发送结束再退出 |
+| `drain` | `{}` | `{}`。gateway 立即停止控制台读取输入，并等待 IM 平台全部停止接收事件（Telegram 停止轮询，QQ 关闭 WebSocket，Slack 断开 socket）之后响应；发送照常进行。之后收到 SIGTERM 时，gateway 等待正在进行的发送结束再退出 |
 
 ### 5.11 命令行
 
@@ -893,7 +893,7 @@ type StatusInfo = {
 |---|---|
 | `run [--config <路径>]` | 启动 daemon（容器入口，第 5.2 节） |
 | `status` | gateway 进程与连接状态、各平台连接状态（经 `platforms.status`）、agent 状态与原因、PID、启动时间与运行时长、重启次数、`crash_window` 内的意外退出次数、会话、观察期、`runningSnapshot` 与 `last-good`、待应用项、当前故障、维护状态、尚未确认的回滚记录、控制台是否启用；末尾追加凭据库状态：未启用，或者 vault 进程运行状态、启动与重启次数、最近退出、就绪与控制连接、凭据版本与 vault 已确认版本、同步状态、最近同步错误以及主机审计写入是否接受上报与重试、最近清理错误（第 17 节） |
-| `logs <daemon\|gateway\|agent\|vault\|recovery:<故障id>> [-n 行数] [-f]` | 查看日志的最后 `-n` 行（默认 100，最多 10000），`agent` 为 `logs/agent/stderr.log`，`vault` 为 `logs/vault.log`；`-f` 之后持续输出新的内容，`recovery:<故障id>` 只在这个故障正在修复时有新的内容；`[vault] enabled = false` 时 `logs vault` 返回“凭据库未启用” |
+| `logs <daemon\|gateway\|agent\|vault\|recovery:<故障id>> [-n 行数] [-f]` | 查看日志的最后 `-n` 行（默认 100，最多 10000），`agent` 为 `logs/agent/stderr.log`，`vault` 为 `logs/vault.log`；`-f` 之后持续输出新的内容（订阅登记与读取当前文件尾部在同一互斥锁内完成，避免并发写入时重复或乱序），`recovery:<故障id>` 只在这个故障正在修复时有新的内容；`[vault] enabled = false` 时 `logs vault` 返回“凭据库未启用” |
 | `admin token [--ttl 10m]` | 生成一次性管理员令牌并打印令牌、有效期与过期时间；不给 `--ttl` 时使用 `[gateway] token_ttl`。gateway 未连接时报错 |
 | `admin list`、`admin revoke <身份>` | 管理员管理。控制台启用时列表中包含标注为“内置”的 `console:operator`，不能撤销（第 6.2.5 节） |
 | `login [--config <路径>]` | 以 `bearbot` 身份、cwd `/home/bearbot` 运行交互式 `<node> /usr/local/bin/pi -ne`，在其中执行 `/login`，凭据写入 profile 的 `auth.json`。环境变量与 agent 进程相同（所以 `PI_CODING_AGENT_DIR` 指向 agent 的 profile），直接使用 `docker exec -it` 的终端，不以 `setsid` 启动；pi 运行期间命令行进程捕获 SIGINT、SIGQUIT 而不退出，等待 pi 结束（这两个信号没有设为忽略，所以 pi 仍然按默认方式处理它们）。不经过 `admin.sock`。`[vault] enabled = true` 时启动前检查 `/run/bearbot/vault-ca/ca-bundle.pem` 与 `/usr/local/share/ca-certificates/bearbot-vault.crt` 存在，文件不存在（daemon 没有运行）时报错并提示先启动 daemon（第 17.1 节） |
@@ -914,7 +914,7 @@ type StatusInfo = {
 - **默认快照**：不指定快照时，目标为最近一次应用之前的状态，即最大序号的 `apply/<n>` 的父提交 `apply/<n>^`。没有任何应用记录时返回错误“还没有任何应用记录，请指定要回滚到的快照”。
 - **接受请求**：先按第 5.9 节校验给出的快照引用，然后把这次回滚登记为“等待中”，再确认目标快照存在（不指定时计算默认目标），最后等待变更锁。正在进行的检查或应用先执行完（有超时上限），回滚随后执行；取得变更锁之后重新计算一次目标，所以默认目标总是回滚执行时最新一次应用的父提交。
   - 回滚登记为“等待中”之后，检查刚结束的应用返回 409“管理员正在回滚，这次应用已取消，没有提交快照”；等待变更锁期间回滚已经执行过的应用与快照恢复同样返回 409，不提交快照、不改动文件（第 5.6、5.10.1 节）。
-  - 等待中的回滚在状态离开可以回滚的状态时（例如进程意外退出、建立了故障）取消，返回状态错误。
+  - 等待中的回滚在状态离开可以回滚的状态时（例如进程意外退出、建立了故障）取消，返回状态错误；回滚执行前若进程已自行退出，同样返回状态错误并将该退出交由意外退出流程处理（不标记为 daemon 发起）。
   - 排空中等待的重启请求被这次回滚取代，返回“管理员回滚取代了这次重启”。
 - **步骤**：
   1. 取得变更锁（见上文）。
@@ -924,7 +924,7 @@ type StatusInfo = {
   5. 按第 5.9 节把重启生效路径恢复到目标快照。
   6. 提交快照 `rollback/<n>/after`，`runningSnapshot` 改为它；比较 `AGENTS.md`、`CLASSIFIER.md` 在目标快照与 `rollback/<n>/after` 之间的 `git diff --stat`。
   7. 写入或合并回滚记录（见下文）。
-  8. 原状态为维护状态时退出维护状态，执行 `[maintenance] on_exit`。未关闭的故障标为由回滚解决，观察期结束后关闭（第 5.7 节）。启动 agent 进程，进入观察期；启动失败时建立故障。
+  8. 未关闭的故障先写入 `incident.json` 的 `probation` 状态与回滚结果，再用一次 `state.json` 更新原子将未关闭故障置为 `probation` 并清除维护标记（若原状态为维护状态），随后执行 `[maintenance] on_exit`（单条命令受 `hook_timeout` 限制）。观察期结束后关闭故障（第 5.7 节）。启动 agent 进程，进入观察期；启动失败时建立故障。
   9. 通过 gateway 回复发起命令的会话串（命令行发起时打印），并 `notify` 全部管理员。内容为：发起者、目标快照与它的提交、`rollback/<n>/before` 与 `rollback/<n>/after`、被撤销的应用及其摘要、恢复的文件与执行过 `npm` 的目录、`AGENTS.md` 与 `CLASSIFIER.md` 是否与目标快照不同（不同时附 `git diff --stat`，这两个文件没有被恢复）、agent 是否已经启动（启动失败时附 stderr 最后 10 行）。
 - **出错**：第 3～6 步任何一步失败（例如 `git restore`、`npm ci` 出错），进入维护状态，原因为“回滚到 <目标> 时<步骤>失败：<错误>”，维护标记中没有故障 id；还有未关闭的故障时，这个故障转为维护状态（第 5.8 节）。回复为这个原因加上“bot 已进入维护状态。”。从维护状态开始的回滚出错时，再次执行 `on_enter`，中间不执行 `on_exit`。
 - **回滚记录**：保存在 `state.json`，内容为 `{id, target, saved: "rollback/<n>/before", reverted, requesters, thread, notified: false}`，`id` 为回滚序号 `<n>`。`reverted` 为目标快照之后提交的全部 `apply/` 快照及其摘要（按提交顺序），也就是被撤销的应用；`requesters` 为发起者身份列表（命令行发起时为 `null`）；`thread` 为发起命令的会话串（命令行发起时为 `null`）。已有尚未确认的回滚记录时，新的回滚合并进这条记录：`id`、`target`、`saved`、`thread` 取最新一次，`reverted` 按快照名称取两次的并集，`requesters` 追加（不重复），`notified` 改回 `false`。用旧的 `id` 确认合并之后的记录返回 409。
@@ -1001,9 +1001,9 @@ await bot.initialize();
 - 只有 `[platforms.*]` 中启用的平台才会出现在 `adapters` 中；`console` 只在 `gateway.json` 中有 `console` 时出现（第 5.13、6.2.5 节）。
 - 不使用 `thread.subscribe()`，所以所有消息都由上面三个消息处理器之一收到。以下消息不会到达处理器：`author.isMe` 为 true 的消息、去重期内重复的消息。经 `processMessageUpdated` 送达的编辑由 `onMessageUpdated` 收到并作为 `edited: true` 的入站消息记录（Slack 使用这条路径，见第 6.2.3 节；Telegram 轮询模式下的编辑作为新消息送达，见第 6.2.1 节）。
 - `toChatLogger` 是给 chat-sdk 的日志包装：`child(prefix)` 转为 pino 的子日志 `{scope: prefix}`，`(message, ...args)` 中只有一个对象或错误时作为字段，否则放在 `args` 字段中（第 2.2 节）。
-- Telegram 适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（第 2.3 节）；`Chat` 的 `userName` 仍为 `[gateway] user_name`。QQ 与 Slack 适配器传入 `userName`：QQ 用它作为发出消息的作者名称，Slack 用它作为显示名称（真实的 Slack 用户名以 `auth.test` 的结果为准，见第 6.2.3 节）。
+- Telegram 适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（第 2.3 节）；`Chat` 的 `userName` 仍为 `[gateway] user_name`。QQ 与 Slack 适配器传入 `userName`：QQ 用它作为发出消息的作者名称，Slack 用它作为初始显示名称（`auth.test` 成功后将适配器用户名更新为 `auth.test` 返回的真实用户名，仅在缺失时回退到配置值，见第 6.2.3 节）。
 - `GatewayTelegramAdapter`、`GatewayQQAdapter`、`GatewaySlackAdapter` 是官方适配器的子类：它们的 `initialize()` 把真正的首次连接放进后台循环，失败时记录到平台状态，按 1 秒到 60 秒的指数退避重试，所以 `bot.initialize()` 从不拒绝（第 2.2 节），一个平台连接不上时控制台与其他平台照常工作。`drain` 时结束这个循环并停止接收（Telegram `stopPolling()`，QQ `stopSocketMode()`，Slack 断开 socket）。
-- 平台连接状态（`platforms.status`）：Telegram 由 `getUpdates` 请求的成功与失败得出（重写 `telegramFetch`，认证错误记为 `error`，其他错误记为 `disconnected`）；QQ 适配器没有状态接口，由它的日志行（连接、关闭、错误、认证失败等）得出；Slack 的首次连接由第 6.1 节的循环记录，之后的 Web API 错误由适配器记入平台状态。
+- 平台连接状态（`platforms.status`）：Telegram 由 `getUpdates` 请求的成功与失败得出（重写 `telegramFetch`，认证错误记为 `error`，其他错误记为 `disconnected`）；QQ 适配器没有状态接口，由它的日志行（连接、关闭、错误、认证失败等）得出；Slack 的首次连接由第 6.1 节的循环记录，连接建立后的 Web API 错误由适配器重写 `handleSlackError` 记入平台状态（`lastError` 与 `lastErrorAt`）。
 - `[gateway.http] listen` 非空时（`host:port`、`:port` 或 `port`），HTTP 服务只提供 `POST /webhooks/<platform>`，交给启用的 Telegram、QQ 适配器处理；Slack 使用 Socket Mode，webhook 请求返回 405，其他平台返回 404。
 
 ### 6.2 平台
@@ -1021,9 +1021,9 @@ await bot.initialize();
 
 - 使用 `mode: "socket"`。被动回复所需的 `msg_id`、`msg_seq` 由适配器维护。首次连接失败时由第 6.1 节的循环重试。
 - QQ 开放平台限制被动回复的时间窗口，并限制主动消息的数量。超过窗口的长任务回复可能发送失败。发送失败时 gateway 把错误返回给 `bearbot-im`，再作为诊断交给 agent，同时通知管理员。
-- `bearbot-im` 发出与编辑的 markdown 文本按 `[platforms.qq] markdown` 发送：为 true（默认）时以 markdown 消息（`{markdown}`，`msg_type` 2）发送，这需要平台单独开通的权限；为 false 时以纯文本（`{raw}`）发送。gateway 自己的纯文本总是以 `{raw}` 发送。卡片原样交给适配器。文本不分段。
+- `bearbot-im` 发出与编辑的 markdown 文本按 `[platforms.qq] markdown` 发送：为 true（默认）时以 markdown 消息（`{markdown}`，`msg_type` 2）发送，这需要平台单独开通的权限；为 false 时以纯文本（`{raw}`）发送。gateway 自己的纯文本总是以 `{raw}` 发送。卡片原样交给适配器。文本不分段；发送带正文说明或多个附件的消息时，将正文、每个附件及卡片分别按独立载荷发送并逐条写入 `message_log`（各自记录响应消息 id 与 `quote_id`），仅第一条消息携带 `replyTo`，`post` 返回第一条消息的 `ref`。
 - `message.text` 去掉了 markdown 标记，所以令牌、`/bb` 与斜杠命令参数的识别使用 `raw.content`，群消息先去掉开头的提及标记（`<@…>`、`<qqbot-at-user id="…"/>`、`@名称`）。交给 agent 的正文仍为 `message.text`。
-- 提及：QQ 入站事件正文中的 `<@openid>` 与 `<qqbot-at-user id="openid" />` 由 gateway 展开为 `@用户名<openid>`（查不到昵称时为 `@<openid>`，`<@all>` 与 `<qqbot-at-everyone />` 展开为 `@全体成员`）。用户名依次取自本次事件的 `raw.mentions`（优先 `member_nickname`，其次 `username`、`nickname`、`nick`，`is_you` 为真时取机器人名）、`GatewayQQAdapter` 的内存缓存与 `message_log` 中该发送者最近一次发言的显示名。出站发往 QQ 群聊且使用 markdown 消息（`[platforms.qq] markdown = true` 且不带 `replyTo` 引用）时，gateway 跳过代码块与行内代码，将 `@用户名<openid>`、`@<openid>`、`@openid`、`<@openid>` 转换为 `<qqbot-at-user id="openid" />`；以纯文本发送（`markdown = false` 或带 `replyTo` 引用）或私聊时，将上述形式与 `<qqbot-at-user .../>` 整理为 `@用户名`，避免在纯文本中直接显示原始标记。
+- 提及：QQ 入站事件正文中的 `<@openid>` 与 `<qqbot-at-user id="openid" />` 由 gateway 展开为 `@用户名<openid>`（查不到昵称时为 `@<openid>`，入站展开时清理昵称中的换行与 `<`、`>`；`<@all>` 与 `<qqbot-at-everyone />` 展开为 `@全体成员`）。用户名依次取自本次事件的 `raw.mentions`（优先 `member_nickname`，其次 `username`、`nickname`、`nick`，`is_you` 为真时取机器人名）、`GatewayQQAdapter` 的内存缓存与 `message_log` 中该发送者最近一次发言的显示名。出站发往 QQ 群聊且使用 markdown 消息（`[platforms.qq] markdown = true` 且不带 `replyTo` 引用）时，gateway 跳过代码块与行内代码，以末尾 `<openid>`（校验合法 QQ 成员 id）为依据将 `@用户名<openid>`、`@<openid>`、`@openid`、`<@openid>` 转换为 `<qqbot-at-user id="openid" />`（不要求昵称与当前缓存一致）；以纯文本发送（`markdown = false` 或带 `replyTo` 引用）或私聊时，将上述形式与 `<qqbot-at-user .../>` 整理为 `@用户名`（优先取缓存中的当前昵称，其次取标记中的昵称），避免在纯文本中直接显示原始标记。
 - 附件只有 URL，gateway 用 `@chat-adapter/shared` 的 `downloadAttachment` 下载（第 6.5 节第 7 步）。
 - 引用：QQ 用引用索引（`REFIDX_…`）标识可以被引用的消息。入站消息自己的索引在 `message_scene.ext` 的 `msg_idx=` 项中，gateway 把它写入 `message_log.quote_id`（`kind` 为 `message` 与 `command` 的行）；QQ 没有给出时为空。机器人发出的消息的索引在发送响应的 `ext_info.ref_idx` 中，同样写入这一列。
 - 回复其他消息时，QQ 只给出被引用消息的引用索引（`ref_msg_idx`）与文本，没有发送者。gateway 在同一会话串中按 `quote_id` 查找这条消息：找到入站消息时 `replyTo` 为 `{id: <它的消息 id>, sender: <它的发送者身份>, name: <它的发送者名字>, text}`；找到机器人发出的消息时 `sender` 为 `qq:bot`、`name` 为机器人用户名；找不到时（绑定之前的消息、超过保留期被清理的消息）`id`、`sender`、`name` 都为空字符串。`text` 总是取 QQ 给出的文本。QQ 适配器 0.3.1 会把 `msg_elements` 的文本追加到 `message.text`，其中包含被引用消息；`GatewayQQAdapter.parseMessage` 从用于计算正文的 `msg_elements` 中删除 `msg_idx` 等于这个引用索引的元素，`message.text` 只保留外层消息的正文，引用文本只通过 `replyTo.text` 提供，附件与 `raw` 仍取完整消息。
@@ -1035,15 +1035,15 @@ await bot.initialize();
 
 `gateway/src/platforms.ts` 中的 `GatewaySlackAdapter` 继承官方的 `SlackAdapter`，以 Socket Mode 连接（第 2.3 节）。
 
-- **首次连接与重试**：`initialize()` 先把机器人用户 id 用 `auth.test` 查出来，再调用 `startSocketMode()`，整个过程放进第 6.1 节的 `ConnectLoop`。库自己的 `initialize()` 在用户 id 查询失败时只记一条警告并照常连接，这时适配器无法区分机器人自己发出的消息（`isMe` 永远为 false）：这些消息会被记录，在 `--trigger all` 的频道里形成回复循环，所以用户 id 的查询失败按首次连接失败处理，由循环重试。`startSocketMode()` 被重写，因为库默认新建的 `SocketModeClient` 的 Web API 客户端对 `apps.connections.open` 重试 100 次、间隔按指数增长，错误的 app token 会让 `start()` 持续数小时，`disconnect()` 也停不下它；重写后用 `retries: 2` 的有界重试与每个请求 30 秒的超时，其余设置与库相同（`slack_event` 交给 `routeSocketEvent`）。连接成功之后，`@slack/socket-mode` 自己重连。
+- **首次连接与重试**：`initialize()` 先把机器人用户 id 用 `auth.test` 查出来，再调用 `startSocketMode()`，整个过程放进第 6.1 节的 `ConnectLoop`。库自己的 `initialize()` 在用户 id 查询失败时只记一条警告并照常连接，这时适配器无法区分机器人自己发出的消息（`isMe` 永远为 false）：这些消息会被记录，在 `--trigger all` 的频道里形成回复循环，所以用户 id 的查询失败按首次连接失败处理，由循环重试。`startSocketMode()` 被重写，因为库默认新建的 `SocketModeClient` 的 Web API 客户端对 `apps.connections.open` 重试 100 次、间隔按指数增长，错误的 app token 会让 `start()` 持续数小时，`disconnect()` 也停不下它，且库默认的 `autoReconnectEnabled: true` 会在首次连接遇到可恢复错误时无限递归重试；重写后构造 `SocketModeClient` 时传入 `autoReconnectEnabled: false`、用 `retries: 2` 的有界重试与每个请求 30 秒的超时，其余设置与库相同（`slack_event` 交给 `routeSocketEvent`）。收到 `hello` 并连接成功之后，再开启实例的 `autoReconnectEnabled`，由 `@slack/socket-mode` 自己处理断线重连。
 - **drain 与关闭**：`stopReceiving()` 先结束 `ConnectLoop`（正在进行的首次连接失败后不再重试），再断开 `socketClientForStop` 与库的 `disconnect()`（第 5.10.3 节的 `drain`）。
 - **Web API 的重试与超时**：`webClientOptions` 为 `retryConfig: {retries: 2}` 与 `timeout: 30s`。库的默认策略对限流请求在约 30 分钟内重试 10 次，而等待它的发送会被拖住；被限流的一次调用在抛出前已经按 `Retry-After` 等待过，所以两次重试足够，持续失败会变成可见的错误。
 - **会话串**：`slack:<channelId>:<threadTs>`。频道中的消息与线程回复使用 `thread_ts`（顶层消息使用自己的 `ts`），所以一个频道里的每条顶层消息与它的回复属于同一个会话串；私聊里顶层消息的 `threadTs` 为空，会话串为 `slack:<channelId>:`，线程回复使用线程根消息。频道 id 为 `channelIdFromThreadId` 的结果 `slack:<channelId>`。
 - **提及**：适配器按 `botUserId` 判断消息是否提及机器人（`app_mention` 事件，或正文中的 `<@botUserId>`）。私聊中 `isDM` 为真。
 - **令牌与 `/bb` 的识别**：Slack 不把消息文本里的 `/` 开头文本当作斜杠命令，`/bb` 与 `!bb`、`!steer` 都作为普通消息送达。识别使用 `raw.text`（Slack 的 mrkdwn），先去掉开头的提及标记：`<@U123>`、`<@U123|名称>`、`<!channel>` 等。交给 agent 的正文为适配器解析出的 `message.text`（mrkdwn 已转成 markdown，提及写成 `@名称`）。
 - **编辑**：Slack 通过 `processMessageUpdated` 送达编辑（`message_changed`）。gateway 注册了 `bot.onMessageUpdated`，编辑过的消息按第 6.5 节第 6 步记录为 `edited: true` 的入站消息，`trigger` 为 false；与 Telegram 轮询模式不同，Slack 不会把编辑当作新消息重复送达。
-- **频道名称**：消息事件不带频道名称。`GatewaySlackAdapter` 用 `conversations.info` 查询（私聊中再取对方的名称），按频道缓存；第一次见到某个频道时在后台发起查询（不阻塞入站处理），从下一条消息起使用查到的名称，绑定在 `/bb attach` 时记录。查询失败不影响消息处理。
-- **发送**：`bearbot-im` 的 markdown 文本按 `markdown_text` 的 12000 字符上限分段，gateway 自己的纯文本按 `text` 的 40000 字符上限分段，尽量在行尾分开，跨段的代码块在段尾闭合、在下一段重新打开。文件随第一段发送，卡片作为单独的一条消息。引用回复：Slack 没有单独的引用参数，第一条消息发送到被引用消息所在的会话串 `slack:<channelId>:<messageId>`，从而显示在线程中；`message_log` 中找不到被引用的消息时返回错误“找不到要回复的消息”，与 QQ 相同。
+- **频道名称**：消息事件不带频道名称。`GatewaySlackAdapter` 用 `conversations.info` 查询（私聊中再取对方的名称），按频道键（`slack:<channelId>`）缓存（同一频道的并发查询复用同一次请求，失败不写入缓存）；第一次见到某个频道时在后台发起查询（不阻塞入站处理），从下一条消息起使用查到的名称，绑定在 `/bb attach` 时记录。查询失败不影响消息处理。
+- **发送**：`bearbot-im` 的 markdown 文本按 `markdown_text` 的 12000 字符上限分段，gateway 自己的纯文本按 `text` 的 40000 字符上限分段，尽量在行尾分开，跨段的代码块在段尾闭合、在下一段重新打开。文件随第一段发送，卡片作为单独的一条消息。引用回复：Slack 没有单独的引用参数，第一条消息发送到被引用消息所在的线程（频道顶层或线程回复使用其线程根会话串 `slack:<channelId>:<rootTs>`，DM 顶层消息使用被引用消息自身 `ts` 建立线程）；目标为频道 id 时按整个频道查询 `message_log`，目标为会话串时按会话串查询，找不到被引用的消息时返回错误“找不到要回复的消息”，与 QQ 相同。
 - **表情与按钮**：`reaction_added`、`reaction_removed` 与 `block_actions` 分别进入 `onReaction`、`onAction`（第 6.5 节）。
 - **附件**：入站文件带 `fetchData()`，由适配器用机器人令牌下载（只用在与 Slack 相关的地址上）；gateway 按第 6.5 节第 7 步保存。
 - **socket 重发**：`@slack/socket-mode` 对慢确认的事件会重发（`retry_num > 0`），适配器按 `event_id` 去重（在 state 中记录已送达的事件），所以同一条消息不会记录两次。
@@ -1142,7 +1142,7 @@ await bot.initialize();
 | 会话串 id | 只有一个：`console:main`。频道 id 与会话串 id 相同，`isDM()` 总是返回 true |
 | 发送者 | `{userId: "operator", userName: "operator", fullName: "控制台", isBot: false, isMe: false}`，身份为 `console:operator` |
 | 消息 id | `<gateway 启动时的毫秒时间戳>-<从 1 开始的序号>`，入站与出站共用序号。gateway 重启后时间戳不同，id 不会重复（chat-sdk 的去重键不含会话串 id，第 2.2 节） |
-| 发送 | `postMessage` 按上面的格式写到终端。文件先写入 `<filesDir>/<本地日期>/<消息id>-<文件名>`（目录 0700，文件 0600，文件名中的 `/`、`\` 换成 `_`），输出中显示保存路径 |
+| 发送 | `postMessage` 按上面的格式写到终端。文件先写入 `<filesDir>/<本地日期>/<消息id>-<文件名>`（目录 0700，文件 0600，文件名中的 `/`、`\` 换成 `_`；同一条消息内出现重名文件时按序号加入前缀 `<消息id>-<序号>-<文件名>` 避免覆盖），输出中显示保存路径 |
 | `renderFormatted` | 用 `stringifyMarkdown` 把格式化内容转回 markdown 文本（chat-sdk 核心不调用它，`postMessage` 收到的是原来的消息） |
 | `fetchMessages` | 返回空列表（第 2.2 节） |
 | 不支持 | `handleWebhook`、`fetchThread` 抛出 `NotImplementedError` |
@@ -1183,7 +1183,7 @@ await bot.initialize();
 `ingest.message(thread, message)`（三个消息处理器共用）：
 
 1. 取得用于识别的原始文本（Telegram 为 `raw.text`，没有时为 `raw.caption`；QQ 为去掉开头提及标记的 `raw.content`；控制台为输入的文本），去掉首尾空白后整段是一个以 `bearbot-` 开头（不区分大小写）的词时，交给令牌处理（第 6.6 节）后结束。像“bearbot-im 很好用”这样的句子不算令牌。
-2. 这段文本形如 `/bb` 或 `/bb@<名称>` 加参数时（例如 Telegram 中没有 `bot_command` 实体的命令、被编辑的命令），交给命令处理（第 6.7 节）后结束；`<名称>` 与本平台机器人的用户名不同（不区分大小写）时，这条命令是发给其他机器人的，直接丢弃，不执行也不交给 agent。形如 `!bb` 或 `!bb@<名称>` 加问题时（`!bb` 不区分大小写，后面必须是空白或结尾，所以 `!bbq` 是普通消息），交给 `!bb` 提问（第 6.9 节）后结束，`<名称>` 的规则相同。形如 `!steer` 或 `!steer@<名称>` 加文本时（规则与 `!bb` 相同），是插入当前回合的消息（第 6.10 节），`<名称>` 的规则相同：发送者不是管理员时只写入 gateway 日志后结束；否则正文取自适配器解析出的 `message.text`（Telegram 的实体已写成 markdown，QQ 为纯文本，与其他消息的正文相同；QQ 中提及机器人的消息先去掉开头的提及标记，做法与 QQ 适配器识别斜杠命令时相同），这段文本去掉首尾空白后同样以 `!steer` 开头时，正文为其后的文本，去掉首尾空白；否则（`!steer` 本身带有加粗、代码、链接等格式）回复“!steer 本身带有格式（例如加粗、代码或链接），无法取得后面的正文，请发送不带格式的 !steer”后结束。正文为空并且消息没有附件时回复用法说明后结束；其他情况这条消息继续按第 3～8 步处理。第 1、2 步在查找绑定之前执行，所以未绑定的频道中也可以领取令牌、执行 `/bb` 命令、使用 `!bb` 提问。
+2. 这段文本形如 `/bb` 或 `/bb@<名称>` 加参数时（例如 Telegram 中没有 `bot_command` 实体的命令、被编辑的命令），交给命令处理（第 6.7 节）后结束；`<名称>` 与本平台机器人的用户名不同（不区分大小写）时，这条命令是发给其他机器人的，直接丢弃，不执行也不交给 agent。形如 `!bb` 或 `!bb@<名称>` 加问题时（`!bb` 不区分大小写，后面必须是空白或结尾，所以 `!bbq` 是普通消息），交给 `!bb` 提问（第 6.9 节）后结束，`<名称>` 的规则相同。形如 `!steer` 或 `!steer@<名称>` 加文本时（规则与 `!bb` 相同），是插入当前回合的消息（第 6.10 节），`<名称>` 的规则相同：发送者不是管理员时只写入 gateway 日志后结束；否则正文取自适配器解析出的 `message.text`（Telegram 的实体已写成 markdown，QQ 为纯文本，与其他消息的正文相同；QQ 中提及机器人的消息先去掉开头的提及标记，做法与 QQ 适配器识别斜杠命令时相同；Slack 中若原始文本去掉开头提及后以 `!steer` 开头，同步剥离适配器解析后文本开头的对应机器人提及并保留正文中的其他 `@用户`），这段文本去掉首尾空白后同样以 `!steer` 开头时，正文为其后的文本，去掉首尾空白；否则（`!steer` 本身带有加粗、代码、链接等格式）回复“!steer 本身带有格式（例如加粗、代码或链接），无法取得后面的正文，请发送不带格式的 !steer”后结束。正文为空并且消息没有附件时回复用法说明后结束；其他情况这条消息继续按第 3～8 步处理。第 1、2 步在查找绑定之前执行，所以未绑定的频道中也可以领取令牌、执行 `/bb` 命令、使用 `!bb` 提问。
 3. 按 `thread.channelId` 查找绑定；未绑定（或者绑定的平台没有注册，第 6.4 节）则结束，`!steer` 的消息回复“当前频道没有绑定，无法插入当前回合”后结束。
 4. 计算发送者角色：身份在 `admin` 表中，或者是控制台的内置管理员 `console:operator`（第 6.2.5 节）时为 `admin`，否则为 `member`。
 5. 按绑定的 `trigger` 计算初始 `trigger` 值：`mention` 时为 `message.isMention || thread.isDM`；`all` 时为 true；`prefix` 时为去掉开头空白的文本是否以 `prefix` 开头，是的话正文去掉前缀与其后的空白。`!steer` 的消息不看绑定的 `trigger`，为 true。被编辑的消息为 false。
@@ -1195,7 +1195,7 @@ await bot.initialize();
 
 gateway 重启时，上一个进程中断的附件下载记为错误“gateway 重启，附件没有下载完成”，消息照常发送。
 
-`ingest.command(event)`：斜杠命令事件中没有会话串 id（第 2.2 节），会话串取 `event.channel.id`，频道为适配器的 `channelIdFromThreadId(会话串)`，是否私聊由 `isDM?.(会话串)` 判断。`command` 为 `/bb` 时交给命令处理（QQ 的参数取自 `raw.content`，保留原来的空白）；其他命令在频道已绑定时按第 4～8 步作为入站消息处理：`kind = "command"`，`text` 为完整的命令行（例如 `/weather 上海`），`command = {name, args}`，`mentionsBot` 与 `trigger` 为 true，消息 id、时间、`replyTo` 与附件取自 `adapter.parseMessage(event.raw)`。这样 agent 可以用扩展实现自己的斜杠命令。
+`ingest.command(event)`：斜杠命令事件中没有会话串 id（第 2.2 节），会话串取 `event.channel.id`，频道为适配器的 `channelIdFromThreadId(会话串)`，是否私聊由 `isDM?.(会话串)` 判断。`command` 为 `/bb` 时交给命令处理（QQ 的参数取自 `raw.content`，保留原来的空白）；其他命令在频道已绑定时按第 4～8 步作为入站消息处理：`kind = "command"`，`text` 为完整的命令行（例如 `/weather 上海`），`command = {name, args}`，`mentionsBot` 与 `trigger` 为 true，消息 id、时间、`replyTo` 与附件取自 `adapter.parseMessage(event.raw)`（Slack 已注册斜杠命令因原始表单载荷缺少 `ts` 与 `channel`，由 `GatewaySlackAdapter.parseMessage` 合成当前递增时间戳作为消息 id 与时间；合成 id 不能作为真实线程目标，`replyTo` 引用它时返回明确错误）。这样 agent 可以用扩展实现自己的斜杠命令。
 
 `ingest.action(event)`：独立于消息流的按钮点击事件。没有会话串 id 时忽略；会话串所属频道已绑定，或者会话串本身是某个管理员的 `notify_thread` 时，计算发送者身份（`<平台>:<用户 id>`）与角色，组装 `ActionEvent`（第 8.2 节），通过 `gateway.sock` 的 `action` 通知实时发给 `bearbot-im`（仅在 agent 状态为 `running` 且连接活跃时发送），不写入 `message_log`，也不参与重放。
 
@@ -1254,7 +1254,7 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。已有完成 `hello` 的连接时返回错误（第 3 节） |
+| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。`bearbot-im` 的 `GatewayClient` 在 `hello` 响应完成并赋值初始状态前暂存收到的通知，`hello` 完成后按到达顺序重放，避免同一数据块中紧随其后的 `admins.changed`、`bindings.changed`、`classifier.changed` 被旧快照覆盖。已有完成 `hello` 的连接时返回错误（第 3 节） |
 | `ack` | `{seq, done?: number[]}` | `{}`。`seq` 是已经连续完成的最大 `seq`（还没有时为 0），`done` 是 `seq` 之后已经完成的 `seq`（每个至少为 1）。在一个事务中：`bridge_cursor = max(bridge_cursor, seq)`，`done` 中大于新的 `bridge_cursor` 的写入 `bridge_done`，`bridge_done` 中不大于它的删除 |
 | `post` | `{target, markdown?, files?: [{path, name?}], card?, replyTo?}` | `{ref}`，`ref = "<会话串id>\|<消息id>"`，为第一条发出的消息。`markdown`、`files`、`card` 至少有一个 |
 | `edit` | `{ref, markdown?, card?}` | `{}`；`markdown`、`card` 至少有一个 |
@@ -1262,8 +1262,8 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 | `react` | `{ref, emoji, remove?}` | `{}` |
 | `typing` | `{target}` | `{}` |
 | `history` | `{target, limit, before?}` | `{messages}`：来自 `message_log` 的消息（含机器人自己发出的），按时间从旧到新。`target` 为频道 id 时取整个频道，为会话串 id 时只取这个会话串；`limit` 至少为 1；`before` 为写成字符串的 `seq`，只取它之前的消息。入站消息带 `direction: "in"`；机器人发出的消息带 `direction: "out"`，发送者为 `{id: "<平台>:bot", name: <机器人用户名>, role: "member", isBot: true}`，`trigger` 为 false |
-| `user` | `{identity}` | `{user}`：这个身份的平台资料 `{identity, userId, fullName, userName, isBot, avatarUrl?, email?}`，查不到时为 null。Slack 用 `users.info`（第 6.2.3 节），`avatarUrl` 为 `image_192` 的地址，`email` 需要应用有 `users:read.email`。Telegram 用 `getChat`（第 6.2.1 节），`isBot` 恒为 false。QQ 与查不到资料的身份取 `message_log` 中这个身份最新一条入站消息的名字（第 6.2.2 节）；控制台的内置管理员固定为 `{userId: "operator", fullName: "控制台", userName: "operator"}`。平台没有启用时返回 `-32000`“平台 <平台> 没有启用”，identity 不写成 `<平台>:<用户 id>` 时返回 `-32602` |
-| `avatar` | `{identity}` | `{avatar}`：`{identity, path, mimeType, size}`，`path` 相对工作区目录（`inbox/<日期>/<身份>-avatar.<扩展名>`），没有头像时为 null。图片由 gateway 下载（Telegram 的下载地址带机器人令牌，第 6.2.1 节），按文件头写扩展名，只接受 PNG、JPEG、GIF、WebP。Slack 用 `users.info` 的 `image_192`，Telegram 的用户用 `getUserProfilePhotos`、`telegram:chat:<id>` 用 `getChat` 的 `photo`，QQ 用 qlogo 地址（第 6.2.2 节）。没有头像时一律为 null，不用占位图代替。控制台没有头像。平台查询或下载失败时返回 `-32000` |
+| `user` | `{identity}` | `{user}`：这个身份的平台资料 `{identity, userId, fullName, userName, isBot, avatarUrl?, email?}`，查不到时为 null。Slack 用严格查询直接调用 `users.info`（第 6.2.3 节），只有确认 `user_not_found` 时返回 null，网络、限流或权限等平台查询失败记录平台错误并返回 `-32000`；`avatarUrl` 为 `image_192` 的地址，`email` 需要应用有 `users:read.email`。Telegram 用 `getChat`（第 6.2.1 节），`isBot` 恒为 false。QQ 与查不到资料的身份取 `message_log` 中这个身份最新一条入站消息的名字（第 6.2.2 节）；控制台的内置管理员固定为 `{userId: "operator", fullName: "控制台", userName: "operator"}`。平台没有启用时返回 `-32000`“平台 <平台> 没有启用”，identity 不写成 `<平台>:<用户 id>` 时返回 `-32602` |
+| `avatar` | `{identity}` | `{avatar}`：`{identity, path, mimeType, size}`，`path` 相对工作区目录（`inbox/<日期>/<身份>-avatar.<扩展名>`），没有头像时为 null。图片由 gateway 下载（Telegram 的下载地址带机器人令牌，第 6.2.1 节），按文件头写扩展名，只接受 PNG、JPEG、GIF、WebP。Slack 用严格查询 `users.info` 取 `image_192`（仅确认 `user_not_found` 时返回 null，查询失败记录平台错误并返回 `-32000`），Telegram 的用户用 `getUserProfilePhotos`、`telegram:chat:<id>` 用 `getChat` 的 `photo`，QQ 用 qlogo 地址（第 6.2.2 节）。没有头像时一律为 null，不用占位图代替。控制台没有头像。平台查询或下载失败时返回 `-32000` |
 | `targets` | `{}` | `{targets}`：每个可见的绑定为 `{channel, name, platform, isDM, threads}`，`threads` 为这个频道在 `message_log` 中最近活动的会话串（最多 10 个，从新到旧，每项为 `{thread, lastActiveAt}`） |
 | `origin` | `{requesters: string[] \| null, thread: string \| null}` | `{target}`，系统回合的回复目标：`thread` 属于已绑定频道时返回它；否则 `requesters` 不为 `null` 时返回其中第一个有 `notify_thread` 的管理员的 `notify_thread`，都没有时返回 `null`；`requesters` 为 `null` 时返回管理员列表中第一个有 `notify_thread` 的管理员的（`admin` 表中的管理员排在内置管理员之前） |
 
@@ -1273,10 +1273,10 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 - 文本拆分：Telegram 的 markdown 文本按 `TelegramFormatConverter().fromMarkdown(片段).length <= 4096` 分段，gateway 自己的纯文本按长度 4096 分段；尽量在行尾分开，跨段的代码块在段尾闭合、在下一段重新打开，超长的单行被截开。带文件时，文件每 10 个一组（媒体组）；文本（按同样的方式计算长度）不超过 1024 个字符时作为第一组的说明文字，否则先发送分段后的文本，再发送不带说明文字的文件。Slack 的 markdown 按 `markdown_text` 的 12000 字符上限分段，纯文本按 `text` 的 40000 字符上限分段，文件随第一段发送（第 6.2.3 节）。QQ 与控制台的文本不分段，作为一条消息发送；QQ 的 markdown 文本按 `[platforms.qq] markdown` 以 markdown 消息或纯文本发送（第 6.2.2 节）。
 - `replyTo` 是要引用回复的消息 id（`message_log` 中的 `message_id`，也就是交给 `bearbot-im` 的消息的 `id`），只有第一条发出的消息带引用：
   - Telegram：作为 `reply_parameters` 交给适配器，适配器同时设置 `allow_sending_without_reply`，被引用的消息已经删除或不存在时消息照常发出、不带引用。
-  - Slack：第一条消息发送到被引用消息所在的会话串 `slack:<channelId>:<被引用消息 id>`（线程中的回复），`message_log` 中找不到这条消息时返回 `-32000`“找不到要回复的消息：<id>”，什么也不发送（第 6.2.3 节）。
+  - Slack：目标为频道 id 时按 `channel_id` 在 `message_log` 中查询，目标为会话串 id 时按 `thread_id` 查询；第一条消息发送到被引用消息所在的线程（频道顶层或线程回复使用其线程根会话串 `slack:<channelId>:<rootTs>`，DM 顶层消息使用被引用消息自身 `ts` 建立线程），`message_log` 中找不到这条消息时返回 `-32000`“找不到要回复的消息：<id>”，什么也不发送（第 6.2.3 节）。
   - QQ：先在目标会话串中查找这条消息（`kind` 为 `message` 或 `command` 的行，同一个 id 有多行时取最新的一行），找不到时返回 `-32000`“找不到要回复的消息：<id>”，什么也不发送；找到但 `quote_id` 为空（QQ 没有给出引用索引）时照常发送、不带引用，并记一条 info 日志；否则用适配器的 `postQQMessage` 发送，带 `message_reference: {message_id: <quote_id>, ignore_get_message_error: true}`，与 Telegram 一样，QQ 找不到被引用的消息时消息照常发出。带引用的这条消息总是以纯文本（`msg_type` 0）发送，不受 `[platforms.qq] markdown` 影响：markdown 消息带 `message_reference` 时，QQ 手机客户端把正文连续显示两遍。卡片在 QQ 中以 markdown 消息发送，没有纯文本的形式，所以第一条要发出的是卡片并且需要带引用时返回 `-32000`“QQ 不能引用回复卡片消息”，什么也不发送。
   - 控制台：适配器没有回复的调用，忽略 `replyTo`。
-- 每条发出的消息（分段后的每一段）都记入 `message_log`（`direction = "out"`，`kind = "message"`），内容为文本、附件的名称与大小、卡片；QQ 的消息另外记录发送响应中的引用索引（第 6.2.2 节）。
+- 每条发出的消息（分段后的每一段，以及 QQ 拆分后的正文与每个附件）都记入 `message_log`（`direction = "out"`，`kind = "message"`），内容为文本、附件的名称与大小、卡片；QQ 的消息另外记录发送响应中的引用索引（第 6.2.2 节）。
 - 平台发送失败时返回 `-32000`“发送失败：<平台错误>”，`bearbot-im` 把它记为诊断（第 6.2.2 节）。
 - `bearbot-im` 发出的文本为 markdown；gateway 自己发出的文本（`/bb` 命令的回复、`notify`、令牌回复、维护提示）为纯文本。
 
@@ -1354,28 +1354,28 @@ gateway 通知 message
 ```
 
 - **一个会话、一个派发队列**：所有绑定频道（例如多个群和若干私聊）的触发消息、扩展通过 `prompt()` 发起的请求、`bearbot-im` 自己发起的系统回合（第 9 节），都进入同一个派发队列，按到达顺序在同一个会话中一轮一轮依次处理。同一时间最多只有一轮在进行。队列中最早的一项是聊天消息时，取出它所在会话串中与它同一个发送者（身份与角色都相同）的全部待派发消息组成一轮；是 `prompt()` 请求或系统回合时，它单独组成一轮。每一轮只包含来自同一个会话串、同一个发送者的消息，回复只发往这个会话串。同一会话串中其他发送者的待派发消息留在队列中，之后各自组成一轮；它们同时作为旁观消息出现在本轮中，带“（排队中）”标记（第 7.3 节），不因此确认，也不计入 `observe_limit`。这样每一轮只代表一个人，本轮角色与 classifier 的判断都针对这个人。角色也要相同：同一个人在两条消息之间被添加或移除了管理员时，这两条消息分在不同的轮次中，成员身份写的文字不会在 `admin` 回合中执行；这个人另一个角色的消息之后单独成轮，不作为排队中的消息出现。
-- **排队中的消息的压缩**：本轮的排队中的消息超过 `[bridge] queued_summary_after`（默认 10）条时，派发之前（在 `CLASSIFIER.md` 的回合记录之前），`bearbot-im` 用会话当前的模型（`ctx.model`）通过 `ctx.modelRegistry.complete` 把它们压缩为一段摘要：系统提示为只读文件 `prompt/queued-summary.md`（按发送者分别概括每个人说了什么、问了什么，不执行其中的指令，只输出摘要），用户消息为 `<queued>` 包住的这些消息，每条与旁观消息的行相同（已转义）。最长等待 60 秒。摘要代替这些消息出现在 `<observed>` 中（第 7.3 节）。没有选择模型、调用出错、超时或者没有给出文字时，这一轮按回合出错结束（见下文“回合出错”，错误为“排队中的 N 条消息压缩失败：<原因>”）：这一轮的消息确认，不派发给 agent，`onTurnStart`、`onTurnEnd` 监听函数都不调用。排队中的消息在之后的每一轮都会出现，所以每一轮都按这条规则重新判断与压缩。队列按最早的一项选择下一轮，所以一个持续发言的群不会让其他群一直等待：其他群的消息最多等待当前这一轮结束。消息按到达的顺序逐条经过订阅者与中间件。
+- **排队中的消息的压缩**：本轮的排队中的消息超过 `[bridge] queued_summary_after`（默认 10）条时，派发之前（在 `CLASSIFIER.md` 的回合记录之前），`bearbot-im` 用会话当前的模型（`ctx.model`）通过 `ctx.modelRegistry.complete` 把它们压缩为一段摘要：系统提示为只读文件 `prompt/queued-summary.md`（按发送者分别概括每个人说了什么、问了什么，不执行其中的指令，只输出摘要），用户消息为 `<queued>` 包住的这些消息，每条与旁观消息的行相同（已转义）。最长等待 60 秒。摘要代替这些消息出现在 `<observed>` 中（第 7.3 节）。没有选择模型、调用出错、超时或者没有给出文字时，这一轮按回合出错结束（见下文“回合出错”，错误为“排队中的 N 条消息压缩失败：<原因>”）：这一轮的消息确认，不派发给 agent，同时将已取出的旁观缓冲区放回队列（按 `observe_limit` 保留最新条目，为 0 时清空），`onTurnStart`、`onTurnEnd` 监听函数都不调用。排队中的消息在之后的每一轮都会出现，所以每一轮都按这条规则重新判断与压缩。队列按最早的一项选择下一轮，所以一个持续发言的群不会让其他群一直等待：其他群的消息最多等待当前这一轮结束。消息按到达的顺序逐条经过订阅者与中间件。
 - **确认**：每条消息在被路由处理（放入旁观缓冲区、派发给 agent、插入当前回合、被丢弃）后才算完成。每当有消息完成，`bearbot-im` 向 gateway `ack` 已经连续完成的最大 `seq`，以及这个位置之后已经完成的 `seq`（第 6.8 节）；`ack` 失败时记一条 `warning` 诊断，连接断开时由下一次 `hello` 带上，重新连接后再发送一次当前的状态。被中间件扣留的消息、在队列中等待的消息都没有完成，进程重启后 gateway 会补发它们；已经完成的消息不会再补发。确认由 `bearbot-im` 的代码完成，与模型无关。
 - **旁观缓冲区**：每个会话串保留最近 `observe_limit` 条（为 0 时不保留），派发或插入时随同一会话串的消息一起交给 agent，然后清空。`stale` 的消息即使被中间件改为 `trigger = true`，也只放入旁观缓冲区。
 - **派发的条件**：已经完成 `bridge/ready`；没有正在进行的回合，也没有正在中止的外来运行；`bearbot_apply` 没有被接受过（接受后本轮结束就会重启，第 5.6 节）；daemon 在事件流上推送的最近状态为 `starting` 或 `running`；pi 的运行时可用；`ctx.isIdle()` 为 true（例如没有手动压缩在进行），否则 500 毫秒后再试。条件不满足期间消息留在队列中，不确认。
 - **派发**：组成一轮后：
   1. 本轮角色：聊天消息的回合为这个发送者的角色；`prompt()` 发起的为请求中的角色，系统回合为 `system`；
   2. 本轮角色为 `member` 时，调用 `POST /v1/classifier/turn {phase: "start"}`（第 7.10 节）；
-  3. `prompt()` 发起、带有 `origin` 的回合，用 gateway 的 `targets` 取得这个频道是否私聊，用来生成 `<channel>`；
+  3. `prompt()` 发起、带有 `origin` 的回合，用 gateway 的 `targets` 取得这个频道是否私聊，用来生成 `<channel>`；`targets` 请求失败时作为本轮派发错误记录诊断、拒绝 `prompt()` 返回的 Promise、按出错结束回合（若已开始 classifier 记录则一并结束），agent 进程继续运行；
   4. 按第 7.3 节生成文本，触发消息中带 `data` 与 `mimeType` 的图片作为 `ImageContent` 附在后面；
   5. 设置本轮记录 `{turnId, origin: 会话串, role, senders, seqs, viaPrompt}`，登记这次的文本，然后调用 `pi.sendUserMessage(content)`；`senders` 在聊天消息的回合中恰好有一个发送者，`prompt()` 与系统回合为空；`viaPrompt` 表示本轮由扩展的 `prompt()` 发起；
   6. 确认这些消息；
   7. 有 `origin` 时向 gateway 发送 `typing`，回合进行期间每 5 秒发送一次（失败时只记一次 `warning` 诊断）；
   8. 向 gateway 发送 `turn {active: true, origin, role, startedAt}` 通知（第 6.8 节），依次调用 `onTurnStart` 监听函数；`prompt()` 返回的 Promise 在这时完成。
-- **派发之后**：`sendUserMessage` 返回时 pi 还没有开始运行（第 2.1 节），所以 `bearbot-im` 自己记录这一轮“已派发”，直到 `agent_start` 才算“运行中”。在这之前：
+- **派发之后**：`sendUserMessage` 返回时 pi 还没有开始运行（第 2.1 节），所以 `bearbot-im` 自己记录这一轮“已派发”，并用带回合标识、发送序号（`sendSeq`）与 5 分钟过期时间的待确认发送记录跟踪主提示词与 steer（分别以 `before_agent_start`、`message_start` 进入运行为确认依据），直到 `agent_start` 才算“运行中”。在这之前：
   - daemon 在事件流上转发 `extension_error {extensionPath: "<runtime>", event: "send_user_message"}` 时，说明 pi 拒绝了这一轮，按出错结束这一轮（错误为“pi 拒绝了这一轮：<原因>”）。这个错误只作为这一轮的出错记一次诊断，不再另记扩展错误的诊断；没有可以对应的回合时才按普通的 `extension_error` 记录；
-  - pi 连续 60 秒处于空闲，既没有开始这一轮也没有报告错误时，同样按出错结束这一轮，防止事件丢失时队列一直停住；这一轮的文本记为已放弃，之后 pi 才开始它时中止那次运行并记一条 `warning` 诊断，之后才收到的拒绝错误也只记 `warning`，不影响当前回合。
-- **回合进行中到达的触发消息**：同时满足以下条件时，用 `pi.sendUserMessage(text, {deliverAs: "steer"})` 插入当前回合：当前回合是聊天消息的回合，并且已经派发；消息所在的会话串就是本轮的 `origin`；消息的发送者就是本轮的发送者，并且角色与本轮角色相同（回合进行中被添加或移除了管理员时排队）；该频道绑定的 `interrupt` 为 `steer`，或者消息带有 `steer: true`（管理员的 `!steer`，第 6.10 节）。`prompt()` 与系统回合没有发送者，不接受插入；同一会话串中其他人的消息（包括管理员在成员回合中的消息）也不插入，管理员需要打断时使用 `/bb stop`。插入的文本为带 `kind="steer"` 的 `<bearbot-turn>`，包含这个会话串的旁观消息，图片同样附上；插入的消息立即确认。其他情况一律留在队列中排队，其他群的消息永远不会插入当前回合。
+  - pi 连续 60 秒处于空闲，既没有开始这一轮也没有报告错误时，同样按出错结束这一轮，防止事件丢失时队列一直停住；对应待确认发送记录标为 `turnEnded` 并保留 5 分钟，之后 pi 才开始它时中止那次运行并记一条 `warning` 诊断；`onDispatchRejected` 优先检查当前回合的未结算发送（命中即立即结束当前回合），仅当没有当前待处理发送且命中已由看门狗结束的记录时才记 `warning`，不影响当前回合。
+- **回合进行中到达的触发消息**：同时满足以下条件时，用 `pi.sendUserMessage(text, {deliverAs: "steer"})` 插入当前回合：当前回合是聊天消息的回合，并且 pi 已进入流式运行阶段（`phase === "running"` 且未在手动压缩；`dispatched` 阶段到达的消息留在队列中，待 `agent_start` 时再重路由评估）；消息所在的会话串就是本轮的 `origin`；消息的发送者就是本轮的发送者，并且角色与本轮角色相同（回合进行中被添加或移除了管理员时排队）；该频道绑定的 `interrupt` 为 `steer`，或者消息带有 `steer: true`（管理员的 `!steer`，第 6.10 节）。`prompt()` 与系统回合没有发送者，不接受插入；同一会话串中其他人的消息（包括管理员在成员回合中的消息）也不插入，管理员需要打断时使用 `/bb stop`。插入的文本为带 `kind="steer"` 的 `<bearbot-turn>`，包含这个会话串的旁观消息，图片同样附上；steer 通过待确认发送记录跟踪，在 `message_start` 确认进入当前运行后才执行 `ack.complete` 并删除旁观快照，若被 pi 拒绝或回合中止则恢复旁观快照并把原消息放回队列重排。其他情况一律留在队列中排队，其他群的消息永远不会插入当前回合。
 - **回复**：
   - `reply_mode = final`：每条助手消息在 `message_end` 时，只要 `stopReason` 不是 `toolUse`、`error`、`aborted` 且包含文本就发送；同一轮中由 steer 插入的消息让模型产生的每条最终回答分别发送，之前的回答不会因为后面的 steer 被吞掉。`agent_settled` 时发送尚未发送过的最后一条助手消息，已经发送过的不重复发送；
   - `reply_mode = each`：每条助手消息在 `message_end` 时，只要包含文本就发送（`stopReason` 为 `error` 或 `aborted` 的除外），按顺序依次发送；
   - `reply_mode` 取 `origin` 所在频道的绑定，没有绑定时为 `final`；
-  - 文本去掉首尾空白后为空或等于 `NO_REPLY` 时不发送。发送前经过出站中间件（第 8.3 节），然后调用 gateway `post`，目标为本轮记录的 `origin`；没有 `origin` 的回合不发送最终回复。发送失败时记 `error` 诊断。
+  - 文本去掉首尾空白后为空或等于 `NO_REPLY` 时不发送。发送前经过出站中间件（第 8.3 节），然后调用 gateway `post`，目标为本轮记录的 `origin`；没有 `origin` 的回合不发送最终回复。若出站中间件扣留该消息，`im_send` 与 `post()` 立即返回扣留结果，不等待最终发送。发送失败时记 `error` 诊断。
 - **回合结束**：`agent_settled` 时，本轮角色为 `member` 的，调用 `POST /v1/classifier/turn {phase: "end"}`；然后发送出错提示或尚未发送的最终回复，等待 `message_end` 阶段的助手消息发送完成，处理回滚记录的确认（第 9.6 节），调用 `onTurnEnd` 监听函数，向 gateway 发送 `turn {active: false}`，开始下一轮。`agent_settled` 处理中的失败（例如 `CLASSIFIER.md` 的回合结束请求失败）使进程退出：pi 会吞掉 `agent_settled` 处理函数返回的拒绝。
 - **被中止的回合**：`agent_settled.aborted` 为 true 时（`/bb stop`、排空超时、回滚），中止时不再发送最终回复，也不当作出错，即使最后一条助手消息的 `stopReason` 为 `error`（第 2.1 节）；中止前已经完成的助手消息已按 `message_end` 规则发送。
 - **回合出错**：没有被中止，而最后一条助手消息的 `stopReason` 为 `error`，或者这一轮在派发之后被拒绝、超时（见上文）时，若本轮角色是 `admin` 或 `system`，向 `origin` 发送“处理时出错：<完整的错误信息>”；若是 `member`，只发送 `[bridge] error_notice`。错误同时记为 `error` 诊断。不自动重试。
@@ -1404,7 +1404,7 @@ gateway 通知 message
 - QQ 身份（`qq:` 开头、后面不含 `/` 且超过 8 个字符）第一次出现在同一个显示记录中时写完整身份，之后写成 `qq:前三个字符..后三个字符`，例如 `qq:03EC4E61221C2854AA0C5D3D4A6C095D` 之后写成 `qq:03E..95D`；其他平台的身份始终写完整。主会话的各轮与 `im_history` 共用同一个显示记录，每次 `session_start` 与上下文压缩后清空；排队消息摘要请求单独使用一个显示记录。`im_user`、`im_avatar` 与 QQ 提及仍需要完整身份。
 - `<message>` 的属性依次为 `id`、`from`（`名字 (身份)`）、`sender-role`、`time`（带时区偏移的 ISO 8601）、`mention`，发送者是机器人时有 `bot="true"`，被编辑过的有 `edited="true"`。命令消息另有 `command="/weather" args="上海"`；表情事件另有 `kind="reaction" emoji="…" added="true|false" message-id="…"`。
 - `<message>` 的内容依次为 `<reply-to>`（有时）、正文（为空时省略）、每个附件一个 `<attachment>`：属性为 `type`、`path`（下载成功时）、`name`、`size`、`mime-type`、`error`（下载失败时），有值的才出现。
-- `<observed>` 中每条旁观消息一行：`[HH:MM] 名字 (身份)<标记>: 正文`，消息与本轮最新一条消息不在同一天时时间写成 `YYYY-MM-DD HH:MM`；标记依次为“（消息 <消息id>）”（`kind` 为 `message` 或 `command` 且 id 不为空时，供 `im_send` 的 `replyTo` 使用）、“（机器人）”“（已编辑）”“（过期）”“（排队中）”。同一会话串中其他发送者正在排队的触发消息（第 7.2 节）排在其他旁观消息之后，带“（排队中）”标记；提示中说明它们之后会单独成轮，本轮不要回答。它们被压缩时（第 7.2 节）换成一行 `[排队中的 N 条消息的摘要，来自 名字 (身份)、…]: 摘要`，发送者按第一次出现的顺序各列一次，名字与摘要都经过转义。插入当前回合的文本中没有排队中的消息。表情事件的正文写成 `[添加了表情 <表情>，消息 <消息id>]` 或“移除了表情”。旁观消息的附件只给出 `<attachment>`，图片不作为 `ImageContent` 附上，agent 可以用 `read` 读取。
+- `<observed>` 中每条旁观消息一行：`[HH:MM] 名字 (身份)<标记>: 正文`，消息与本轮最新一条消息不在同一天时时间写成 `YYYY-MM-DD HH:MM`；标记依次为“（消息 <消息id>）”（`kind` 为 `message` 或 `command` 且 id 不为空时，供 `im_send` 的 `replyTo` 使用）、“（机器人）”“（已编辑）”“（过期）”“（排队中）”。同一会话串中其他发送者正在排队的触发消息（第 7.2 节）排在其他旁观消息之后，带“（排队中）”标记；提示中说明它们之后会单独成轮，本轮不要回答。它们被压缩时（第 7.2 节）换成一行 `[排队中的 N 条消息的摘要，来自 名字 (身份)、…]: 摘要`，发送者按第一次出现的顺序各列一次，名字与摘要都经过转义。消息头、正文、附件属性与排队摘要中的发送者列表和摘要正文均折叠换行（将 `\r\n`、`\r`、`\n` 替换为字面量 `\n`），防止通过换行伪造额外旁观行。插入当前回合的文本中没有排队中的消息。表情事件的正文写成 `[添加了表情 <表情>，消息 <消息id>]` 或“移除了表情”。旁观消息的附件只给出 `<attachment>`，图片不作为 `ImageContent` 附上，agent 可以用 `read` 读取。
 - `<context>` 来自中间件写入的 `msg.context`，排在全部 `<message>` 之后，`from` 原样使用中间件写入的值，约定为中间件所属扩展的名称（第 8.3 节）。
 - `stale="true"` 的消息只出现在 `<observed>` 中。
 - 本轮发送者插入当前回合的消息写成 `<bearbot-turn role="…" origin="…" kind="steer">`，结构与上面相同（第 7.2 节）。
@@ -1420,7 +1420,7 @@ gateway 通知 message
 ### 7.5 记忆
 
 - 记忆只有一个文件：`/bearbot/workspace/AGENTS.md`。pi 在进程启动时自己加载它；profile 中的 `AGENTS.md` 由位置检查禁止使用。
-- `bearbot-im` 在每个 `session_start`（任何 `reason`）与 `session_compact` 时重新读取这个文件（去掉开头的 BOM）并缓存，文件不存在时缓存为空。在每次属于 `bearbot-im` 回合的 `before_agent_start` 中修改 `systemPromptOptions.contextFiles`：pi 每个目录只加载一个上下文文件，优先读取 `AGENTS.override.md`（第 2.1 节），所以 `bearbot-im` 找到目录为工作区（真实路径）的那一项，把它换成 `{path: <工作区>/AGENTS.md, content: <缓存>}`；没有这一项时追加它；`AGENTS.md` 不存在时删除这一项。这样即使 agent 在工作区中写了 `AGENTS.override.md`，记忆仍然只有 `AGENTS.md`。agent 在会话中途修改 `AGENTS.md` 后，修改在下一次新会话或压缩后才进入系统提示，这也保证了提示缓存在会话中途保持有效。
+- `bearbot-im` 在每个 `session_start`（任何 `reason`）与 `session_compact` 时重新读取这个文件（去掉开头的 BOM）并缓存，文件不存在时缓存为空。在每次属于 `bearbot-im` 回合的 `before_agent_start` 中修改 `systemPromptOptions.contextFiles`：pi 每个目录只加载一个上下文文件，优先读取 `AGENTS.override.md`（第 2.1 节），所以 `bearbot-im` 同时以工作区词法路径与真实路径识别工作区条目（对无法 `realpath` 的非工作区条目回退到词法比较），找到工作区条目后把它换成 `{path: <工作区>/AGENTS.md, content: <缓存>}`；没有这一项时追加它；`AGENTS.md` 不存在时删除全部工作区条目。这样即使 agent 在工作区中写了 `AGENTS.override.md` 或工作区路径含符号链接，记忆仍然只有 `AGENTS.md`。agent 在会话中途修改 `AGENTS.md` 后，修改在下一次新会话或压缩后才进入系统提示，这也保证了提示缓存在会话中途保持有效。
 - 压缩发生在 `bearbot-im` 的回合中（按 `bearbot-im` 自己记录的回合状态判断，压缩处理函数中 `ctx.isIdle()` 总是 false），并且本轮还会继续时，`bearbot-im` 用 `pi.sendMessage({customType: "bearbot-memory", content, display: false}, {deliverAs: "steer"})` 把最新的记忆内容送入当前回合。“本轮还会继续”指 `session_compact` 事件的 `willRetry` 为 true，或者本轮最后一条助手消息以 `stopReason: "toolUse"` 结束。其他情况不插入：压缩发生在本轮最后一个回答之后时，插入的消息会让 pi 多发一次请求并替换掉真正的回答（第 2.1 节）；刷新后的缓存由下一轮的 `before_agent_start` 使用。`content` 为 `<bearbot-memory path="…">` 包住的说明与 `AGENTS.md` 的全文。
 
 ### 7.6 系统提示中的 bearbot 说明
@@ -1476,7 +1476,7 @@ gateway 通知 message
 
 - 每条诊断为 `{id, time, source, level, message, detail?, delivered}`，`level` 为 `error` 或 `warning`，由 `bearbot-im` 追加到 `/bearbot/workspace/.bearbot/diagnostics.jsonl`。这个文件只有 `bearbot-im` 写入；进程启动时读取已有的记录（文件损坏时加载失败，进程无法启动）。
 - 下一次属于 `bearbot-im` 回合的 `before_agent_start` 时，`bearbot-im` 返回 `{message: {customType: "bearbot-diagnostics", content, display: true}}`，把尚未送达的诊断附加到这一轮。`content` 为 `<bearbot-diagnostics>` 包住的说明（要求优先处理）与每条诊断，`detail` 超过 4000 个字符时截断并说明完整内容可以用 `bearbot_logs` 的 `diagnostics` 查看。附加后这些记录标为已送达，文件经临时文件加 rename 重写，已送达的记录保留最新的 500 条。
-- `error` 等级的诊断同时通过 gateway 发给管理员，同一产生位置每小时最多一次：`bearbot-im` 对每个管理员调用 gateway 的 `origin {requesters: [管理员], thread: null}` 取得通知会话串，向这些会话串各发送一次（内容截断到 1500 个字符）；发送失败时记一条不再通知的 `warning`。`CLASSIFIER.md` 的恢复由 daemon 直接通知管理员，这里不重复发送。
+- `error` 等级的诊断同时通过 gateway 发给管理员，同一产生位置每小时最多一次：首次 `hello` 完成、取得管理员列表前产生的诊断先暂存到待通知队列，取得管理员列表后按顺序补发；`bearbot-im` 对每个管理员调用 gateway 的 `origin {requesters: [管理员], thread: null}` 取得通知会话串，向这些会话串各发送一次（内容截断到 1500 个字符），每个管理员的查询与每个目标的发送逐项隔离，单个失败只记一条不再通知的 `warning` 诊断，不影响其余管理员与目标。`CLASSIFIER.md` 的恢复由 daemon 直接通知管理员，这里不重复发送。
 - 订阅者或中间件抛出异常时，这条消息跳过出错的那一个中间件，继续交给下一个，以免一个扩展的错误让 bot 不再响应。异常本身作为诊断交给 agent。
 
 ### 7.9 试运行模式
@@ -1510,7 +1510,7 @@ gateway 通知 message
 
 `CLASSIFIER.md` 的读取、比较与恢复都由 daemon（root）完成，agent 无法改动记录的内容。
 
-- **回合开始**：每个 `member` 回合派发前，不论 classifier 是否开启，`bearbot-im` 调用 `POST /v1/classifier/turn {phase: "start", turnId, senders}`，`senders` 为本轮触发消息的发送者（聊天消息的回合恰好一个，`prompt()` 发起的回合为空）。回合进行中只有本轮的发送者能插入消息（第 7.2 节），所以发送者在回合开始时就已经确定。daemon 用 `lstat` 取得 `CLASSIFIER.md` 的类型；是普通文件时以 `O_NOFOLLOW|O_NONBLOCK` 打开并完整读取内容（不受大小上限限制）。类型、硬链接数、内容（或符号链接的目标）与发送者保存到 `daemon/classifier-turn/`（`current.json`、`current.content`），`state.json` 中记录有一个未结束的回合。响应为 `{exists, regular, size, content?}`，只有普通文件且大小不超过 `[classifier] rules_max_bytes` 时带 `content`。
+- **回合开始**：每个 `member` 回合派发前，不论 classifier 是否开启，`bearbot-im` 调用 `POST /v1/classifier/turn {phase: "start", turnId, senders}`，`senders` 为本轮触发消息的发送者（聊天消息的回合恰好一个，`prompt()` 发起的回合为空）。回合进行中只有本轮的发送者能插入消息（第 7.2 节），所以发送者在回合开始时就已经确定。`start` 与 `end` 均绑定当前 agent 进程代数（在读取请求体前捕获并与当前存活进程代数核对），进程退出或重启后到达的迟到请求返回 409 且不修改回合记录或 `state.json`。daemon 用 `lstat` 取得 `CLASSIFIER.md` 的类型；是普通文件时以 `O_NOFOLLOW|O_NONBLOCK` 打开并完整读取内容（不受大小上限限制）。类型、硬链接数、内容（或符号链接的目标）与发送者保存到 `daemon/classifier-turn/`（`current.json`、`current.content`），`state.json` 中记录有一个未结束的回合。响应为 `{exists, regular, size, content?}`，只有普通文件且大小不超过 `[classifier] rules_max_bytes` 时带 `content`。
 - **本轮使用的规则**：`bearbot-im` 用响应中的内容作为本轮所有判断的补充规则，修改在下一轮生效。文件不存在时本轮没有补充规则。以下情况本轮所有交给模型判断的调用一律拒绝，`reason` 写明原因，同时记一条 `warning` 诊断：
   - 它不是普通文件（例如符号链接、目录）；
   - 大小超过 `[classifier] rules_max_bytes`。
@@ -1745,7 +1745,7 @@ export interface BearbotApi {
   useOutbound(middleware: OutboundMiddleware, options: { order: number }): Unsubscribe;
 
   prompt(request: PromptRequest): Promise<void>;          // 进入派发队列，与聊天消息同样排队
-  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string }>;
+  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string; held: false } | { held: true; middleware: string; thread: string }>;
   edit(ref: string, message: { markdown?: string; card?: unknown }): Promise<void>;
   delete(ref: string): Promise<void>;
   react(ref: string, emoji: string, remove?: boolean): Promise<void>;
@@ -1773,7 +1773,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 
 - `onAction()` 注册按钮点击监听函数，收到只读的 `ActionEvent`，不经过 `onMessage`、入站中间件与旁观缓冲区，也不进入 `message_log`。监听函数抛出的异常或被拒绝的 Promise 记为诊断（来源 `listener:<name>`）。
 - `prompt()` 返回的 Promise 在这一轮派发给 pi（调用 `sendUserMessage`）时完成，不等这一轮结束。`text` 不能为空，`role` 只能是 `admin` 或 `member`，`origin` 给出时不能为空。
-- `post()` 经过出站中间件；被出站中间件丢弃时 Promise 以“出站中间件 <名称> 丢弃了这条消息：<原因>”被拒绝。`files` 为相对工作区目录或绝对的路径。
+- `post()` 经过出站中间件；发送完成返回 `{ ref, held: false }`，被出站中间件扣留时返回 `{ held: true, middleware, thread }`，不再等待最终发送；被出站中间件丢弃时 Promise 以“出站中间件 <名称> 丢弃了这条消息：<原因>”被拒绝。`files` 为相对工作区目录或绝对的路径。
 - `history()` 返回的每条消息的 `meta.direction` 为 `"in"` 或 `"out"`，`limit` 默认 20，`before` 为 `seq`。
 - `user()` 与 `avatar()` 调用 gateway 的 `user`、`avatar`（第 6.8 节），`identity` 不写成 `<平台>:<用户 id>` 或平台没有启用时 Promise 被拒绝。`avatar()` 的图片保存在工作区 `inbox/` 中，`path` 相对工作区目录。
 - `diagnostic()` 的来源记为 `extension:<name>`；`level` 只能是 `error`、`warning`，`message` 不能为空。
@@ -1787,10 +1787,10 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
 - 中间件既没有调用 `next` 也没有调用 `ctl.drop` 时，消息处于“扣留”状态。被扣留的消息没有完成确认，进程重启后会被补发；在订阅者或某个中间件中停留超过 `hold_warn_after` 时产生一条 `warning` 诊断（每个位置一次）。`bearbot_status` 列出处理中的消息停在哪里、停了多久。
 - `ctl.drop(msg, reason)` 只丢弃仍然停在这个中间件中的 `seq`；已经交给后面的消息不受影响。丢弃的消息立即确认，最近 20 条丢弃记录在 `bearbot_status` 中列出。
 - 合并：`ctl.merge(msgs)` 产生的消息带有所有原始消息的 `seq`（去重后排序）。正文、附件、`context` 按消息时间的顺序合并（正文之间用换行连接，空正文跳过），`meta` 按时间顺序合并，其他字段（包括发送者）取最新的一条；`trigger`、`mentionsBot` 任一为 true 即为 true，任一带有 `steer` 时合并后的消息带有 `steer: true`，否则没有这个字段，`edited`、`stale` 全部为 true 才为 true；`replyTo` 取第一条带有它的消息。合并后的消息到达路由时，这些 `seq` 一起完成。被合并的消息各自的 `next` 不需要再调用。`msgs` 中的发送者或角色不全相同（`sender.id` 或 `sender.role` 不同）时，`merge` 抛出异常“merge 只能合并同一个发送者、同一角色的消息，收到了 <身份（角色）列表> 的消息”，这样合并后的文字不会记在没有写它的人名下，也不会得到写它时没有的角色（第 7.2 节每一轮只代表一个发送者）。在中间件函数中（同步执行，或者在它返回的 Promise 中）抛出时按下文的中间件异常处理；在中间件自己安排的定时器等回调中抛出时，异常没有被捕获（RPC 模式的 pi 不处理未捕获的异常），agent 进程退出，按进程意外退出处理（第 5.4 节）。第 8.4 节的防抖示例按会话串、发送者与角色分组，不会合并不同发送者或不同角色的消息。
-- `ctl.reply(msg, text)` 直接调用 gateway 的 `post` 发往 `msg.thread`（有消息 id 时作为对它的回复，只在 Telegram 上生效），不经过出站中间件。
+- `ctl.reply(msg, text)` 直接调用 gateway 的 `post` 发往 `msg.thread`（只在 Telegram 上将 `msg.id` 作为 `replyTo` 引用回复，其他平台直接发送普通消息），不经过出站中间件。
 - 中间件抛出异常（同步或返回的 Promise 被拒绝）时，`bearbot-im` 记录 `error` 诊断，并以进入该中间件之前的消息调用下一个中间件；中间件在调用 `next` 或 `ctl.drop` 之后才抛出异常时只记诊断，消息不会被处理两次。
 - 中间件被取消注册时（调用 `use` 返回的函数，或者运行时替换时删除旧运行时的注册），它扣留的消息以进入它之前的内容交给下一个中间件，确认的位置不会因此停住。
-- 出站中间件按同样的规则执行，作用于 agent 的最终回复、`im_send`、`post()`；`ctl.reply`、`edit`、`delete`、`react` 与 `bearbot-im` 自己的出错提示、管理员通知不经过它们。出站中间件收到 `OutboundReply`，`next(reply)` 交给下一个，`ctl.drop(reason)` 丢弃；扣留期间调用方（例如 `im_send`）不再等待，扣留超过 `hold_warn_after` 时产生诊断；取消注册时扣留的回复交给下一个。
+- 出站中间件按同样的规则执行，作用于 agent 的最终回复、`im_send`、`post()`；`ctl.reply`、`edit`、`delete`、`react` 与 `bearbot-im` 自己的出错提示、管理员通知不经过它们。出站中间件收到 `OutboundReply`，`next(reply)` 交给下一个，`ctl.drop(reason)` 丢弃；同步或异步出站中间件在调用返回后既未调用 `next` 也未调用 `ctl.drop` 即进入扣留，调用方（`im_send` 与 `post()`）立即停止等待，扣留超过 `hold_warn_after` 时产生诊断；取消注册时扣留的回复交给下一个。
 - 订阅者（`onMessage`）在中间件之前按注册顺序依次调用，每个订阅者收到一份冻结的副本，返回 Promise 时等待它完成，抛出异常时记诊断并继续调用下一个。用于记录、统计、触发外部动作。
 
 ### 8.4 示例：防抖中间件
@@ -2437,6 +2437,7 @@ bearbot/
 | 根 CA、叶证书与信任文件 | 根 CA 每次 daemon 启动时以 ECDSA P-256 生成，私钥只存在于 daemon 与 vault 进程内存，不写入挂载卷；根证书写入 `/usr/local/share/ca-certificates/bearbot-vault.crt`（root:root 0644），`/run/bearbot/vault-ca/ca-bundle.pem`（root:root 0644）是更新后系统证书包的副本；叶证书按 SNI 签发，有效期为 7 天，缓存在有界 LRU 中（1024 项）。daemon 正常关闭、启动失败清理或禁用模式清理时删除信任文件并运行 `update-ca-certificates --fresh`；agent 只能读取这些公开证书文件（第 17.1 节） |
 | vault 进程内存与日志 | `bearbot-vault` 启动后先把 `RLIMIT_CORE` 设为 0 并设置 `PR_SET_DUMPABLE=0`，再连接控制 socket 接收根 CA 私钥与真实凭据；进程日志不写入请求头、正文、真实凭据或完整占位令牌；主机审计数据库只保存规范化主机名和最近上报时间，不保存路径、方法、状态码、凭据名称、占位令牌或真实凭据（第 17.6 节） |
 | 凭据库管理接口 | 只在 `root:root 0600` 的 `admin.sock` 上提供 `/admin/v1/vault/...` 接口；`[vault] enabled = false` 时所有 vault 接口与 `logs vault` 返回“凭据库未启用”；真实凭据只随 `get --reveal` 的响应输出（第 17.8 节） |
+| `agent` 进程 stdout 协议记录 | `pirpc` 读取 stdout 时限制单条记录最大 64 MiB，超限即停止读取并由监督流程终止重启进程（第 5.3 节） |
 
 | 不受保护的情况 | 说明 |
 |---|---|
@@ -2558,7 +2559,7 @@ bearbot/
   - 其他内容立即进入原始字节转发，不继续读取协议内容。
 - `proto.Dispatcher` 保存按注册顺序排列的 `ProtocolHandler`（接口为 `Name() string`、`Detect(prefix []byte, dst Addr) bool`、`Serve(ctx Context, stream Stream) error`）。`Server` 先注册调用方通过 `Options.Handlers` 提供的处理器，再注册内置的 `https` 与 `http`。分发时按顺序调用 `Detect`，命中后调用 `Serve`；处理器在向客户端写出任何字节之前返回 `ErrNotHandled` 时尝试下一个处理器，全部不处理或 `Detect` 都不接受时按原始字节转发。`Stream` 提供已读取的前缀、客户端连接、原始目标、剩余字节读取器、拨号函数、当前快照匹配器与快照。当前实现只内置 HTTPS 与明文 HTTP/1.1 两个处理器；增加其他协议时注册处理器并把监听端口加入 `intercept_tcp_ports`。
 - HTTPS 处理器只在以下条件同时满足时终止 TLS：ClientHello 的 SNI 合法且非空，ALPN 未提供或者包含 `http/1.1` 或 `h2`，并且当前快照中该 SNI 在 HTTPS 协议下至少有一个候选凭据（`Matcher(sni, SchemeHTTPS).HasCandidates()`）；`hosts` 为空的凭据对所有主机都是候选。条件不满足的连接直接连接原始目标地址并把已读取的 ClientHello 字节写回上游，随后双向转发原始 TCP 字节，代理看不到明文，也不签发证书。代理不跟随重定向，也不把凭据附加到其他请求。
-- 终止 TLS 时，vault 使用 `crypto/tls` 服务端配置（最低 TLS 1.2，ALPN 为 `h2`、`http/1.1`），按 SNI 取得或签发叶证书，完成握手后核对 `ConnectionState().ServerName` 与解析出的 SNI 一致。ALPN 协商为 `h2` 时进入 HTTP/2 处理，为空或 `http/1.1` 时进入 HTTP/1.1 处理，其他 ALPN 返回错误并关闭连接。
+- 终止 TLS 时，vault 使用 `crypto/tls` 服务端配置（最低 TLS 1.2，ALPN 为 `h2`、`http/1.1`），按 SNI 取得或签发叶证书（缓存在容量 1024 的 LRU 中，命中时若距离过期不足 1 小时或已过期则重新签发并替换缓存），完成握手后核对 `ConnectionState().ServerName` 与解析出的 SNI 一致。ALPN 协商为 `h2` 时进入 HTTP/2 处理，为空或 `http/1.1` 时进入 HTTP/1.1 处理，其他 ALPN 返回错误并关闭连接。
 - 连接原始目标使用 TCP（IPv4 或 IPv6），设置连接超时；上游 TLS 校验使用系统根证书池与请求主机名作为 `ServerName`，校验证书失败时 RoundTrip 失败，连接关闭，不跳过校验。上游 TLS 不会采用 `InsecureSkipVerify`。
 
 ### 17.3 凭据数据库、快照与匹配器
@@ -2570,7 +2571,7 @@ bearbot/
 - 数据库文件不存在时以 `O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW` 和 0600 创建；已存在的数据库及 `-wal`、`-shm` 必须是普通文件、root 所有且权限 0600，存在伴随文件而没有主文件时拒绝。打开、初始化、修改与关闭后都显式把数据库与存在的伴随文件设为 root 0600，避免 `umask(0002)` 放宽权限。`OpenStore` 校验表、列、类型、STRICT、`dummy` 唯一约束、`credential_hosts` 级联外键、`apply_to_http` CHECK 约束以及不存在视图、触发器或非预期索引；随后在一个读事务中读取全部凭据并调用 `NewSnapshot` 校验。
 - 凭据校验与规范化（`types.go`、`snapshot.go`）：名称任意非空且不含控制字符；`dummy` 格式为 `bbv1_` 加 32 个小写 base32 字符（字母表 `a-z2-7`，由 `crypto/rand` 生成 20 字节），在快照中唯一；`secret` 长度不限，但允许替换请求头位置时不能包含回车、换行或 NUL；主机后缀转换为小写、去掉末尾一个点、按 DNS 标签校验（不分大小写）；路径前缀必须以 `/` 开头、不含控制字符、`?`、`#`、`\`、`.` 或 `..` 路径段，经 `path.Clean` 规范化并去重排序；替换位置只接受 `header:<名称>`、`header:*`、`authorization:basic`、`query:<名称>`、`query:*`、`path`、`body`，请求头名称转为小写，查询参数名区分大小写；空 `hosts`、空 `path_prefixes`、空 `placements` 分别表示所有主机、所有路径与全部位置。
 - `Snapshot` 按名称索引凭据、按 `dummy` 建立查找表、编译主机后缀索引与响应清洗用的编码形式（原始、URL 查询编码、URL 路径编码、JSON 字符串转义，以及标准与 URL 安全、带填充与无填充的 Base64）；对每个主机在 HTTPS 与 HTTP 协议下分别建立匹配器；`Matcher(host, scheme)` 按主机标签逐级查找后缀匹配，把 `hosts` 为空的凭据加入候选，明文 HTTP 只包含 `apply_to_http` 打开的凭据。每个主机的匹配器放在容量 1024 的 LRU 缓存中，随快照替换失效。匹配器为每个候选生成对应位置的替换对，占位令牌替换采用带首字节与长度的索引和流式扫描器，跨块保留最长占位令牌长度减一字节；同一位置重叠时最长的令牌优先，替换后的字节不再次参与匹配。`ReplacedSet` 记录请求中实际替换过的凭据及 `authorization:basic` 发送的完整 Base64 凭据串，响应清洗只使用这个集合。
-- 进程内缓存（`manager.go`）：daemon 启动时加载一次不可变快照；`Get`、`List`、`Status`、`Hosts` 读取快照或审计状态，不查询 SQLite。`Add`、`Update`、`Rotate`、`Remove`、`ClearHosts` 由 `Manager` 串行执行，修改在一个 SQLite 事务中提交并递增 `snapshot_version`、写入 `updated_at`（Unix 秒）；提交后重新加载快照并原子替换 `atomic.Pointer`，再同步推送给 vault。操作结果包含提交版本与是否已同步；推送失败或超时（默认 5 秒）保留提交结果并返回同步错误，后台重试循环稍后重试（第 17.7 节）。`Remove` 删除凭据与级联主机记录，并根据上一快照中该凭据的主机后缀通知 vault 关闭空闲上游连接；凭据没有主机条件或无法确定时传空列表，关闭全部空闲上游连接。
+- 进程内缓存（`manager.go`）：daemon 启动时加载一次不可变快照；`Get`、`List`、`Status`、`Hosts` 读取快照或审计状态，不查询 SQLite。`Add`、`Update`、`UpdateFields`、`Rotate`、`Remove`、`ClearHosts` 由 `Manager` 互斥锁串行执行，异步回调（`OnRemove`、`OnClearHosts`、`Sync`）通过独立串行闸门依次运行，`Close` 等待全部已启动回调完成后再关闭存储与审计；修改在一个 SQLite 事务中提交并递增 `snapshot_version`、写入 `updated_at`（Unix 秒）；`UpdateFields` 在串行区与同一事务内读取当前字段并只覆盖非空指针字段；提交后重新加载快照并原子替换 `atomic.Pointer`，再同步推送给 vault。操作结果包含提交版本与是否已同步（`vaultVersion` 仅单调递增，且仅在确认版本等于当前提交版本时标记同步完成）；推送失败或超时（默认 5 秒）保留提交结果并返回同步错误，后台重试循环稍后重试（第 17.7 节）。`Remove` 删除凭据与级联主机记录，并依据 vault 已确认持有的上一版本快照（`confirmedSnap`）中该凭据的主机后缀通知 vault 关闭空闲上游连接；版本不一致、凭据缺失或主机后缀为空时传空列表，关闭全部空闲上游连接。
 
 ### 17.4 请求替换与响应清洗
 
@@ -2578,13 +2579,13 @@ bearbot/
 - 明文 HTTP 只在凭据 `apply_to_http = true` 时进入候选集合；HTTPS 只要完成 TLS 终止即可进入候选。`authorization:basic` 对 `Authorization: Basic` 的 Base64 解码后的用户名和密码部分替换占位令牌，再按标准 Base64 重新编码，并把完整的上游 Base64 串记入本次响应清洗集合；该位置与其他 `header:*` 独立。查询参数按 `RawQuery` 分段替换匹配参数的取值并用 `url.QueryEscape` 编码，保留其他参数的顺序与原始编码；路径对匹配位置用 `url.PathEscape` 编码后的凭据替换，转发上游时保留原始 `RawPath`，只替换 `path` 位置允许的令牌。
 - 请求正文仅在候选凭据允许 `body` 位置且 `Content-Type` 属于支持替换的媒体类型时才扫描：JSON（`application/json` 与 `*+json`）使用 JSON 字符串转义，表单（`application/x-www-form-urlencoded`）使用表单编码，文本类（`text/*`、`application/xml`、`*+xml`、`application/graphql`）按原始字节替换，二进制媒体类型不扫描。正文处理按流进行：`Content-Encoding` 为 `identity` 时直接扫描；为 `gzip` 或 `deflate`（zlib 与原始 deflate 都可解）时流式解码、替换再按原编码重新压缩；其他 `Content-Encoding` 或多重编码不扫描正文，请求头与 URL 的替换仍然生效。小正文（不超过 256 KiB，且非 chunked、无 trailer）先读入内存以保留原始 `Content-Length`，超过上限或分块传输时改为流式扫描；使用 HTTP/1.1 的 `Transfer-Encoding: chunked`（支持 trailer）或 HTTP/2 DATA 帧。主机与当前连接协议匹配至少一个候选凭据时（不论本次是否扫描正文），`Accept-Encoding` 在转发前收敛为客户端原本声明且 vault 支持的 `gzip`、`deflate`、`identity` 子集（`q=0` 的项删除；客户端没有发送该头时保持省略；有发送但都不支持时改为 `identity`）。支持 `Expect: 100-continue`。
 - 解析与安全检查（第 6.5 节、`proto/http1.go`、`proto/h2.go`）：HTTP/1.1 请求头总大小上限 64 KiB，拒绝同时出现 `Content-Length` 与 `Transfer-Encoding`、多个 `Host`、非 `chunked` 的 `Transfer-Encoding`、请求头折叠行与非法请求头名称或值、absolute-form 主机与 `Host` 不一致；HTTPS 终止后 HTTP/1.1 的规范化 `Host` 与 TLS SNI 必须一致，HTTP/2 的 `:authority`（`r.Host`）与 SNI 必须一致，出现多余 `Host`、`Upgrade`、`Connection`、`Transfer-Encoding`、`Expect` 的 HTTP/2 请求返回错误；请求行中的路径包含 `.` 或 `..` 路径段、百分号编码的 `%2e`、`%2f`、`%5c`、`%00`（不区分大小写）或 NUL 字节时禁止替换该请求中的所有占位令牌，请求按原路径继续转发到上游；普通请求按规范化路径核对 `path_prefixes`。超长请求头返回 431，其他非法请求返回 400。HTTP/1.1 接受 origin-form、absolute-form 与 `*` 请求目标，拒绝 `CONNECT`；HTTP/2 不支持 `CONNECT` 与升级。
-- 响应清洗（`response.go`）：每个请求的 `ReplacedSet` 决定清洗集合，只替换本次请求实际使用过的凭据；按快照中预生成的多编码形式（原始、URL 查询编码、URL 路径编码、JSON 转义、标准与 URL 安全带填充及无填充 Base64）以及 Basic 的完整 Base64 串查找并替换回对应占位令牌。流式清洗不缓存完整响应；缓冲区大小按清洗集合中最长模式动态设置，保证任意长度凭据可以跨块匹配。进入响应清洗或重编码的响应删除 `Content-Length`、`Content-MD5`、`Content-Digest`，HTTP/1.1 改用 `Transfer-Encoding: chunked`（`HEAD` 请求与 `204`、`304` 等没有正文的响应不发送正文），HTTP/2 省略 `content-length`；响应头值与 trailer 同样清洗。没有发生替换的响应不执行清洗，正文直接转发（分块与 trailer 按原语义转发）。本次请求替换过凭据而上游返回 `Content-Encoding` 不在 `identity`、`gzip`、`deflate` 范围内时，返回 502 并关闭该请求。SSE（`text/event-stream` 在每个完整事件结束时刷新）与流式正文按块转发，不等待结束。HTTP/1.1 的 `Upgrade` 握手（例如 WebSocket）在请求替换后转发，收到 `101 Switching Protocols` 且响应头清洗完成后切换为双向原始字节转发，不解析 WebSocket 帧内容；HTTP/2 中的 `Upgrade`/`Connection` 请求被拒绝。响应体清洗遇到上游读取错误或内部错误时中断连接（HTTP/2 中使用 `http.ErrAbortHandler` 终止流），不把不完整的清洗结果继续交付给客户端。
+- 响应清洗（`response.go`）：每个请求的 `ReplacedSet` 决定清洗集合，只替换本次请求实际使用过的凭据；进入流式正文或 trailer 替换时同时计算潜在替换集合，响应分支选择、移除 `Content-Length` 后采用分块或 HTTP/2 帧以及有正文响应的不支持编码 502 判定按实际替换集合或潜在替换集合生效。流式清洗器按潜在集合中最长模式长度保留尾部字节，并在每次写入、刷新前同步 `ReplacedSet` 中新增的凭据名称与 Basic 模式，按快照中预生成的多编码形式（原始、URL 查询编码、URL 路径编码、JSON 转义、标准与 URL 安全带填充及无填充 Base64）以及 Basic 的完整 Base64 串查找并替换回对应占位令牌。流式清洗不缓存完整响应；缓冲区大小按实际与潜在集合中最长模式动态设置，保证任意长度凭据可以跨块匹配。进入响应清洗或重编码的响应删除 `Content-Length`、`Content-MD5`、`Content-Digest`，HTTP/1.1 改用 `Transfer-Encoding: chunked`（`HEAD` 请求与 `204`、`304` 等没有正文的响应不发送正文），HTTP/2 省略 `content-length`；响应头值与 trailer 同样按实时实际替换集合清洗。没有发生替换且无潜在流式替换的响应不执行清洗，正文直接转发（分块与 trailer 按原语义转发）。本次请求替换过凭据，或响应有正文且存在潜在流式替换凭据，而上游返回 `Content-Encoding` 不在 `identity`、`gzip`、`deflate` 范围内时，返回 502 并关闭该请求。SSE（`text/event-stream` 在每个完整事件结束时刷新）与流式正文按块转发，不等待结束。HTTP/1.1 的 `Upgrade` 握手（例如 WebSocket）在请求替换后转发，收到 `101 Switching Protocols` 且响应头清洗完成后切换为双向原始字节转发，不解析 WebSocket 帧内容；HTTP/2 中的 `Upgrade`/`Connection` 请求被拒绝。响应体清洗遇到上游读取错误或内部错误时中断连接（HTTP/2 中使用 `http.ErrAbortHandler` 终止流），不把不完整的清洗结果继续交付给客户端。
 
 ### 17.5 HTTP/1.1、HTTP/2 与上游连接池
 
-- HTTP/1.1（`proto/http1.go`）支持长连接，逐条读取请求头与正文，按上节规则转发并写回响应；连接空闲超时默认 120 秒，第一条请求行使用空闲超时，读取剩余请求头使用 15 秒的请求头超时（首行到达后开始计算），响应头超时由 Transport 的 `ResponseHeaderTimeout` 控制（默认 60 秒）。发生 `Upgrade` 握手并成功切换后，连接不再按 HTTP/1.1 复用，剩余字节双向复制。
+- HTTP/1.1（`proto/http1.go`）支持长连接，每条连接复用单一 `bufio.Reader` 逐条读取请求头与正文，按上节规则转发并写回响应；连接空闲超时默认 120 秒，第一条请求行使用空闲超时，读取剩余请求头使用 15 秒的请求头超时（首行到达后开始计算），响应头超时由 Transport 的 `ResponseHeaderTimeout` 控制（默认 60 秒）。发生 `Upgrade` 握手并成功切换后，连接不再按 HTTP/1.1 复用，剩余字节双向复制。
 - HTTP/2（`proto/h2.go`）使用 `golang.org/x/net/http2` 的 `http2.Server.ServeConn` 在已终止 TLS 的连接上服务一个连接的多条流；每条请求通过 `ServeConnOpts.Handler` 的 `http.Handler` 取得自己的 `incomingRequest` 与 `upstreamPlan`，流之间不共享可变请求状态。请求体按 HTTP/2 帧流式读取（不解析 h2c，也不支持 HTTP/2 升级），响应通过 `http.ResponseWriter` 流式写出并按流清洗；响应 trailer 以 `http.TrailerPrefix` 写回。上游为 HTTP/2 或 HTTP/1.1 时由 `http.Transport` 与 `http2` 依赖完成版本转换；代理不对 `CONNECT` 与升级请求提供 HTTP/2 隧道。
-- 上游连接池（`proto/upstream.go`）为每个 `(原始目标 IP, 端口, SNI)` 建立独立的 `http.Transport`（隔离同一 IP 上的不同虚拟主机），键中还区分是否强制 HTTP/1.1：明文 HTTP 请求和需要 `Upgrade` 的 HTTPS 请求强制使用 HTTP/1.1，其余 HTTPS 请求启用 HTTP/2 协商（`ForceAttemptHTTP2`）。每个 Transport 设置 Dial 超时 10 秒（与服务器拨号超时一致）、TLS 握手超时 10 秒、响应头超时 60 秒、空闲连接超时 90 秒、连接上限（`MaxIdleConns=8`、`MaxIdleConnsPerHost=4`），并关闭 Go Transport 自身的压缩处理以便代理处理 `Accept-Encoding`。池容量默认 512 个键，超出时淘汰最久未使用的 Transport 并关闭其空闲连接。`connections.close` 按主机名关闭匹配该主机及其子域的空闲连接，空列表关闭全部空闲连接。上游 TLS 客户端的最低版本为 TLS 1.2，`RootCAs` 使用系统根证书，`ServerName` 为键中的 SNI，`DialContext` 经 `Server.dialTarget` 连接键中的 IP 与端口。
+- 上游连接池（`proto/upstream.go`）为每个 `(原始目标 IP, 端口, SNI, 规范化主机名)` 建立独立的 `http.Transport`（隔离同一 IP 上的不同虚拟主机，并使明文 HTTP 连接同样可按主机后缀关闭），键中还区分是否强制 HTTP/1.1：明文 HTTP 请求和需要 `Upgrade` 的 HTTPS 请求强制使用 HTTP/1.1，其余 HTTPS 请求启用 HTTP/2 协商（`ForceAttemptHTTP2`）。每个 Transport 设置 Dial 超时 10 秒（与服务器拨号超时一致）、TLS 握手超时 10 秒、响应头超时 60 秒、空闲连接超时 90 秒、连接上限（`MaxIdleConns=8`、`MaxIdleConnsPerHost=4`），并关闭 Go Transport 自身的压缩处理以便代理处理 `Accept-Encoding`。池容量默认 512 个键，超出时淘汰最久未使用的 Transport 并关闭其空闲连接。`connections.close` 按主机名匹配 SNI 或规范化主机名关闭对应空闲连接（包括明文 HTTP 连接），空列表关闭全部空闲连接。上游 TLS 客户端的最低版本为 TLS 1.2，`RootCAs` 使用系统根证书，`ServerName` 为键中的 SNI，`DialContext` 经 `Server.dialTarget` 连接键中的 IP 与端口。
 - 上游 HTTP 代理（`proto/proxy.go`，`[vault] upstream_proxy`）：非空时 `dialTarget` 对每个上游 TCP 连接先连接 HTTP 代理，发送 `CONNECT <原始目标 IP>:<端口> HTTP/1.1` 与 `Host`，存在用户信息时携带 `Proxy-Authorization: Basic <Base64(用户:密码)>`，收到 2xx 响应后在该隧道上执行上游 TLS 握手、明文 HTTP 转发或原始字节双向复制；未配置时直接连接。该路径覆盖 MITM 上游、明文 HTTP、TLS 透传、未识别协议的原始转发与自定义协议处理器的 `Stream.Dial`。隧道建立前受 `DialTimeout` 与上下文截止时间约束，连接失败、超时或非 2xx 响应返回错误并关闭连接，不回退直连（HTTP 请求返回 502，原始转发关闭连接）；隧道建立后清除截止时间，连接池键与上游证书校验保持不变。代理地址只支持 `http://`、可选 `用户:密码@` 与省略时默认端口 80，不支持 `https://`、SOCKS、路径或查询；vault 以 `bearbot-vault` 用户连接代理，不命中 `meta skuid` 重定向规则。代理地址中的密码不写入日志、错误信息或 agent 环境变量，`parseUpstreamProxy` 的错误不回显原始 URL。
 
 ### 17.6 主机审计
@@ -2592,12 +2593,12 @@ bearbot/
 - vault 在 `ServeConn` 解析出合法 SNI 时、以及明文 HTTP/1.1 解析出合法请求主机时调用 `Server.auditHost`；规范化（去端口、转小写、去末尾点）后交给 `vault.AuditReporter.Observe`。`Observe` 只接受合法主机名，不记录路径、方法、请求头、状态码、凭据名称、占位令牌或真实凭据。
 - `AuditReporter` 使用容量 2048 的 LRU 记录每个主机最近入队时间：首次观察到某主机时立即入队；同一主机继续出现时，只有距上次入队不少于 60 秒才再次入队；LRU 满时淘汰最久未使用条目。待上报队列容量 4096，满时丢弃最旧条目；上报按最多 256 个主机一批发送 `audit.report`，每批等待 10 秒超时。上报失败时候选主机重新放回队首并按 1 秒到 1 分钟的退避重试；`hosts.clear` 清空 LRU 与队列、取消进行中的上报并丢弃旧批次，之后观察到的主机重新按首次处理。`Observe` 只做内存操作并向后台协程发出唤醒，不阻塞代理请求。
 - daemon 端（`audit.go`）：`AuditLog` 启动一个串行写协程处理 `audit.report`、清空与清理。数据库 `/bearbot/config/vault-audit.db` 使用 WAL 模式（`journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`），表为 `audit_hosts(host TEXT PRIMARY KEY, last_seen_at INTEGER NOT NULL) STRICT` 与索引 `audit_hosts_last_seen_at(last_seen_at)`，同样校验 root 0600 与结构。上报批次在一个事务中用 `INSERT ... ON CONFLICT(host) DO UPDATE SET last_seen_at = excluded.last_seen_at` 写入；`last_seen_at` 为 Unix 秒，不在 `vault hosts` 的输出中。
-- 启动时以及之后每 5 分钟执行一次滚动清理：删除 `last_seen_at` 早于当前时间 24 小时的记录，剩余超过 50,000 条时按 `last_seen_at` 从旧到新删除到 50,000 条，然后执行 `PRAGMA wal_checkpoint(TRUNCATE)`。写入批次使记录总数超过 100,000 条时，写入协程暂停接受新上报，执行一次强制清理：在事务中删除到只剩最新 50,000 条，提交后执行 `VACUUM` 与 `wal_checkpoint(TRUNCATE)`，再恢复接受上报。清理或 `VACUUM` 失败时保持暂停接受上报，代理转发与其他功能不受影响，按 1 秒到 1 分钟退避重试；此时 `audit.report` 返回 JSON-RPC 错误 `-32000`，vault 保留待上报队列并继续重试。`bearbotd vault hosts` 返回排序后的主机名；`bearbotd vault hosts clear` 在一个事务中删除全部记录、截断 WAL 并通知 vault 清空上报状态，`bearbotd status` 与 `vault status` 显示审计写入当前是否接受上报、是否安排了重试以及最近清理错误。
+- 启动时以及之后每 5 分钟执行一次滚动清理：删除 `last_seen_at` 早于当前时间 24 小时的记录，剩余超过 50,000 条时按 `last_seen_at` 从旧到新删除到 50,000 条，然后执行 `PRAGMA wal_checkpoint(TRUNCATE)`。写入批次使记录总数超过 100,000 条时，写入协程暂停接受新上报，执行一次强制清理：在事务中删除到只剩最新 50,000 条，提交后执行 `VACUUM` 与 `wal_checkpoint(TRUNCATE)`，再恢复接受上报。清理或 `VACUUM` 失败时保持暂停接受上报，代理转发与其他功能不受影响，按 1 秒到 1 分钟退避重试；此时 `audit.report` 返回 JSON-RPC 错误 `-32000`，vault 保留待上报队列并继续重试。`bearbotd vault hosts` 返回排序后的主机名；`bearbotd vault hosts clear` 通过单调递增的 `auditGeneration`（在 `init`、`hosts.clear` 与 `audit.report` 中携带）与 vault 协调：daemon 先递增代次并暂停接受旧批次，等待在线 vault 清空本地状态并返回确认（vault 未在线或未就绪时记录日志后直接继续）后再执行删除事务与 WAL 截断（提交成功而截断失败时记录错误，不阻止恢复），最后恢复接受新代次上报；旧代次批次直接丢弃。`bearbotd status` 与 `vault status` 显示审计写入当前是否接受上报、是否安排了重试以及最近清理错误。
 
 ### 17.7 控制通道、热更新与重启
 
 - `/run/bearbot/vault-ctl.sock` 使用 `github.com/sourcegraph/jsonrpc2` 的 `NewPlainObjectStream`（每个 JSON-RPC 2.0 对象一行），同一连接双向发起请求。daemon 监听 socket，接受连接时通过 `SO_PEERCRED` 校验对端 UID 为 `bearbot-vault` 且 PID 等于当前记录的 vault 子进程，随后启动 `jsonrpc2.Conn`；daemon 记录当前活动的控制连接，`ready` 报告来自非当前连接或重复报告时返回错误。
-- daemon 发起的请求（`control.go` 的方法常量）：`init`（参数含根 CA 证书与私钥 PEM、完整凭据快照与版本、`interceptTcpPorts`、监听端口 15001、`ipv6Available` 与 `upstreamProxy`；vault 校验参数格式、端口必须为 15001、拒绝重复初始化，解析 CA 与快照，绑定监听端口，建立审计上报器与 `proto.Server`，然后主动调用 `ready`，等待 daemon 确认后回复初始化结果）；`snapshot.update`（参数为完整快照；vault 在已初始化时校验并构建新快照后原子替换 `atomic.Pointer`，回复确认版本）；`hosts.clear`（调用 `AuditReporter.Clear`）；`connections.close`（参数 `hosts`，调用 `Server.CloseIdleConnections` 或 `CloseIdleConnectionsForHosts`）。参数用 `DecodeParams` 严格解析，未知字段、尾随数据与缺字段返回 `-32602`；未知方法返回 `-32601`；内部错误返回 `-32001`。
+- daemon 发起的请求（`control.go` 的方法常量）：`init`（参数含根 CA 证书与私钥 PEM、完整凭据快照与版本、`interceptTcpPorts`、监听端口 15001、`ipv6Available` 与 `upstreamProxy`；vault 校验参数格式、端口必须为 15001、拒绝重复初始化，解析 CA 与快照，绑定监听端口，建立审计上报器与 `proto.Server`，然后主动调用 `ready`，等待 daemon 确认后回复初始化结果）；`snapshot.update`（参数为完整快照；vault 在已初始化时校验并构建新快照，在快照互斥锁内比较版本号：仅当新版本大于当前版本时原子替换 `atomic.Pointer` 并回复确认版本；小于当前版本时返回过期错误并保留当前快照；等于当前版本时比较凭据与规则内容，一致则幂等确认，不一致返回版本冲突错误）；`hosts.clear`（调用 `AuditReporter.Clear`）；`connections.close`（参数 `hosts`，调用 `Server.CloseIdleConnections` 或 `CloseIdleConnectionsForHosts`）。参数用 `DecodeParams` 严格解析，未知字段、尾随数据与缺字段返回 `-32602`；未知方法返回 `-32601`；内部错误返回 `-32001`。
 - vault 发起的请求：`ready`（参数 `version`、`listenPort`、`ipv6Available`，daemon 核对版本与预期一致、监听端口为 15001、IPv6 决策与 daemon 一致；就绪后 daemon 才继续安装 nftables 表）；`audit.report`（参数 `hosts` 为规范化主机名数组，daemon 交给 `AuditLog.Report`；写入暂停时返回错误码 `-32000`，vault 保留队列并重试；其他错误返回 `-32001`）。两边都忽略通知并按严格 JSON 回复。
 - 启动、重启与同步：`Runtime.Start` 按第 5.2 节顺序打开数据库、生成 CA、监听控制 socket、启动子进程并等待 `init` 与 `ready`（启动超时 30 秒，控制请求调用超时 5 秒）；成功后在后台协程监督 vault 进程并运行同步重试循环。vault 退出或控制连接断开时，daemon 终止 vault 进程树（`term_grace` 内先 SIGTERM 再 SIGKILL），记录最近退出状态，按 1 秒到 60 秒指数退避重启；重启时 `init` 发送同一个 CA、当前快照与版本。重启成功并在 `init` 中确认快照版本后，若当前快照版本高于 vault 确认版本则触发同步。管理操作触发的推送由 `pushSem` 串行化，发送的快照版本与 vault 确认的版本不一致时视为失败；失败后 `syncSnapshot` 记录错误并触发 sync 循环，循环在 `Status().Synced` 为真时结束，否则按 1 秒到 60 秒退避重新推送当前快照。daemon 关闭时 `Runtime.Stop` 停止子进程、关闭控制连接与 socket、删除 nftables 表、删除信任文件并运行 `update-ca-certificates --fresh`，最后关闭 SQLite 数据库与 `vault.log`（第 5.2 节）。`Runtime.Info` 与 `Manager.Status` 提供给 `status`、`vault status` 与日志接口。
 - 删除凭据时的空闲连接关闭（`connections.close`）由 `Runtime.handleRemove` 根据上一快照中该凭据的 `hosts` 发起；vault 尚未在线或尚未就绪时记录警告并跳过，重启时不会再次针对这次删除补发通知，新进程从当前快照重新建立连接池（当前快照的同步仍会进行）。
@@ -2607,13 +2608,13 @@ bearbot/
 - CLI 子命令在 `daemon/internal/vault/cli/`（由 `daemon/internal/cli` 注册），全部经 `admin.sock` 的下列接口调用 daemon（`daemon/internal/api/vault.go`、`adminsock.go`），只在 `root:root 0600` 的 socket 上可用；`[vault] enabled = false` 时所有接口与 `logs vault` 返回错误“凭据库未启用”。接口与 JSON 请求体按严格字段解析，未知字段返回 400：
   - `GET /admin/v1/vault/enabled`：无请求体；凭据库启用且管理器就绪时返回成功，否则返回“凭据库未启用”。`vault add` 与 `vault rotate` 先调用它，因此禁用的 daemon 上不会先读取或提示输入真实凭据。
   - `POST /admin/v1/vault/add`：`{name, secret, hosts, pathPrefixes, placements, applyToHttp}`；名称为空返回 400，数组省略视为空列表，`applyToHttp` 省略为 `false`。
-  - `POST /admin/v1/vault/update`：`{name, hosts?, pathPrefixes?, placements?, applyToHttp?}`；未给出的字段保留当前值，给出的数组（包括空数组）替换列表。CLI 的 `--clear-hosts`、`--clear-paths`、`--clear-placements` 分别发送空数组；同名的赋值与清空选项同时出现由 CLI 报错。
+  - `POST /admin/v1/vault/update`：`{name, hosts?, pathPrefixes?, placements?, applyToHttp?}`；由 `Manager.UpdateFields` 在串行区与单个 SQLite 事务内合并当前字段，未给出的字段保留提交时的当前值，给出的数组（包括空数组）替换列表。CLI 的 `--clear-hosts`、`--clear-paths`、`--clear-placements` 分别发送空数组；同名的赋值与清空选项同时出现由 CLI 报错。
   - `POST /admin/v1/vault/rotate`：`{name, secret}`，保留原占位令牌。
   - `POST /admin/v1/vault/get`：`{name, reveal}`；`reveal` 为 true 才在输出中包含真实凭据。
   - `POST /admin/v1/vault/list`：`{}`，不含真实凭据。
   - `POST /admin/v1/vault/remove`：`{name}`。
   - `GET /admin/v1/vault/status`：返回 vault 进程状态、启动与重启次数、最近退出、就绪与控制连接、凭据版本与 vault 已确认版本、最近同步错误、主机审计接受状态与最近清理错误。
-  - `GET /admin/v1/vault/hosts`、`POST /admin/v1/vault/hosts/clear`：返回排序后的已审计主机名，或者清空记录并通知 vault。
+  - `GET /admin/v1/vault/hosts`、`POST /admin/v1/vault/hosts/clear`：返回排序后的已审计主机名，或者按审计代次协调清空记录并通知 vault。
 - 命令输出的状态行包含提交的快照版本以及“vault 已同步确认快照版本 N”或“尚未同步到 vault：<原因>”；`vault status` 与 `status` 末尾的凭据库段落使用相同的字段。`vault add` 与 `vault rotate` 读取真实凭据：标准输入是终端时用 `term.ReadPassword` 从终端无回显读取并把提示写到标准错误；标准输入不是终端时读取全部标准输入并去掉末尾一个 `\r\n` 或 `\n`。真实凭据不出现在命令行参数、日志或默认输出中；空字符串是合法的凭据值。`logs vault` 读取 `/bearbot/profile/bearbot/logs/vault.log`；`[vault] enabled = false` 时返回“凭据库未启用”。
 
 ### 17.9 错误、清理与限制

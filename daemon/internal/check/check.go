@@ -107,24 +107,28 @@ func CheckLocation(p layout.Paths) (Location, error) {
 	loc := Location{Violations: []string{}}
 	for _, name := range locationDirs {
 		path := filepath.Join(p.AgentDir, name)
-		info, err := os.Stat(path)
+		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return Location{}, fmt.Errorf("无法访问 %s：%w", path, err)
+			loc.Violations = append(loc.Violations, fmt.Sprintf("%s（无法访问：%v）", path, err))
+			continue
 		}
-		if !info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			loc.Violations = append(loc.Violations, path)
 			continue
 		}
 		f, err := os.Open(path)
 		if err != nil {
-			return Location{}, fmt.Errorf("无法读取 %s：%w", path, err)
+			loc.Violations = append(loc.Violations, fmt.Sprintf("%s（无法读取：%v）", path, err))
+			continue
 		}
 		names, err := f.Readdirnames(1)
 		f.Close()
 		if err != nil && !errors.Is(err, io.EOF) {
-			return Location{}, fmt.Errorf("无法读取 %s：%w", path, err)
+			loc.Violations = append(loc.Violations, fmt.Sprintf("%s（无法读取：%v）", path, err))
+			continue
 		}
 		if len(names) > 0 {
 			loc.Violations = append(loc.Violations, path+"/")
@@ -135,7 +139,7 @@ func CheckLocation(p layout.Paths) (Location, error) {
 		if _, err := os.Lstat(path); err == nil {
 			loc.Violations = append(loc.Violations, path)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return Location{}, fmt.Errorf("无法访问 %s：%w", path, err)
+			loc.Violations = append(loc.Violations, fmt.Sprintf("%s（无法访问：%v）", path, err))
 		}
 	}
 	if len(loc.Violations) == 0 {

@@ -443,6 +443,9 @@ func (s *Supervisor) SnapshotRestore(ctx context.Context, ref string, paths []st
 	if err != nil {
 		return nil, err
 	}
+	if paths != nil && len(paths) == 0 {
+		return &RestoreResult{Restored: []string{}, Text: "没有指定要恢复的路径，没有改动文件\n"}, nil
+	}
 	if err := s.change.lock(ctx); err != nil {
 		return nil, err
 	}
@@ -531,8 +534,17 @@ func readyDiff(previous, current []string) (added, removed []string) {
 	return added, removed
 }
 
+func (s *Supervisor) requireAgentGen(callerGen int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.wire.AgentProcessExists() || s.cur == nil || callerGen == 0 || s.cur.gen != callerGen {
+		return &ConflictError{fmt.Sprintf("发起这次分类器回合请求的 agent 进程已经不在运行，当前状态为 %s", s.wire)}
+	}
+	return nil
+}
+
 // ClassifierTurnStart records CLASSIFIER.md at the start of a member turn (DESIGN 7.10).
-func (s *Supervisor) ClassifierTurnStart(turnID string, senders []string) (*classifierturn.StartResult, error) {
+func (s *Supervisor) ClassifierTurnStart(callerGen int, turnID string, senders []string) (*classifierturn.StartResult, error) {
 	if turnID == "" {
 		return nil, userErr("turnId 不能为空")
 	}
@@ -541,6 +553,9 @@ func (s *Supervisor) ClassifierTurnStart(turnID string, senders []string) (*clas
 	}
 	s.classifierMu.Lock()
 	defer s.classifierMu.Unlock()
+	if err := s.requireAgentGen(callerGen); err != nil {
+		return nil, err
+	}
 	pending, err := s.recorder.Pending()
 	if err != nil {
 		return nil, err
@@ -568,12 +583,15 @@ type TurnEndResult struct {
 
 // ClassifierTurnEnd compares CLASSIFIER.md at the end of a member turn and restores it (DESIGN 7.10). Without an
 // open record (the daemon compared already) nothing changed.
-func (s *Supervisor) ClassifierTurnEnd(turnID string) (*TurnEndResult, error) {
+func (s *Supervisor) ClassifierTurnEnd(callerGen int, turnID string) (*TurnEndResult, error) {
 	if turnID == "" {
 		return nil, userErr("turnId 不能为空")
 	}
 	s.classifierMu.Lock()
 	defer s.classifierMu.Unlock()
+	if err := s.requireAgentGen(callerGen); err != nil {
+		return nil, err
+	}
 	pending, err := s.recorder.Pending()
 	if err != nil {
 		return nil, err

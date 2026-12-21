@@ -561,6 +561,14 @@ func TestReplaceBasicAuthorization(t *testing.T) {
 	if !reflect.DeepEqual(set.Names(), []string{"basic1", "basic2"}) {
 		t.Fatalf("multi basic names = %v", set.Names())
 	}
+	multiEcho := base64.StdEncoding.EncodeToString([]byte("userpass:second"))
+	cleanedMulti, err := CleanBytes([]byte("echo "+multiEcho), set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cleanedMulti) != "echo "+lowerPayload {
+		t.Fatalf("cleaned multi basic = %q, want %q", cleanedMulti, "echo "+lowerPayload)
+	}
 
 	// A credential with only header placement is not used for authorization:basic.
 	set = matcher.NewReplacedSet()

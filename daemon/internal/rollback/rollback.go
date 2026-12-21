@@ -193,12 +193,12 @@ func Run(ctx context.Context, h Host, m *incident.Manager, req Request, target s
 	}
 
 	// Step 8.
+	var exitHow *string
 	if fromMaintenance {
-		if err := m.ExitMaintenance(ctx, fmt.Sprintf("回滚到 %s（%s）", target, source)); err != nil {
-			return Result{}, err
-		}
+		how := fmt.Sprintf("回滚到 %s（%s）", target, source)
+		exitHow = &how
 	}
-	if err := m.Resolve(incident.ResolvedByRollback, fmt.Sprintf("回滚到 %s（%s）", target, after)); err != nil {
+	if err := m.ResolveAndExitMaintenance(ctx, incident.ResolvedByRollback, fmt.Sprintf("回滚到 %s（%s）", target, after), exitHow); err != nil {
 		return Result{}, err
 	}
 	res := Result{}

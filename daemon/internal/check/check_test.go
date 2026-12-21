@@ -137,6 +137,34 @@ func TestLocation(t *testing.T) {
 	if rep.Typecheck.Errors == nil || rep.Trial.ExtensionErrors == nil || rep.Trial.Warnings == nil {
 		t.Fatal("empty lists must be [] in the report")
 	}
+
+	f2 := newFixture(t)
+	agent2 := f2.env.Paths.AgentDir
+	emptyDir := filepath.Join(f2.env.Root, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(f2.env.Root, "regular")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(regularFile, filepath.Join(agent2, "extensions")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(emptyDir, filepath.Join(agent2, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent", filepath.Join(agent2, "prompts")); err != nil {
+		t.Fatal(err)
+	}
+	loc2, err := CheckLocation(f2.env.Paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := []string{agent2 + "/extensions", agent2 + "/skills", agent2 + "/prompts"}
+	if loc2.Passed || strings.Join(loc2.Violations, "|") != strings.Join(want2, "|") {
+		t.Fatalf("symlink locationDirs = %+v", loc2)
+	}
 }
 
 func TestTSConfig(t *testing.T) {
@@ -443,4 +471,38 @@ func TestTrialCrashInWindow(t *testing.T) {
 	if rep.Trial.TimedOut || rep.Trial.ExitCode == nil || *rep.Trial.ExitCode == 0 {
 		t.Fatalf("trial = %+v", rep.Trial)
 	}
+}
+
+func TestLocationSymlinkLoopAndENOTDIR(t *testing.T) {
+	t.Run("symlink-loop", func(t *testing.T) {
+		f := newFixture(t)
+		extPath := filepath.Join(f.env.Paths.AgentDir, "extensions")
+		if err := os.Symlink("extensions", extPath); err != nil {
+			t.Fatal(err)
+		}
+		loc, err := CheckLocation(f.env.Paths)
+		if err != nil {
+			t.Fatalf("CheckLocation 不应返回错误：%v", err)
+		}
+		if loc.Passed || len(loc.Violations) == 0 {
+			t.Fatalf("符号链接环应计入位置检查失败：%#v", loc)
+		}
+	})
+
+	t.Run("enotdir", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.RemoveAll(f.env.Paths.AgentDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.env.Paths.AgentDir, []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loc, err := CheckLocation(f.env.Paths)
+		if err != nil {
+			t.Fatalf("CheckLocation 不应返回错误：%v", err)
+		}
+		if loc.Passed || len(loc.Violations) == 0 {
+			t.Fatalf("ENOTDIR 应计入位置检查失败：%#v", loc)
+		}
+	})
 }

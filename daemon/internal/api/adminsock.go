@@ -372,14 +372,19 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 	default:
 		return badRequest("日志必须是 daemon、gateway、agent、vault 或 recovery:<故障id>，收到 %q", target)
 	}
+	var lines []string
 	var sub *proc.Subscription
 	if follow && writer != nil {
-		sub = writer.Subscribe()
+		lines, sub, err = writer.SubscribeTail(n)
+		if err != nil {
+			return err
+		}
 		defer sub.Close()
-	}
-	lines, err := proc.TailFile(path, n)
-	if err != nil {
-		return err
+	} else {
+		lines, err = proc.TailFile(path, n)
+		if err != nil {
+			return err
+		}
 	}
 	for _, l := range lines {
 		out.line(l)

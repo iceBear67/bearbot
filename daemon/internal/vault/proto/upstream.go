@@ -23,6 +23,7 @@ type upstreamKey struct {
 	addr    netip.Addr
 	port    uint16
 	sni     string
+	host    string
 	forceH1 bool
 }
 
@@ -170,7 +171,7 @@ func (p *upstreamPools) closeHosts(hosts []string) {
 	for key, el := range p.entries {
 		matched := false
 		for _, h := range normalized {
-			if hostMatchesSuffix(key.sni, h) {
+			if hostMatchesSuffix(key.sni, h) || hostMatchesSuffix(key.host, h) {
 				matched = true
 				break
 			}
@@ -197,9 +198,10 @@ func (s *Server) CloseIdleConnections() {
 	s.pool.closeAll()
 }
 
-// CloseIdleConnectionsForHosts closes idle upstream connections whose SNI is
-// one of hosts or a subdomain of a host suffix. An empty hosts slice means a
-// credential without host restrictions and closes all idle connections.
+// CloseIdleConnectionsForHosts closes idle upstream connections whose SNI or
+// normalized host is one of hosts or a subdomain of a host suffix. An empty
+// hosts slice means a credential without host restrictions and closes all idle
+// connections.
 func (s *Server) CloseIdleConnectionsForHosts(hosts []string) {
 	if s == nil || s.pool == nil {
 		return

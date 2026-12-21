@@ -156,7 +156,7 @@ type Stage = { kind: "subscriber" | "middleware"; name: string; entry: Registrat
 /** One message given to one middleware. `moved` is set once the message left it (next, drop, exception, removal). */
 type Step = { entry: Registration<InboundMiddleware>; snapshot: InboundMessage; moved: boolean };
 
-const DROPS_KEPT = 20;
+export const DROPS_KEPT = 20;
 
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
@@ -367,7 +367,11 @@ export class InboundPipeline {
       },
       merge: (msgs) => mergeMessages(msgs),
       reply: async (msg, text) => {
-        await this.options.gateway.post({ target: msg.thread, markdown: text, ...(msg.id === "" ? {} : { replyTo: msg.id }) });
+        await this.options.gateway.post({
+          target: msg.thread,
+          markdown: text,
+          ...(msg.platform === "telegram" && msg.id !== "" ? { replyTo: msg.id } : {}),
+        });
       },
     };
   }
@@ -398,11 +402,17 @@ export type OutboundResult =
   | { kind: "sent"; ref: string; reply: OutboundReply }
   | { kind: "dropped"; by: string; reason: string };
 
+export type OutboundOutcome =
+  | OutboundResult
+  | { kind: "held"; middleware: string; thread: string };
+
 export interface OutboundRun {
   /** Settles when the reply was sent or dropped; rejects when the gateway post failed. */
   result: Promise<OutboundResult>;
   /** Resolves when the reply was sent or dropped, or when a middleware holds it. */
   progressed: Promise<void>;
+  /** Resolves when an outbound middleware holds the reply for the first time. */
+  held: Promise<{ middleware: string; thread: string }>;
 }
 
 export type OutboundSend = (reply: OutboundReply) => Promise<{ ref: string }>;
@@ -411,6 +421,7 @@ type OutboundStep = {
   entry: Registration<OutboundMiddleware>;
   snapshot: OutboundReply;
   moved: boolean;
+  timer: NodeJS.Timeout | null;
   resume: (reply: OutboundReply) => void;
 };
 
@@ -429,6 +440,10 @@ export class OutboundPipeline {
         this.steps.delete(step);
         if (!step.moved) {
           step.moved = true;
+          if (step.timer) {
+            clearTimeout(step.timer);
+            step.timer = null;
+          }
           step.resume(step.snapshot);
         }
       }
@@ -446,24 +461,54 @@ export class OutboundPipeline {
     const progressed = new Promise<void>((resolve) => {
       progressedResolve = resolve;
     });
+    let heldResolved = false;
+    let heldResolve!: (info: { middleware: string; thread: string }) => void;
+    const held = new Promise<{ middleware: string; thread: string }>((resolve) => {
+      heldResolve = resolve;
+    });
+    const markHeld = (middleware: string, thread: string): void => {
+      if (!heldResolved) {
+        heldResolved = true;
+        heldResolve({ middleware, thread });
+      }
+      progressedResolve();
+    };
 
     const forward = (current: OutboundReply, after: Registration<OutboundMiddleware> | null): void => {
       const entry = this.middleware.firstAfter(after);
       if (!entry) {
-        progressedResolve();
-        send(current).then((sent) => settle({ kind: "sent", ref: sent.ref, reply: current }), fail);
+        try {
+          send(current).then(
+            (sent) => {
+              settle({ kind: "sent", ref: sent.ref, reply: current });
+              progressedResolve();
+            },
+            (error: unknown) => {
+              fail(error instanceof Error ? error : new Error(String(error)));
+              progressedResolve();
+            },
+          );
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          progressedResolve();
+        }
         return;
       }
       const step: OutboundStep = {
         entry,
         snapshot: { ...current, files: [...current.files] },
         moved: false,
+        timer: null,
         resume: (resumed) => forward(resumed, entry),
       };
       this.steps.add(step);
       const move = (): boolean => {
         if (step.moved) return false;
         step.moved = true;
+        if (step.timer) {
+          clearTimeout(step.timer);
+          step.timer = null;
+        }
         this.steps.delete(step);
         return true;
       };
@@ -486,10 +531,10 @@ export class OutboundPipeline {
         });
         if (move()) forward(step.snapshot, entry);
       };
-      const returned = () => {
+      const onHold = () => {
         if (step.moved) return;
         // Held: the caller stops waiting; the chain continues whenever the middleware calls next or drop.
-        progressedResolve();
+        markHeld(entry.owner.name, step.snapshot.target);
         const timer = setTimeout(() => {
           if (step.moved) return;
           this.diagnostics.add({
@@ -499,17 +544,18 @@ export class OutboundPipeline {
           });
         }, this.holdWarnAfterMs);
         timer.unref();
+        step.timer = timer;
       };
       try {
         const value = entry.fn(current, next, ctl);
-        if (isPromise(value)) value.then(returned, failed);
-        else returned();
+        if (isPromise(value)) value.then(undefined, failed);
+        onHold();
       } catch (error) {
         failed(error);
       }
     };
     forward(reply, null);
-    return { result, progressed };
+    return { result, progressed, held };
   }
 
   held(): { target: string; middleware: string }[] {

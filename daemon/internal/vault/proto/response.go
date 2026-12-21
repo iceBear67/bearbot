@@ -124,6 +124,7 @@ func responseHopHeaders(h http.Header) map[string]struct{} {
 		"keep-alive":          {},
 		"proxy-authenticate":  {},
 		"proxy-authorization": {},
+		"proxy-connection":    {},
 		"te":                  {},
 		"trailer":             {},
 		"transfer-encoding":   {},
@@ -170,9 +171,11 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 		}
 		return bw.Flush()
 	}
+	reqCtx, cancelReq := context.WithCancel(parentCtx)
+	defer cancelReq()
 	scheme := params.scheme
 	in := &incomingRequest{
-		ctx:            parentCtx,
+		ctx:            reqCtx,
 		scheme:         scheme,
 		sni:            params.sni,
 		host:           rawInfo.host,
@@ -189,7 +192,7 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 		onContinue:     onContinue,
 		expectContinue: expectContinue,
 	}
-	plan, err := s.buildUpstreamRequest(parentCtx, dst, in)
+	plan, err := s.buildUpstreamRequest(reqCtx, dst, in)
 	if err != nil {
 		status := statusFromError(err, http.StatusInternalServerError)
 		writeH1Error(bw, status)
@@ -213,13 +216,13 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 	}
 
 	coding, codingOK := parseContentEncoding(resp.Header)
-	if !plan.replaced.Empty() && !codingOK {
+	bodyAllowed := responseBodyAllowed(req.Method, resp.StatusCode)
+	cleaning := !plan.replaced.Empty() || !plan.potential.Empty()
+	if bodyAllowed && cleaning && !codingOK {
 		writeH1Error(bw, http.StatusBadGateway)
 		return h1Result{}, nil
 	}
-	bodyAllowed := responseBodyAllowed(req.Method, resp.StatusCode)
 	hop := responseHopHeaders(resp.Header)
-	cleaning := !plan.replaced.Empty()
 
 	outHeaders := make(http.Header)
 	for k, vv := range resp.Header {
@@ -325,7 +328,8 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 
 	cw := &chunkedWriter{w: bw}
 	isSSE := isSSEContentType(getHeaderCI(resp.Header, "Content-Type"))
-	if err := s.streamCleanedBody(cw, cw.Flush, resp.Body, coding, isSSE, plan.replaced); err != nil {
+	if err := s.streamCleanedBody(cw, cw.Flush, resp.Body, coding, isSSE, plan.replaced, plan.potential); err != nil {
+		cancelReq()
 		return h1Result{}, err
 	}
 	cleanedTrailers, err := cleanTrailers(resp.Trailer, plan.replaced)
@@ -442,7 +446,7 @@ func relayUpgrade(ctx context.Context, conn net.Conn, clientReader io.Reader, up
 	return err2
 }
 
-func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Reader, coding contentCoding, isSSE bool, replaced *vault.ReplacedSet) error {
+func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Reader, coding contentCoding, isSSE bool, replaced, potential *vault.ReplacedSet) error {
 	if flush == nil {
 		flush = func() error { return nil }
 	}
@@ -474,7 +478,7 @@ func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Rea
 		_ = closeDecoder()
 		return err
 	}
-	cleaner, err := vault.NewCleaner(encoder, replaced)
+	cleaner, err := vault.NewCleanerWithPotential(encoder, replaced, potential)
 	if err != nil {
 		_ = closeDecoder()
 		return err
@@ -522,6 +526,18 @@ func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Rea
 			}
 			if len(frag) > 0 && frag[len(frag)-1] == '\n' {
 				if blank {
+					if coding != codingIdentity {
+						const maxDrain = 64 << 10
+						n, derr := io.Copy(io.Discard, io.LimitReader(src, maxDrain))
+						if derr != nil {
+							_ = closeDecoder()
+							return derr
+						}
+						if n >= maxDrain {
+							_ = closeDecoder()
+							return errors.New("压缩响应末尾存在过多未消费数据")
+						}
+					}
 					if err := cleaner.Flush(); err != nil {
 						_ = closeDecoder()
 						return err
@@ -558,6 +574,18 @@ func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Rea
 				_ = closeDecoder()
 				return rerr
 			}
+		}
+	}
+	if coding != codingIdentity {
+		const maxDrain = 64 << 10
+		n, derr := io.Copy(io.Discard, io.LimitReader(src, maxDrain))
+		if derr != nil {
+			_ = closeDecoder()
+			return derr
+		}
+		if n >= maxDrain {
+			_ = closeDecoder()
+			return errors.New("压缩响应末尾存在过多未消费数据")
 		}
 	}
 	if err := cleaner.Flush(); err != nil {

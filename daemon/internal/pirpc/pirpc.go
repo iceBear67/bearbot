@@ -276,11 +276,37 @@ func (c *Client) enqueue(it item) {
 	}
 }
 
+const maxRecordBytes = 64 << 20
+
 func (c *Client) read(stdout io.Reader) {
 	r := bufio.NewReaderSize(stdout, 1<<20)
 	var endErr error
+	var buf []byte
 	for {
-		line, err := r.ReadBytes('\n')
+		frag, err := r.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			if len(buf)+len(frag) > maxRecordBytes {
+				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
+				break
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		var line []byte
+		if len(buf) > 0 {
+			if len(buf)+len(frag) > maxRecordBytes {
+				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
+				break
+			}
+			line = append(buf, frag...)
+			buf = nil
+		} else {
+			if len(frag) > maxRecordBytes {
+				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
+				break
+			}
+			line = frag
+		}
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			if perr := c.handleLine(line[:len(line)-1]); perr != nil {
 				endErr = perr

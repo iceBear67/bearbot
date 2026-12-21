@@ -115,6 +115,9 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 	if hello.legacyVersion != 0x0303 || len(hello.supportedVersions) == 0 || hello.supportedVersions[0] != 0x0304 {
 		t.Fatalf("版本解析错误：legacy=%#x supported=%v", hello.legacyVersion, hello.supportedVersions)
 	}
+	if _, err := parseClientHelloRaw(buildClientHelloRecords("example.test.", nil, 0)); err == nil {
+		t.Fatal("带尾点的 SNI 应返回解析错误")
+	}
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -257,6 +260,37 @@ func TestLocalMalformedAndTimeoutClientHelloRawForwarding(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("超时后原样转发字节不一致：%x", got)
+	}
+}
+
+func TestLocalUnterminatedHTTPRequestLineRawForwarding(t *testing.T) {
+	pki := newTestPKI(t)
+	snap := mustSnapshot(t, 1)
+	echo, _ := startEchoUpstream(t)
+	opts := Options{ProbeTimeout: 120 * time.Millisecond}
+	srv, _, _ := newProxyForTestWithOptions(t, pki, snap, nil, opts)
+	proxyAddr := startProxyFront(t, srv, echo.addr)
+
+	for _, prefix := range []string{"GET / HTTP/1.1", "GET / HTTP/1.1\r"} {
+		conn, err := net.DialTimeout("tcp4", proxyAddr, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		writeAllTest(t, conn, []byte(prefix))
+		time.Sleep(250 * time.Millisecond)
+		tail := "EXTRA-RAW-DATA"
+		writeAllTest(t, conn, []byte(tail))
+		want := prefix + tail
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			_ = conn.Close()
+			t.Fatalf("读取未换行前缀 %q 的原样转发失败：%v", prefix, err)
+		}
+		_ = conn.Close()
+		if string(got) != want {
+			t.Fatalf("未换行前缀 %q 原样转发不一致：got %q, want %q", prefix, got, want)
+		}
 	}
 }
 

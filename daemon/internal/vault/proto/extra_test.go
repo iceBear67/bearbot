@@ -63,6 +63,51 @@ func TestLocalAcceptEncodingConvergence(t *testing.T) {
 	}
 }
 
+func TestLocalAcceptEncodingZeroQualityForms(t *testing.T) {
+	pki := newTestPKI(t)
+	secret := "accept-q0-secret"
+	dummy := mustDummy(t)
+	cred := vault.Credential{Name: "acceptq0", Secret: secret, Dummy: dummy, Hosts: []string{"acceptq0.example.test"}, ApplyToHTTP: true}
+	snap := mustSnapshot(t, 1, cred)
+
+	var mu sync.Mutex
+	var got []string
+	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, strings.Join(r.Header.Values("Accept-Encoding"), " | "))
+		mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv, _ := newProxyForTest(t, pki, snap, nil)
+	proxyAddr := startProxyFront(t, srv, upstream.addr)
+
+	send := func(headerVal string) {
+		conn := dialProxyPlain(t, proxyAddr)
+		req := "GET / HTTP/1.1\r\nHost: acceptq0.example.test\r\nAccept-Encoding: " + headerVal + "\r\nConnection: close\r\n\r\n"
+		writeAllTest(t, conn, []byte(req))
+		br := bufio.NewReader(conn)
+		resp, _ := readHTTPResponseRaw(t, br, "GET")
+		if resp.StatusCode != 200 {
+			t.Fatalf("状态码 = %d", resp.StatusCode)
+		}
+	}
+	send("gzip;q=0.00, deflate;q=0.000, identity;q=0.00")
+	send("gzip;foo=bar;q=0, deflate;q=0.5, GZIP;q=1.000")
+	send("gzip;q=invalid, identity;q=0.25")
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"identity", "deflate;q=0.5, GZIP;q=1.000", "identity;q=0.25"}
+	if len(got) != len(want) {
+		t.Fatalf("上游收到 %d 个请求，期望 %d：%v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 个请求 Accept-Encoding = %q，期望 %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestLocalKeepAliveConnectionUsesNewSnapshotPerRequest(t *testing.T) {
 	pki := newTestPKI(t)
 	dummy1 := mustDummy(t)

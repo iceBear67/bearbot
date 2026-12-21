@@ -172,11 +172,14 @@ func (s *Supervisor) runStart(ctx context.Context, n startStep) (step, error) {
 	if err == nil {
 		return monitorStep{}, nil
 	}
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil, err
+	}
 	var f *incident.Failure
 	if errors.As(err, &f) {
 		return incidentStep{failure: f}, nil
 	}
-	return nil, err
+	return incidentStep{failure: &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: err.Error()}}, nil
 }
 
 func (s *Supervisor) replyStart(replies []startReply, err error) {
@@ -450,6 +453,10 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 			}
 
 		case rb := <-s.rollbackCh:
+			if ap.p.Exited() {
+				rb.reply <- opResult{err: &StateError{State: s.CurrentState(), Op: "rollback"}}
+				return s.unexpectedExit(ap, "", dr.takeReplies())
+			}
 			replies := dr.takeReplies()
 			dr.stop()
 			rejectReplies(replies, errors.New("管理员回滚取代了这次重启"))
@@ -467,6 +474,9 @@ func (s *Supervisor) restartAfterDrain(ap *agentProc, dr *drain) (step, error) {
 	s.setWire(wire.Restarting, "")
 	s.setListening(false)
 	if err := s.stopAgent(ap, true); err != nil {
+		if errors.Is(err, errAlreadyExited) {
+			return s.unexpectedExit(ap, "", replies)
+		}
 		rejectReplies(replies, err)
 		return nil, err
 	}
@@ -494,6 +504,10 @@ func (s *Supervisor) newSession(ap *agentProc, c newSessionCmd) (step, error) {
 	}
 	s.log.Info("new session id", "session", id)
 	if err := s.stopAgent(ap, false); err != nil {
+		if errors.Is(err, errAlreadyExited) {
+			c.reply <- opResult{err: errors.New("agent 进程已经自行退出，按意外退出处理，没有开启新会话")}
+			return s.unexpectedExit(ap, "", nil)
+		}
 		c.reply <- opResult{err: err}
 		return nil, err
 	}
@@ -515,6 +529,10 @@ func (s *Supervisor) forceRepair(ctx context.Context, ap *agentProc, dr *drain, 
 	s.setWire(wire.Incident, "管理员强制修复，正在停止 agent 进程")
 	s.log.Info("forced repair, stopping the agent process", "pid", ap.p.PID())
 	if err := s.abortAndStop(ap); err != nil {
+		if errors.Is(err, errAlreadyExited) {
+			c.reject(errors.New("agent 进程已经自行退出，按意外退出处理，没有执行 repair --force"))
+			return s.unexpectedExit(ap, "", dr.takeReplies())
+		}
 		c.reply <- opResult{err: err}
 		return nil, err
 	}
@@ -651,6 +669,15 @@ wait:
 		return stopStep{}, nil
 	}
 	if err := s.stopAgent(ap, true); err != nil {
+		if errors.Is(err, errAlreadyExited) {
+			if err := s.afterExit(ap); err != nil {
+				return nil, err
+			}
+			if _, err := s.recordUnexpectedExit(ap); err != nil {
+				return nil, err
+			}
+			return stopStep{}, nil
+		}
 		return nil, err
 	}
 	return stopStep{}, nil

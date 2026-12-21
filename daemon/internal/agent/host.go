@@ -56,6 +56,9 @@ func (h *host) StopAgent(ctx context.Context) error {
 // abortAndStop sends abort without waiting for it (a locked turn may never end), then stops the process (the
 // rollback of DESIGN 5.12 step 3 and `repair --force` of DESIGN 5.8).
 func (s *Supervisor) abortAndStop(ap *agentProc) error {
+	if ap.p.Exited() {
+		return errAlreadyExited
+	}
 	go func() {
 		c, cancel := s.rpcCtx(context.Background())
 		defer cancel()

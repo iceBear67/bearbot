@@ -425,17 +425,28 @@ func (g *Supervisor) serve(p *proc.Process) (stable bool) {
 }
 
 // connect dials gateway-ctl.sock until it accepts (or the process exits, Stop is called or deadline passes) and
-// completes hello. The gateway accepts one connection at a time and drops its previous one only when it saw that
-// connection close, so right after a reconnect it may refuse the new connection; then the dial is repeated until
-// the deadline.
+// completes hello within deadline. The gateway accepts one connection at a time and drops its previous one only when
+// it saw that connection close, so right after a reconnect it may refuse the new connection; then the dial is repeated
+// until the deadline.
 func (g *Supervisor) connect(p *proc.Process, deadline time.Time) (*jsonrpc2.Conn, error) {
 	for {
+		if time.Until(deadline) <= 0 {
+			return nil, fmt.Errorf("gateway 在 %s 内没有完成 hello", StartTimeout)
+		}
 		nc, err := g.dial(p, deadline)
 		if err != nil {
 			return nil, err
 		}
+		helloDeadline := time.Now().Add(RequestTimeout)
+		if deadline.Before(helloDeadline) {
+			helloDeadline = deadline
+		}
+		if time.Until(helloDeadline) <= 0 {
+			nc.Close()
+			return nil, fmt.Errorf("gateway 在 %s 内没有完成 hello", StartTimeout)
+		}
 		conn := jsonrpc2.NewConn(context.Background(), jsonrpc2.NewPlainObjectStream(nc), jsonrpc2.AsyncHandler(&rpcHandler{g}), jsonrpc2.SetLogger(slogPrintf{g.log}))
-		ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
+		ctx, cancel := context.WithDeadline(context.Background(), helloDeadline)
 		err = g.call(ctx, conn, "hello", struct{}{}, nil)
 		cancel()
 		if err == nil {
@@ -456,7 +467,7 @@ func (g *Supervisor) connect(p *proc.Process, deadline time.Time) (*jsonrpc2.Con
 		if !closedByPeer(err) {
 			return nil, fmt.Errorf("gateway 没有回应 hello：%w", err)
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			return nil, fmt.Errorf("gateway 在 %s 内一直关闭新的 gateway-ctl.sock 连接：%w", StartTimeout, err)
 		}
 		g.log.Info("gateway closed the new gateway-ctl.sock connection before hello, dialing again", "err", err)
@@ -474,11 +485,18 @@ func closedByPeer(err error) bool {
 // dial connects to gateway-ctl.sock, retrying every 100 ms until deadline.
 func (g *Supervisor) dial(p *proc.Process, deadline time.Time) (net.Conn, error) {
 	for {
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("%s 在 %s 内没有接受连接", g.o.Paths.GatewayCtlSock, StartTimeout)
+		}
 		c, err := net.Dial("unix", g.o.Paths.GatewayCtlSock)
 		if err == nil {
+			if !time.Now().Before(deadline) {
+				c.Close()
+				return nil, fmt.Errorf("%s 在 %s 内没有接受连接", g.o.Paths.GatewayCtlSock, StartTimeout)
+			}
 			return c, nil
 		}
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			return nil, fmt.Errorf("%s 在 %s 内没有接受连接：%w", g.o.Paths.GatewayCtlSock, StartTimeout, err)
 		}
 		if err := g.pause(p); err != nil {

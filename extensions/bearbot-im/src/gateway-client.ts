@@ -159,6 +159,7 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
   private started = false;
   private closed = false;
   private buffer = "";
+  private pendingNotifications: { method: string; params: unknown }[] = [];
 
   constructor(
     private readonly socketPath: string,
@@ -179,6 +180,8 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
 
   close(): void {
     this.closed = true;
+    this.helloDone = false;
+    this.pendingNotifications.length = 0;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.socket?.destroy();
   }
@@ -233,6 +236,8 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
     if (this.closed) return;
     const socket = createConnection(this.socketPath);
     this.socket = socket;
+    this.helloDone = false;
+    this.pendingNotifications.length = 0;
     this.buffer = "";
     socket.setEncoding("utf8");
     socket.on("connect", () => {
@@ -246,10 +251,16 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
           this.everConnected = true;
           for (const waiter of [...this.waiters]) waiter();
           this.emit("hello", result, reconnect);
+          const queued = this.pendingNotifications.splice(0);
+          for (const notification of queued) {
+            if (this.socket !== socket || !this.helloDone) break;
+            this.dispatchNotification(notification.method, notification.params);
+          }
         },
         (error: Error) => {
           // The gateway refuses a second connection; reconnect later (DESIGN 3).
           if (this.socket !== socket) return;
+          this.pendingNotifications.length = 0;
           this.emit("problem", "hello", error.message);
           socket.destroy();
         },
@@ -264,6 +275,7 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
       this.socket = null;
       const wasConnected = this.helloDone;
       this.helloDone = false;
+      this.pendingNotifications.length = 0;
       const failed = [...this.pending.values()];
       this.pending.clear();
       for (const entry of failed) entry.reject(new Error(`gateway 连接断开（${entry.method}）`));
@@ -302,6 +314,14 @@ export class GatewayClient extends EventEmitter<GatewayClientEvents> implements 
   }
 
   private onNotification(method: string, params: unknown): void {
+    if (!this.helloDone) {
+      this.pendingNotifications.push({ method, params });
+      return;
+    }
+    this.dispatchNotification(method, params);
+  }
+
+  private dispatchNotification(method: string, params: unknown): void {
     switch (method) {
       case "message":
         this.emit("message", params as WireMessage);

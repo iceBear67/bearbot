@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -301,6 +302,13 @@ func (s *AuditStore) Count() (int64, error) {
 	return total, nil
 }
 
+type auditTruncateError struct {
+	err error
+}
+
+func (e *auditTruncateError) Error() string { return e.err.Error() }
+func (e *auditTruncateError) Unwrap() error { return e.err }
+
 // ClearHosts deletes every audit record in one transaction and truncates the WAL.
 func (s *AuditStore) ClearHosts() error {
 	s.mu.Lock()
@@ -320,9 +328,12 @@ func (s *AuditStore) ClearHosts() error {
 		return fmt.Errorf("提交审计清空事务失败：%w", err)
 	}
 	if err := s.checkpointTruncate(); err != nil {
-		return err
+		return &auditTruncateError{err: err}
 	}
-	return hardenSQLiteFiles(s.path, s.skipOwnerCheck)
+	if err := hardenSQLiteFiles(s.path, s.skipOwnerCheck); err != nil {
+		return &auditTruncateError{err: err}
+	}
+	return nil
 }
 
 // RollingCleanup deletes records older than 24 hours, then trims the remaining
@@ -419,6 +430,7 @@ type AuditLogOptions struct {
 	CleanupInterval time.Duration
 	RetryInitial    time.Duration
 	RetryMax        time.Duration
+	Log             *slog.Logger
 }
 
 // AuditStatus reports the writer's accepting state and cleanup failure.
@@ -657,6 +669,15 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 				}
 			case auditRequestClear:
 				err := a.store.ClearHosts()
+				var truncErr *auditTruncateError
+				if errors.As(err, &truncErr) {
+					log := a.opts.Log
+					if log == nil {
+						log = slog.Default()
+					}
+					log.Warn("audit WAL truncate after clear failed", "err", truncErr.err)
+					err = nil
+				}
 				if err == nil {
 					pending = cleanupNone
 					backoff = a.opts.RetryInitial

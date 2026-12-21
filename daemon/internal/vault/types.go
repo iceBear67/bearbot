@@ -148,8 +148,13 @@ func NormalizeHost(host string) (string, error) {
 		if err != nil || port == "" {
 			return "", fmt.Errorf("主机 %q 不合法", host)
 		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", fmt.Errorf("主机 %q 的端口不合法", host)
+			}
+		}
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 0 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 {
 			return "", fmt.Errorf("主机 %q 的端口不合法", host)
 		}
 		s = h

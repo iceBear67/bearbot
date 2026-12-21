@@ -76,7 +76,7 @@ export type Next = (msg: InboundMessage) => void;
 export interface MiddlewareControl {
   drop(msg: InboundMessage, reason: string): void;      // drop, later middleware do not see it
   merge(msgs: InboundMessage[]): InboundMessage;         // one message from messages of one sender with one role:seq union, texts joined in time order, attachments joined
-  reply(msg: InboundMessage, text: string): Promise<void>; // reply directly without the model
+  reply(msg: InboundMessage, text: string): Promise<void>; // reply directly without the model (quotes msg.id on Telegram)
 }
 
 export type InboundMiddleware =
@@ -132,7 +132,7 @@ export interface BearbotApi {
   useOutbound(middleware: OutboundMiddleware, options: { order: number }): Unsubscribe;
 
   prompt(request: PromptRequest): Promise<void>;          // enters the dispatch queue like chat messages
-  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string }>;
+  post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string; held: false } | { held: true; middleware: string; thread: string }>;
   edit(ref: string, message: { markdown?: string; card?: unknown }): Promise<void>;
   delete(ref: string): Promise<void>;
   react(ref: string, emoji: string, remove?: boolean): Promise<void>;

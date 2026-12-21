@@ -23,6 +23,7 @@ import (
 const (
 	leafCacheCapacity = 1024
 	leafValidFor      = 7 * 24 * time.Hour
+	leafRenewBefore   = time.Hour
 	rootValidFor      = 10 * 365 * 24 * time.Hour
 )
 
@@ -38,8 +39,9 @@ type CA struct {
 }
 
 type leafEntry struct {
-	sni  string
-	cert *tls.Certificate
+	sni       string
+	cert      *tls.Certificate
+	expiresAt time.Time
 }
 
 func newCA(cert *x509.Certificate, key *ecdsa.PrivateKey) *CA {
@@ -225,12 +227,16 @@ func (c *CA) LeafCertificate(sni string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
 	c.mu.Lock()
 	if el, ok := c.entries[host]; ok {
-		c.order.MoveToFront(el)
-		cert := el.Value.(*leafEntry).cert
-		c.mu.Unlock()
-		return cert, nil
+		entry := el.Value.(*leafEntry)
+		if now.Add(leafRenewBefore).Before(entry.expiresAt) {
+			c.order.MoveToFront(el)
+			cert := entry.cert
+			c.mu.Unlock()
+			return cert, nil
+		}
 	}
 	c.mu.Unlock()
 
@@ -238,14 +244,23 @@ func (c *CA) LeafCertificate(sni string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
+	now = time.Now().UTC()
 	c.mu.Lock()
 	if el, ok := c.entries[host]; ok {
+		entry := el.Value.(*leafEntry)
+		if now.Add(leafRenewBefore).Before(entry.expiresAt) {
+			c.order.MoveToFront(el)
+			existing := entry.cert
+			c.mu.Unlock()
+			return existing, nil
+		}
+		entry.cert = leaf
+		entry.expiresAt = leaf.Leaf.NotAfter
 		c.order.MoveToFront(el)
-		existing := el.Value.(*leafEntry).cert
 		c.mu.Unlock()
-		return existing, nil
+		return leaf, nil
 	}
-	el := c.order.PushFront(&leafEntry{sni: host, cert: leaf})
+	el := c.order.PushFront(&leafEntry{sni: host, cert: leaf, expiresAt: leaf.Leaf.NotAfter})
 	c.entries[host] = el
 	for c.order.Len() > leafCacheCapacity {
 		back := c.order.Back()

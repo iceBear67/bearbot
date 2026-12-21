@@ -82,6 +82,41 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 		t.Fatalf("叶证书主机名校验失败：%v", err)
 	}
 
+	// Expired and near-expiry entries are reissued while valid entries stay cached.
+	ca.mu.Lock()
+	el := ca.entries["example.com"]
+	el.Value.(*leafEntry).expiresAt = time.Now().UTC().Add(-time.Minute)
+	ca.mu.Unlock()
+	renewedExpired, err := ca.LeafCertificate("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewedExpired == leaf1 {
+		t.Fatal("已过期的叶证书应重新签发")
+	}
+	if !renewedExpired.Leaf.NotAfter.After(time.Now().UTC().Add(6 * 24 * time.Hour)) {
+		t.Fatalf("重新签发的叶证书有效期不足：%v", renewedExpired.Leaf.NotAfter)
+	}
+
+	ca.mu.Lock()
+	el = ca.entries["example.com"]
+	el.Value.(*leafEntry).expiresAt = time.Now().UTC().Add(leafRenewBefore / 2)
+	ca.mu.Unlock()
+	renewedSoon, err := ca.LeafCertificate("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewedSoon == renewedExpired {
+		t.Fatal("进入续期窗口的叶证书应重新签发")
+	}
+	validAgain, err := ca.LeafCertificate("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if validAgain != renewedSoon {
+		t.Fatal("有效叶证书应继续复用缓存")
+	}
+
 	// Concurrent issuance and bounded cache eviction.
 	const workers = 64
 	const perWorker = 40

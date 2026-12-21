@@ -7,6 +7,7 @@ import type {
   ExtensionContext,
   InputEvent,
   InputEventResult,
+  MessageStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage, OutboundReply, PromptRequest, Role, Sender, TurnInfo } from "../../../sdk/index.ts";
 import type { AgentClient } from "./agent-client.ts";
@@ -42,7 +43,7 @@ export interface SystemTurnSpec {
 
 type QueueEntry =
   | { kind: "message"; msg: InboundMessage }
-  | { kind: "prompt"; request: PromptRequest; extension: string; dispatched: () => void }
+  | { kind: "prompt"; request: PromptRequest; extension: string; dispatched: () => void; reject: (error: Error) => void }
   | { kind: "system"; spec: SystemTurnSpec };
 
 type Batch =
@@ -88,12 +89,50 @@ export class TurnQueue implements RouteTarget {
     this.entries.push(entry);
   }
 
+  restoreObserved(thread: string, observed: readonly InboundMessage[]): void {
+    if (this.observeLimit <= 0) {
+      this.observedByThread.delete(thread);
+      return;
+    }
+    const current = this.observedByThread.get(thread) ?? [];
+    const merged = [...observed, ...current].slice(-this.observeLimit);
+    if (merged.length === 0) this.observedByThread.delete(thread);
+    else this.observedByThread.set(thread, merged);
+  }
+
+  peekObserved(thread: string): InboundMessage[] {
+    return [...(this.observedByThread.get(thread) ?? [])];
+  }
+
+  consumeObserved(thread: string, consumed: readonly InboundMessage[]): void {
+    if (consumed.length === 0) return;
+    const current = this.observedByThread.get(thread);
+    if (!current || current.length === 0) return;
+    const set = new Set(consumed);
+    const remaining = current.filter((item) => !set.has(item));
+    if (remaining.length === 0) this.observedByThread.delete(thread);
+    else this.observedByThread.set(thread, remaining);
+  }
+
+  takeSteerable(predicate: (msg: InboundMessage) => boolean): InboundMessage[] {
+    const taken: InboundMessage[] = [];
+    this.entries = this.entries.filter((entry) => {
+      if (entry.kind !== "message" || !predicate(entry.msg)) return true;
+      taken.push(entry.msg);
+      return false;
+    });
+    return taken;
+  }
+
+  requeueSteer(msg: InboundMessage): void {
+    this.entries.unshift({ kind: "message", msg });
+  }
+
   /** Puts a batch that could not be dispatched back at the front. */
   restore(batch: Batch): void {
     if (batch.kind === "message") {
       this.entries.unshift(...batch.entries);
-      const current = this.observedByThread.get(batch.thread) ?? [];
-      this.observedByThread.set(batch.thread, [...batch.observed, ...current].slice(-Math.max(this.observeLimit, 0)));
+      this.restoreObserved(batch.thread, batch.observed);
     } else {
       this.entries.unshift(batch.entry);
     }
@@ -179,7 +218,7 @@ export function canSteer(
   binding: WireBinding | undefined,
 ): boolean {
   return turn.kind === "message"
-    && (turn.phase === "dispatched" || turn.phase === "running")
+    && turn.phase === "running"
     && msg.trigger
     && !msg.stale
     && turn.origin === msg.thread
@@ -203,6 +242,8 @@ export interface ActiveTurn {
   seqs: number[];
   /** Texts given to pi.sendUserMessage for this turn (the turn text and the steered messages). */
   texts: string[];
+  /** The initial main prompt text dispatched for this turn; only this text claims the main run. */
+  mainText: string | null;
   viaPrompt: boolean;
   startedAt: string;
   phase: TurnPhase;
@@ -250,6 +291,8 @@ export interface DispatcherDeps {
   queuedSummaryAfter: number;
   /** System prompt of the summary request (prompt/queued-summary.md). */
   queuedSummaryPrompt: string;
+  /** Called on unrecoverable dispatch errors (such as classifier turn open/close failure). */
+  fatal?: (context: string, error: unknown) => void;
 }
 
 const TYPING_INTERVAL_MS = 5000;
@@ -257,6 +300,34 @@ const IDLE_CHECK_MS = 1000;
 /** A dispatched prompt that pi neither starts nor rejects (no error event arrives) ends after this long idle time. */
 const DISPATCH_IDLE_LIMIT = 60;
 const BUSY_RETRY_MS = 500;
+const ABANDONED_TTL_MS = 5 * 60 * 1000;
+
+interface PendingSend {
+  sendSeq: number;
+  turnId: string;
+  kind: "main" | "steer";
+  text: string;
+  sentAt: number;
+  inputSeen: boolean;
+  turnEnded: boolean;
+  expiresAt: number | null;
+  steer?: {
+    msg: InboundMessage;
+    observed: InboundMessage[];
+  };
+}
+
+function userMessageText(message: { role: string; content?: unknown }): string | null {
+  if (message.role !== "user") return null;
+  if (typeof message.content === "string") return message.content;
+  if (Array.isArray(message.content)) {
+    return (message.content as readonly { type?: string; text?: string }[])
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text)
+      .join("");
+  }
+  return null;
+}
 
 function errorDetail(error: unknown): string {
   return error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -267,9 +338,8 @@ export class Dispatcher implements RouteTarget {
   private foreignRun = false;
   private starting = false;
   private retryTimer: NodeJS.Timeout | null = null;
-  private readonly expectedInputs: { text: string; turnId: string }[] = [];
-  /** Texts of turns the watchdog ended while pi may still hold them; pi can still start or reject them later. */
-  private readonly abandoned: string[] = [];
+  private nextSendSeq = 0;
+  private readonly pendingSends: PendingSend[] = [];
   /** QQ identities already written in full in the current session context (DESIGN 7.3). */
   private readonly senderIdDisplay = new SenderIdDisplay();
 
@@ -318,8 +388,8 @@ export class Dispatcher implements RouteTarget {
     for (const image of request.images ?? []) {
       if (typeof image?.data !== "string" || typeof image?.mimeType !== "string") throw new Error("prompt 的 images 需要 data 与 mimeType");
     }
-    return new Promise<void>((resolve) => {
-      this.deps.queue.push({ kind: "prompt", request, extension, dispatched: resolve });
+    return new Promise<void>((resolve, reject) => {
+      this.deps.queue.push({ kind: "prompt", request, extension, dispatched: resolve, reject });
       this.kick();
     });
   }
@@ -356,7 +426,17 @@ export class Dispatcher implements RouteTarget {
       },
       (error: unknown) => {
         this.starting = false;
-        throw error;
+        this.deps.diagnostics.add({
+          source: "dispatcher",
+          level: "error",
+          message: "回合派发遇到致命错误",
+          detail: errorDetail(error),
+        });
+        if (this.deps.fatal) {
+          this.deps.fatal("回合派发", error);
+        } else {
+          throw error;
+        }
       },
     );
   }
@@ -366,6 +446,7 @@ export class Dispatcher implements RouteTarget {
       id: randomUUID(),
       startedAt: localIso(new Date()),
       texts: [] as string[],
+      mainText: null as string | null,
       phase: "preparing" as TurnPhase,
       listenersStarted: false,
       lastAssistant: null,
@@ -428,17 +509,33 @@ export class Dispatcher implements RouteTarget {
   }
 
   /** `<channel>` of a prompt() turn: the bound channel of the origin, with its type from the gateway `targets` answer. */
-  private async promptChannel(origin: string | null): Promise<Pick<InboundMessage, "channel" | "platform"> | null> {
-    if (origin === null) return null;
+  private async promptChannel(
+    origin: string | null,
+  ): Promise<
+    | { ok: true; channel: Pick<InboundMessage, "channel" | "platform"> | null }
+    | { ok: false; channel: string; error: string }
+  > {
+    if (origin === null) return { ok: true, channel: null };
     const binding = bindingFor(this.deps.bindings(), origin);
-    if (!binding) return null;
-    const result = await this.deps.gateway.request<TargetsResult>("targets", {});
-    const target = result.targets.find((entry) => entry.channel === binding.channel);
-    if (!target) return null;
-    return {
-      channel: { id: binding.channel, ...(binding.name === null ? {} : { name: binding.name }), isDM: target.isDM },
-      platform: binding.platform,
-    };
+    if (!binding) return { ok: true, channel: null };
+    try {
+      const result = await this.deps.gateway.request<TargetsResult>("targets", {});
+      const target = result.targets.find((entry) => entry.channel === binding.channel);
+      if (!target) return { ok: true, channel: null };
+      return {
+        ok: true,
+        channel: {
+          channel: { id: binding.channel, ...(binding.name === null ? {} : { name: binding.name }), isDM: target.isDM },
+          platform: binding.platform,
+        },
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        channel: binding.channel,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   private renderBatch(
@@ -490,6 +587,7 @@ export class Dispatcher implements RouteTarget {
         : { kind: "failed" as const, error: "pi 的运行时当前不可用" };
       if (summary.kind === "failed") {
         // The turn ends with an error like a turn pi rejected; its messages are complete and not dispatched again.
+        this.deps.queue.restoreObserved(batch.thread, batch.observed);
         this.deps.ack.complete(turn.seqs);
         await this.finish(turn, { aborted: false, error: `排队中的 ${batch.queued.length} 条消息压缩失败：${summary.error}` });
         return;
@@ -511,7 +609,24 @@ export class Dispatcher implements RouteTarget {
           : classifierMessages(turn.messages)),
       };
     }
-    const promptChannel = batch.kind === "prompt" ? await this.promptChannel(turn.origin) : null;
+    let promptChannel: Pick<InboundMessage, "channel" | "platform"> | null = null;
+    if (batch.kind === "prompt") {
+      const ch = await this.promptChannel(turn.origin);
+      if (!ch.ok) {
+        const message = `无法取得频道 ${ch.channel} 的私聊属性：${ch.error}`;
+        this.deps.diagnostics.add({
+          source: `prompt:${batch.entry.extension}`,
+          level: "error",
+          message,
+          detail: message,
+        });
+        this.deps.ack.complete(turn.seqs);
+        await this.finish(turn, { aborted: false, error: message });
+        batch.entry.reject(new Error(message));
+        return;
+      }
+      promptChannel = ch.channel;
+    }
     const pi = this.deps.pi();
     if (!pi) {
       // The runtime is being replaced; the batch waits for the next session_start.
@@ -522,8 +637,18 @@ export class Dispatcher implements RouteTarget {
     }
     const { text, images } = this.renderBatch(batch, turn, promptChannel, queuedSummary);
     turn.phase = "dispatched";
+    turn.mainText = text;
     turn.texts.push(text);
-    this.expectInput(text, turn.id);
+    this.pendingSends.push({
+      sendSeq: ++this.nextSendSeq,
+      turnId: turn.id,
+      kind: "main",
+      text,
+      sentAt: Date.now(),
+      inputSeen: false,
+      turnEnded: false,
+      expiresAt: null,
+    });
     pi.sendUserMessage(images.length > 0 ? userContent(text, images) : text);
     this.deps.ack.complete(turn.seqs);
     this.startTyping(turn);
@@ -547,27 +672,38 @@ export class Dispatcher implements RouteTarget {
   }
 
   private steer(pi: ExtensionAPI, turn: ActiveTurn, msg: InboundMessage): void {
-    const observed = this.deps.queue.takeObserved(msg.thread);
+    const observed = this.deps.queue.peekObserved(msg.thread);
     const text = renderMessageTurn({ role: turn.role, origin: msg.thread, messages: [msg], observed, queued: [], kind: "steer", senderIds: this.senderIdDisplay });
     const images = collectImages([msg]);
     turn.texts.push(text);
-    this.expectInput(text, turn.id);
+    this.pendingSends.push({
+      sendSeq: ++this.nextSendSeq,
+      turnId: turn.id,
+      kind: "steer",
+      text,
+      sentAt: Date.now(),
+      inputSeen: false,
+      turnEnded: false,
+      expiresAt: null,
+      steer: { msg, observed },
+    });
     pi.sendUserMessage(images.length > 0 ? userContent(text, images) : text, { deliverAs: "steer" });
-    this.deps.ack.complete(msg.seq);
-    turn.messages.push(msg);
-    turn.seqs.push(...msg.seq);
   }
 
-  private expectInput(text: string, turnId: string): void {
-    this.expectedInputs.push({ text, turnId });
+  private prunePendingSends(now = Date.now()): void {
+    for (let i = this.pendingSends.length - 1; i >= 0; i -= 1) {
+      const expiresAt = this.pendingSends[i].expiresAt;
+      if (expiresAt !== null && now >= expiresAt) this.pendingSends.splice(i, 1);
+    }
   }
 
   /** `input` handler: only inputs started by bearbot-im pass (7.2). */
   onInput(event: InputEvent): InputEventResult {
+    this.prunePendingSends();
     if (event.source === "extension") {
-      const index = this.expectedInputs.findIndex((entry) => entry.text === event.text);
-      if (index >= 0) {
-        this.expectedInputs.splice(index, 1);
+      const match = this.pendingSends.find((entry) => !entry.inputSeen && entry.text === event.text);
+      if (match) {
+        match.inputSeen = true;
         return { action: "continue" };
       }
     }
@@ -581,20 +717,24 @@ export class Dispatcher implements RouteTarget {
   }
 
   /**
-   * Called first in before_agent_start. Returns true for a run of the current turn: a user run whose prompt is one
-   * of the texts dispatched for that turn (dispatch turns off prompt template expansion, so the prompt equals the
-   * dispatched text). Any other run is aborted, like a foreign input: a run bearbot-im did not start (for example
-   * pi.sendMessage with triggerTurn), a run of a turn the watchdog already ended, or a run whose text another
-   * extension's input handler rewrote.
+   * Called first in before_agent_start. Returns true for a run of the current turn: a user run whose prompt is the
+   * initial main prompt dispatched for that turn. Any other run is aborted, like a foreign input.
    */
   claimRun(event: BeforeAgentStartEvent, ctx: ExtensionContext): boolean {
+    this.prunePendingSends();
     const turn = this.current;
-    if (turn && turn.phase === "dispatched" && event.messageType === "user" && turn.texts.includes(event.prompt)) return true;
+    if (turn && turn.phase === "dispatched" && event.messageType === "user" && turn.mainText === event.prompt) {
+      const index = this.pendingSends.findIndex((entry) => entry.turnId === turn.id && entry.kind === "main" && !entry.turnEnded && entry.text === event.prompt);
+      if (index >= 0) this.pendingSends.splice(index, 1);
+      return true;
+    }
     this.foreignRun = true;
     ctx.abort();
-    const late = event.messageType === "user" ? this.abandoned.indexOf(event.prompt) : -1;
-    if (late >= 0) {
-      this.abandoned.splice(late, 1);
+    const lateIndex = event.messageType === "user"
+      ? this.pendingSends.findIndex((entry) => entry.turnEnded && entry.text === event.prompt)
+      : -1;
+    if (lateIndex >= 0) {
+      this.pendingSends.splice(lateIndex, 1);
       this.deps.diagnostics.add({ source: "input", level: "warning", message: "中止了一轮在超时结束之后才开始的运行" });
       return false;
     }
@@ -613,6 +753,34 @@ export class Dispatcher implements RouteTarget {
     if (turn && turn.phase === "dispatched") {
       turn.phase = "running";
       this.stopWatchdog(turn);
+      const pi = this.deps.pi();
+      if (pi) {
+        const steerable = this.deps.queue.takeSteerable((msg) =>
+          canSteer(turn, msg, bindingFor(this.deps.bindings(), msg.channel.id)));
+        for (const msg of steerable) {
+          this.steer(pi, turn, msg);
+        }
+      }
+    }
+  }
+
+  onMessageStart(event: MessageStartEvent): void {
+    if (this.foreignRun) return;
+    const turn = this.current;
+    if (!turn || turn.phase === "preparing" || turn.phase === "ending") return;
+    const text = userMessageText(event.message);
+    if (text === null) return;
+    const index = this.pendingSends.findIndex(
+      (entry) => entry.turnId === turn.id && entry.kind === "steer" && !entry.turnEnded && entry.text === text,
+    );
+    if (index < 0) return;
+    const [entry] = this.pendingSends.splice(index, 1);
+    if (entry.steer) {
+      const { msg, observed } = entry.steer;
+      this.deps.ack.complete(msg.seq);
+      this.deps.queue.consumeObserved(msg.thread, observed);
+      turn.messages.push(msg);
+      turn.seqs.push(...msg.seq);
     }
   }
 
@@ -647,12 +815,42 @@ export class Dispatcher implements RouteTarget {
   }
 
   /**
-   * `<runtime>`/`send_user_message` error forwarded by the daemon: pi rejected a dispatched prompt before agent_start.
-   * While texts of turns the watchdog ended are pending, the error belongs to the oldest of them.
+   * `<runtime>`/`send_user_message` error forwarded by the daemon: pi rejected a dispatched prompt or steer.
+   * Prioritizes pending sends of the current turn before matching abandoned turns.
    */
   onDispatchRejected(error: string): boolean {
-    if (this.abandoned.length > 0) {
-      this.abandoned.shift();
+    this.prunePendingSends();
+    const turn = this.current;
+    if (turn && turn.phase === "dispatched") {
+      const index = this.pendingSends.findIndex((entry) => entry.turnId === turn.id && entry.kind === "main" && !entry.turnEnded);
+      if (index >= 0) {
+        this.pendingSends.splice(index, 1);
+        this.finish(turn, { aborted: false, error: `pi 拒绝了这一轮：${error}` }).then(undefined, (failure: unknown) => {
+          throw failure;
+        });
+        return true;
+      }
+    }
+    if (turn && turn.phase === "running") {
+      const index = this.pendingSends.findIndex((entry) => entry.turnId === turn.id && entry.kind === "steer" && !entry.turnEnded);
+      if (index >= 0) {
+        const [entry] = this.pendingSends.splice(index, 1);
+        if (entry.steer) {
+          this.deps.queue.requeueSteer(entry.steer.msg);
+          this.deps.diagnostics.add({
+            source: "turn",
+            level: "warning",
+            message: `pi 拒绝了插入当前回合的消息（${entry.steer.msg.thread}），已放回队列`,
+            detail: error,
+          });
+          this.kick();
+        }
+        return true;
+      }
+    }
+    const abandonedIndex = this.pendingSends.findIndex((entry) => entry.turnEnded);
+    if (abandonedIndex >= 0) {
+      this.pendingSends.splice(abandonedIndex, 1);
       this.deps.diagnostics.add({
         source: "turn",
         level: "warning",
@@ -661,12 +859,7 @@ export class Dispatcher implements RouteTarget {
       });
       return true;
     }
-    const turn = this.current;
-    if (!turn || turn.phase !== "dispatched") return false;
-    this.finish(turn, { aborted: false, error: `pi 拒绝了这一轮：${error}` }).then(undefined, (failure: unknown) => {
-      throw failure;
-    });
-    return true;
+    return false;
   }
 
   private startWatchdog(turn: ActiveTurn): void {
@@ -679,7 +872,13 @@ export class Dispatcher implements RouteTarget {
       turn.idleTicks = ctx && ctx.isIdle() ? turn.idleTicks + 1 : 0;
       if (turn.idleTicks < DISPATCH_IDLE_LIMIT) return;
       this.stopWatchdog(turn);
-      this.abandoned.push(...turn.texts);
+      const expiresAt = Date.now() + ABANDONED_TTL_MS;
+      for (const entry of this.pendingSends) {
+        if (entry.turnId === turn.id && entry.kind === "main") {
+          entry.turnEnded = true;
+          entry.expiresAt = expiresAt;
+        }
+      }
       this.finish(turn, { aborted: false, error: `pi 在 ${DISPATCH_IDLE_LIMIT} 秒内没有开始这一轮，也没有报告错误` }).then(undefined, (failure: unknown) => {
         throw failure;
       });
@@ -809,8 +1008,29 @@ export class Dispatcher implements RouteTarget {
         });
       }
     }
-    for (let i = this.expectedInputs.length - 1; i >= 0; i -= 1) {
-      if (this.expectedInputs[i].turnId === turn.id) this.expectedInputs.splice(i, 1);
+    const requeuedSteers: InboundMessage[] = [];
+    for (let i = this.pendingSends.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingSends[i];
+      if (entry.turnId !== turn.id || entry.turnEnded) continue;
+      this.pendingSends.splice(i, 1);
+      if (entry.kind === "steer" && entry.steer) {
+        if (result.aborted && entry.inputSeen) {
+          this.deps.ack.complete(entry.steer.msg.seq);
+          this.deps.queue.consumeObserved(entry.steer.msg.thread, entry.steer.observed);
+        } else {
+          requeuedSteers.unshift(entry.steer.msg);
+        }
+      }
+    }
+    for (let i = requeuedSteers.length - 1; i >= 0; i -= 1) {
+      this.deps.queue.requeueSteer(requeuedSteers[i]);
+    }
+    if (requeuedSteers.length > 0) {
+      this.deps.diagnostics.add({
+        source: "turn",
+        level: "warning",
+        message: `回合结束时有 ${requeuedSteers.length} 条插入消息尚未进入运行，已放回队列`,
+      });
     }
     this.current = null;
     this.notifyGateway(null);

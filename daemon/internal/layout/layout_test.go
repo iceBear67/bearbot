@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -644,4 +645,82 @@ func TestVaultUsers(t *testing.T) {
 			t.Errorf("%s: ValidateVault succeeded", c.name)
 		}
 	}
+}
+
+func TestPythonRebuildRejectsUnsafePyvenvCfg(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*testenv.Env, *layout.Users, string) {
+		t.Helper()
+		e := testenv.New(t)
+		u := e.Users(t)
+		if _, err := layout.Init(ctx, e.Paths, u); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(e.Paths.PythonVenv, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg")
+		_ = os.Remove(cfgPath)
+		return e, u, cfgPath
+	}
+
+	t.Run("symlink", func(t *testing.T) {
+		e, u, cfgPath := setup(t)
+		target := filepath.Join(e.Root, "secret.txt")
+		if err := os.WriteFile(target, []byte("version_info = 3.14.10\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, cfgPath); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
+			t.Fatal("符号链接 pyvenv.cfg 应报错")
+		}
+	})
+
+	t.Run("fifo", func(t *testing.T) {
+		e, u, cfgPath := setup(t)
+		if err := syscall.Mkfifo(cfgPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var out bytes.Buffer
+			done <- layout.PythonRebuild(ctx, e.Paths, u, &out)
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("FIFO pyvenv.cfg 应报错")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("FIFO pyvenv.cfg 阻塞了 PythonRebuild")
+		}
+	})
+
+	t.Run("oversized", func(t *testing.T) {
+		e, u, cfgPath := setup(t)
+		big := "version_info = 3.14.10\n" + strings.Repeat("a", 1<<20+64)
+		if err := os.WriteFile(cfgPath, []byte(big), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
+			t.Fatal("超长 pyvenv.cfg 应报错")
+		}
+	})
+
+	t.Run("traversal-version", func(t *testing.T) {
+		for _, ver := range []string{"../../../../etc/evil", "3.14/evil", "..", "3.14\\evil"} {
+			e, u, cfgPath := setup(t)
+			if err := os.WriteFile(cfgPath, []byte("version_info = "+ver+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
+				t.Fatalf("非法版本 %q 应报错", ver)
+			}
+		}
+	})
 }

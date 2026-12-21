@@ -65,6 +65,7 @@ type InitParams struct {
 	ListenPort        int          `json:"listenPort"`
 	IPv6Available     bool         `json:"ipv6Available"`
 	UpstreamProxy     string       `json:"upstreamProxy"`
+	AuditGeneration   uint64       `json:"auditGeneration"`
 }
 
 // Validate checks the structural fields of init without parsing the CA or
@@ -113,7 +114,9 @@ type SnapshotResult struct {
 }
 
 // HostsClearParams asks the vault to clear its in-process audit reporting state.
-type HostsClearParams struct{}
+type HostsClearParams struct {
+	AuditGeneration uint64 `json:"auditGeneration"`
+}
 
 // CloseIdleConnectionsParams asks the vault to close idle upstream
 // connections. An empty Hosts list closes every idle connection
@@ -138,7 +141,8 @@ type ReadyParams struct {
 // AuditReportParams carries a batch of normalized host names observed by the
 // vault (VAULT_DESIGN 6.6).
 type AuditReportParams struct {
-	Hosts []string `json:"hosts"`
+	Hosts           []string `json:"hosts"`
+	AuditGeneration uint64   `json:"auditGeneration"`
 }
 
 // DecodeParams decodes JSON-RPC params strictly: unknown fields and trailing
@@ -175,10 +179,19 @@ func snapshotData(snap *Snapshot) SnapshotData {
 // SendAuditReport sends one audit.report request over conn and maps the
 // paused error code to ErrAuditReportPaused (VAULT_DESIGN 6.6).
 func SendAuditReport(ctx context.Context, conn *jsonrpc2.Conn, hosts []string) error {
+	return SendAuditReportWithGeneration(ctx, conn, hosts, 0)
+}
+
+// SendAuditReportWithGeneration sends one audit.report request carrying
+// generation over conn and maps the paused error code to ErrAuditReportPaused.
+func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, hosts []string, generation uint64) error {
 	if conn == nil {
 		return errors.New("控制连接为空")
 	}
-	params := AuditReportParams{Hosts: append([]string{}, hosts...)}
+	params := AuditReportParams{
+		Hosts:           append([]string{}, hosts...),
+		AuditGeneration: generation,
+	}
 	var res AckResult
 	if err := conn.Call(ctx, MethodAuditReport, params, &res); err != nil {
 		var rpcErr *jsonrpc2.Error
@@ -203,6 +216,11 @@ type controlEndpoint struct {
 
 	pausedMu     sync.Mutex
 	pausedLogged bool
+
+	genMu           sync.Mutex
+	auditGen        uint64
+	auditPendingGen uint64
+	auditClearing   bool
 }
 
 func newControlEndpoint(audit *AuditLog, log *slog.Logger, onReady func(*jsonrpc2.Conn, ReadyParams) error) *controlEndpoint {
@@ -259,6 +277,9 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 		if params.Hosts == nil {
 			return nil, &RPCError{Code: CodeInvalidParams, Message: "缺少 hosts 数组"}
 		}
+		if e.shouldDiscardAuditReport(params.AuditGeneration) {
+			return AckResult{OK: true}, nil
+		}
 		if len(params.Hosts) == 0 {
 			return AckResult{OK: true}, nil
 		}
@@ -288,6 +309,40 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 	default:
 		return nil, &RPCError{Code: CodeMethodNotFound, Message: "Method not found: " + req.Method}
 	}
+}
+
+func (e *controlEndpoint) currentAuditGeneration() uint64 {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	return e.auditGen
+}
+
+func (e *controlEndpoint) beginHostsClear() (uint64, func(committed bool)) {
+	e.genMu.Lock()
+	e.auditClearing = true
+	e.auditPendingGen = e.auditGen + 1
+	gen := e.auditPendingGen
+	e.genMu.Unlock()
+	var once sync.Once
+	return gen, func(committed bool) {
+		once.Do(func() {
+			e.genMu.Lock()
+			if committed && e.auditPendingGen > e.auditGen {
+				e.auditGen = e.auditPendingGen
+			}
+			e.auditClearing = false
+			e.genMu.Unlock()
+		})
+	}
+}
+
+func (e *controlEndpoint) shouldDiscardAuditReport(gen uint64) bool {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	if e.auditClearing {
+		return gen < e.auditPendingGen
+	}
+	return gen < e.auditGen
 }
 
 func (e *controlEndpoint) markAuditPaused() {

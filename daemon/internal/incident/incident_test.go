@@ -3,6 +3,7 @@ package incident
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,12 +12,25 @@ import (
 	"time"
 
 	"bearbot/daemon/internal/check"
+	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
+	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/testenv"
 	"bearbot/daemon/internal/wire"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == snapshot.HelperCommand {
+		if err := snapshot.RunHelper(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func prepare(t *testing.T) *testenv.Env {
 	t.Helper()
@@ -66,6 +80,14 @@ func TestRunHooks(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("log lacks %q:\n%s", want, logs.String())
 		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	afterCancel := filepath.Join(e.Root, "after_cancel.out")
+	RunHooks(ctx, e.Paths, []string{"echo ok > " + afterCancel}, time.Second, ev, log)
+	if data, err := os.ReadFile(afterCancel); err != nil || strings.TrimSpace(string(data)) != "ok" {
+		t.Fatalf("canceled parent ctx stopped hook: data=%q err=%v", data, err)
 	}
 }
 
@@ -162,5 +184,176 @@ func TestCheckProblems(t *testing.T) {
 	f := &Failure{Trigger: TriggerStartFailure, Detail: "退出", Stderr: []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}}
 	if b := f.Brief(); strings.Contains(b, "\n1\n") || !strings.HasSuffix(b, "\n12") || strings.Count(b, "\n") != 11 {
 		t.Fatalf("brief = %q", b)
+	}
+}
+
+type testHost struct {
+	e      *testenv.Env
+	u      *layout.Users
+	repo   *snapshot.Repo
+	st     state.State
+	log    *slog.Logger
+	notify []string
+}
+
+func (h *testHost) Paths() layout.Paths                          { return h.e.Paths }
+func (h *testHost) Users() *layout.Users                         { return h.u }
+func (h *testHost) Config() *config.Config                       { return &config.Config{} }
+func (h *testHost) Node() string                                 { return "node" }
+func (h *testHost) Repo() *snapshot.Repo                         { return h.repo }
+func (h *testHost) Logger() *slog.Logger                         { return h.log }
+func (h *testHost) State() *state.State                          { return &h.st }
+func (h *testHost) Update(fn func(*state.State)) error           { fn(&h.st); return nil }
+func (h *testHost) SetWire(wire.AgentState, string)              {}
+func (h *testHost) Notify(msg string)                            { h.notify = append(h.notify, msg) }
+func (h *testHost) Check(context.Context) (*check.Report, error) { return nil, nil }
+func (h *testHost) StartAgent(context.Context, bool) error       { return nil }
+func (h *testHost) LockChanges(context.Context) (func(), error)  { return func() {}, nil }
+
+func TestMaintenanceAtomicExitOnResolveAndPrepareRepair(t *testing.T) {
+	e := prepare(t)
+	incID := "inc-20261221120000"
+	rec := &Record{
+		ID:        incID,
+		CreatedAt: time.Now(),
+		Trigger:   TriggerStartFailure,
+		Detail:    "boom",
+		Before:    "incident/" + incID + "/before",
+		Status:    StatusMaintenance,
+	}
+	if err := os.MkdirAll(e.Paths.IncidentDir(incID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Save(e.Paths); err != nil {
+		t.Fatal(err)
+	}
+	h := &testHost{
+		e:   e,
+		u:   e.Users(t),
+		log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		st: state.State{
+			Maintenance: &state.Maintenance{Reason: "测试维护", IncidentID: &incID, Since: time.Now()},
+			OpenIncident: &state.OpenIncident{
+				ID:      incID,
+				Trigger: TriggerStartFailure,
+				State:   state.IncidentMaintenance,
+			},
+		},
+	}
+	m := New(h)
+
+	if err := m.prepareRepair(rec, "管理员说明", "测试维护", true); err != nil {
+		t.Fatal(err)
+	}
+	if h.st.Maintenance != nil || h.st.OpenIncident.State != state.IncidentRepairing {
+		t.Fatalf("状态未原子切换：maint=%v open=%+v", h.st.Maintenance, h.st.OpenIncident)
+	}
+
+	h.st.Maintenance = &state.Maintenance{Reason: "回滚前维护", IncidentID: &incID, Since: time.Now()}
+	h.st.OpenIncident.State = state.IncidentMaintenance
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	how := "回滚到 init"
+	err := m.ResolveAndExitMaintenance(ctx, ResolvedByRollback, "回滚到 init", &how)
+	if err == nil {
+		t.Fatal("已取消的上下文应返回错误")
+	}
+	if h.st.Maintenance != nil || h.st.OpenIncident.State != state.IncidentProbation {
+		t.Fatalf("回滚原子提交失败：maint=%v open=%+v", h.st.Maintenance, h.st.OpenIncident)
+	}
+}
+
+func TestCreateOriginFromWorkspaceTree(t *testing.T) {
+	e := prepare(t)
+	u := e.Users(t)
+	cfg, err := config.Load(e.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := snapshot.Open(e.Paths, u, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := repo.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	extDir := filepath.Join(e.Paths.WorkspaceDir, ".pi", "extensions")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(extDir, "a.ts")
+	if err := os.WriteFile(extFile, []byte("export default () => {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initCommit, err := repo.Resolve(ctx, snapshot.InitTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread, requester := "telegram:-100", "telegram:1"
+	applyCommit, err := repo.Commit(ctx, "apply/1", snapshot.Message{
+		Summary:   "add a.ts",
+		Requester: requester,
+		Thread:    thread,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := &testHost{
+		e:    e,
+		u:    u,
+		repo: repo,
+		log:  slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		st: state.State{
+			RunningSnapshot: initCommit, // pending apply / repair --force during draining
+		},
+	}
+	m := New(h)
+
+	// 1. Workspace tree matches apply/1 even though RunningSnapshot is still init.
+	rec1, err := m.create(ctx, TriggerAdmin, "force repair", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec1.Origin.Thread == nil || *rec1.Origin.Thread != thread || rec1.Origin.Requester == nil || *rec1.Origin.Requester != requester {
+		t.Fatalf("pending apply origin = %+v, want %s / %s", rec1.Origin, thread, requester)
+	}
+
+	// 2. Unapplied edit in workspace while RunningSnapshot == applyCommit -> Origin must be nil.
+	h.st.RunningSnapshot = applyCommit
+	if err := os.WriteFile(extFile, []byte("export default () => { /* edited */ }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := m.create(ctx, TriggerProbationExit, "unapplied edit", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec2.Origin.Thread != nil || rec2.Origin.Requester != nil {
+		t.Fatalf("unapplied edit origin = %+v, want nil", rec2.Origin)
+	}
+
+	// 3. Snapshot restore to init while RunningSnapshot == applyCommit -> Origin must be nil.
+	if _, err := repo.Restore(ctx, snapshot.InitTag, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec3, err := m.create(ctx, TriggerProbationExit, "after restore", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec3.Origin.Thread != nil || rec3.Origin.Requester != nil {
+		t.Fatalf("after restore origin = %+v, want nil", rec3.Origin)
+	}
+
+	// 4. Restore back to apply/1 -> tree matches apply/1 again -> Origin is set.
+	if _, err := repo.Restore(ctx, "apply/1", nil); err != nil {
+		t.Fatal(err)
+	}
+	rec4, err := m.create(ctx, TriggerProbationExit, "matches apply/1", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec4.Origin.Thread == nil || *rec4.Origin.Thread != thread || rec4.Origin.Requester == nil || *rec4.Origin.Requester != requester {
+		t.Fatalf("matching apply/1 origin = %+v, want %s / %s", rec4.Origin, thread, requester)
 	}
 }

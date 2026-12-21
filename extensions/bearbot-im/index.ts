@@ -23,6 +23,7 @@ export default function bearbotIm(pi: ExtensionAPI): void {
   pi.on("input", (event) => bridge.onInput(event));
   pi.on("before_agent_start", (event, ctx) => bridge.onBeforeAgentStart(event, ctx));
   pi.on("agent_start", () => bridge.onAgentStart());
+  pi.on("message_start", (event) => bridge.onMessageStart(event));
   pi.on("message_end", (event) => bridge.onMessageEnd(event));
   pi.on("agent_settled", (event) => bridge.onAgentSettled(event));
   pi.on("session_compact", (event) => bridge.onSessionCompact(event));

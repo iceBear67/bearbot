@@ -110,8 +110,9 @@ type Runtime struct {
 	supervisorDone chan struct{}
 	resyncDone     chan struct{}
 
-	lastSnapMu sync.Mutex
-	lastSnap   *Snapshot
+	lastSnapMu    sync.Mutex
+	lastSnap      *Snapshot
+	confirmedSnap *Snapshot
 
 	pushSem  chan struct{}
 	resyncCh chan struct{}
@@ -607,6 +608,12 @@ func (r *Runtime) setLastSnapshot(snap *Snapshot) {
 	r.lastSnapMu.Unlock()
 }
 
+func (r *Runtime) setConfirmedSnapshot(snap *Snapshot) {
+	r.lastSnapMu.Lock()
+	r.confirmedSnap = snap
+	r.lastSnapMu.Unlock()
+}
+
 func (r *Runtime) isStopping() bool {
 	select {
 	case <-r.stopCh:
@@ -830,6 +837,10 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (version int64, result *cont
 	if snap == nil {
 		return 0, nil, errors.New("凭据快照为空")
 	}
+	var auditGen uint64
+	if r.endpoint != nil {
+		auditGen = r.endpoint.currentAuditGeneration()
+	}
 	params := InitParams{
 		CACertPEM:         string(certPEM),
 		CAKeyPEM:          string(keyPEM),
@@ -838,6 +849,7 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (version int64, result *cont
 		ListenPort:        config.VaultListenPort,
 		IPv6Available:     ipv6,
 		UpstreamProxy:     r.cfg.Vault.UpstreamProxy,
+		AuditGeneration:   auditGen,
 	}
 	callCtx, cancel := context.WithTimeout(r.ctx, vaultStartTimeout)
 	defer cancel()
@@ -856,6 +868,7 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (version int64, result *cont
 	if cc.readyParams.Version != snap.Version() {
 		return 0, nil, fmt.Errorf("vault 就绪版本 %d 与快照版本 %d 不一致", cc.readyParams.Version, snap.Version())
 	}
+	r.setConfirmedSnapshot(snap)
 	r.mu.Lock()
 	if r.active == cc {
 		r.ready = true
@@ -1008,6 +1021,10 @@ func (r *Runtime) supervise(p *proc.Process, done chan struct{}) {
 func (r *Runtime) acquirePush(ctx context.Context) error {
 	select {
 	case r.pushSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			r.releasePush()
+			return err
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1030,6 +1047,13 @@ func (r *Runtime) pushSnapshot(ctx context.Context, snap *Snapshot) error {
 // sendSnapshot sends snap over the active control connection while the caller
 // holds pushSem, so snapshot updates reach the vault in version order.
 func (r *Runtime) sendSnapshot(ctx context.Context, snap *Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m := r.managerPtr(); m != nil && snap.Version() < m.Version() {
+		r.triggerResync()
+		return fmt.Errorf("快照版本 %d 已过期，当前版本为 %d", snap.Version(), m.Version())
+	}
 	r.mu.Lock()
 	cc := r.active
 	ready := r.ready
@@ -1042,8 +1066,17 @@ func (r *Runtime) sendSnapshot(ctx context.Context, snap *Snapshot) error {
 	if err := cc.conn.Call(ctx, MethodSnapshotUpdate, params, &res); err != nil {
 		return fmt.Errorf("同步凭据快照失败：%w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		r.triggerResync()
+		return err
+	}
 	if res.Version != snap.Version() {
 		return fmt.Errorf("vault 确认的快照版本 %d 与发送版本 %d 不一致", res.Version, snap.Version())
+	}
+	r.setConfirmedSnapshot(snap)
+	if m := r.managerPtr(); m != nil && snap.Version() < m.Version() {
+		r.triggerResync()
+		return fmt.Errorf("快照版本 %d 已落后于当前版本 %d", snap.Version(), m.Version())
 	}
 	return nil
 }
@@ -1138,14 +1171,15 @@ func (r *Runtime) syncSnapshot(ctx context.Context, snap *Snapshot) error {
 }
 
 // removedCredentialHosts returns the removed credential's host suffixes
-// before deletion. known is false when the credential is absent from the old
-// snapshot or had no host restriction; callers then close all idle upstream
-// connections.
-func (r *Runtime) removedCredentialHosts(name string) (hosts []string, known bool) {
+// before deletion when vault's confirmed snapshot matches beforeVersion.
+// known is false when the confirmed snapshot version does not match, the
+// credential is absent or it had no host restriction; callers then close all
+// idle upstream connections.
+func (r *Runtime) removedCredentialHosts(name string, beforeVersion int64) (hosts []string, known bool) {
 	r.lastSnapMu.Lock()
-	snap := r.lastSnap
+	snap := r.confirmedSnap
 	r.lastSnapMu.Unlock()
-	if snap == nil {
+	if snap == nil || snap.Version() != beforeVersion {
 		return nil, false
 	}
 	cred, ok := snap.Lookup(name)
@@ -1156,7 +1190,7 @@ func (r *Runtime) removedCredentialHosts(name string) (hosts []string, known boo
 }
 
 func (r *Runtime) handleRemove(name string, version int64) {
-	hosts, _ := r.removedCredentialHosts(name)
+	hosts, _ := r.removedCredentialHosts(name, version-1)
 	// When the credential's hosts cannot be recovered from the previous
 	// snapshot (or the credential had no host conditions), close all idle
 	// upstream connections.
@@ -1191,20 +1225,30 @@ func (r *Runtime) closeIdleConnections(hosts []string) error {
 }
 
 func (r *Runtime) clearHosts(ctx context.Context) error {
+	var auditGen uint64
+	commitClear := func(bool) {}
+	if r.endpoint != nil {
+		auditGen, commitClear = r.endpoint.beginHostsClear()
+	}
 	r.mu.Lock()
 	cc := r.active
 	ready := r.ready
 	r.mu.Unlock()
 	if cc == nil || cc.conn == nil || !ready {
-		return errors.New("vault 未连接或尚未就绪")
+		r.log.Warn("vault not connected during hosts clear; clearing audit database locally", "generation", auditGen)
+		commitClear(true)
+		return nil
 	}
 	var res AckResult
-	if err := cc.conn.Call(ctx, MethodHostsClear, HostsClearParams{}, &res); err != nil {
+	if err := cc.conn.Call(ctx, MethodHostsClear, HostsClearParams{AuditGeneration: auditGen}, &res); err != nil {
+		commitClear(false)
 		return fmt.Errorf("通知 vault 清空主机上报状态失败：%w", err)
 	}
 	if !res.OK {
+		commitClear(false)
 		return errors.New("vault 未确认清空主机上报状态")
 	}
+	commitClear(true)
 	return nil
 }
 

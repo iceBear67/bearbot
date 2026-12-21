@@ -136,16 +136,29 @@ export class AgentClient {
             : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
         },
         (res) => {
-          readBody(res).then((text) => {
-            const status = res.statusCode ?? 0;
-            const parsed = text === "" ? undefined : (JSON.parse(text) as unknown);
-            if (status >= 400) {
-              const message = (parsed as { error?: string } | undefined)?.error ?? `HTTP ${status}`;
-              reject(new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：${message}`));
-              return;
-            }
-            resolve(parsed as T);
-          }, reject);
+          readBody(res).then(
+            (text) => {
+              const status = res.statusCode ?? 0;
+              let parsed: unknown;
+              try {
+                parsed = text === "" ? undefined : JSON.parse(text);
+              } catch (error) {
+                if (status >= 400) {
+                  reject(new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：HTTP ${status}，响应不是合法 JSON：${text.slice(0, 200)}`));
+                  return;
+                }
+                reject(new Error(`daemon 对 ${method} ${path} 的响应不是合法 JSON：${(error as Error).message}`));
+                return;
+              }
+              if (status >= 400) {
+                const message = (parsed as { error?: string } | undefined)?.error ?? `HTTP ${status}`;
+                reject(new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：${message}`));
+                return;
+              }
+              resolve(parsed as T);
+            },
+            reject,
+          );
         },
       );
       req.on("error", (error) => reject(new Error(`无法访问 agent.sock（${method} ${path}）：${error.message}`)));

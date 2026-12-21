@@ -322,6 +322,7 @@ func defaults() rawConfig {
 		Platforms: rawPlatforms{
 			Telegram: rawTelegram{Enabled: true, BotToken: "${TELEGRAM_BOT_TOKEN}"},
 			QQ:       rawQQ{Enabled: false, AppID: "${QQ_BOT_APP_ID}", ClientSecret: "${QQ_BOT_CLIENT_SECRET}", Markdown: true},
+			Slack:    rawSlack{Enabled: false, BotToken: "${SLACK_BOT_TOKEN}", AppToken: "${SLACK_APP_TOKEN}"},
 			WeCom:    rawWeCom{Enabled: false, BotID: "${WECOM_BOT_ID}", Secret: "${WECOM_BOT_SECRET}"},
 			Console:  rawConsole{Enabled: true},
 		},
@@ -411,7 +412,7 @@ func Expand(key, value string) (string, error) {
 		out.WriteString(rest[:i])
 		loc := refPattern.FindStringSubmatchIndex(rest[i:])
 		if loc == nil || loc[0] != 0 {
-			return "", fmt.Errorf("%s：无效的变量引用 %q（格式为 ${变量名}）", key, rest[i:])
+			return "", fmt.Errorf("%s：无效的变量引用（格式为 ${变量名}）", key)
 		}
 		name := rest[i+loc[2] : i+loc[3]]
 		v, ok := os.LookupEnv(name)

@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { escapeAttr } from "./render.ts";
 
@@ -11,9 +11,14 @@ import { escapeAttr } from "./render.ts";
 export class Memory {
   private cached: string | null = null;
   readonly file: string;
+  private readonly workspaceLexical: string;
 
-  constructor(private readonly workspaceReal: string) {
+  constructor(
+    private readonly workspaceReal: string,
+    workspaceDir: string = workspaceReal,
+  ) {
     this.file = join(workspaceReal, "AGENTS.md");
+    this.workspaceLexical = resolve(workspaceDir);
   }
 
   get content(): string | null {
@@ -29,20 +34,41 @@ export class Memory {
     }
   }
 
+  private isWorkspaceContextFile(entryPath: string): boolean {
+    const dir = dirname(entryPath);
+    if (resolve(dir) === this.workspaceLexical) return true;
+    try {
+      return realpathSync(dir) === this.workspaceReal;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+  }
+
   /**
    * pi loads one context file per directory (AGENTS.override.md > AGENTS.md > AGENTS.MD > CLAUDE.md > CLAUDE.MD).
    * The entry of the workspace directory is replaced by the cached AGENTS.md, or appended when pi loaded none;
    * without AGENTS.md the workspace entry is removed, so only AGENTS.md serves as memory.
    */
   applyToContextFiles(contextFiles: { path: string; content: string }[]): void {
-    const index = contextFiles.findIndex((entry) => dirname(entry.path) === this.workspaceReal);
-    if (this.cached === null) {
-      if (index >= 0) contextFiles.splice(index, 1);
-      return;
+    let replaced = false;
+    for (let i = 0; i < contextFiles.length;) {
+      if (!this.isWorkspaceContextFile(contextFiles[i].path)) {
+        i += 1;
+        continue;
+      }
+      if (this.cached === null || replaced) {
+        contextFiles.splice(i, 1);
+      } else {
+        contextFiles[i] = { path: this.file, content: this.cached };
+        replaced = true;
+        i += 1;
+      }
     }
-    const entry = { path: this.file, content: this.cached };
-    if (index >= 0) contextFiles[index] = entry;
-    else contextFiles.push(entry);
+    if (this.cached !== null && !replaced) {
+      contextFiles.push({ path: this.file, content: this.cached });
+    }
   }
 
   /** Content of the `bearbot-memory` steer message sent after a compaction in the middle of a round. */

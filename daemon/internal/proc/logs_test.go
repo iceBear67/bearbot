@@ -139,3 +139,101 @@ func TestTailFile(t *testing.T) {
 		t.Fatalf("lines = %q, %v", lines, err)
 	}
 }
+
+func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "concurrent.log")
+	w := NewLogWriter(path, 16)
+
+	if _, err := fmt.Fprint(w, "l0\nl1\npart"); err != nil {
+		t.Fatal(err)
+	}
+	tail, sub, err := w.SubscribeTail(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(tail, "|") != "l0|l1" {
+		t.Fatalf("tail = %q, want l0|l1", tail)
+	}
+	if _, err := fmt.Fprint(w, "ial\nl3\n"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var got []string
+	for range 2 {
+		line, err := sub.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, line)
+	}
+	sub.Close()
+	if strings.Join(got, "|") != "partial|l3" {
+		t.Fatalf("sub = %q, want partial|l3", got)
+	}
+
+	// Concurrent writes while SubscribeTail is called.
+	const total = 500
+	doneWrite := make(chan struct{})
+	go func() {
+		defer close(doneWrite)
+		for i := range total {
+			if _, err := fmt.Fprintf(w, "seq-%04d\n", i); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(time.Millisecond)
+	tail2, sub2, err := w.SubscribeTail(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-doneWrite
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var combined []string
+	combined = append(combined, tail2...)
+	for {
+		line, err := sub2.Next(ctx)
+		if err == ErrSubscriptionClosed {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		combined = append(combined, line)
+	}
+	sub2.Close()
+
+	// Verify combined is strictly contiguous and matches the file tail.
+	all, err := TailFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(combined) == 0 || len(combined) > len(all) {
+		t.Fatalf("combined len = %d, all len = %d", len(combined), len(all))
+	}
+	offset := len(all) - len(combined)
+	for i, line := range combined {
+		if line != all[offset+i] {
+			t.Fatalf("mismatch at %d: got %q, want %q", i, line, all[offset+i])
+		}
+	}
+
+	// Closed writer still returns tail and closed subscription.
+	closedTail, closedSub, err := w.SubscribeTail(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(closedTail) != 2 || closedTail[1] != fmt.Sprintf("seq-%04d", total-1) {
+		t.Fatalf("closedTail = %q", closedTail)
+	}
+	if _, err := closedSub.Next(ctx); err != ErrSubscriptionClosed {
+		t.Fatalf("closedSub.Next = %v, want ErrSubscriptionClosed", err)
+	}
+	closedSub.Close()
+}

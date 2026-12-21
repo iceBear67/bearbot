@@ -56,3 +56,13 @@ test("Slack markdown is cut at markdown_text's 12000 characters and plain text a
   // The same text as plain text is one message.
   expect(splitText(markdown, SLACK_TEXT_LIMIT, (s) => s.length, false)).toEqual([markdown]);
 });
+
+test("longer closing fence crossing a split does not leave an empty code block", () => {
+  const text = "```\n" + "x".repeat(22) + "\n````\nnext";
+  const parts = splitText(text, 30, (s) => s.length, true);
+  expect(parts).toEqual(["```\n" + "x".repeat(22) + "\n```", "next"]);
+
+  const text5 = "`````\n" + "x".repeat(20) + "\n``````\nafter";
+  const parts5 = splitText(text5, 32, (s) => s.length, true);
+  expect(parts5).toEqual(["`````\n" + "x".repeat(20) + "\n`````", "after"]);
+});

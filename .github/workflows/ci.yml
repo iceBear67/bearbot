@@ -56,8 +56,22 @@ jobs:
       - name: Check image tools
         run: |
           docker run --rm --entrypoint /bin/sh bearbot:ci -c '
+            set -eu
             test "$(pi --version)" = "1.10.0"
-            test "$(sudo -u bearbot sudo -n /usr/local/bin/apt-get --version >/dev/null && echo ok)" = "ok"
+            status=0
+            out=$(sudo -u bearbot sudo -n /usr/local/bin/apt-get 2>&1) || status=$?
+            test "$status" -eq 2
+            case "$out" in
+              "apt wrapper: usage: apt-get"*) ;;
+              *)
+                echo "unexpected apt wrapper output: $out" >&2
+                exit 1
+                ;;
+            esac
+            if sudo -u bearbot sudo -n /usr/local/bin/apt-get --version >/dev/null 2>&1; then
+              echo "apt wrapper accepted --version" >&2
+              exit 1
+            fi
             if sudo -u bearbot sudo -n /usr/local/bin/apt-get -o APT::Update::Pre-Invoke=true update >/dev/null 2>&1; then
               echo "apt wrapper accepted -o" >&2
               exit 1

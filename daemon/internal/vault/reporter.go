@@ -38,6 +38,11 @@ type AuditReporterOptions struct {
 	// Report sends one batch of normalized host names to the daemon. A
 	// non-nil error keeps the batch queued for retry.
 	Report func(ctx context.Context, hosts []string) error
+	// ReportWithGeneration, when set, is called instead of Report and receives
+	// the audit generation associated with the batch.
+	ReportWithGeneration func(ctx context.Context, hosts []string, generation uint64) error
+	// InitialGeneration sets the starting audit generation.
+	InitialGeneration uint64
 }
 
 type auditLRUEntry struct {
@@ -53,13 +58,14 @@ type auditLRUEntry struct {
 type AuditReporter struct {
 	opts AuditReporterOptions
 
-	mu         sync.Mutex
-	lru        map[string]*list.Element
-	lruOrder   *list.List
-	queue      *list.List // oldest pending host at the front
-	generation uint64
-	closed     bool
-	inflight   context.CancelFunc
+	mu           sync.Mutex
+	lru          map[string]*list.Element
+	lruOrder     *list.List
+	queue        *list.List // oldest pending host at the front
+	generation   uint64
+	closed       bool
+	inflight     context.CancelFunc
+	inflightDone chan struct{}
 
 	wake  chan struct{}
 	reset chan struct{}
@@ -73,7 +79,7 @@ type AuditReporter struct {
 
 // NewAuditReporter starts the reporter goroutine.
 func NewAuditReporter(opts AuditReporterOptions) (*AuditReporter, error) {
-	if opts.Report == nil {
+	if opts.Report == nil && opts.ReportWithGeneration == nil {
 		return nil, errors.New("审计上报回调不能为空")
 	}
 	if opts.Now == nil {
@@ -90,16 +96,17 @@ func NewAuditReporter(opts AuditReporterOptions) (*AuditReporter, error) {
 	}
 	rootCtx, cancel := context.WithCancel(context.Background())
 	r := &AuditReporter{
-		opts:     opts,
-		lru:      make(map[string]*list.Element),
-		lruOrder: list.New(),
-		queue:    list.New(),
-		wake:     make(chan struct{}, 1),
-		reset:    make(chan struct{}, 1),
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
-		rootCtx:  rootCtx,
-		cancel:   cancel,
+		opts:       opts,
+		lru:        make(map[string]*list.Element),
+		lruOrder:   list.New(),
+		queue:      list.New(),
+		generation: opts.InitialGeneration,
+		wake:       make(chan struct{}, 1),
+		reset:      make(chan struct{}, 1),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		rootCtx:    rootCtx,
+		cancel:     cancel,
 	}
 	go r.loop()
 	return r, nil
@@ -193,20 +200,42 @@ func (r *AuditReporter) requeueFailed(hosts []string, generation uint64) bool {
 	return true
 }
 
-// Clear resets the LRU, the pending queue and any in-flight report state.
-// Hosts observed after Clear are treated as first observations (VAULT_DESIGN
-// 6.6).
+// Clear resets the LRU, the pending queue and any in-flight report state,
+// advancing the reporter generation and waiting for any active report call to
+// return. Hosts observed after Clear are treated as first observations
+// (VAULT_DESIGN 6.6).
 func (r *AuditReporter) Clear() {
+	r.clear(nil)
+}
+
+// ClearToGeneration resets the reporter state to generation and waits for any
+// active report call to return before returning.
+func (r *AuditReporter) ClearToGeneration(generation uint64) {
+	r.clear(&generation)
+}
+
+func (r *AuditReporter) clear(nextGen *uint64) {
 	r.mu.Lock()
-	r.generation++
+	if nextGen != nil {
+		r.generation = *nextGen
+	} else {
+		r.generation++
+	}
 	clear(r.lru)
 	r.lruOrder.Init()
 	r.queue.Init()
 	cancel := r.inflight
+	done := r.inflightDone
 	r.inflight = nil
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-r.done:
+		}
 	}
 	notifyChannel(r.reset)
 }
@@ -265,14 +294,23 @@ func (r *AuditReporter) loop() {
 			}
 			hosts, generation := r.takeBatchLocked()
 			ctx, cancel := context.WithTimeout(r.rootCtx, auditReportTimeout)
+			inflightDone := make(chan struct{})
 			r.inflight = cancel
+			r.inflightDone = inflightDone
 			r.mu.Unlock()
 
-			err := r.opts.Report(ctx, hosts)
+			var err error
+			if r.opts.ReportWithGeneration != nil {
+				err = r.opts.ReportWithGeneration(ctx, hosts, generation)
+			} else {
+				err = r.opts.Report(ctx, hosts)
+			}
 			cancel()
 
 			r.mu.Lock()
 			r.inflight = nil
+			r.inflightDone = nil
+			close(inflightDone)
 			closed := r.closed
 			r.mu.Unlock()
 			if closed {

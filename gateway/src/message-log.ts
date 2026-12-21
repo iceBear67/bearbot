@@ -94,6 +94,23 @@ export class MessageLog {
       .get();
   }
 
+  /** The newest message or command row of a channel with this platform message id. */
+  findMessageInChannel(channelId: string, messageId: string): MessageRow | undefined {
+    return this.db
+      .select()
+      .from(messageLog)
+      .where(
+        and(
+          eq(messageLog.channelId, channelId),
+          eq(messageLog.messageId, messageId),
+          inArray(messageLog.kind, ["message", "command"]),
+        ),
+      )
+      .orderBy(desc(messageLog.seq))
+      .limit(1)
+      .get();
+  }
+
   /** Sender of the newest inbound row of this identity, for platforms without a user lookup. */
   lastSender(identity: string): InboundPayload["sender"] | undefined {
     const rows = this.db
