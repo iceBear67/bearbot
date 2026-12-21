@@ -10,28 +10,198 @@ case "${0##*/}" in
     ;;
 esac
 
-reject() {
+reject_action() {
+  echo "apt wrapper: action is not allowed: $1" >&2
+  exit 2
+}
+
+reject_option() {
   echo "apt wrapper: option is not allowed: $1" >&2
   exit 2
 }
 
-for arg in "$@"; do
-  case "$arg" in
-    --only-upgrade)
+reject_argument() {
+  echo "apt wrapper: argument is not allowed: $1" >&2
+  exit 2
+}
+
+validate_package() {
+  pkg=$1
+  case "$pkg" in
+    *.[dD][eE][bB]*) reject_argument "$pkg" ;;
+  esac
+
+  name=${pkg%%:*}
+  if [ "$name" != "$pkg" ]; then
+    arch=${pkg#*:}
+    case "$arch" in
+      ""|*:*) reject_argument "$pkg" ;;
+      [abcdefghijklmnopqrstuvwxyz0123456789]*) ;;
+      *) reject_argument "$pkg" ;;
+    esac
+    case "$arch" in
+      *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) reject_argument "$pkg" ;;
+    esac
+  fi
+
+  case "$name" in
+    ??*) ;;
+    *) reject_argument "$pkg" ;;
+  esac
+  case "$name" in
+    [abcdefghijklmnopqrstuvwxyz0123456789]*) ;;
+    *) reject_argument "$pkg" ;;
+  esac
+  case "$name" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789.+-]*) reject_argument "$pkg" ;;
+  esac
+
+  case "$action:$name" in
+    install:*-|remove:*+) reject_argument "$pkg" ;;
+  esac
+}
+
+validate_search_term() {
+  term=$1
+  case "$term" in
+    "") reject_argument "$term" ;;
+    -*) reject_argument "$term" ;;
+    *.[dD][eE][bB]*) reject_argument "$term" ;;
+    *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-]*) reject_argument "$term" ;;
+  esac
+}
+
+if [ "$#" -eq 0 ]; then
+  echo "apt wrapper: usage: ${0##*/} [-y|--yes] <install|remove> <package>... | update | search <keyword>..." >&2
+  exit 2
+fi
+
+action=""
+assume_yes=""
+end_of_opts=""
+
+while [ "$#" -gt 0 ] && [ -z "$action" ]; do
+  case "$1" in
+    -y|--yes)
+      assume_yes="-y"
+      shift
       ;;
-    --*)
-      case "$arg" in
-        --o*|--c*) reject "$arg" ;;
-      esac
+    install|remove|update)
+      action=$1
+      shift
       ;;
-    -?*)
-      opts=${arg#-}
-      case "$opts" in
-        *o*|*c*) reject "$arg" ;;
-      esac
+    search)
+      if [ "${0##*/}" != "apt" ]; then
+        reject_action "$1"
+      fi
+      action=$1
+      shift
+      ;;
+    -*)
+      reject_option "$1"
+      ;;
+    *)
+      reject_action "$1"
       ;;
   esac
 done
 
+if [ -z "$action" ]; then
+  echo "apt wrapper: usage: ${0##*/} [-y|--yes] <install|remove> <package>... | update | search <keyword>..." >&2
+  exit 2
+fi
+
+if [ "$action" = "update" ]; then
+  if [ -n "$assume_yes" ]; then
+    reject_option "$assume_yes"
+  fi
+  if [ "$#" -ne 0 ]; then
+    reject_argument "$1"
+  fi
+  unset APT_CONFIG
+  exec "$target" update
+fi
+
+if [ "$action" = "search" ]; then
+  if [ -n "$assume_yes" ]; then
+    reject_option "$assume_yes"
+  fi
+  term_count=0
+  terms=""
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ -z "$end_of_opts" ]; then
+      case "$arg" in
+        --)
+          end_of_opts=1
+          continue
+          ;;
+        -*)
+          reject_option "$arg"
+          ;;
+      esac
+    fi
+    validate_search_term "$arg"
+    if [ -z "$terms" ]; then
+      terms=$arg
+    else
+      terms="$terms $arg"
+    fi
+    term_count=$((term_count + 1))
+  done
+  if [ "$term_count" -eq 0 ]; then
+    echo "apt wrapper: at least one search keyword is required" >&2
+    exit 2
+  fi
+  unset APT_CONFIG
+  IFS=' '
+  set -f
+  # shellcheck disable=SC2086
+  exec "$target" search -- $terms
+fi
+
+pkg_count=0
+packages=""
+while [ "$#" -gt 0 ]; do
+  arg=$1
+  shift
+  if [ -z "$end_of_opts" ]; then
+    case "$arg" in
+      --)
+        end_of_opts=1
+        continue
+        ;;
+      -y|--yes)
+        assume_yes="-y"
+        continue
+        ;;
+      -*)
+        reject_option "$arg"
+        ;;
+    esac
+  fi
+  validate_package "$arg"
+  if [ -z "$packages" ]; then
+    packages=$arg
+  else
+    packages="$packages $arg"
+  fi
+  pkg_count=$((pkg_count + 1))
+done
+
+if [ "$pkg_count" -eq 0 ]; then
+  echo "apt wrapper: at least one package name is required" >&2
+  exit 2
+fi
+
 unset APT_CONFIG
-exec "$target" "$@"
+IFS=' '
+set -f
+if [ -n "$assume_yes" ]; then
+  # shellcheck disable=SC2086
+  exec "$target" "$assume_yes" "$action" -- $packages
+else
+  # shellcheck disable=SC2086
+  exec "$target" "$action" -- $packages
+fi

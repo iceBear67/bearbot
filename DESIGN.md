@@ -359,7 +359,7 @@ daemon 启动时工作区目录为空，就写入以下模板（`bearbot:bearbot
 /usr/local/bin/python3.14               指向 /opt/bearbot/python 中解释器的符号链接
 /usr/local/bin/pi                       npm 全局安装的 pi 命令
 /usr/local/lib/node_modules/@earendil-works/pi-coding-agent
-/usr/local/bin/apt  /usr/local/bin/apt-get 包装脚本，拒绝 -o、--option、-c、--config-file 等配置参数
+/usr/local/bin/apt  /usr/local/bin/apt-get 包装脚本，拒绝 -o、--option、-c、--config-file 等配置参数，以及包含路径分隔符、通配符或 .deb 的参数
 /etc/sudoers.d/bearbot                  root 0440，bearbot 可以免密码以 root 运行 /usr/local/bin/apt 与 /usr/local/bin/apt-get
 ```
 
@@ -1823,7 +1823,7 @@ new Cron("0 9 * * 1-5", () => {
 
 `/bearbot/profile/agent/` 中的 `extensions/`、`skills/`、`prompts/`、`mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md` 不能使用，位置检查发现它们时检查失败，agent 进程也不会启动（第 5.6 节）。
 
-agent 可以用 `sudo apt-get` 或 `sudo apt` 安装临时工具（第 13 节）；`apt` 与 `apt-get` 是 `/usr/local/bin/` 中的包装脚本，拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，`sudo` 只允许这两个包装脚本。禁止尝试提权：不要修改 sudoers，不要通过其他命令、环境变量或 apt 配置参数获取 root 权限。apt 安装的软件位于容器文件系统，容器重建后会丢失；编写扩展、技能与长期使用的工具时依赖镜像预装软件（`bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux`、`build-essential`），或者把依赖放入扩展目录的 `package.json`、`/bearbot/profile/python`、`/bearbot/profile/bin/`。
+agent 可以用 `sudo apt-get` 或 `sudo apt` 安装临时工具（第 13 节）；`apt` 与 `apt-get` 是 `/usr/local/bin/` 中的包装脚本，拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，以及包含路径分隔符、通配符或 `.deb` 的参数，只能安装已配置软件源中的软件包，`sudo` 只允许这两个包装脚本。禁止尝试提权：不要修改 sudoers，不要通过其他命令、环境变量或 apt 配置参数获取 root 权限。apt 安装的软件位于容器文件系统，容器重建后会丢失；编写扩展、技能与长期使用的工具时依赖镜像预装软件（`bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux`、`build-essential`），或者把依赖放入扩展目录的 `package.json`、`/bearbot/profile/python`、`/bearbot/profile/bin/`。
 
 只写 `peerDependencies` 时，`npm install` 会把一份完整的 pi（约 168 MB）与另一个版本的 typebox 装进扩展目录；标为可选后只安装扩展自己的依赖。类型检查与运行都使用全局安装的 pi 提供的模块（第 5.6 节）。
 
@@ -2196,7 +2196,7 @@ CMD ["run", "--config", "/bearbot/config/bearbot.toml"]
 
 - node-build 阶段只构建 gateway：根目录的 `package.json` 是 npm workspaces（`gateway`、`packages/*`，`packages/` 目前不存在），`allowScripts` 禁止 `better-sqlite3`（包内带预编译文件）、`esbuild`、`@google/genai`、`protobufjs` 的安装脚本，所以 `npm ci` 不执行 node-gyp，这个阶段不需要 `python3` 与编译工具。`npm prune --omit=dev` 去掉开发依赖后，根目录的 `node_modules` 复制为 `/opt/bearbot/gateway/node_modules`。`gateway/drizzle` 必须复制：迁移目录按模块自身的位置查找。
 - 最终阶段保留 `build-essential`，agent 在扩展目录中安装原生 npm 模块时要编译。`node:24-bookworm-slim` 已经有 uid、gid 为 1000 的用户与组 `node`，所以先用 `userdel --remove node` 删除它，再按默认的 `BEARBOT_UID`、`BEARBOT_GID` 创建 `bearbot`。
-- 镜像安装 `sudo`，`/usr/local/bin/apt` 与 `/usr/local/bin/apt-get` 是 `container/apt-wrapper` 的副本，拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数并在执行前清除 `APT_CONFIG`。`/etc/sudoers.d/bearbot`（root 0440）只允许 `bearbot` 免密码以 root 运行这两个包装脚本，其他命令不能通过 sudo 执行。提示禁止 agent 尝试提权、修改 sudoers 或绕过这些限制。agent 用它们安装临时工具，apt 安装的软件位于容器文件系统，容器重建后丢失；提示要求编写扩展与长期工具时使用预装软件（包含 `jq`）、扩展目录的 npm 依赖、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`。
+- 镜像安装 `sudo`，`/usr/local/bin/apt` 与 `/usr/local/bin/apt-get` 是 `container/apt-wrapper` 的副本，拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，以及包含路径分隔符、通配符或 `.deb` 的参数，并在执行前清除 `APT_CONFIG`。`/etc/sudoers.d/bearbot`（root 0440）只允许 `bearbot` 免密码以 root 运行这两个包装脚本，其他命令不能通过 sudo 执行。提示禁止 agent 尝试提权、修改 sudoers 或绕过这些限制。agent 用它们安装已配置软件源中的临时工具，不能安装本地 `.deb` 文件；apt 安装的软件位于容器文件系统，容器重建后丢失；提示要求编写扩展与长期工具时使用预装软件（包含 `jq`）、扩展目录的 npm 依赖、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`。
 - `fonts-noto-cjk`（其中的 Noto Sans CJK SC 包含 Noto Sans SC 的全部字形）与 `fonts-noto-color-emoji` 供 agent 生成图片、PDF 等内容时显示中文与 emoji，`fontconfig` 提供 `fc-list`、`fc-match`。
 - `/usr/local/bin/python3.14` 这个名称是固定的；换用其他 `PYTHON_VERSION` 构建时它指向新的解释器，旧的虚拟环境因此无法通过版本检查（第 4.7 节）。
 - `ENV PI_CODING_AGENT_DIR` 使 `docker exec` 启动的命令行进程也带有这个变量。
@@ -2252,7 +2252,7 @@ bearbot/
 ├── Dockerfile  .dockerignore             第 13 节
 ├── .github/workflows/docker.yml          推送 v* 标签时构建并发布镜像（第 13 节）
 ├── .github/workflows/ci.yml              推送到 main 与 PR 时运行类型检查、单元测试与端到端测试（第 16 节）
-├── container/apt-wrapper                 apt 与 apt-get 的包装脚本，拒绝配置参数（第 13 节）
+├── container/apt-wrapper                 apt 与 apt-get 的包装脚本，拒绝配置参数、路径、通配符与本地 .deb（第 13 节）
 ├── package.json  package-lock.json       npm workspaces：gateway、packages/*；开发依赖 pi 1.10.0、typescript 7.1.2、@types/node、vitest；allowScripts
 ├── config/bearbot.example.toml           第 12 节
 ├── daemon/                               Go 模块 bearbot/daemon（第 5.1 节）
@@ -2348,7 +2348,7 @@ bearbot/
 | 用户级技能目录 | pi 总是加载 `$HOME/.agents/skills`（agent 进程中为 `/home/bearbot/.agents/skills`），不需要项目信任（第 2.1 节）。agent 在这里写入的技能不经过位置检查，也不进入快照；技能只是给模型的说明，不会让 agent 进程无法启动 |
 | 提示注入 | 聊天内容、网页、MCP 返回值都可能影响模型行为 |
 | 控制台的对话内容 | 写在 bearbotd 的标准输出中，能执行 `docker logs` 的人都可以看到 |
-| sudo 安装的临时软件与软件包脚本 | `bearbot` 可以免密码通过 `sudo` 以 root 运行 `/usr/local/bin/apt` 与 `/usr/local/bin/apt-get` 包装脚本；包装脚本拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，apt 在安装软件包时仍会以 root 运行包内的维护脚本。提示禁止提权、修改 sudoers 或绕过限制。apt 安装的软件位于容器文件系统，容器重建后丢失。持久功能依赖预装软件或写入 profile、工作区与扩展目录的依赖（第 13 节） |
+| sudo 安装的临时软件与软件包脚本 | `bearbot` 可以免密码通过 `sudo` 以 root 运行 `/usr/local/bin/apt` 与 `/usr/local/bin/apt-get` 包装脚本；包装脚本拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，以及包含路径分隔符、通配符或 `.deb` 的参数，不能安装本地 `.deb` 文件，软件源由 root 拥有的配置决定。apt 在安装软件包时仍会以 root 运行包内的维护脚本。提示禁止提权、修改 sudoers 或绕过限制。apt 安装的软件位于容器文件系统，容器重建后丢失。持久功能依赖预装软件或写入 profile、工作区与扩展目录的依赖（第 13 节） |
 
 ## 16. 验证方案
 

@@ -26,7 +26,7 @@
 - 可以用快照恢复最近的改动。
 - 不修改任何 `auth.json`，不编辑 `CLASSIFIER.md`。
 - 修改后必须用 `recovery_check` 确认通过，再调用 `recovery_report`。
-- 通过 apt 安装的软件位于容器文件系统，容器重建后会丢失；修复时不要把需要保留的功能改成依赖临时安装的 apt 软件，预装软件包括 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`。禁止尝试提权或绕过 sudo 限制：不要修改 sudoers，不要使用 `-o`、`--option`、`-c`、`--config-file` 等 apt 配置参数，也不要通过其他命令获取 root 权限。
+- 通过 apt 安装的软件位于容器文件系统，容器重建后会丢失；修复时不要把需要保留的功能改成依赖临时安装的 apt 软件，预装软件包括 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`。禁止尝试提权或绕过 sudo 限制：不要修改 sudoers，`apt` 包装脚本只允许 `install`、`remove`、`update`、`search`，`apt-get` 包装脚本只允许 `install`、`remove`、`update`，只有 `install` 与 `remove` 接受 `-y`/`--yes` 选项和合法的软件包名称，`update` 不接受额外参数，`search` 只接受关键词，不要传入其他子命令、其他选项、版本号、路径、通配符或 `.deb` 参数，也不要通过其他命令获取 root 权限。
 - `lesson` 写给 agent 看，说明错误的原因与避免方法。
 - 每一轮都以一次 `recovery_report` 结束：修好了报告 `fixed`，确认无法修复时报告 `cannot_fix` 并写明原因。提交报告后不要再修改任何文件。
 - 之后收到新的提示说明检查或启动仍然失败时，在原来的基础上继续修复，然后再次检查和报告。

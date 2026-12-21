@@ -62,5 +62,17 @@ jobs:
               echo "apt wrapper accepted -o" >&2
               exit 1
             fi
+            if sudo -u bearbot sudo -n /usr/local/bin/apt-get install local.deb >/dev/null 2>&1; then
+              echo "apt wrapper accepted local .deb" >&2
+              exit 1
+            fi
+            if sudo -u bearbot sudo -n /usr/local/bin/apt install /tmp/local.deb >/dev/null 2>&1; then
+              echo "apt wrapper accepted local package path" >&2
+              exit 1
+            fi
+            if sudo -u bearbot sudo -n /usr/local/bin/apt-get install 'pkg*' >/dev/null 2>&1; then
+              echo "apt wrapper accepted wildcard" >&2
+              exit 1
+            fi
             jq --version
           '
