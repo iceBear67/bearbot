@@ -837,6 +837,7 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (version int64, result *cont
 		InterceptTCPPorts: append([]int{}, r.cfg.Vault.InterceptTCPPorts...),
 		ListenPort:        config.VaultListenPort,
 		IPv6Available:     ipv6,
+		UpstreamProxy:     r.cfg.Vault.UpstreamProxy,
 	}
 	callCtx, cancel := context.WithTimeout(r.ctx, vaultStartTimeout)
 	defer cancel()

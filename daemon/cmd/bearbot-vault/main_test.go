@@ -421,6 +421,32 @@ func startInProcessVault(t *testing.T) *inProcessVault {
 	return iv
 }
 
+func TestVaultInitRejectsInvalidUpstreamProxy(t *testing.T) {
+	iv := startInProcessVault(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	params := testInitParams(t, 1, "secret", false)
+	params.UpstreamProxy = "http://user:proxy-secret-password@host:bad"
+	var res vault.SnapshotResult
+	err := iv.conn.Call(ctx, vault.MethodInit, params, &res)
+	if err == nil {
+		t.Fatal("init accepted an invalid upstream_proxy")
+	}
+	var rpcErr *jsonrpc2.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+		t.Fatalf("init error = %v, want invalid params", err)
+	}
+	if strings.Contains(err.Error(), "proxy-secret-password") {
+		t.Fatalf("init error leaked proxy password: %v", err)
+	}
+	if !strings.Contains(err.Error(), "upstream_proxy") {
+		t.Fatalf("init error = %v, want upstream_proxy message", err)
+	}
+	if iv.app.snapshot.Load() != nil {
+		t.Fatal("invalid init stored a snapshot")
+	}
+}
+
 func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	iv := startInProcessVault(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

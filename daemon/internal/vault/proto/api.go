@@ -56,6 +56,9 @@ type Options struct {
 	// UpstreamRootCAs verifies upstream TLS certificates. Nil uses the system
 	// roots.
 	UpstreamRootCAs *x509.CertPool
+	// UpstreamProxy is an optional HTTP proxy URL ("http://[user:pass@]host[:port]")
+	// for every upstream connection; empty connects directly (VAULT_DESIGN 7.4).
+	UpstreamProxy string
 	// Handlers are extra protocol handlers tried before the built-in HTTP and
 	// HTTPS handlers.
 	Handlers []ProtocolHandler
@@ -180,6 +183,7 @@ type Server struct {
 	dispatcher *Dispatcher
 	tlsConfig  *tls.Config
 	pool       *upstreamPools
+	proxy      *upstreamProxy
 
 	probeTimeout          time.Duration
 	headerTimeout         time.Duration
@@ -263,6 +267,11 @@ func NewServer(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("MaxSSEEventSize 必须至少为 1024，当前为 %d", s.maxSSEEventSize)
 	}
 
+	proxy, err := parseUpstreamProxy(opts.UpstreamProxy)
+	if err != nil {
+		return nil, err
+	}
+	s.proxy = proxy
 	s.dispatcher = NewDispatcher()
 	for _, h := range opts.Handlers {
 		if err := s.dispatcher.Register(h); err != nil {
@@ -321,8 +330,7 @@ func (s *Server) dialRaw(ctx context.Context, dst Addr) (net.Conn, error) {
 	if addr.Is6() {
 		network = "tcp6"
 	}
-	dialer := &net.Dialer{Timeout: s.dialTimeout, KeepAlive: 30 * time.Second}
-	return dialer.DialContext(ctx, network, netip.AddrPortFrom(addr, port).String())
+	return s.dialTarget(ctx, network, netip.AddrPortFrom(addr, port))
 }
 
 type serverContext struct {

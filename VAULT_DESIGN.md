@@ -71,7 +71,7 @@ daemon 在容器网络命名空间中维护独立的 nftables 表 `inet bearbot_
 
 vault 使用 `tcp4` 监听 `127.0.0.1:15001`，在容器内核与回环接口启用 IPv6 时同时使用 `tcp6` 监听 `[::1]:15001`；监听端口固定，且不出现在 `intercept_tcp_ports` 的配置中。接受连接后，vault 对 IPv4 连接使用 `SO_ORIGINAL_DST`，对 IPv6 连接使用 `IP6T_SO_ORIGINAL_DST` 读取 NAT 重定向前的目标地址和端口。
 
-当原始目标地址读取失败（例如未经过 NAT 的直连返回 `ENOENT`）、原始目标端口不在 `intercept_tcp_ports` 中、或者原始目标属于回环地址或容器自身非回环接口地址时，vault 立即关闭连接。其他连接按原始目标地址和端口处理：主机匹配至少一个凭据且协议可识别的连接终止 TLS 并解析 HTTP 请求，没有匹配凭据或协议无法识别的流量按原始字节转发到原始目标。
+当原始目标地址读取失败（例如未经过 NAT 的直连返回 `ENOENT`）、原始目标端口不在 `intercept_tcp_ports` 中、或者原始目标属于回环地址或容器自身非回环接口地址时，vault 立即关闭连接。其他连接按原始目标地址和端口处理：主机匹配至少一个凭据且协议可识别的连接终止 TLS 并解析 HTTP 请求，没有匹配凭据或协议无法识别的流量按原始字节转发到原始目标（配置 `upstream_proxy` 时经代理的 CONNECT 隧道，第 7.4 节）。
 
 agent 不能修改 nftables 表。agent 以 `bearbot` 身份运行时没有 `CAP_NET_ADMIN`，即使利用用户命名空间创建新的网络命名空间，新命名空间里也只有回环接口，无法访问外部网络，不能绕过容器网络命名空间中的规则。
 
@@ -297,9 +297,9 @@ HTTPS 连接只有同时满足以下条件才终止 TLS：
 - SNI 匹配至少一个凭据的 `hosts`，或者存在 `hosts` 为空的凭据；
 - 客户端 ALPN 包含 `http/1.1`、`h2` 或未提供 ALPN。
 
-条件不满足时，vault 直接连接原始目标地址，把客户端加密字节转发给上游，响应字节转发回客户端。这类连接保持端到端 TLS，代理看不到明文，也不产生证书签发开销。
+条件不满足时，vault 连接到原始目标地址（配置 `upstream_proxy` 时经该代理的 CONNECT 隧道），把客户端加密字节转发给上游，响应字节转发回客户端。这类连接保持端到端 TLS，代理看不到明文，也不产生证书签发开销。
 
-终止 TLS 时，vault 使用 SNI 对应的动态证书完成客户端握手，解析 HTTP 请求后再次检查 Host、路径和替换位置条件。连接上游时连接到原始目标 IP 和端口，TLS SNI 使用请求主机名，ALPN 根据上游支持协商 `h2` 或 `http/1.1`，并验证上游证书链。上游长连接与 HTTP/2 连接池以 `(原始目标 IP, 端口, SNI)` 作为隔离键，避免同一 CDN IP 上不同域名复用错误连接。客户端与上游使用不同 HTTP 版本时由代理转换请求和响应语义。
+终止 TLS 时，vault 使用 SNI 对应的动态证书完成客户端握手，解析 HTTP 请求后再次检查 Host、路径和替换位置条件。连接上游时连接到原始目标 IP 和端口（配置 `upstream_proxy` 时经代理的 CONNECT 隧道，第 7.4 节），TLS SNI 使用请求主机名，ALPN 根据上游支持协商 `h2` 或 `http/1.1`，并验证上游证书链。上游长连接与 HTTP/2 连接池以 `(原始目标 IP, 端口, SNI)` 作为隔离键，避免同一 CDN IP 上不同域名复用错误连接。客户端与上游使用不同 HTTP 版本时由代理转换请求和响应语义。
 
 ### 7.3 协议扩展接口
 
@@ -319,6 +319,12 @@ type ProtocolHandler interface {
 
 原始字节转发使用两个方向并发复制，Go 的 `net.TCPConn` 在 Linux 上使用 `splice` 系统调用，不经过用户态缓冲区。转发过程中不解析报文，不修改字节。
 
+### 7.4 上游代理
+
+vault 转发到上游的所有 TCP 连接，包括 TLS 终止后的 MITM 上游连接、明文 HTTP、未识别协议的原始字节转发以及自定义协议处理器的拨号，在配置 `[vault] upstream_proxy` 后都先连接该 HTTP 代理，并以 `CONNECT 原始目标 IP:端口 HTTP/1.1` 建立隧道，再在隧道中执行 TLS 握手、HTTP 转发或原始字节复制；未配置时直接连接原始目标。选择 HTTP CONNECT 代理而不使用 TPROXY：代理只处理 vault 自身的上游连接，不需要给 vault 增加 `CAP_NET_ADMIN`、策略路由或透明套接字，代理的认证、超时与失败路径都在用户态显式处理，上游 TLS 校验与连接池隔离键保持不变。
+
+代理地址格式为 `http://[用户:密码@]主机[:端口]`，省略端口时为 80，只支持 HTTP 代理（不支持 `https://` 代理、SOCKS、路径、查询或片段）。存在用户信息时，每个 `CONNECT` 请求携带 `Proxy-Authorization: Basic ...`。代理地址可以解析到回环或内网地址；vault 以 `bearbot-vault` 用户连接代理，nftables 只匹配 `bearbot` 用户，因此 vault 到代理的连接不命中重定向规则。代理连接与 `CONNECT` 响应受 `dialTimeout` 与请求上下文截止时间限制；连接失败、超时或非 2xx 响应直接关闭该上游连接，不回退到直连，HTTP 请求返回 502，原始字节转发关闭连接。上游 TLS 证书仍在隧道内按系统根证书和请求主机名校验，连接池仍按 `(原始目标 IP, 端口, SNI)` 隔离。代理地址中的密码只保存在配置文件与进程内存中，不写入日志、错误响应或 agent 环境变量，配置与初始化错误不回显密码。
+
 ## 8. 启动、运行与配置
 
 ### 8.1 配置
@@ -330,14 +336,15 @@ type ProtocolHandler interface {
 enabled = false              # 默认关闭；开启需要 root、NET_ADMIN 与 bearbot-vault 用户
 intercept_tcp_ports = [80, 443]
 block_udp_ports = [443]
+upstream_proxy = ""            # 可选：所有上游连接的 HTTP 代理，http://[用户:密码@]主机[:端口]；为空直接连接
 ```
 
-配置校验要求端口在 1 到 65535 之间、列表内不重复、`intercept_tcp_ports` 不包含代理监听端口 `15001`。`enabled = false` 时不强制要求 `bearbot-vault` 用户或 `CAP_NET_ADMIN`；如果当前以 root 身份启动且存在上次异常退出残留的 `/usr/local/share/ca-certificates/bearbot-vault.crt` 或 `/run/bearbot/vault-ca/ca-bundle.pem`，自动删除并执行 `update-ca-certificates --fresh`，具有 `CAP_NET_ADMIN` 时同步删除残留的 `inet bearbot_vault` 表。`enabled = true` 时 daemon 检查 `bearbot-vault` 用户存在且与 `bearbot` 组互不包含、进程具备 `CAP_NET_ADMIN`、已存在的 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 及其 `-wal`、`-shm` 文件属主与权限为 root 0600，启动 vault 并安装 nftables 表；任一步失败时 daemon 退出，不启动 agent。
+配置校验要求端口在 1 到 65535 之间、列表内不重复、`intercept_tcp_ports` 不包含代理监听端口 `15001`；`upstream_proxy` 为空或者是 `http://[用户:密码@]主机[:端口]` 形式的 HTTP 代理地址，端口为 1 到 65535，不允许路径、查询或片段，校验错误不回显其中的密码。`enabled = false` 时不强制要求 `bearbot-vault` 用户或 `CAP_NET_ADMIN`；如果当前以 root 身份启动且存在上次异常退出残留的 `/usr/local/share/ca-certificates/bearbot-vault.crt` 或 `/run/bearbot/vault-ca/ca-bundle.pem`，自动删除并执行 `update-ca-certificates --fresh`，具有 `CAP_NET_ADMIN` 时同步删除残留的 `inet bearbot_vault` 表。`enabled = true` 时 daemon 检查 `bearbot-vault` 用户存在且与 `bearbot` 组互不包含、进程具备 `CAP_NET_ADMIN`、已存在的 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 及其 `-wal`、`-shm` 文件属主与权限为 root 0600，启动 vault 并安装 nftables 表；任一步失败时 daemon 退出，不启动 agent。
 
 ### 8.2 启动顺序
 
 1. daemon 校验配置，打开或初始化凭据数据库并构建完整的进程内缓存快照，生成临时根 CA，准备 `bearbot-vault` 私有目录 `/run/bearbot/vault`（属主 root:bearbot-vault，权限 0750）与证书公开目录 `/run/bearbot/vault-ca`（属主 root:root，权限 0755）。
-2. daemon 创建并监听 `/run/bearbot/vault-ctl.sock`（root:bearbot-vault，权限 0660），使用双向 JSON-RPC 2.0（复用 `github.com/sourcegraph/jsonrpc2`）；接受连接时通过 `SO_PEERCRED` 校验对端 UID 为 `bearbot-vault` 且 PID 与当前子进程一致。daemon 以 `bearbot-vault` 用户启动 `bearbot-vault`，将其输出写入 `/bearbot/profile/bearbot/logs/vault.log`（属主 root，权限 0600，支持 `bearbotd logs vault` 查看并在 `bearbotd status` 中展示 vault 运行状态），待 `bearbot-vault` 连接控制 socket 后把根 CA、凭据快照和快照版本交给它。
+2. daemon 创建并监听 `/run/bearbot/vault-ctl.sock`（root:bearbot-vault，权限 0660），使用双向 JSON-RPC 2.0（复用 `github.com/sourcegraph/jsonrpc2`）；接受连接时通过 `SO_PEERCRED` 校验对端 UID 为 `bearbot-vault` 且 PID 与当前子进程一致。daemon 以 `bearbot-vault` 用户启动 `bearbot-vault`，将其输出写入 `/bearbot/profile/bearbot/logs/vault.log`（属主 root，权限 0600，支持 `bearbotd logs vault` 查看并在 `bearbotd status` 中展示 vault 运行状态），待 `bearbot-vault` 连接控制 socket 后把根 CA、凭据快照和快照版本以及上游代理配置交给它。
 3. vault 完成 `127.0.0.1:15001`（IPv6 可用时同时监听 `[::1]:15001`）监听和快照加载后报告就绪；daemon 安装 `inet bearbot_vault` 表并确认规则生效。
 4. daemon 写入根证书并运行 `update-ca-certificates`，将更新后的系统证书包复制到 `/run/bearbot/vault-ca/ca-bundle.pem`，并把证书环境变量加入 agent 与工具进程环境。
 5. daemon 按原有顺序启动 gateway 与 agent。所有进程使用同一个网络命名空间，`docker exec` 直接运行的管理命令也使用该命名空间。
@@ -370,7 +377,7 @@ vault 进程意外退出时，nftables 重定向规则保持存在，`bearbot` �
 - 未配置凭据的主机在 HTTPS 握手识别后直接按原始字节转发，不终止 TLS。
 - 被拦截的 HTTP 与 HTTPS 使用流式读写，正文和响应不整体缓冲；仅当候选凭据允许 `body` 位置时扫描请求正文，大文件上传、下载和 SSE 流只占用固定大小的缓冲区。
 - 缓冲区、请求头和 TLS 握手对象使用对象池复用；限制请求头大小与连接空闲时间，避免异常连接占用内存。
-- 根证书与叶证书缓存在内存中，叶证书按 SNI 复用，避免每条连接重新签发证书；上游连接按 `(原始目标 IP, 端口, SNI)` 隔离使用连接池与长连接，HTTP/2 复用上游连接。
+- 根证书与叶证书缓存在内存中，叶证书按 SNI 复用，避免每条连接重新签发证书；上游连接按 `(原始目标 IP, 端口, SNI)` 隔离使用连接池与长连接，HTTP/2 复用上游连接。配置 `upstream_proxy` 时每个实际上游 TCP 连接增加一次代理 TCP 连接与 `CONNECT` 握手，隧道建立后复用、隔离与缓存行为不变。
 - 占位令牌按主机编译匹配器，扫描只覆盖配置的请求位置；后缀查询按域名标签逐级查索引，按主机缓存的候选匹配器使用有界 LRU 缓存并随快照替换一起失效。响应清洗在快照加载时预生成多种编码形式（包含 Base64），只扫描本次请求实际替换过的真实凭据。
 - 凭据数据库只由 daemon 在启动和管理操作时访问，请求处理读取进程内不可变快照；vault 只持有通过控制 socket 收到的编译结果，代理请求不访问 SQLite。
 - 主机审计日志在 vault 进程内使用有界 LRU 缓存按主机名去重并按 60 秒间隔刷新上报，待上报队列有固定上限；daemon 把上报合并成批次写入 SQLite WAL 事务；每 5 分钟清理超过 24 小时或超出 50,000 条的最旧记录，超过 100,000 条时暂停写入并在删除到 50,000 条后执行 `VACUUM`。
@@ -378,7 +385,7 @@ vault 进程意外退出时，nftables 重定向规则保持存在，`bearbot` �
 
 ## 11. 测试
 
-不依赖 root 的测试覆盖凭据库代理本身的协议处理：在回环地址上启动真实的 TCP/TLS 上游服务，让测试连接经过代理的协议处理入口并传入目标地址，或者使用独立网络命名空间中的重定向规则，验证 HTTP/1.1、HTTP/2、TLS 证书生成、大尺寸分片 TLS ClientHello（兼容后量子混合密钥交换）、占位令牌跨数据块识别、压缩正文、分块传输、大正文流式转发与无需扫描正文时的原始透传、`apply_to_http` 默认拒绝明文 HTTP 与开启后允许替换、主机后缀、路径与替换位置条件拒绝（含编码路径穿越拒绝）、多 `Host` 与 `:authority` 不一致拒绝、响应清洗（含预生成 Base64、`authorization:basic` Base64、删除 `Content-Length` 改分块传输不截断响应）、未识别协议的原始字节转发、`SO_ORIGINAL_DST` 失败或目标非法关闭连接、有界缓存防内存无限增长以及代理关闭后的连接失败。测试使用真实的 `bearbot-vault` 进程或 Go 包入口，不使用 mock 模块替代协议实现。
+不依赖 root 的测试覆盖凭据库代理本身的协议处理：在回环地址上启动真实的 TCP/TLS 上游服务，让测试连接经过代理的协议处理入口并传入目标地址，或者使用独立网络命名空间中的重定向规则，验证 HTTP/1.1、HTTP/2、TLS 证书生成、大尺寸分片 TLS ClientHello（兼容后量子混合密钥交换）、占位令牌跨数据块识别、压缩正文、分块传输、大正文流式转发与无需扫描正文时的原始透传、`apply_to_http` 默认拒绝明文 HTTP 与开启后允许替换、主机后缀、路径与替换位置条件拒绝（含编码路径穿越拒绝）、多 `Host` 与 `:authority` 不一致拒绝、响应清洗（含预生成 Base64、`authorization:basic` Base64、删除 `Content-Length` 改分块传输不截断响应）、未识别协议的原始字节转发、`SO_ORIGINAL_DST` 失败或目标非法关闭连接、有界缓存防内存无限增长以及代理关闭后的连接失败。测试使用真实的 `bearbot-vault` 进程或 Go 包入口，不使用 mock 模块替代协议实现。上游代理测试使用回环地址上的真实 HTTP CONNECT 代理服务，验证 MITM、明文 HTTP 与原始 TLS 透传的上游连接经代理的目标地址与 `Proxy-Authorization`、代理拒绝或错误状态时不直连回退、以及代理 URL 校验错误不泄露密码。
 
 凭据存储、匹配和缓存测试使用真实的 SQLite 数据库、`bearbotd` 与 `bearbot-vault` 进程，验证域名后缀按标签分隔匹配（包括主域名、多级子域名和仅在字符串结尾相同的其他域名）、空 `hosts`/`path_prefixes`/`placements` 生效且 `apply_to_http` 默认为关闭、省略的列表在重启后保持为空、`vault update` 与 `vault get --reveal` 行为、管理操作提交后快照版本递增且同步确认 daemon 与 vault 版本一致、vault 重启或推送失败重试后取得当前快照、已经开始处理的请求继续使用旧快照、数据库及 `-wal`/`-shm` 权限在 `umask(0002)` 下仍保持 `0600`。审计日志测试验证数据库启用 WAL 模式、`vault hosts` 输出只有规范化主机名且主机名唯一、超过 24 小时和超过 50,000 条的记录被删除、记录超过 100,000 条时暂停接受上报并在删除到 50,000 条和完成 `VACUUM` 后恢复、清理失败时持续拒绝写入且代理仍可转发，以及清空命令删除全部数据库记录并重置上报状态。
 
@@ -406,7 +413,7 @@ daemon/cmd/bearbotd/                       启动与关闭顺序、vault 命令�
 daemon/internal/config/                    [vault] 配置解析与校验
 daemon/internal/proc/                      清空补充组与 Bounding capability 控制
 daemon/internal/vault/                     SQLite 凭据存储与缓存、主机后缀匹配、审计日志、匹配器与代理服务
-daemon/internal/vault/proto/               协议处理器接口、HTTP/1.1、HTTP/2、TLS 与原始转发
+daemon/internal/vault/proto/               协议处理器接口、HTTP/1.1、HTTP/2、TLS、上游代理拨号与原始转发
 daemon/internal/vault/netfilter/           nftables 表、`meta skuid` 规则与原始目标地址读取
 daemon/internal/vault/cli/                 vault 管理命令
 daemon/internal/api/                       admin.sock 上的 vault 接口与 logs/status 接入

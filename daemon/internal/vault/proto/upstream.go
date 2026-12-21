@@ -96,11 +96,10 @@ func (p *upstreamPools) newTransport(key upstreamKey) *http.Transport {
 	if key.addr.Is6() {
 		network = "tcp6"
 	}
-	dialer := &net.Dialer{Timeout: p.server.dialTimeout, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addrPort.String())
+			return p.server.dialTarget(ctx, network, addrPort)
 		},
 		DisableCompression:    true,
 		MaxIdleConns:          8,

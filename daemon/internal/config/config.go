@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -172,6 +173,9 @@ type Vault struct {
 	InterceptTCPPorts []int
 	// BlockUDPPorts are the destination UDP ports rejected for bearbot sockets.
 	BlockUDPPorts []int
+	// UpstreamProxy is the optional HTTP proxy URL for every upstream connection
+	// made by the vault process (VAULT_DESIGN 7.4, 8.1).
+	UpstreamProxy string
 }
 
 type rawConfig struct {
@@ -285,9 +289,10 @@ type rawMaintenance struct {
 }
 
 type rawVault struct {
-	Enabled           bool  `toml:"enabled"`
-	InterceptTCPPorts []int `toml:"intercept_tcp_ports"`
-	BlockUDPPorts     []int `toml:"block_udp_ports"`
+	Enabled           bool   `toml:"enabled"`
+	InterceptTCPPorts []int  `toml:"intercept_tcp_ports"`
+	BlockUDPPorts     []int  `toml:"block_udp_ports"`
+	UpstreamProxy     string `toml:"upstream_proxy"`
 }
 
 // defaults returns the values of DESIGN 12.
@@ -498,6 +503,7 @@ func expandAll(raw *rawConfig) error {
 
 	str("[recovery] timeout", &raw.Recovery.Timeout)
 	envMap("recovery.env", raw.Recovery.Env)
+	str("[vault] upstream_proxy", &raw.Vault.UpstreamProxy)
 
 	list("[maintenance] on_enter", raw.Maintenance.OnEnter)
 	list("[maintenance] on_exit", raw.Maintenance.OnExit)
@@ -736,10 +742,23 @@ func build(raw *rawConfig) (*Config, error) {
 	if slices.Contains(raw.Vault.InterceptTCPPorts, VaultListenPort) {
 		fail("[vault] intercept_tcp_ports 不能包含凭据代理的监听端口 %d", VaultListenPort)
 	}
+	if raw.Vault.UpstreamProxy != "" {
+		u, err := url.Parse(raw.Vault.UpstreamProxy)
+		if err != nil || u.Opaque != "" || !strings.EqualFold(u.Scheme, "http") || u.Hostname() == "" ||
+			(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			fail("[vault] upstream_proxy 必须为空或 http://[用户:密码@]主机[:端口] 形式的 HTTP 代理地址")
+		} else if port := u.Port(); port != "" {
+			n, perr := strconv.Atoi(port)
+			if perr != nil || n < 1 || n > 65535 {
+				fail("[vault] upstream_proxy 的端口必须为 1～65535")
+			}
+		}
+	}
 	cfg.Vault = Vault{
 		Enabled:           raw.Vault.Enabled,
 		InterceptTCPPorts: append([]int{}, raw.Vault.InterceptTCPPorts...),
 		BlockUDPPorts:     append([]int{}, raw.Vault.BlockUDPPorts...),
+		UpstreamProxy:     raw.Vault.UpstreamProxy,
 	}
 
 	if firstErr != nil {

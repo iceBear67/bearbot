@@ -349,10 +349,12 @@ docker exec bearbot bearbotd logs vault -n 100
   enabled = true
   intercept_tcp_ports = [80, 443]   # 拦截的 TCP 目标端口，不能包含代理监听端口 15001
   block_udp_ports = [443]           # 拒绝的 UDP 目标端口（QUIC 使用的 443）
+  upstream_proxy = ""               # 可选：所有上游连接的 HTTP 代理，http://[用户:密码@]主机[:端口]
   ```
 
 - 容器启动参数需要 `--cap-add NET_ADMIN`；`docker-compose.yml` 中已经给出 `cap_add: [NET_ADMIN]` 示例。只授予这一个能力，不要同时给容器其他不必要的能力；`--rootless` 本地调试模式不支持启用凭据库。所有端口必须在 1～65535 之间、列表内不重复，`intercept_tcp_ports` 不能包含 15001；`enabled = false` 时同样校验。daemon 启动时还会检查 root 身份、`CAP_NET_ADMIN`、`bearbot-vault` 用户以及数据库文件属主与权限，任一项不满足时直接退出，不启动 agent。
 - 启用的平台流量中，只有 `bearbot` 用户创建的套接字被 nftables 规则按用户匹配：目标端口属于 `intercept_tcp_ports` 的 TCP 连接被重定向到本地代理，目标端口属于 `block_udp_ports` 的 UDP 数据包被拒绝并返回端口不可达。DNS、其他端口、其他协议、回环地址、gateway 与 vault 自身的流量直接按普通路由转发。代理监听 `127.0.0.1:15001`（启用 IPv6 时同时监听 `[::1]:15001`）；agent 直接连接 15001 端口会被关闭。
+- 需要让凭据代理访问上游的流量经过 HTTP 代理时，设置 `[vault] upstream_proxy = "http://[用户:密码@]主机[:端口]"`（端口省略时为 80）。vault 发往上游的所有连接（HTTPS 中间人上游、明文 HTTP、TLS 透传以及原始字节转发）都会先连接该代理并以 `CONNECT 原始目标 IP:端口` 建立隧道，在隧道内完成上游 TLS 校验、HTTP 转发或原始转发后再发送数据；隧道内仍然使用原始目标的 IP 和 SNI。仅支持 `http://` 形式的 HTTP 代理，不支持 `https://` 代理、SOCKS、路径或查询；带用户信息时每个 `CONNECT` 携带 `Proxy-Authorization: Basic`，代理地址与密码只保存在 root 所有的配置文件与进程内存中，不写入日志、错误响应或 agent 环境变量。代理连接或 `CONNECT` 响应失败、超时或返回非 2xx 时直接失败，不回退为直连（HTTP 请求返回 502，原始转发关闭连接）；代理地址可以指向容器回环或外部网络。
 
 ### 凭据管理与替换条件
 

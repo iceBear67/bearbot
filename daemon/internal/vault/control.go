@@ -64,6 +64,7 @@ type InitParams struct {
 	InterceptTCPPorts []int        `json:"interceptTcpPorts"`
 	ListenPort        int          `json:"listenPort"`
 	IPv6Available     bool         `json:"ipv6Available"`
+	UpstreamProxy     string       `json:"upstreamProxy"`
 }
 
 // Validate checks the structural fields of init without parsing the CA or

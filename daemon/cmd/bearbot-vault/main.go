@@ -196,6 +196,9 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 	if err := params.Validate(); err != nil {
 		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
 	}
+	if err := proto.ValidateUpstreamProxy(params.UpstreamProxy); err != nil {
+		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+	}
 	if params.ListenPort != config.VaultListenPort {
 		return vault.SnapshotResult{}, &vault.RPCError{
 			Code:    vault.CodeInvalidParams,
@@ -258,9 +261,10 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: err.Error()}
 	}
 	server, err := proto.NewServer(proto.Options{
-		Snapshot: func() *vault.Snapshot { return a.snapshot.Load() },
-		CA:       ca,
-		Audit:    reporter.Observe,
+		Snapshot:      func() *vault.Snapshot { return a.snapshot.Load() },
+		CA:            ca,
+		Audit:         reporter.Observe,
+		UpstreamProxy: params.UpstreamProxy,
 	})
 	if err != nil {
 		_ = reporter.Close()

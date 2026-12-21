@@ -67,6 +67,9 @@ enabled = false
 intercept_tcp_ports = [80, 443]
 # bearbot 用户发起的目标端口属于这些端口的 UDP 数据包被拒绝（例如 QUIC 使用的 443）
 block_udp_ports = [443]
+# 可选：凭据代理发往上游的所有连接经该 HTTP 代理的 CONNECT 隧道；为空时直接连接。
+# 格式为 http://[用户:密码@]主机[:端口]（默认端口 80）；不支持 https:// 代理、SOCKS、路径或查询。
+upstream_proxy = ""
 
 [bridge]
 observe_limit = 30              # 每个会话串保留的旁观消息条数

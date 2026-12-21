@@ -448,6 +448,41 @@ func TestMissingFile(t *testing.T) {
 	}
 }
 
+func TestVaultUpstreamProxyConfig(t *testing.T) {
+	cfg := mustLoad(t, minimal)
+	if cfg.Vault.UpstreamProxy != "" {
+		t.Fatalf("default upstream_proxy = %q, want empty", cfg.Vault.UpstreamProxy)
+	}
+	cfg = mustLoad(t, minimal+"[vault]\nupstream_proxy = \"http://user:pass@proxy.example:3128\"\n")
+	if cfg.Vault.UpstreamProxy != "http://user:pass@proxy.example:3128" {
+		t.Fatalf("upstream_proxy = %q", cfg.Vault.UpstreamProxy)
+	}
+	t.Setenv("BEARBOT_UPSTREAM_PROXY", "http://127.0.0.1:3128")
+	cfg = mustLoad(t, minimal+"[vault]\nenabled = true\nupstream_proxy = \"${BEARBOT_UPSTREAM_PROXY}\"\n")
+	if cfg.Vault.UpstreamProxy != "http://127.0.0.1:3128" {
+		t.Fatalf("expanded upstream_proxy = %q", cfg.Vault.UpstreamProxy)
+	}
+	bad := []string{
+		"socks5://127.0.0.1:1080",
+		"https://127.0.0.1:8443",
+		"http://",
+		"http://host:70000",
+		"http://user:supersecret@host:bad",
+		"http://host:3128/path",
+		"http://host:3128?x=1",
+		" http://host:3128",
+	}
+	for _, raw := range bad {
+		msg := loadErr(t, minimal+"[vault]\nupstream_proxy = \""+raw+"\"\n")
+		if !strings.Contains(msg, "upstream_proxy") {
+			t.Fatalf("error for %q = %q, want upstream_proxy mention", raw, msg)
+		}
+		if strings.Contains(msg, "supersecret") {
+			t.Fatalf("error leaked proxy password: %q", msg)
+		}
+	}
+}
+
 func TestVaultConfig(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		cfg := mustLoad(t, minimal)
