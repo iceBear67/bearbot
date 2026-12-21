@@ -178,7 +178,19 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
     quoted: { msgIdx: "REFIDX_alice", content: "今天天气怎么样" },
   });
   expect(quoting.quoteId).toBe("REFIDX_bob");
+  expect(quoting.payload.text).toBe("我也想知道");
   expect(quoting.payload.replyTo).toEqual({ id: "ROBOT1.0_alice", sender: "qq:M_ALICE", name: "M_ALICE", text: "今天天气怎么样" });
+
+  // The quoted message text belongs to replyTo only; an empty reply body stays empty.
+  const empty = await feed({
+    id: "ROBOT1.0_empty_reply",
+    member: "M_BOB",
+    content: "",
+    ext: ["msg_idx=REFIDX_empty_reply", "ref_msg_idx=REFIDX_alice"],
+    quoted: { msgIdx: "REFIDX_alice", content: "今天天气怎么样" },
+  });
+  expect(empty.payload.text).toBe("");
+  expect(empty.payload.replyTo).toEqual({ id: "ROBOT1.0_alice", sender: "qq:M_ALICE", name: "M_ALICE", text: "今天天气怎么样" });
 
   // A message of the bot, recorded the way Outbound.post records a QQ send with the response's ext_info.ref_idx.
   log.insertOutbound({
@@ -195,6 +207,7 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
     ext: ["msg_idx=REFIDX_carol", "ref_msg_idx=REFIDX_bot"],
     quoted: { msgIdx: "REFIDX_bot", content: "上海 18℃ 小雨" },
   });
+  expect(toBot.payload.text).toBe("明天呢");
   expect(toBot.payload.replyTo).toEqual({ id: "ROBOT1.0_bot", sender: "qq:bot", name: "bearbot", text: "上海 18℃ 小雨" });
 
   // The quoted message is not in message_log (sent before the binding, or purged).
@@ -323,6 +336,7 @@ test("QQ inbound mentions expand to @name<id> using mentions payload, cache and 
     ext: ["msg_idx=REFIDX_qm", "ref_msg_idx=REFIDX_mentions"],
     quoted: { msgIdx: "REFIDX_mentions", content: `问 <@${LI_SI}>` },
   });
+  expect(quoted.payload.text).toBe("同意");
   expect(quoted.payload.replyTo?.text).toBe(`问 @群里李四<${LI_SI}>`);
 
   const cmd = await feed({

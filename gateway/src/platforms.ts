@@ -1,9 +1,9 @@
 import { SlackAdapter, type SlackAdapterConfig } from "@chat-adapter/slack";
 import { type TelegramChat, TelegramAdapter, type TelegramAdapterConfig } from "@chat-adapter/telegram";
-import { QQAdapter, type QQSocketModeAdapterConfig } from "@amatsuka/chat-adapter-qq";
+import { QQAdapter, type QQRawMessage, type QQSocketModeAdapterConfig } from "@amatsuka/chat-adapter-qq";
 import { AuthenticationError, NetworkError, ResourceNotFoundError, ValidationError } from "@chat-adapter/shared";
 import { SocketModeClient } from "@slack/socket-mode";
-import type { Adapter, ChatInstance, Logger as ChatLogger } from "chat";
+import type { Adapter, ChatInstance, Logger as ChatLogger, Message } from "chat";
 import type { GatewayConfig } from "./config.ts";
 import { ConsoleAdapter } from "./console-adapter.ts";
 import { observedLogger, type LogObserver, type PinoLogger } from "./log.ts";
@@ -237,6 +237,27 @@ export class GatewayQQAdapter extends QQAdapter {
   /** drain: stop socket mode (contracts 4.1). */
   async stopReceiving(): Promise<void> {
     await this.loop.stop(() => this.stopSocketMode());
+  }
+
+  /**
+   * The QQ adapter appends the text of every `msg_elements` entry to `message.text`, including the quoted message
+   * that gateway exposes as `replyTo`, which would show the quote twice. Parse the text without the element that
+   * `ref_msg_idx` points to, keeping the attachments and raw payload of the full message (DESIGN 6.2.2).
+   */
+  override parseMessage(raw: QQRawMessage): Message<QQRawMessage> {
+    const message = super.parseMessage(raw);
+    const quoted = raw._chat_quoted_message;
+    if (quoted === undefined || raw.msg_elements === undefined) {
+      return message;
+    }
+    const elements = raw.msg_elements.filter((element) => element.msg_idx !== quoted.msgIdx);
+    if (elements.length === raw.msg_elements.length) {
+      return message;
+    }
+    const outer = super.parseMessage({ ...raw, msg_elements: elements });
+    message.text = outer.text;
+    message.formatted = outer.formatted;
+    return message;
   }
 
   rememberUser(openId: string, name: string | null): void {
