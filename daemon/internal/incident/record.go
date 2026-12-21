@@ -18,50 +18,37 @@ import (
 	"bearbot/daemon/internal/wire"
 )
 
-// Record statuses (incident.json "status").
 const (
 	StatusRepairing   = "repairing"
 	StatusProbation   = "probation"
 	StatusMaintenance = "maintenance"
 	StatusClosed      = "closed"
-)
 
-// Resolution kinds: how the agent got back to running.
-const (
-	ResolvedByRecovery = "recovery"
-	ResolvedByResume   = "resume"
-	ResolvedByRollback = "rollback"
-	// ResolvedBySuperseded means a new incident opened before probation ended.
+	ResolvedByRecovery   = "recovery"
+	ResolvedByResume     = "resume"
+	ResolvedByRollback   = "rollback"
 	ResolvedBySuperseded = "superseded"
 )
 
-// Repair is one run of the repair flow (the automatic one or `repair [说明]`).
 type Repair struct {
-	StartedAt time.Time `json:"startedAt"`
-	Note      string    `json:"note"`
-	// MaintenanceReason is the reason of the maintenance state the run started from, when it continues an open
-	// incident (for example a rollback that failed after the incident); empty otherwise.
-	MaintenanceReason string `json:"maintenanceReason,omitempty"`
-	// Result describes how the run ended; empty while it runs.
-	Result string `json:"result"`
+	StartedAt         time.Time `json:"startedAt"`
+	Note              string    `json:"note"`
+	MaintenanceReason string    `json:"maintenanceReason,omitempty"`
+	Result            string    `json:"result"`
 }
 
-// CheckSummary is the part of a check report kept with an attempt.
 type CheckSummary struct {
 	ID         string `json:"id"`
 	Passed     bool   `json:"passed"`
 	ReportPath string `json:"reportPath"`
-	// Problems lists why the check failed.
-	Problems string `json:"problems"`
+	Problems   string `json:"problems"`
 }
 
-// StartSummary is the outcome of the agent start after a passed check.
 type StartSummary struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error"`
 }
 
-// Attempt is one `fixed` report of recovery and its verification.
 type Attempt struct {
 	N          int                 `json:"n"`
 	Snapshot   string              `json:"snapshot"`
@@ -72,52 +59,41 @@ type Attempt struct {
 	Start      *StartSummary       `json:"start"`
 }
 
-// Resolution tells how the incident was resolved.
 type Resolution struct {
-	Kind string `json:"kind"`
-	// Attempt is the attempt number for ResolvedByRecovery.
+	Kind    string `json:"kind"`
 	Attempt int    `json:"attempt"`
 	Detail  string `json:"detail"`
 }
 
-// Record is the content of incidents/<id>/incident.json.
 type Record struct {
-	ID        string    `json:"id"`
-	CreatedAt time.Time `json:"createdAt"`
-	Trigger   string    `json:"trigger"`
-	Detail    string    `json:"detail"`
-	// Exit is the exit status of the process that failed; nil when it did not exit (for example a location check
-	// failure) or for an incident opened by the administrator.
-	Exit       *proc.ExitStatus `json:"exit"`
-	StderrTail []string         `json:"stderrTail"`
-	RPCEvents  []string         `json:"rpcEvents"`
-	// LastApply is the most recent apply (snapshot, summary, requester, thread).
-	LastApply *state.Applied `json:"lastApply"`
-	// Origin is the origin of the apply that caused the incident: LastApply's when the files that failed were that
-	// apply's snapshot, otherwise both fields are null.
-	Origin   state.Origin `json:"origin"`
-	LastGood *string      `json:"lastGood"`
-	DiffStat string       `json:"diffStat"`
-	// Before is the snapshot incident/<id>/before.
-	Before            string      `json:"before"`
-	Repairs           []Repair    `json:"repairs"`
-	Attempts          []Attempt   `json:"attempts"`
-	Status            string      `json:"status"`
-	MaintenanceReason string      `json:"maintenanceReason"`
-	Resolution        *Resolution `json:"resolution"`
-	ClosedAt          *time.Time  `json:"closedAt"`
+	ID                string           `json:"id"`
+	CreatedAt         time.Time        `json:"createdAt"`
+	Trigger           string           `json:"trigger"`
+	Detail            string           `json:"detail"`
+	Exit              *proc.ExitStatus `json:"exit"`
+	StderrTail        []string         `json:"stderrTail"`
+	RPCEvents         []string         `json:"rpcEvents"`
+	LastApply         *state.Applied   `json:"lastApply"`
+	Origin            state.Origin     `json:"origin"`
+	LastGood          *string          `json:"lastGood"`
+	DiffStat          string           `json:"diffStat"`
+	Before            string           `json:"before"`
+	Repairs           []Repair         `json:"repairs"`
+	Attempts          []Attempt        `json:"attempts"`
+	Status            string           `json:"status"`
+	MaintenanceReason string           `json:"maintenanceReason"`
+	Resolution        *Resolution      `json:"resolution"`
+	ClosedAt          *time.Time       `json:"closedAt"`
 }
 
 var idPattern = regexp.MustCompile(`^inc-[0-9]{14}$`)
 
-// ValidID reports whether id has the form inc-<14 digits>.
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
 func recordPath(p layout.Paths, id string) string {
 	return filepath.Join(p.IncidentDir(id), "incident.json")
 }
 
-// Load reads incidents/<id>/incident.json.
 func Load(p layout.Paths, id string) (*Record, error) {
 	if !ValidID(id) {
 		return nil, fmt.Errorf("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
@@ -136,7 +112,6 @@ func Load(p layout.Paths, id string) (*Record, error) {
 	return &rec, nil
 }
 
-// Save writes incident.json (temporary file + rename, mode 0644) and report.md.
 func (r *Record) Save(p layout.Paths) error {
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -148,38 +123,37 @@ func (r *Record) Save(p layout.Paths) error {
 	return writeFile(filepath.Join(p.IncidentDir(r.ID), "report.md"), []byte(r.ReportMarkdown()))
 }
 
-func writeFile(path string, data []byte) error {
+func writeFile(path string, data []byte) (retErr error) {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return fmt.Errorf("写入 %s 失败：%w", path, err)
 	}
-	tmp := f.Name()
-	fail := func(err error) error {
-		f.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
+	tmp, closed := f.Name(), false
+	defer func() {
+		if retErr != nil {
+			if !closed {
+				f.Close()
+			}
+			os.Remove(tmp)
+			retErr = fmt.Errorf("写入 %s 失败：%w", path, retErr)
+		}
+	}()
+	if _, err = f.Write(data); err != nil {
+		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		return fail(err)
+	if err = f.Chmod(0o644); err != nil {
+		return err
 	}
-	if err := f.Chmod(0o644); err != nil {
-		return fail(err)
+	if err = f.Sync(); err != nil {
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		return fail(err)
+	closed = true
+	if err = f.Close(); err != nil {
+		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	return nil
+	return os.Rename(tmp, path)
 }
 
-// SaveAttempt writes incidents/<id>/attempts/<n>.md.
 func (r *Record) SaveAttempt(p layout.Paths, a Attempt) error {
 	dir := filepath.Join(p.IncidentDir(r.ID), "attempts")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -188,13 +162,10 @@ func (r *Record) SaveAttempt(p layout.Paths, a Attempt) error {
 	return writeFile(filepath.Join(dir, fmt.Sprintf("%d.md", a.N)), []byte(a.Markdown(r.ID)))
 }
 
-// setAttempt replaces or appends the attempt with the same number.
 func (r *Record) setAttempt(a Attempt) {
-	for i := range r.Attempts {
-		if r.Attempts[i].N == a.N {
-			r.Attempts[i] = a
-			return
-		}
+	if existing := r.attempt(a.N); existing != nil {
+		*existing = a
+		return
 	}
 	r.Attempts = append(r.Attempts, a)
 }
@@ -208,20 +179,15 @@ func (r *Record) attempt(n int) *Attempt {
 	return nil
 }
 
-// StatusText is the Chinese name of a record status.
+var statusTexts = map[string]string{
+	StatusRepairing: "修复中", StatusProbation: "观察期", StatusMaintenance: "维护状态", StatusClosed: "已关闭",
+}
+
 func StatusText(s string) string {
-	switch s {
-	case StatusRepairing:
-		return "修复中"
-	case StatusProbation:
-		return "观察期"
-	case StatusMaintenance:
-		return "维护状态"
-	case StatusClosed:
-		return "已关闭"
-	default:
-		return s
+	if t, ok := statusTexts[s]; ok {
+		return t
 	}
+	return s
 }
 
 func exitText(e *proc.ExitStatus) string {
@@ -238,15 +204,15 @@ func orNone(s string) string {
 	return s
 }
 
+func derefOrNone(p *string) string {
+	if p == nil {
+		return "无"
+	}
+	return *p
+}
+
 func originText(o state.Origin) string {
-	thread, requester := "无", "无"
-	if o.Thread != nil {
-		thread = *o.Thread
-	}
-	if o.Requester != nil {
-		requester = *o.Requester
-	}
-	return fmt.Sprintf("发起者 %s，会话串 %s", requester, thread)
+	return fmt.Sprintf("发起者 %s，会话串 %s", derefOrNone(o.Requester), derefOrNone(o.Thread))
 }
 
 func lastApplyText(a *state.Applied) string {
@@ -274,19 +240,11 @@ func resolutionText(r *Resolution) string {
 	}
 }
 
-// Markdown renders the attempt for attempts/<n>.md.
 func (a Attempt) Markdown(id string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# 故障 %s 第 %d 次修复\n\n", id, a.N)
-	fmt.Fprintf(&b, "- 报告时间：%s\n", a.ReportedAt.Local().Format(time.DateTime))
-	fmt.Fprintf(&b, "- 快照：%s（%s）\n\n", a.Snapshot, a.Commit)
-	b.WriteString("## recovery 的报告\n\n")
-	fmt.Fprintf(&b, "- 状态：%s\n", a.Report.Status)
-	fmt.Fprintf(&b, "- 改动的文件：%s\n\n", orNone(strings.Join(a.Report.ChangedFiles, "、")))
-	fmt.Fprintf(&b, "### 摘要\n\n%s\n\n### 经验\n\n%s\n\n", strings.TrimSpace(a.Report.Summary), orNone(strings.TrimSpace(a.Report.Lesson)))
-	b.WriteString("## 验证\n\n")
-	b.WriteString(a.verificationText())
-	return b.String()
+	return fmt.Sprintf("# 故障 %s 第 %d 次修复\n\n- 报告时间：%s\n- 快照：%s（%s）\n\n## recovery 的报告\n\n- 状态：%s\n- 改动的文件：%s\n\n### 摘要\n\n%s\n\n### 经验\n\n%s\n\n## 验证\n\n%s",
+		id, a.N, a.ReportedAt.Local().Format(time.DateTime), a.Snapshot, a.Commit,
+		a.Report.Status, orNone(strings.Join(a.Report.ChangedFiles, "、")),
+		strings.TrimSpace(a.Report.Summary), orNone(strings.TrimSpace(a.Report.Lesson)), a.verificationText())
 }
 
 func (a Attempt) verificationText() string {
@@ -299,31 +257,24 @@ func (a Attempt) verificationText() string {
 	default:
 		fmt.Fprintf(&b, "- 检查：未通过（%s，报告 %s）\n\n%s\n", a.Check.ID, a.Check.ReportPath, a.Check.Problems)
 	}
-	switch {
-	case a.Start == nil:
-	case a.Start.OK:
-		b.WriteString("- 启动：agent 进程启动成功，进入观察期\n")
-	default:
-		fmt.Fprintf(&b, "- 启动：agent 进程启动失败\n\n%s\n", a.Start.Error)
+	if a.Start != nil {
+		if a.Start.OK {
+			b.WriteString("- 启动：agent 进程启动成功，进入观察期\n")
+		} else {
+			fmt.Fprintf(&b, "- 启动：agent 进程启动失败\n\n%s\n", a.Start.Error)
+		}
 	}
 	return b.String()
 }
 
-// ReportMarkdown renders report.md.
 func (r *Record) ReportMarkdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 故障 %s\n\n", r.ID)
-	fmt.Fprintf(&b, "- 状态：%s\n", StatusText(r.Status))
-	fmt.Fprintf(&b, "- 建立时间：%s\n", r.CreatedAt.Local().Format(time.DateTime))
+	fmt.Fprintf(&b, "# 故障 %s\n\n- 状态：%s\n- 建立时间：%s\n", r.ID, StatusText(r.Status), r.CreatedAt.Local().Format(time.DateTime))
 	if r.ClosedAt != nil {
 		fmt.Fprintf(&b, "- 关闭时间：%s\n", r.ClosedAt.Local().Format(time.DateTime))
 	}
-	fmt.Fprintf(&b, "- 触发：%s\n", r.Trigger)
-	fmt.Fprintf(&b, "- 退出码 / 信号：%s\n", exitText(r.Exit))
-	fmt.Fprintf(&b, "- 最近一次应用：%s\n", lastApplyText(r.LastApply))
-	fmt.Fprintf(&b, "- 引起故障的应用：%s\n", originText(r.Origin))
-	fmt.Fprintf(&b, "- 故障时的快照：%s\n", r.Before)
-	fmt.Fprintf(&b, "- 结果：%s\n", resolutionText(r.Resolution))
+	fmt.Fprintf(&b, "- 触发：%s\n- 退出码 / 信号：%s\n- 最近一次应用：%s\n- 引起故障的应用：%s\n- 故障时的快照：%s\n- 结果：%s\n",
+		r.Trigger, exitText(r.Exit), lastApplyText(r.LastApply), originText(r.Origin), r.Before, resolutionText(r.Resolution))
 	if r.Status == StatusMaintenance && r.MaintenanceReason != "" {
 		fmt.Fprintf(&b, "- 进入维护状态的原因：%s\n", r.MaintenanceReason)
 	}
@@ -346,9 +297,9 @@ func (r *Record) ReportMarkdown() string {
 		}
 	}
 	for _, a := range r.Attempts {
-		fmt.Fprintf(&b, "\n## 第 %d 次修复（%s）\n\n", a.N, a.Snapshot)
-		fmt.Fprintf(&b, "摘要：%s\n\n改动的文件：%s\n\n经验：%s\n\n", strings.TrimSpace(a.Report.Summary), orNone(strings.Join(a.Report.ChangedFiles, "、")), orNone(a.Report.Lesson))
-		b.WriteString(a.verificationText())
+		fmt.Fprintf(&b, "\n## 第 %d 次修复（%s）\n\n摘要：%s\n\n改动的文件：%s\n\n经验：%s\n\n%s",
+			a.N, a.Snapshot, strings.TrimSpace(a.Report.Summary),
+			orNone(strings.Join(a.Report.ChangedFiles, "、")), orNone(a.Report.Lesson), a.verificationText())
 	}
 	if len(r.StderrTail) > 0 {
 		fmt.Fprintf(&b, "\n## stderr 最后 %d 行\n\n```\n%s\n```\n", len(r.StderrTail), strings.Join(r.StderrTail, "\n"))
@@ -356,7 +307,6 @@ func (r *Record) ReportMarkdown() string {
 	return b.String()
 }
 
-// checkProblems describes why a check failed, for attempts and prompts.
 func checkProblems(rep *check.Report) string {
 	var b strings.Builder
 	if !rep.Location.Passed {
@@ -364,47 +314,37 @@ func checkProblems(rep *check.Report) string {
 	}
 	if rep.Typecheck.Ran && !rep.Typecheck.Passed {
 		b.WriteString("类型检查未通过：\n")
-		limit := min(len(rep.Typecheck.Errors), 30)
-		for _, e := range rep.Typecheck.Errors[:limit] {
+		errs := rep.Typecheck.Errors
+		for _, e := range errs[:min(len(errs), 30)] {
 			pos := ""
 			if e.File != nil {
 				pos = fmt.Sprintf("%s(%d,%d): ", *e.File, *e.Line, *e.Column)
 			}
 			fmt.Fprintf(&b, "  %s%s %s\n", pos, e.Code, e.Message)
 		}
-		if len(rep.Typecheck.Errors) > limit {
-			fmt.Fprintf(&b, "  ……共 %d 个错误\n", len(rep.Typecheck.Errors))
-		}
-		if len(rep.Typecheck.Errors) == 0 {
+		if len(errs) > 30 {
+			fmt.Fprintf(&b, "  ……共 %d 个错误\n", len(errs))
+		} else if len(errs) == 0 {
 			fmt.Fprintf(&b, "%s\n", rep.Typecheck.Output)
 		}
 	}
 	if rep.Trial.Ran && !rep.Trial.Passed {
 		exit := proc.ExitStatus{Code: rep.Trial.ExitCode, Signal: rep.Trial.Signal}
-		fmt.Fprintf(&b, "试运行未通过（%s", exit)
+		timeout := ""
 		if rep.Trial.TimedOut {
-			b.WriteString("，没有在 start_timeout 内响应 get_state")
+			timeout = "，没有在 start_timeout 内响应 get_state"
 		}
-		b.WriteString("）\n")
+		fmt.Fprintf(&b, "试运行未通过（%s%s）\n", exit, timeout)
 		for _, x := range rep.Trial.ExtensionErrors {
 			fmt.Fprintf(&b, "  extension_error：%s（%s）：%s\n", x.ExtensionPath, x.Event, x.Error)
 		}
-		if tail := lastLines(rep.Trial.Stderr, 40); tail != "" {
+		if tail := strings.TrimRight(strings.Join(tailSlice(strings.Split(strings.TrimRight(rep.Trial.Stderr, "\n"), "\n"), 40), "\n"), "\n"); tail != "" {
 			fmt.Fprintf(&b, "  stderr 最后的内容：\n%s\n", tail)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.TrimRight(strings.Join(lines, "\n"), "\n")
-}
-
-// ListText is the text of `incident list` (newest first).
 func ListText(p layout.Paths) (string, error) {
 	entries, err := os.ReadDir(p.IncidentsDir)
 	if err != nil {
@@ -432,7 +372,6 @@ func ListText(p layout.Paths) (string, error) {
 	return b.String(), nil
 }
 
-// ShowText is the text of `incident show <id>`: report.md plus the paths of the files.
 func ShowText(p layout.Paths, id string) (string, error) {
 	rec, err := Load(p, id)
 	if err != nil {
@@ -443,7 +382,7 @@ func ShowText(p layout.Paths, id string) (string, error) {
 	if len(rec.RPCEvents) > 0 {
 		fmt.Fprintf(&b, "\n## rpc 事件最后 %d 条\n\n```\n%s\n```\n", len(rec.RPCEvents), strings.Join(rec.RPCEvents, "\n"))
 	}
-	fmt.Fprintf(&b, "\n文件：%s、%s、%s\n", recordPath(p, id), filepath.Join(p.IncidentDir(id), "report.md"), filepath.Join(p.IncidentDir(id), "attempts"))
-	fmt.Fprintf(&b, "recovery 日志：%s\n", p.RecoveryLog(id))
+	fmt.Fprintf(&b, "\n文件：%s、%s、%s\nrecovery 日志：%s\n",
+		recordPath(p, id), filepath.Join(p.IncidentDir(id), "report.md"), filepath.Join(p.IncidentDir(id), "attempts"), p.RecoveryLog(id))
 	return b.String(), nil
 }

@@ -20,7 +20,6 @@ export function tempDir(prefix: string): string {
   return dir;
 }
 
-/** Removes every directory made by tempDir in this test file; register with afterAll. */
 export function removeTempDirs(): void {
   for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
@@ -48,7 +47,6 @@ export function wire(overrides: Partial<WireMessage> & { seq?: number[] } = {}):
   };
 }
 
-/** Environment of the agent process (contracts 2.1) for a test workspace. */
 export function agentEnv(root: string, workspace: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -72,7 +70,6 @@ export function agentEnv(root: string, workspace: string, extra: Record<string, 
 
 export type RpcRecord = Record<string, unknown> & { type: string };
 
-/** A real `pi --mode rpc` process; records stdout records and stderr. */
 export class RpcProcess {
   readonly child: ChildProcessWithoutNullStreams;
   readonly records: RpcRecord[] = [];
@@ -167,7 +164,6 @@ export interface PiLayout {
   workspace: string;
 }
 
-/** A test root with a workspace (containing the given project extensions), a pi profile and a home directory. */
 export function piLayout(prefix: string, extensions: Record<string, string>): PiLayout {
   const root = tempDir(prefix);
   const workspace = join(root, "workspace");
@@ -180,7 +176,6 @@ export function piLayout(prefix: string, extensions: Record<string, string>): Pi
   return { root, workspace };
 }
 
-/** Argument list of the agent process (contracts 2.1) without the session flag. */
 export function agentArgs(): string[] {
   return ["--tools", "+grep,+find,+ls", "-e", EXTENSION_DIR];
 }
@@ -197,7 +192,6 @@ export default function (pi: ExtensionAPI) {
 }
 `;
 
-/** ToolInfo of every tool registered in a real pi (trial mode) whose workspace has the given extensions. */
 export async function piToolInfos(extensions: Record<string, string>): Promise<ToolInfo[]> {
   const own = piLayout("bbim-tools-", { "tools-probe.ts": TOOLS_PROBE, ...extensions });
   const pi = new RpcProcess(["--no-session", ...agentArgs()], { cwd: own.workspace, env: agentEnv(own.root, own.workspace, { BEARBOT_TRIAL: "1" }) });

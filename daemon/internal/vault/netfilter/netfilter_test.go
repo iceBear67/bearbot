@@ -224,7 +224,6 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 		t.Fatalf("表应存在：exists=%v err=%v", exists, err)
 	}
 
-	// Replacing the window table atomically in one batch must also work.
 	emptyCfg := Config{SkUID: uint32(os.Getuid()), ListenPort: 15002}
 	if err := Install(emptyCfg); err != nil {
 		t.Fatalf("替换为空端口表失败：%v", err)
@@ -252,7 +251,6 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 	if !foundNat || !foundFilter {
 		t.Fatalf("表内缺少输出链：nat=%v filter=%v", foundNat, foundFilter)
 	}
-	// Empty port lists must install no rules on either chain.
 	table, err := findTable(conn)
 	if err != nil || table == nil {
 		t.Fatalf("找不到表：%v", err)
@@ -274,8 +272,6 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 		t.Fatalf("重新安装完整规则失败：%v", err)
 	}
 
-	// Verify that the filter chain rejects matching UDP packets with port
-	// unreachable (VAULT_DESIGN 3.1).
 	udpListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)

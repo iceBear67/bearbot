@@ -26,9 +26,6 @@ func (b *bed) gatewayPID() int {
 	return pid
 }
 
-// TestGatewayCrashLimitHook: when the gateway exits more often than [gateway] crash_limit without a stable run, the
-// on_enter hooks run with BEARBOT_EVENT=gateway_crash; the gateway keeps being restarted and the agent keeps running.
-// `bearbotd logs -f` follows the agent's stderr.
 func TestGatewayCrashLimitHook(t *testing.T) {
 	var hookOut string
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
@@ -43,7 +40,6 @@ func TestGatewayCrashLimitHook(t *testing.T) {
 	b.waitState("running", 90*time.Second)
 	agent, _ := b.agentStatus()
 
-	// The first crash is restarted after 1 s.
 	pid := b.gatewayPID()
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
@@ -55,7 +51,6 @@ func TestGatewayCrashLimitHook(t *testing.T) {
 	if fileExists(hookOut) {
 		t.Fatal("hook ran within crash_limit")
 	}
-	// The second one exceeds crash_limit: the hook runs and restarts happen every 60 s.
 	seen := len(d.Output())
 	if err := syscall.Kill(b.gatewayPID(), syscall.SIGKILL); err != nil {
 		t.Fatal(err)
@@ -79,7 +74,6 @@ func TestGatewayCrashLimitHook(t *testing.T) {
 		t.Fatal("gateway crashes put the bot into maintenance")
 	}
 
-	// logs -f: the agent's stderr after a restart arrives on the stream.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, testenv.DaemonBinary(t), "--root", b.env.Root, "--rootless", "logs", "agent", "-n", "1", "-f")

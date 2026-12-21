@@ -17,7 +17,6 @@ import { EXTENSION_DIR, agentEnv, removeTempDirs, tempDir } from "./helpers.ts";
 
 afterAll(removeTempDirs);
 
-// Real pi sessions in this process: bearbot-im in trial mode plus an extension that uses the SDK.
 
 let root: string;
 let workspace: string;
@@ -114,7 +113,6 @@ describe("useBearbot", () => {
     expect(bridge.outboundMiddleware.list().map((entry) => entry.fn)).toEqual([outbound]);
     expect(bridge.turnEndListeners.list()).toHaveLength(1);
 
-    // Registrations after the connection go straight to bearbot-im; a repeated session_start changes nothing.
     const unsubscribe = handle?.use((msg, next) => next(msg), { order: 15 });
     const unsubAction = handle?.onAction(() => {});
     expect(bridge.middleware.list().map((entry) => entry.order)).toEqual([10, 15, 20]);
@@ -162,7 +160,6 @@ describe("useBearbot", () => {
     writeFileSync(join(ownWs, "AGENTS.md"), "# 记忆\n");
     const bridge = new Bridge(readConfig(agentEnv(ownRoot, ownWs), EXTENSION_DIR));
     const gen = bridge.attach();
-    // Connect gateway listeners once, then close the socket so no reconnect timer keeps running.
     bridge.onSessionStart(gen, null as never, null as never);
     bridge.gateway.close();
 
@@ -218,7 +215,6 @@ describe("useBearbot", () => {
       ["listener:async-fail", "error", "扩展 async-fail 的 onAction 监听函数处理按钮 approve 时抛出异常"],
     ]);
 
-    // Session shutdown removes the generation's onAction listeners.
     bridge.onSessionShutdown(gen, {} as never);
     bridge.gateway.emit("action", { ...wireAction, actionId: "after_shutdown" });
     await new Promise((resolve) => setTimeout(resolve, 20));

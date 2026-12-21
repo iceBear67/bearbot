@@ -22,11 +22,9 @@ func buildClientHelloRecords(sni string, alpn []string, paddingSize int) []byte 
 	body.Write(bytes.Repeat([]byte{0x42}, 32))
 	body.WriteByte(32)
 	body.Write(bytes.Repeat([]byte{0x11}, 32))
-	// cipher suites: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384
 	_ = binary.Write(&body, binary.BigEndian, uint16(4))
 	_ = binary.Write(&body, binary.BigEndian, uint16(0x1301))
 	_ = binary.Write(&body, binary.BigEndian, uint16(0x1302))
-	// compression methods
 	body.WriteByte(1)
 	body.WriteByte(0)
 
@@ -57,11 +55,8 @@ func buildClientHelloRecords(sni string, alpn []string, paddingSize int) []byte 
 		addExt(16, ext.Bytes())
 	}
 	addExt(43, []byte{4, 0x03, 0x04, 0x03, 0x03})
-	// supported_groups: x25519
 	addExt(10, []byte{0x00, 0x02, 0x00, 0x1d})
-	// signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
 	addExt(13, []byte{0x00, 0x04, 0x04, 0x03, 0x08, 0x04})
-	// key_share: x25519 with 32-byte key
 	key := make([]byte, 32)
 	for i := range key {
 		key[i] = byte(i + 1)
@@ -112,8 +107,8 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 	if got := strings.Join(hello.alpn, ","); got != "h2,http/1.1" {
 		t.Fatalf("ALPN = %q", got)
 	}
-	if hello.legacyVersion != 0x0303 || len(hello.supportedVersions) == 0 || hello.supportedVersions[0] != 0x0304 {
-		t.Fatalf("版本解析错误：legacy=%#x supported=%v", hello.legacyVersion, hello.supportedVersions)
+	if len(hello.supportedVersions) < 2 || hello.supportedVersions[0] != 0x0304 || hello.supportedVersions[1] != 0x0303 {
+		t.Fatalf("版本解析错误：supported=%v", hello.supportedVersions)
 	}
 	if _, err := parseClientHelloRaw(buildClientHelloRecords("example.test.", nil, 0)); err == nil {
 		t.Fatal("带尾点的 SNI 应返回解析错误")
@@ -123,7 +118,6 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 	go func() {
-		// Send the records in small pieces to force cross-read record assembly.
 		data := raw[1:]
 		for len(data) > 0 {
 			n := 7000
@@ -147,8 +141,6 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 		t.Fatalf("解析结果不一致：%+v", gotHello)
 	}
 
-	// Reading with a limit smaller than the ClientHello must fail without
-	// consuming more than the limit and return the consumed prefix.
 	c3, c4 := net.Pipe()
 	defer c3.Close()
 	defer c4.Close()
@@ -176,8 +168,6 @@ func TestLocalLargeClientHelloServerDispatch(t *testing.T) {
 
 	raw := buildClientHelloRecords("large.example.test", []string{"http/1.1"}, 17000)
 
-	// Matching SNI terminates TLS: the upstream echo server must not receive
-	// the ClientHello bytes.
 	conn, err := net.DialTimeout("tcp4", proxyAddr, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +182,6 @@ func TestLocalLargeClientHelloServerDispatch(t *testing.T) {
 		t.Fatal("终止 TLS 时应对 SNI 签发叶证书")
 	}
 
-	// Non-matching SNI must be forwarded byte-for-byte including both records.
 	echo2, received2 := startEchoUpstream(t)
 	proxy2Addr := startProxyFront(t, srv, echo2.addr)
 	conn2, err := net.DialTimeout("tcp4", proxy2Addr, 5*time.Second)
@@ -241,8 +230,6 @@ func TestLocalMalformedAndTimeoutClientHelloRawForwarding(t *testing.T) {
 	_ = conn.Close()
 	waitFor(t, func() bool { return bytes.Equal(received(), malformed) })
 
-	// A TLS record that stalls after the first byte must time out and then
-	// continue with raw forwarding without losing the first byte.
 	conn2, err := net.DialTimeout("tcp4", proxyAddr, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)

@@ -78,7 +78,6 @@ export default function (pi: any) {
       throw new Error("x".repeat(65 * 1024 * 1024));
     },
   });
-  // Like bearbot-im with a queued turn: the next run starts from the agent_settled handler of an aborted run.
   let redispatched = false;
   pi.on("agent_settled", (event: any) => {
     if (process.env.PIRPC_TEST_REDISPATCH === "1" && event.aborted && !redispatched) {
@@ -146,7 +145,6 @@ func startPi(t *testing.T, extraEnv ...string) *piProcess {
 	return startPiWithProfile(t, nil, extraEnv...)
 }
 
-// startPiWithProfile writes the profile files (name to content) into pi's agent directory before the start.
 func startPiWithProfile(t *testing.T, profile map[string]string, extraEnv ...string) *piProcess {
 	t.Helper()
 	repo, err := testenv.RepoRoot()
@@ -236,7 +234,6 @@ func TestOutOfOrderResponses(t *testing.T) {
 		d, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 1500")
 		slow <- outcome{d, err, time.Now()}
 	}()
-	// Give the prompt a head start so that it is written first.
 	time.Sleep(100 * time.Millisecond)
 	if _, err := pi.client.GetState(ctxTimeout(t, 10*time.Second), ""); err != nil {
 		t.Fatal(err)
@@ -254,7 +251,6 @@ func TestOutOfOrderResponses(t *testing.T) {
 	if !o.at.After(stateAt) {
 		t.Fatal("responses were not out of order")
 	}
-	// The notify written before the prompt response was dispatched before Prompt returned.
 	found := false
 	for _, ev := range pi.events.snapshot() {
 		if r, ok := ev.UIRequest(); ok && r.Method == "notify" && r.Message == "slow done 1500" {
@@ -316,7 +312,6 @@ func TestExtensionErrors(t *testing.T) {
 	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
 		t.Fatal(err)
 	}
-	// session_start errors are written before the boot response, so they are already dispatched.
 	var startErr *ExtensionError
 	for _, ev := range pi.events.snapshot() {
 		if x, ok := ev.ExtensionError(); ok && x.Event == "session_start" {
@@ -338,7 +333,6 @@ func TestExtensionErrors(t *testing.T) {
 		t.Fatalf("command error = %+v", x)
 	}
 
-	// rpc-events.jsonl line of the record.
 	if !ev.RPCLogged() {
 		t.Fatal("extension_error is not logged")
 	}
@@ -364,7 +358,6 @@ func TestCommandError(t *testing.T) {
 	if !errors.As(err, &cmdErr) || !strings.Contains(cmdErr.Message, "Unknown command") || resp == nil || resp.Success {
 		t.Fatalf("Call = %+v, %v", resp, err)
 	}
-	// compact on an empty session fails with a normal error response.
 	_, err = pi.client.Compact(ctxTimeout(t, 10*time.Second), "focus")
 	if !errors.As(err, &cmdErr) || cmdErr.Command != "compact" {
 		t.Fatalf("Compact = %v", err)
@@ -374,10 +367,6 @@ func TestCommandError(t *testing.T) {
 	}
 }
 
-// TestAbortWithNextRun: the extension starts the next run from its agent_settled handler of the aborted run, as
-// bearbot-im does with a queued turn. pi answers abort only after that next run ended, so Abort returns on the
-// agent_settled record with aborted:true. The model endpoint refuses connections and pi retries (4 s, 8 s, ...), so
-// each run stays open until it is aborted.
 func TestAbortWithNextRun(t *testing.T) {
 	if c, err := net.DialTimeout("tcp", "127.0.0.1:9", time.Second); err == nil {
 		c.Close()
@@ -419,7 +408,6 @@ func TestAbortWithNextRun(t *testing.T) {
 	if count(isAbortedSettle) != 1 || count(isAbortAnswer) != 0 {
 		t.Fatalf("after Abort: %d aborted settles, %d abort answers", count(isAbortedSettle), count(isAbortAnswer))
 	}
-	// The second run started from the handler and keeps pi busy, so pi has not answered the first abort.
 	pi.events.wait(t, 10*time.Second, func(Event) bool { return count(isStart) == 2 })
 	st, err := pi.client.GetState(ctxTimeout(t, 10*time.Second), "")
 	if err != nil || !st.IsStreaming {
@@ -428,8 +416,6 @@ func TestAbortWithNextRun(t *testing.T) {
 	if count(isAbortAnswer) != 0 {
 		t.Fatal("pi answered the first abort while the second run is open")
 	}
-	// The second abort ends the second run; no further run starts. Only now pi answers the first abort, as a
-	// response nobody waits for.
 	if err := pi.client.Abort(ctxTimeout(t, 20*time.Second)); err != nil {
 		t.Fatalf("second Abort: %v", err)
 	}
@@ -530,7 +516,6 @@ func TestRecordSizeLimit(t *testing.T) {
 			if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
 				t.Fatal(err)
 			}
-			// Send prompt without waiting if stdout closes mid-call; Prompt may return ErrStreamEnded or succeed before stdout closes.
 			go func() {
 				_, _ = pi.client.Prompt(ctxTimeout(t, 30*time.Second), cmd)
 			}()

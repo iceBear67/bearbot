@@ -12,8 +12,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// enableVaultConfig appends [vault] enabled = true to the test configuration
-// (VAULT_DESIGN 8.1).
 func enableVaultConfig(t *testing.T, e *testenv.Env) {
 	t.Helper()
 	data, err := os.ReadFile(e.ConfigPath)
@@ -26,9 +24,6 @@ func enableVaultConfig(t *testing.T, e *testenv.Env) {
 	}
 }
 
-// TestVaultEnabledRejectedRootless checks that [vault] enabled = true is
-// rejected in --rootless mode before the gateway and agent start
-// (VAULT_DESIGN 8.1, 11).
 func TestVaultEnabledRejectedRootless(t *testing.T) {
 	e := testenv.New(t)
 	enableVaultConfig(t, e)
@@ -71,9 +66,6 @@ func TestVaultEnabledRejectedRootless(t *testing.T) {
 	}
 }
 
-// TestLoginVaultCertsMissing checks that `bearbotd login` fails with a prompt
-// to start the daemon when [vault] enabled = true and the CA files are missing
-// (VAULT_DESIGN 4).
 func TestLoginVaultCertsMissing(t *testing.T) {
 	e := testenv.New(t)
 	enableVaultConfig(t, e)

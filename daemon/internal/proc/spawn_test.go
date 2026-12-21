@@ -15,7 +15,6 @@ import (
 	"time"
 )
 
-// TestMain runs HelperCommand when the test binary is started as its helper, as bearbotd is in production.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == HelperCommand {
 		if err := RunHelper(os.Args[2:]); err != nil {
@@ -72,8 +71,6 @@ func TestRunHelperRejectsBadArgs(t *testing.T) {
 	}
 }
 
-// TestHelperSubprocessFailsWithoutPrivileges: without root the helper fails at the capability drop before it
-// sets groups, switches users or execs the target, and the error names HelperCommand and the failed operation.
 func TestHelperSubprocessFailsWithoutPrivileges(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires a non-root user")
@@ -93,8 +90,6 @@ func TestHelperSubprocessFailsWithoutPrivileges(t *testing.T) {
 	}
 }
 
-// TestNewCommandWithoutCredential: without a credential (rootless mode) the command stays direct, with Setsid
-// when requested, and does not go through HelperCommand.
 func TestNewCommandWithoutCredential(t *testing.T) {
 	cmd, err := newCommand("/bin/echo", []string{"hello"}, nil, true)
 	if err != nil {
@@ -108,7 +103,6 @@ func TestNewCommandWithoutCredential(t *testing.T) {
 	}
 }
 
-// TestRunWithoutCredential: without a credential (rootless mode) Run stays direct and reports the original command.
 func TestRunWithoutCredential(t *testing.T) {
 	ctx := context.Background()
 	res, err := RunChecked(ctx, RunSpec{Path: "/bin/sh", Args: []string{"-c", "echo ok"}, Env: testEnv, Dir: "/", Timeout: 10 * time.Second})

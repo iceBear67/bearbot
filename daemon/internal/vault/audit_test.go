@@ -541,8 +541,6 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 		t.Fatalf("seed Report: %v", err)
 	}
 
-	// A second real connection holds an open read transaction, which blocks
-	// WAL checkpoint truncation during forced cleanup.
 	reader, err := sql.Open("sqlite", sqliteDSN(path, nil))
 	if err != nil {
 		t.Fatal(err)
@@ -655,7 +653,7 @@ func TestAuditLogPeriodicRollingCleanupAndClearHosts(t *testing.T) {
 	if err != nil || len(hosts) != 1 {
 		t.Fatalf("hosts = %v, %v", hosts, err)
 	}
-	clock.Set(time.Unix(1700100000, 0)) // more than 24 hours after the report
+	clock.Set(time.Unix(1700100000, 0))
 	waitFor(t, 5*time.Second, "periodic rolling cleanup", func() bool {
 		hosts, err := log.Hosts()
 		return err == nil && len(hosts) == 0
@@ -714,9 +712,6 @@ func TestAuditLogClearHostsSucceedsWhenTruncateFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ClearHosts commits the DELETE transaction, then checkpointTruncate fails due
-	// to the open read snapshot. AuditLog.ClearHosts must still succeed and resume
-	// accepting new reports.
 	err = log.ClearHosts()
 	_ = tx.Rollback()
 	if err != nil {

@@ -2,15 +2,16 @@ package proto
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,18 @@ import (
 
 	"bearbot/daemon/internal/vault"
 )
+
+var baseHopByHop = map[string]struct{}{
+	"connection": {}, "keep-alive": {}, "proxy-authenticate": {},
+	"proxy-authorization": {}, "proxy-connection": {}, "te": {},
+	"trailer": {}, "transfer-encoding": {}, "upgrade": {},
+}
+
+func hopByHopSet(h http.Header) map[string]struct{} {
+	out := maps.Clone(baseHopByHop)
+	maps.Copy(out, headerTokens(h, "Connection"))
+	return out
+}
 
 type httpError struct {
 	status  int
@@ -42,22 +55,18 @@ func unsafeRawPath(rawPath string) bool {
 	if rawPath == "" {
 		return false
 	}
-	for i := 0; i < len(rawPath); i++ {
-		if rawPath[i] == 0 || rawPath[i] == '\\' {
-			return true
-		}
-	}
-	lower := strings.ToLower(rawPath)
-	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") ||
-		strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+	if strings.ContainsAny(rawPath, "\x00\\") {
 		return true
 	}
-	for _, seg := range strings.Split(rawPath, "/") {
-		if seg == "." || seg == ".." {
+	lower := strings.ToLower(rawPath)
+	for _, bad := range []string{"%2e", "%2f", "%5c", "%00"} {
+		if strings.Contains(lower, bad) {
 			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(strings.Split(rawPath, "/"), func(seg string) bool {
+		return seg == "." || seg == ".."
+	})
 }
 
 func decodeRawPath(rawPath string) (string, error) {
@@ -72,34 +81,16 @@ func decodeRawPath(rawPath string) (string, error) {
 		return "", newHTTPError(http.StatusBadRequest, "请求路径编码不合法：%v", err)
 	}
 	if decoded == "" {
-		decoded = "/"
+		return "/", nil
 	}
 	return decoded, nil
-}
-
-func deleteHeaderCI(h http.Header, name string) {
-	for k := range h {
-		if strings.EqualFold(k, name) {
-			delete(h, k)
-		}
-	}
-}
-
-func getHeaderCI(h http.Header, name string) string {
-	for k, vv := range h {
-		if strings.EqualFold(k, name) && len(vv) > 0 {
-			return vv[0]
-		}
-	}
-	return ""
 }
 
 func headerTokens(h http.Header, name string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, v := range h.Values(name) {
 		for _, part := range strings.Split(v, ",") {
-			t := strings.ToLower(strings.TrimSpace(part))
-			if t != "" {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
 				out[t] = struct{}{}
 			}
 		}
@@ -108,7 +99,7 @@ func headerTokens(h http.Header, name string) map[string]struct{} {
 }
 
 func isUpgradeRequest(h http.Header) bool {
-	if getHeaderCI(h, "Upgrade") == "" {
+	if h.Get("Upgrade") == "" {
 		return false
 	}
 	_, ok := headerTokens(h, "Connection")["upgrade"]
@@ -125,27 +116,19 @@ func headerPairs(candidates []vault.Candidate, headerName string) []vault.Replac
 	return pairs
 }
 
-func queryPairs(candidates []vault.Candidate, paramName string) []vault.ReplacePair {
-	var pairs []vault.ReplacePair
-	for _, c := range candidates {
-		if c.AllowsQuery(paramName) {
-			pairs = append(pairs, c.QueryPair())
+func replaceValues(values []string, pairs []vault.ReplacePair, matcher *vault.Matcher, replaced *vault.ReplacedSet) ([]string, error) {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if len(pairs) > 0 {
+			nv, err := matcher.ReplaceBytes([]byte(v), pairs, replaced)
+			if err != nil {
+				return nil, err
+			}
+			v = string(nv)
 		}
+		out = append(out, v)
 	}
-	return pairs
-}
-
-func bodyPairs(candidates []vault.Candidate, contentType string) []vault.ReplacePair {
-	var pairs []vault.ReplacePair
-	for _, c := range candidates {
-		if !c.AllowsBody() {
-			continue
-		}
-		if pair, ok := c.BodyPair(contentType); ok {
-			pairs = append(pairs, pair)
-		}
-	}
-	return pairs
+	return out, nil
 }
 
 func replaceQuery(rawQuery string, candidates []vault.Candidate, matcher *vault.Matcher, replaced *vault.ReplacedSet) (string, error) {
@@ -154,17 +137,20 @@ func replaceQuery(rawQuery string, candidates []vault.Candidate, matcher *vault.
 	}
 	segments := strings.Split(rawQuery, "&")
 	for i, seg := range segments {
-		eq := strings.IndexByte(seg, '=')
-		if eq < 0 {
+		nameRaw, valueRaw, hasEq := strings.Cut(seg, "=")
+		if !hasEq {
 			continue
 		}
-		nameRaw := seg[:eq]
-		valueRaw := seg[eq+1:]
 		name, err := url.QueryUnescape(nameRaw)
 		if err != nil {
 			name = nameRaw
 		}
-		pairs := queryPairs(candidates, name)
+		var pairs []vault.ReplacePair
+		for _, c := range candidates {
+			if c.AllowsQuery(name) {
+				pairs = append(pairs, c.QueryPair())
+			}
+		}
 		if len(pairs) == 0 {
 			continue
 		}
@@ -186,16 +172,12 @@ func convergeAcceptEncoding(h http.Header) {
 	for _, v := range values {
 		for _, part := range strings.Split(v, ",") {
 			token := strings.TrimSpace(part)
-			if token == "" {
-				continue
-			}
 			base, params, err := mime.ParseMediaType(token)
-			if err != nil {
+			if token == "" || err != nil {
 				continue
 			}
 			if qStr, ok := params["q"]; ok {
-				q, err := strconv.ParseFloat(qStr, 64)
-				if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
+				if q, err := strconv.ParseFloat(qStr, 64); err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
 					continue
 				}
 			}
@@ -205,7 +187,7 @@ func convergeAcceptEncoding(h http.Header) {
 			}
 		}
 	}
-	deleteHeaderCI(h, "Accept-Encoding")
+	h.Del("Accept-Encoding")
 	if len(kept) == 0 {
 		h.Set("Accept-Encoding", "identity")
 		return
@@ -213,116 +195,52 @@ func convergeAcceptEncoding(h http.Header) {
 	h.Set("Accept-Encoding", strings.Join(kept, ", "))
 }
 
-type bodyTracker struct {
-	eof atomic.Bool
+type eofHookReadCloser struct {
+	rc    io.ReadCloser
+	onEOF func() error
+	done  bool
 }
 
-func (t *bodyTracker) markEOF() {
-	if t != nil {
-		t.eof.Store(true)
-	}
-}
-
-func (t *bodyTracker) isEOF() bool {
-	return t == nil || t.eof.Load()
-}
-
-type trackedReadCloser struct {
-	rc      io.ReadCloser
-	tracker *bodyTracker
-}
-
-func (r *trackedReadCloser) Read(p []byte) (int, error) {
-	n, err := r.rc.Read(p)
-	if errors.Is(err, io.EOF) {
-		r.tracker.markEOF()
-	}
-	return n, err
-}
-
-func (r *trackedReadCloser) Close() error {
-	return r.rc.Close()
-}
-
-type trailerEOFReader struct {
-	rc     io.ReadCloser
-	ch     <-chan http.Header
-	target http.Header
-	done   bool
-}
-
-func (r *trailerEOFReader) Read(p []byte) (int, error) {
+func (r *eofHookReadCloser) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	if errors.Is(err, io.EOF) && !r.done {
 		r.done = true
-		if r.ch != nil {
-			select {
-			case vals := <-r.ch:
-				for k, vv := range vals {
-					r.target[k] = vv
-				}
-			default:
+		if r.onEOF != nil {
+			if hookErr := r.onEOF(); hookErr != nil {
+				return n, hookErr
 			}
 		}
 	}
 	return n, err
 }
 
-func (r *trailerEOFReader) Close() error { return r.rc.Close() }
+func (r *eofHookReadCloser) Close() error { return r.rc.Close() }
 
 func rewriteTrailerValues(inTrailer http.Header, matcher *vault.Matcher, candidates []vault.Candidate, unsafe bool, replaced *vault.ReplacedSet) (http.Header, error) {
 	vals := make(http.Header, len(inTrailer))
 	for k, vv := range inTrailer {
-		outVals := make([]string, 0, len(vv))
-		var pairsForHeader []vault.ReplacePair
+		var pairs []vault.ReplacePair
 		if !unsafe && len(candidates) > 0 {
-			pairsForHeader = headerPairs(candidates, strings.ToLower(k))
+			pairs = headerPairs(candidates, strings.ToLower(k))
 		}
-		for _, v := range vv {
-			if len(pairsForHeader) > 0 {
-				nv, err := matcher.ReplaceBytes([]byte(v), pairsForHeader, replaced)
-				if err != nil {
-					return nil, err
-				}
-				v = string(nv)
-			}
-			outVals = append(outVals, v)
+		outVals, err := replaceValues(vv, pairs, matcher, replaced)
+		if err != nil {
+			return nil, err
 		}
 		vals[http.CanonicalHeaderKey(k)] = outVals
 	}
 	return vals, nil
 }
 
-type trailerRewritingReader struct {
-	rc         io.ReadCloser
-	inTrailer  http.Header
-	outTrailer http.Header
-	matcher    *vault.Matcher
-	candidates []vault.Candidate
-	unsafe     bool
-	replaced   *vault.ReplacedSet
-	done       bool
-}
-
-func (r *trailerRewritingReader) Read(p []byte) (int, error) {
-	n, err := r.rc.Read(p)
-	if errors.Is(err, io.EOF) && !r.done {
-		r.done = true
-		vals, terr := rewriteTrailerValues(r.inTrailer, r.matcher, r.candidates, r.unsafe, r.replaced)
-		if terr != nil {
-			return n, terr
-		}
-		for k, vv := range vals {
-			r.outTrailer[k] = vv
-		}
+func emptyTrailerMap(inTrailer http.Header) http.Header {
+	out := make(http.Header, len(inTrailer))
+	for k := range inTrailer {
+		out[http.CanonicalHeaderKey(k)] = nil
 	}
-	return n, err
+	return out
 }
-
-func (r *trailerRewritingReader) Close() error { return r.rc.Close() }
 
 type incomingRequest struct {
-	ctx            context.Context
 	scheme         vault.Scheme
 	sni            string
 	host           string
@@ -342,37 +260,34 @@ type incomingRequest struct {
 
 type upstreamPlan struct {
 	outReq    *http.Request
-	snapshot  *vault.Snapshot
-	matcher   *vault.Matcher
 	replaced  *vault.ReplacedSet
 	potential *vault.ReplacedSet
-	bodyDone  *bodyTracker
+	bodyDone  atomic.Bool
 	transport *http.Transport
 	upgrade   bool
 	cleanup   func()
-
-	cleanupOnce sync.Once
 }
 
-func (p *upstreamPlan) runCleanup() {
-	if p != nil && p.cleanup != nil {
-		p.cleanupOnce.Do(p.cleanup)
-	}
-}
-
-// buildUpstreamRequest validates the request host against the snapshot,
-// replaces placeholder tokens in headers, query, path and body and returns the
-// request to send to dst (VAULT_DESIGN 6.1, 6.2, 6.3, 6.5).
 func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomingRequest) (*upstreamPlan, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if !dst.IsValid() {
 		return nil, errors.New("原始目标地址无效")
 	}
-	if in.ctx != nil {
-		ctx = in.ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	var closeOnce sync.Once
+	closeInputBody := func() {
+		if in.body != nil {
+			closeOnce.Do(func() { _ = in.body.Close() })
+		}
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			closeInputBody()
+		}
+	}()
+
 	snap := s.snapshot()
 	if snap == nil {
 		return nil, newHTTPError(http.StatusServiceUnavailable, "凭据快照为空")
@@ -392,33 +307,14 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 	}
 	replaced := matcher.NewReplacedSet()
 
-	var closeBodyOnce sync.Once
-	closeInputBody := func() {
-		if in.body != nil {
-			closeBodyOnce.Do(func() { _ = in.body.Close() })
-		}
-	}
-
 	if in.expectContinue && in.onContinue != nil {
 		if err := in.onContinue(); err != nil {
-			closeInputBody()
 			return nil, fmt.Errorf("发送 100 Continue 失败：%w", err)
 		}
 	}
 
 	outHeader := make(http.Header, len(in.headers))
-	hopTokens := headerTokens(in.headers, "Connection")
-	hopByHop := map[string]struct{}{
-		"connection":          {},
-		"keep-alive":          {},
-		"proxy-connection":    {},
-		"proxy-authenticate":  {},
-		"proxy-authorization": {},
-		"te":                  {},
-		"trailer":             {},
-		"transfer-encoding":   {},
-		"upgrade":             {},
-	}
+	hop := hopByHopSet(in.headers)
 	for rawName, values := range in.headers {
 		name := strings.ToLower(rawName)
 		switch name {
@@ -429,57 +325,35 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 			if !in.upgrade {
 				continue
 			}
-		} else if _, hop := hopByHop[name]; hop {
-			continue
-		} else if _, listed := hopTokens[name]; listed {
+		} else if _, skip := hop[name]; skip {
 			continue
 		}
-		pairs := headerPairs(candidates, name)
-		outVals := make([]string, 0, len(values))
-		for _, v := range values {
-			if len(pairs) > 0 {
-				newV, rerr := matcher.ReplaceBytes([]byte(v), pairs, replaced)
-				if rerr != nil {
-					closeInputBody()
-					return nil, fmt.Errorf("替换请求头 %s 失败：%w", name, rerr)
-				}
-				v = string(newV)
-			}
-			outVals = append(outVals, v)
+		outVals, rerr := replaceValues(values, headerPairs(candidates, name), matcher, replaced)
+		if rerr != nil {
+			return nil, fmt.Errorf("替换请求头 %s 失败：%w", name, rerr)
 		}
 		canonical := http.CanonicalHeaderKey(rawName)
 		outHeader[canonical] = append(outHeader[canonical], outVals...)
 	}
 
-	// Authorization: Basic replacement is independent of header placements
-	// and records the full Base64 string sent upstream (VAULT_DESIGN 5.1, 6.4).
+	// Records the full Base64 string sent upstream so the response cleaner can also remove it.
 	if !unsafe && len(candidates) > 0 {
-		if vals, ok := outHeader["Authorization"]; ok {
-			for i, v := range vals {
-				newV, changed, berr := matcher.ReplaceBasicAuthorization(v, decodedPath, replaced)
-				if berr != nil {
-					closeInputBody()
-					return nil, fmt.Errorf("替换 Authorization 凭据失败：%w", berr)
-				}
-				if changed {
-					vals[i] = newV
-				}
+		for i, v := range outHeader["Authorization"] {
+			newV, changed, berr := matcher.ReplaceBasicAuthorization(v, decodedPath, replaced)
+			if berr != nil {
+				return nil, fmt.Errorf("替换 Authorization 凭据失败：%w", berr)
 			}
-			outHeader["Authorization"] = vals
+			if changed {
+				outHeader["Authorization"][i] = newV
+			}
 		}
 	}
 
-	rawQuery := in.rawQuery
+	rawQuery, rawPath := in.rawQuery, in.rawPath
 	if !unsafe && len(candidates) > 0 {
-		rawQuery, err = replaceQuery(rawQuery, candidates, matcher, replaced)
-		if err != nil {
-			closeInputBody()
+		if rawQuery, err = replaceQuery(rawQuery, candidates, matcher, replaced); err != nil {
 			return nil, fmt.Errorf("替换查询参数失败：%w", err)
 		}
-	}
-
-	rawPath := in.rawPath
-	if !unsafe && len(candidates) > 0 {
 		var pathPairs []vault.ReplacePair
 		for _, c := range candidates {
 			if c.AllowsPathPlacement() {
@@ -489,7 +363,6 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 		if len(pathPairs) > 0 {
 			newPath, rerr := matcher.ReplaceBytes([]byte(rawPath), pathPairs, replaced)
 			if rerr != nil {
-				closeInputBody()
 				return nil, fmt.Errorf("替换路径凭据失败：%w", rerr)
 			}
 			rawPath = string(newPath)
@@ -497,56 +370,30 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 	}
 	outDecodedPath, err := decodeRawPath(rawPath)
 	if err != nil {
-		closeInputBody()
 		return nil, err
 	}
 	upstreamScheme := "http"
 	if in.scheme == vault.SchemeHTTPS {
 		upstreamScheme = "https"
 	}
-	u := &url.URL{
-		Scheme:   upstreamScheme,
-		Host:     in.normHost,
-		RawQuery: rawQuery,
-	}
-	if rawPath == "*" {
-		u.Path = "*"
-	} else {
-		u.Path = outDecodedPath
+	u := &url.URL{Scheme: upstreamScheme, Host: in.normHost, RawQuery: rawQuery, Path: outDecodedPath}
+	if rawPath != "*" {
 		u.RawPath = rawPath
 	}
-
 	if matcher.HasCandidates() {
 		convergeAcceptEncoding(outHeader)
 	}
 
-	outReq := &http.Request{
-		Method: in.method,
-		URL:    u,
-		Host:   in.host,
-		Header: outHeader,
-		Close:  false,
-	}
-	outReq = outReq.WithContext(ctx)
-
-	plan := &upstreamPlan{
-		outReq:   outReq,
-		snapshot: snap,
-		matcher:  matcher,
-		replaced: replaced,
-		bodyDone: &bodyTracker{},
-		upgrade:  in.upgrade,
-		cleanup:  closeInputBody,
-	}
+	outReq := (&http.Request{Method: in.method, URL: u, Host: in.host, Header: outHeader}).WithContext(ctx)
+	plan := &upstreamPlan{outReq: outReq, replaced: replaced, upgrade: in.upgrade, cleanup: closeInputBody}
 
 	hasBody := in.body != nil && (in.chunked || in.contentLength < 0 || in.contentLength > 0)
 	if !hasBody {
 		if len(in.trailer) > 0 && in.body != nil {
 			if _, rerr := io.Copy(io.Discard, io.LimitReader(in.body, 64<<10)); rerr != nil {
-				closeInputBody()
 				return nil, newHTTPError(http.StatusBadRequest, "读取请求拖车失败：%v", rerr)
 			}
-			plan.bodyDone.markEOF()
+			plan.bodyDone.Store(true)
 			closeInputBody()
 			outTrailer, terr := rewriteTrailerValues(in.trailer, matcher, candidates, unsafe, replaced)
 			if terr != nil {
@@ -556,59 +403,60 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 			outReq.Body = io.NopCloser(bytes.NewReader(nil))
 			outReq.ContentLength = -1
 		} else {
-			plan.bodyDone.markEOF()
+			plan.bodyDone.Store(true)
 			outReq.Body = http.NoBody
 			outReq.ContentLength = 0
 			closeInputBody()
 		}
 	} else {
-		contentType := getHeaderCI(in.headers, "Content-Type")
 		coding, codingOK := parseContentEncoding(outHeader)
 		var pairs []vault.ReplacePair
 		if !unsafe && len(candidates) > 0 {
-			pairs = bodyPairs(candidates, contentType)
-		}
-		scanBody := codingOK && len(pairs) > 0
-		if !scanBody {
-			tracked := &trackedReadCloser{rc: in.body, tracker: plan.bodyDone}
-			plan.outReq.Body = tracked
-			plan.outReq.ContentLength = in.contentLength
-			if in.chunked {
-				plan.outReq.ContentLength = -1
+			ct := in.headers.Get("Content-Type")
+			for _, c := range candidates {
+				if c.AllowsBody() {
+					if pair, ok := c.BodyPair(ct); ok {
+						pairs = append(pairs, pair)
+					}
+				}
 			}
+		}
+		if !codingOK || len(pairs) == 0 {
+			outReq.ContentLength = in.contentLength
+			if in.chunked {
+				outReq.ContentLength = -1
+			}
+			onEOF := func() error { plan.bodyDone.Store(true); return nil }
 			if len(in.trailer) > 0 {
 				potential, perr := buildStreamingPotential(matcher, candidates, unsafe, nil, in.trailer)
 				if perr != nil {
-					closeInputBody()
 					return nil, perr
 				}
 				plan.potential = potential
-				outTrailer := make(http.Header, len(in.trailer))
-				for k := range in.trailer {
-					outTrailer[http.CanonicalHeaderKey(k)] = nil
-				}
-				plan.outReq.Trailer = outTrailer
-				plan.outReq.Body = &trailerRewritingReader{
-					rc:         tracked,
-					inTrailer:  in.trailer,
-					outTrailer: outTrailer,
-					matcher:    matcher,
-					candidates: candidates,
-					unsafe:     unsafe,
-					replaced:   replaced,
+				outTrailer := emptyTrailerMap(in.trailer)
+				outReq.Trailer = outTrailer
+				onEOF = func() error {
+					plan.bodyDone.Store(true)
+					vals, terr := rewriteTrailerValues(in.trailer, matcher, candidates, unsafe, replaced)
+					if terr != nil {
+						return terr
+					}
+					maps.Copy(outTrailer, vals)
+					return nil
 				}
 			}
+			outReq.Body = &eofHookReadCloser{rc: in.body, onEOF: onEOF}
 		} else {
+			var source io.Reader = in.body
+			bufferedSmall := false
 			if coding == codingIdentity && !in.chunked && len(in.trailer) == 0 &&
 				in.contentLength >= 0 && in.contentLength <= int64(s.maxSmallBody) {
-				limit := s.maxSmallBody
-				data, rerr := io.ReadAll(io.LimitReader(in.body, int64(limit)+1))
+				data, rerr := io.ReadAll(io.LimitReader(in.body, int64(s.maxSmallBody)+1))
 				if rerr != nil {
-					closeInputBody()
 					return nil, newHTTPError(http.StatusBadRequest, "读取请求正文失败：%v", rerr)
 				}
-				if len(data) <= limit {
-					plan.bodyDone.markEOF()
+				if len(data) <= s.maxSmallBody {
+					plan.bodyDone.Store(true)
 					closeInputBody()
 					replacedBody, rerr := matcher.ReplaceBytes(data, pairs, replaced)
 					if rerr != nil {
@@ -617,39 +465,28 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 					outReq.Body = io.NopCloser(bytes.NewReader(replacedBody))
 					outReq.ContentLength = int64(len(replacedBody))
 					if !bytes.Equal(data, replacedBody) {
-						deleteHeaderCI(outHeader, "Content-MD5")
-						deleteHeaderCI(outHeader, "Content-Digest")
+						outHeader.Del("Content-MD5")
+						outHeader.Del("Content-Digest")
 					}
+					bufferedSmall = true
 				} else {
-					potential, perr := buildStreamingPotential(matcher, candidates, unsafe, pairs, in.trailer)
-					if perr != nil {
-						closeInputBody()
-						return nil, perr
-					}
-					plan.potential = potential
-					source := io.MultiReader(bytes.NewReader(data), in.body)
-					s.prepareStreamingBody(in, plan, matcher, candidates, unsafe, pairs, replaced, coding, source, closeInputBody)
+					source = io.MultiReader(bytes.NewReader(data), in.body)
 				}
-			} else {
+			}
+			if !bufferedSmall {
 				potential, perr := buildStreamingPotential(matcher, candidates, unsafe, pairs, in.trailer)
 				if perr != nil {
-					closeInputBody()
 					return nil, perr
 				}
 				plan.potential = potential
-				s.prepareStreamingBody(in, plan, matcher, candidates, unsafe, pairs, replaced, coding, in.body, closeInputBody)
+				prepareStreamingBody(in, plan, matcher, candidates, unsafe, pairs, coding, source)
 			}
 		}
 	}
 
-	key := upstreamKey{
-		addr: dst.Addr().Unmap(),
-		port: dst.Port(),
-		sni:  in.sni,
-		host: in.normHost,
-	}
-	h1Only := in.scheme == vault.SchemeHTTP || in.upgrade
-	plan.transport = s.pool.get(key, h1Only)
+	key := upstreamKey{addr: dst.Addr().Unmap(), port: dst.Port(), sni: in.sni, host: in.normHost}
+	plan.transport = s.pool.get(key, in.scheme == vault.SchemeHTTP || in.upgrade)
+	succeeded = true
 	return plan, nil
 }
 
@@ -660,8 +497,7 @@ func buildStreamingPotential(matcher *vault.Matcher, candidates []vault.Candidat
 	}
 	if !unsafe && len(candidates) > 0 {
 		for k := range trailer {
-			tpairs := headerPairs(candidates, strings.ToLower(k))
-			if err := potential.RecordPotentialPairs(tpairs); err != nil {
+			if err := potential.RecordPotentialPairs(headerPairs(candidates, strings.ToLower(k))); err != nil {
 				return nil, fmt.Errorf("记录潜在拖车替换凭据失败：%w", err)
 			}
 		}
@@ -669,142 +505,83 @@ func buildStreamingPotential(matcher *vault.Matcher, candidates []vault.Candidat
 	return potential, nil
 }
 
-func (s *Server) prepareStreamingBody(in *incomingRequest, plan *upstreamPlan, matcher *vault.Matcher, candidates []vault.Candidate, unsafe bool, pairs []vault.ReplacePair, replaced *vault.ReplacedSet, coding contentCoding, source io.Reader, closeInputBody func()) {
+func prepareStreamingBody(in *incomingRequest, plan *upstreamPlan, matcher *vault.Matcher, candidates []vault.Candidate, unsafe bool, pairs []vault.ReplacePair, coding contentCoding, source io.Reader) {
 	outReq := plan.outReq
 	outReq.ContentLength = -1
-	deleteHeaderCI(outReq.Header, "Content-MD5")
-	deleteHeaderCI(outReq.Header, "Content-Digest")
+	outReq.Header.Del("Content-MD5")
+	outReq.Header.Del("Content-Digest")
 
 	pr, pw := io.Pipe()
 	var trailerCh chan http.Header
 	if len(in.trailer) > 0 {
-		outTrailer := make(http.Header, len(in.trailer))
-		for k := range in.trailer {
-			outTrailer[http.CanonicalHeaderKey(k)] = nil
-		}
+		outTrailer := emptyTrailerMap(in.trailer)
 		trailerCh = make(chan http.Header, 1)
 		outReq.Trailer = outTrailer
-		outReq.Body = &trailerEOFReader{rc: pr, ch: trailerCh, target: outTrailer}
+		outReq.Body = &eofHookReadCloser{
+			rc: pr,
+			onEOF: func() error {
+				select {
+				case vals := <-trailerCh:
+					maps.Copy(outTrailer, vals)
+				default:
+				}
+				return nil
+			},
+		}
 	} else {
 		outReq.Body = pr
 	}
 
 	go func() {
-		var decodeCloser func() error = func() error { return nil }
-		var decoded io.Reader
-		dbgFmt := deflateZlib
-		var err error
-		switch coding {
-		case codingIdentity:
-			decoded = source
-		case codingGzip:
-			gr, gerr := gzip.NewReader(source)
-			if gerr != nil {
-				_ = pw.CloseWithError(gerr)
-				closeInputBody()
-				return
-			}
-			decoded = gr
-			decodeCloser = gr.Close
-		case codingDeflate:
-			dr, fmt, derr := newDeflateDecoder(source)
-			if derr != nil {
-				_ = pw.CloseWithError(derr)
-				closeInputBody()
-				return
-			}
-			decoded = dr
-			dbgFmt = fmt
-			decodeCloser = dr.Close
-		default:
-			_ = pw.CloseWithError(errors.New("不支持的 Content-Encoding"))
-			closeInputBody()
-			return
-		}
-		encoder, err := newEncodingWriter(pw, coding, dbgFmt)
-		if err != nil {
-			_ = decodeCloser()
-			_ = pw.CloseWithError(err)
-			closeInputBody()
-			return
-		}
-		replacer, err := matcher.NewStreamReplacer(encoder, pairs, replaced)
-		if err != nil {
-			_ = decodeCloser()
-			_ = pw.CloseWithError(err)
-			closeInputBody()
-			return
-		}
+		decodeCloser := func() error { return nil }
 		fail := func(e error) {
 			_ = decodeCloser()
 			_ = pw.CloseWithError(e)
-			closeInputBody()
+			plan.cleanup()
 		}
-		buf := make([]byte, 32*1024)
-		for {
-			n, rerr := decoded.Read(buf)
-			if n > 0 {
-				if _, werr := replacer.Write(buf[:n]); werr != nil {
-					fail(werr)
-					return
-				}
-				if ferr := encoder.Flush(); ferr != nil {
-					fail(ferr)
-					return
-				}
-			}
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			if rerr != nil {
-				fail(rerr)
-				return
-			}
+		decoded, closer, deflateFmt, err := newCodingDecoder(source, coding)
+		if err != nil {
+			fail(err)
+			return
 		}
-		drained := true
-		if coding != codingIdentity {
-			// A decoder may stop at the end of its compressed stream before the
-			// HTTP body framing ends (for example a chunked terminator). Drain
-			// the remaining framing bytes so the client connection can stay in
-			// sync.
-			const maxDrain = 64 * 1024
-			n, derr := io.Copy(io.Discard, io.LimitReader(source, maxDrain))
-			if derr != nil {
-				fail(derr)
-				return
-			}
-			if n >= maxDrain {
-				drained = false
-			}
+		decodeCloser = closer
+		encoder, err := newEncodingWriter(pw, coding, deflateFmt)
+		if err != nil {
+			fail(err)
+			return
+		}
+		replacer, err := matcher.NewStreamReplacer(encoder, pairs, plan.replaced)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if err := copyRawBody(replacer, decoded, encoder.Flush); err != nil {
+			fail(err)
+			return
+		}
+		drained, derr := drainCompressedTail(source, coding)
+		if derr != nil {
+			fail(derr)
+			return
 		}
 		if drained {
-			plan.bodyDone.markEOF()
+			plan.bodyDone.Store(true)
 		}
-		if ferr := replacer.Flush(); ferr != nil {
-			fail(ferr)
-			return
-		}
-		if ferr := encoder.Flush(); ferr != nil {
-			fail(ferr)
-			return
-		}
-		if cerr := encoder.Close(); cerr != nil {
-			fail(cerr)
-			return
-		}
-		if cerr := decodeCloser(); cerr != nil {
-			fail(cerr)
-			return
+		for _, fn := range []func() error{replacer.Flush, encoder.Flush, encoder.Close, decodeCloser} {
+			if err := fn(); err != nil {
+				fail(err)
+				return
+			}
 		}
 		if trailerCh != nil {
-			vals, terr := rewriteTrailerValues(in.trailer, matcher, candidates, unsafe, replaced)
+			vals, terr := rewriteTrailerValues(in.trailer, matcher, candidates, unsafe, plan.replaced)
 			if terr != nil {
 				fail(terr)
 				return
 			}
 			trailerCh <- vals
 		}
-		closeInputBody()
+		plan.cleanup()
 		_ = pw.Close()
 	}()
 }

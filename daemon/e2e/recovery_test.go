@@ -13,15 +13,9 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// unreachableModel has an API key, so `pi auth check` accepts the credentials, but its endpoint refuses connections.
 var unreachableModel = testenv.Model{BaseURL: "http://127.0.0.1:9/v1", APIKey: "invalid-key", ID: "unreachable"}
 
-// TestRecoveryTurnError: recovery has credentials but the model service refuses the connection. The real recovery
-// process (bearbot-recovery extension) gets the incident prompt, its turn ends with an error, so "recovery 无法运行"
-// and the maintenance state follow. `/bb repair <说明>` runs recovery again in the same recovery session with the
-// note.
 func TestRecoveryTurnError(t *testing.T) {
-	// The turn ends with an error only when the model service refuses the connection (retries are off).
 	if c, err := net.DialTimeout("tcp", "127.0.0.1:9", time.Second); err == nil {
 		c.Close()
 		t.Fatal("127.0.0.1:9 accepts connections; TestRecoveryTurnError needs a port that refuses them")
@@ -70,7 +64,6 @@ func TestRecoveryTurnError(t *testing.T) {
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("recovery session files %v %v", sessions, err)
 	}
-	// The recovery profile with the recovery credentials exists only while a repair runs (DESIGN 15).
 	if fileExists(b.env.Paths.RecoveryAgentDir) {
 		t.Fatalf("%s still exists in maintenance", b.env.Paths.RecoveryAgentDir)
 	}
@@ -92,10 +85,6 @@ func TestRecoveryTurnError(t *testing.T) {
 	}
 }
 
-// TestRecoveryReportFixed: the test does the part of the recovery model (fix the files, call the recovery API of
-// agent.sock in REPAIRING) while the real recovery process keeps its turn open: pi retries the refused model request
-// with long delays. The daemon aborts the turn, commits incident/<id>/attempt-1, checks, starts the agent in
-// probation and closes the incident when probation ends.
 func TestRecoveryReportFixed(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
@@ -109,7 +98,6 @@ func TestRecoveryReportFixed(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// A clear margin over the calls below, which include a full check before the report.
 		c.RecoveryTimeout = "30s"
 	})
 	d := b.start()
@@ -125,7 +113,6 @@ func TestRecoveryReportFixed(t *testing.T) {
 		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
 	})
 
-	// The recovery endpoints answer in REPAIRING; the agent endpoints do not.
 	info, code := b.agentStatus()
 	if code != 200 || info.State != "repairing" || info.Incident == nil || info.Incident.ID != id {
 		t.Fatalf("status in repairing: %d %+v", code, info)
@@ -136,12 +123,10 @@ func TestRecoveryReportFixed(t *testing.T) {
 	if code := b.call("GET", "/v1/logs?source=daemon&kind=stderr&n=5", nil, &logs); code != 200 || len(logs.Lines) != 5 {
 		t.Fatalf("daemon logs in repairing: %d %v", code, logs)
 	}
-	// For source gateway and daemon the kind does not matter (recovery_logs always sends one).
 	logs.Lines = nil
 	if code := b.call("GET", "/v1/logs?source=gateway&kind=rpc&n=5", nil, &logs); code != 200 || len(logs.Lines) != 5 {
 		t.Fatalf("gateway logs in repairing: %d %v", code, logs)
 	}
-	// The recovery profile exists while the repair runs and has the override files.
 	if got := b.readFile(filepath.Join(b.env.Paths.RecoveryAgentDir, "settings.json")); !strings.Contains(got, `"unreachable"`) {
 		t.Fatalf("recovery settings.json = %s", got)
 	}
@@ -170,7 +155,6 @@ func TestRecoveryReportFixed(t *testing.T) {
 	if st.RunningSnapshot != b.gitRev("incident/"+id+"/attempt-1") || st.OpenIncident == nil || st.OpenIncident.State != "probation" || st.OpenIncident.Attempts != 1 {
 		t.Fatalf("state after the fix: %+v %+v", st, st.OpenIncident)
 	}
-	// The agent process that runs now cannot read the recovery credentials.
 	if fileExists(b.env.Paths.RecoveryAgentDir) {
 		t.Fatalf("%s still exists while the agent runs", b.env.Paths.RecoveryAgentDir)
 	}
@@ -196,8 +180,6 @@ func TestRecoveryReportFixed(t *testing.T) {
 	}
 }
 
-// TestRecoveryAttemptsExhausted: a `fixed` report whose snapshot does not pass the daemon's check is sent back to the
-// same recovery process as the next prompt; when [recovery] attempts are used up, the bot enters maintenance.
 func TestRecoveryAttemptsExhausted(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
@@ -247,7 +229,6 @@ func TestRecoveryAttemptsExhausted(t *testing.T) {
 	if !strings.Contains(b.readFile(filepath.Join(b.env.Paths.IncidentDir(id), "attempts", "2.md")), "检查：未通过") {
 		t.Fatal("attempts/2.md does not record the failed check")
 	}
-	// One recovery process handled both prompts.
 	if n := strings.Count(b.readFile(b.env.Paths.RecoveryLog(id)), "=== recovery 进程启动于"); n != 1 {
 		t.Fatalf("%d recovery processes started", n)
 	}
@@ -260,9 +241,6 @@ export default function (_pi: ExtensionAPI) {
 }
 `
 
-// TestRecoveryStartFailureNewProcess (contracts 9.3): the fix passes the check (the extension only throws outside the
-// trial) but the agent start fails; a new recovery process with the same session id gets the failure as its prompt;
-// the second fix works and the agent runs.
 func TestRecoveryStartFailureNewProcess(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
@@ -325,8 +303,6 @@ func TestRecoveryStartFailureNewProcess(t *testing.T) {
 	b.waitFor("incident closed", 30*time.Second, func() bool { return b.state().OpenIncident == nil })
 }
 
-// TestRecoveryTimeoutAndCannotFix: without a report within [recovery] timeout the turn is aborted and the bot enters
-// maintenance; after `/bb repair`, a cannot_fix report enters maintenance with recovery's summary.
 func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
@@ -371,8 +347,6 @@ func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 	}
 }
 
-// TestRepairContinuesAfterRestart: SIGTERM during REPAIRING stops recovery and the daemon; the next start of
-// bearbotd runs recovery again for the open incident.
 func TestRepairContinuesAfterRestart(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
@@ -423,7 +397,6 @@ func TestRepairContinuesAfterRestart(t *testing.T) {
 		t.Fatalf("repairs = %+v", rec.Repairs)
 	}
 
-	// An administrator's repair that the stop of bearbotd interrupts continues with the same note.
 	d.Send(t, "/bb repair 说明X")
 	b.waitState("repairing", 30*time.Second)
 	b.waitFor("prompt with the note", 60*time.Second, func() bool {
@@ -447,7 +420,6 @@ func TestRepairContinuesAfterRestart(t *testing.T) {
 	b.waitMaintenance(60 * time.Second)
 }
 
-// lastPrompt returns the last prompt the daemon sent to recovery in a recovery log.
 func lastPrompt(log string) string {
 	start := strings.LastIndex(log, "=== daemon 发送提示")
 	end := strings.LastIndex(log, "=== 提示结束 ===")
@@ -457,8 +429,6 @@ func lastPrompt(log string) string {
 	return log[start:end]
 }
 
-// recoveryOverride writes the recovery profile overrides with the unreachable test model; retry tells whether pi
-// retries the refused model request (which keeps the recovery turn open).
 func recoveryOverride(t *testing.T, e *testenv.Env, retry bool) {
 	t.Helper()
 	dir := e.Paths.RecoveryOverrideDir
@@ -478,8 +448,6 @@ func recoveryOverride(t *testing.T, e *testenv.Env, retry bool) {
 	}
 }
 
-// TestAppliedNotConfirmedAfterRepair (contracts 6 `applied` once after the apply restart, DESIGN 9.4): the restart of
-// an apply fails and recovery repairs it. The repaired process gets no applied: the apply never took effect.
 func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		recoveryOverride(t, e, true)
@@ -510,9 +478,6 @@ func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 	}
 }
 
-// TestRollbackFailureWithOpenIncident (DESIGN 5.8, 10.4): a rollback that fails while an incident is open (after the
-// incident's repair ended in maintenance) moves that incident to maintenance with the rollback's reason; the notice
-// names it, and the next repair continues it with the reason in the prompt.
 func TestRollbackFailureWithOpenIncident(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) { recoveryOverride(t, e, false) })
 	d := b.start()

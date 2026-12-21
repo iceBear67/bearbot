@@ -189,21 +189,14 @@ func TestMatcherHostSuffixSchemeAndCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	snap.cache.mu.Lock()
-	entries := len(snap.cache.entries)
-	orderLen := snap.cache.order.Len()
-	snap.cache.mu.Unlock()
-	if entries != matcherCacheCapacity || orderLen != matcherCacheCapacity {
-		t.Fatalf("cache grew to entries=%d order=%d, cap=%d", entries, orderLen, matcherCacheCapacity)
+	if entries := snap.cache.Len(); entries != matcherCacheCapacity {
+		t.Fatalf("cache grew to entries=%d, cap=%d", entries, matcherCacheCapacity)
 	}
 	if refreshed := mustMatcher(t, snap, "h1099.cache.example.com", SchemeHTTPS); refreshed == nil {
 		t.Fatal("cached matcher missing")
 	}
 	fresh := mustSnapshot(t, 4, base)
-	fresh.cache.mu.Lock()
-	freshEntries := len(fresh.cache.entries)
-	fresh.cache.mu.Unlock()
-	if freshEntries != 0 {
+	if freshEntries := fresh.cache.Len(); freshEntries != 0 {
 		t.Fatalf("new snapshot inherited %d cache entries", freshEntries)
 	}
 }
@@ -362,7 +355,6 @@ func TestStreamReplacementCrossChunkAndNonRecursive(t *testing.T) {
 		t.Fatal("empty pairs recorded credentials")
 	}
 
-	// A real secret containing a placeholder token is written verbatim and not scanned again.
 	secretContainsDummy := "secret-" + dummyB + "-bbv1_"
 	credX := Credential{Name: "x", Secret: secretContainsDummy, Dummy: dummyA}
 	credY := Credential{Name: "y", Secret: "yyy", Dummy: dummyB}
@@ -547,7 +539,6 @@ func TestReplaceBasicAuthorization(t *testing.T) {
 		t.Fatalf("cleaned basic response = %q", cleaned)
 	}
 
-	// Lowercase scheme is accepted and normalized when a replacement occurs.
 	set = matcher.NewReplacedSet()
 	lowerPayload := base64.StdEncoding.EncodeToString([]byte(basic1.Dummy + ":" + basic2.Dummy))
 	out, changed, err = matcher.ReplaceBasicAuthorization("basic "+lowerPayload, "/api", set)
@@ -570,7 +561,6 @@ func TestReplaceBasicAuthorization(t *testing.T) {
 		t.Fatalf("cleaned multi basic = %q, want %q", cleanedMulti, "echo "+lowerPayload)
 	}
 
-	// A credential with only header placement is not used for authorization:basic.
 	set = matcher.NewReplacedSet()
 	onlyHeader := base64.StdEncoding.EncodeToString([]byte(headerOnly.Dummy + ":" + bodyOnly.Dummy))
 	if out, changed, err := matcher.ReplaceBasicAuthorization("Basic "+onlyHeader, "/api", set); err != nil || changed || out != "Basic "+onlyHeader {
@@ -580,7 +570,6 @@ func TestReplaceBasicAuthorization(t *testing.T) {
 		t.Fatal("set recorded unmodified credential")
 	}
 
-	// Path restriction blocks replacement.
 	set = matcher.NewReplacedSet()
 	if out, changed, err := matcher.ReplaceBasicAuthorization("Basic "+payload, "/other", set); err != nil || changed || out != "Basic "+payload {
 		t.Fatalf("path restriction ignored: %q, %v, %v", out, changed, err)
@@ -690,7 +679,6 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 		t.Fatalf("nil set changed response: %q, %v", unchanged, err)
 	}
 
-	// Cross-chunk streaming with every chunk size.
 	pattern := "pre" + secretA + "mid" + base64.StdEncoding.EncodeToString(raw) + "post"
 	expectedStream := "pre" + credA.Dummy + "mid" + credA.Dummy + "post"
 	for _, chunk := range []int{1, 2, 3, 5, 17, len(pattern)} {
@@ -723,7 +711,6 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 		t.Fatalf("CleanStream = %q", streamOut.String())
 	}
 
-	// The longest pattern at the same position wins.
 	short := testCredential(t, "short", "abcdef", nil, nil, []string{"body"}, false)
 	long := testCredential(t, "long", "abcdefgh", nil, nil, []string{"body"}, false)
 	overlapSnap := mustSnapshot(t, 1, short, long)
@@ -749,7 +736,6 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 		t.Fatalf("overlap sequence = %q", got)
 	}
 
-	// A response only containing placeholders is not changed.
 	got, err = CleanBytes([]byte(credA.Dummy+short.Dummy), overlapSet)
 	if err != nil {
 		t.Fatal(err)
@@ -758,7 +744,6 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 		t.Fatalf("placeholders re-replaced: %q", got)
 	}
 
-	// A credential secret containing the placeholder prefix is cleaned once.
 	prefixCred := testCredential(t, "prefix", "bbv1_qwe-secret", nil, nil, []string{"body"}, false)
 	prefixSnap := mustSnapshot(t, 1, prefixCred)
 	prefixCand := candidateByName(t, mustMatcher(t, prefixSnap, "x.example", SchemeHTTPS).Candidates("/"), "prefix")

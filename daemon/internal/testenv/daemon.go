@@ -23,10 +23,6 @@ import (
 
 var daemonBinary string
 
-// RunWithDaemon builds ./cmd/bearbotd once into a temporary directory, runs the tests, and removes the directory.
-// Use it in TestMain:
-//
-//	func TestMain(m *testing.M) { os.Exit(testenv.RunWithDaemon(m)) }
 func RunWithDaemon(m *testing.M) int {
 	dir, err := os.MkdirTemp("", "bearbotd-bin")
 	if err != nil {
@@ -43,7 +39,6 @@ func RunWithDaemon(m *testing.M) int {
 	return m.Run()
 }
 
-// BuildDaemon runs `go build -o <dir>/bearbotd ./cmd/bearbotd` in the daemon module and returns the binary path.
 func BuildDaemon(dir string) (string, error) {
 	repo, err := RepoRoot()
 	if err != nil {
@@ -66,7 +61,6 @@ func BuildDaemon(dir string) (string, error) {
 	return out, nil
 }
 
-// DaemonBinary returns the binary built by RunWithDaemon; the test fails when TestMain did not build it.
 func DaemonBinary(t testing.TB) string {
 	t.Helper()
 	if daemonBinary == "" {
@@ -75,7 +69,6 @@ func DaemonBinary(t testing.TB) string {
 	return daemonBinary
 }
 
-// Daemon is a running `bearbotd --root R --rootless run` with pipes as stdin and stdout (console line mode).
 type Daemon struct {
 	env    *Env
 	proc   *proc.Process
@@ -87,15 +80,11 @@ type Daemon struct {
 	eof    bool
 }
 
-// StartDaemon starts bearbotd with a pipe as stdin. The daemon gets the test's environment plus extraEnv
-// ("NAME=value"). It is stopped when the test ends.
 func (e *Env) StartDaemon(t testing.TB, extraEnv ...string) *Daemon {
 	t.Helper()
 	return e.startDaemon(t, true, extraEnv)
 }
 
-// StartDaemonNoInput starts bearbotd with /dev/null as stdin, as `docker run -d` does; stdout is a pipe. Send and
-// CloseInput cannot be used.
 func (e *Env) StartDaemonNoInput(t testing.TB, extraEnv ...string) *Daemon {
 	t.Helper()
 	return e.startDaemon(t, false, extraEnv)
@@ -145,10 +134,8 @@ func (d *Daemon) read() {
 	}
 }
 
-// Process returns the daemon process.
 func (d *Daemon) Process() *proc.Process { return d.proc }
 
-// Send writes one console input line.
 func (d *Daemon) Send(t testing.TB, line string) {
 	t.Helper()
 	if _, err := io.WriteString(d.proc.Stdin, line+"\n"); err != nil {
@@ -156,7 +143,6 @@ func (d *Daemon) Send(t testing.TB, line string) {
 	}
 }
 
-// CloseInput closes the daemon's stdin (end of console input).
 func (d *Daemon) CloseInput(t testing.TB) {
 	t.Helper()
 	if err := d.proc.CloseStdin(); err != nil {
@@ -164,18 +150,14 @@ func (d *Daemon) CloseInput(t testing.TB) {
 	}
 }
 
-// Output returns every stdout line read so far.
 func (d *Daemon) Output() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]string{}, d.lines...)
 }
 
-// Stderr returns the last lines the daemon wrote to stderr.
 func (d *Daemon) Stderr() []string { return d.stderr.Lines(0) }
 
-// WaitOutput waits until a stdout line (including lines read before the call) satisfies match and returns it. The
-// test fails after timeout or when stdout ends.
 func (d *Daemon) WaitOutput(t testing.TB, timeout time.Duration, match func(line string) bool) string {
 	t.Helper()
 	deadline := time.NewTimer(timeout)
@@ -203,17 +185,13 @@ func (d *Daemon) WaitOutput(t testing.TB, timeout time.Duration, match func(line
 	}
 }
 
-// WaitOutputContains waits for a stdout line that contains substr.
 func (d *Daemon) WaitOutputContains(t testing.TB, timeout time.Duration, substr string) string {
 	t.Helper()
 	return d.WaitOutput(t, timeout, func(line string) bool { return strings.Contains(line, substr) })
 }
 
-// StopGrace bounds how long Stop waits for bearbotd to shut down after SIGTERM before everything is killed.
 const StopGrace = 60 * time.Second
 
-// Stop sends SIGTERM to bearbotd, waits up to StopGrace, then kills every process of the daemon's tree that is still
-// alive. Calling it again does nothing.
 func (d *Daemon) Stop(t testing.TB) {
 	t.Helper()
 	if d.proc.Exited() {
@@ -224,7 +202,6 @@ func (d *Daemon) Stop(t testing.TB) {
 	}
 }
 
-// UnixClient returns an HTTP client whose connections go to the unix socket at path.
 func UnixClient(socket string) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -234,7 +211,6 @@ func UnixClient(socket string) *http.Client {
 	}}
 }
 
-// WaitForSocket waits until a unix socket at path accepts connections.
 func WaitForSocket(t testing.TB, path string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -275,8 +251,6 @@ func jsonRequest(t testing.TB, client *http.Client, method, path string, body an
 	return resp
 }
 
-// CallAgent sends a JSON request to agent.sock and decodes the JSON response body into out (when out is not nil).
-// It returns the HTTP status code.
 func (e *Env) CallAgent(t testing.TB, method, path string, body any, out any) int {
 	t.Helper()
 	resp := jsonRequest(t, UnixClient(e.Paths.AgentSock), method, path, body)
@@ -293,14 +267,12 @@ func (e *Env) CallAgent(t testing.TB, method, path string, body any, out any) in
 	return resp.StatusCode
 }
 
-// AdminResult is the decoded NDJSON answer of an admin.sock endpoint (contracts 7).
 type AdminResult struct {
 	Lines []string
 	OK    bool
 	Error string
 }
 
-// CallAdmin calls an admin.sock endpoint and reads the whole NDJSON answer.
 func (e *Env) CallAdmin(t testing.TB, method, path string, body any) AdminResult {
 	t.Helper()
 	resp := jsonRequest(t, UnixClient(e.Paths.AdminSock), method, path, body)

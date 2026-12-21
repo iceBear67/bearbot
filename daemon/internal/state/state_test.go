@@ -78,7 +78,6 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatalf("probationUntil must be an RFC 3339 time: %s", raw)
 	}
 
-	// Overwrite keeps the file valid.
 	s.SessionID = "bearbot-20261027090000-00000000"
 	s.Rollback = nil
 	s.ProbationUntil = nil
@@ -95,8 +94,6 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// TestLoadWithoutProbationUntil: a state.json written before probationUntil existed has no such field; it loads
-// with no probation end.
 func TestLoadWithoutProbationUntil(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	if err := os.WriteFile(path, []byte(`{"version": 1, "lastGoodPending": true, "deliver": {}}`), 0o600); err != nil {

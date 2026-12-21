@@ -1,6 +1,3 @@
-// QQ events through the real QQ adapter of the gateway, fed with handleSocketModePayload(payload), the call its
-// socket loop makes for every gateway frame, on a real Chat with the gateway's Ingest, Repo, Outbound and database.
-// The credentials are made up, so the adapter's own connection attempts fail and are only logged.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -65,7 +62,6 @@ beforeAll(async () => {
       platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } },
     }),
   );
-  // The same objects main.ts builds; the sockets are not opened, so bearbotd counts as not connected.
   const logger = createLogger("silent");
   const chatLogger = toChatLogger(logger);
   db = openDb(cfg.database);
@@ -123,7 +119,6 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** `member` null: the author carries no openid. */
 type GroupMessage = {
   id: string;
   member: string | null;
@@ -135,7 +130,6 @@ type GroupMessage = {
   quoted?: { msgIdx: string; content: string };
 };
 
-/** Feeds one GROUP_MESSAGE_CREATE frame as QQ sends it and waits for the handlers. */
 async function feed(m: GroupMessage): Promise<InboundRow> {
   const author: Record<string, unknown> =
     m.member === null
@@ -181,7 +175,6 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
   expect(quoting.payload.text).toBe("我也想知道");
   expect(quoting.payload.replyTo).toEqual({ id: "ROBOT1.0_alice", sender: "qq:M_ALICE", name: "M_ALICE", text: "今天天气怎么样" });
 
-  // The quoted message text belongs to replyTo only; an empty reply body stays empty.
   const empty = await feed({
     id: "ROBOT1.0_empty_reply",
     member: "M_BOB",
@@ -192,7 +185,6 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
   expect(empty.payload.text).toBe("");
   expect(empty.payload.replyTo).toEqual({ id: "ROBOT1.0_alice", sender: "qq:M_ALICE", name: "M_ALICE", text: "今天天气怎么样" });
 
-  // A message of the bot, recorded the way Outbound.post records a QQ send with the response's ext_info.ref_idx.
   log.insertOutbound({
     threadId: GROUP,
     channelId: GROUP,
@@ -210,7 +202,6 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
   expect(toBot.payload.text).toBe("明天呢");
   expect(toBot.payload.replyTo).toEqual({ id: "ROBOT1.0_bot", sender: "qq:bot", name: "bearbot", text: "上海 18℃ 小雨" });
 
-  // The quoted message is not in message_log (sent before the binding, or purged).
   const unknown = await feed({
     id: "ROBOT1.0_dave",
     member: "M_DAVE",
@@ -220,7 +211,6 @@ test("QQ messages keep their quote index; a quote names the quoted message and i
   });
   expect(unknown.payload.replyTo).toEqual({ id: "", sender: "", name: "", text: "很早的消息" });
 
-  // QQ does not give every message a quote index.
   const plain = await feed({ id: "ROBOT1.0_erin", member: "M_ERIN", content: "没有索引", ext: [] });
   expect(plain.quoteId).toBeNull();
 });
@@ -232,7 +222,6 @@ test("a QQ message without an openid is not processed, so no sender gets the sha
   const ids = log.inboundAfter(0, 1000).map((row) => row.messageId);
   expect(ids).not.toContain("ROBOT1.0_anon");
   expect(repo.isAdmin("qq:unknown")).toBe(false);
-  // The token was not consumed: a sender with an openid can still claim it.
   await feed({ id: "ROBOT1.0_frank_token", member: "M_FRANK", content: token, ext: [] });
   expect(repo.isAdmin("qq:M_FRANK")).toBe(true);
 });
@@ -280,7 +269,6 @@ test("QQ INTERACTION_CREATE emits a standalone action notification without touch
     sender: { id: "qq:M_ALICE", name: "M_ALICE", role: "member", isBot: false },
   });
 
-  // Interaction without an openid gets rejected as qq:unknown and emits no action.
   await feedInteraction({
     id: "INT_ANON",
     type: 11,
@@ -302,7 +290,6 @@ test("QQ inbound mentions expand to @name<id> using mentions payload, cache and 
   const BOT_ID = "00000000000000000000000000000001";
   const UNKNOWN_ID = "99999999999999999999999999999999";
 
-  // Zhao Liu speaks once so message_log records his display name.
   await feed({
     id: "ROBOT1.0_zhao",
     member: ZHAO_LIU,
@@ -328,7 +315,6 @@ test("QQ inbound mentions expand to @name<id> using mentions payload, cache and 
     `@bearbot<${BOT_ID}> 帮我问 @群里李四<${LI_SI}>、@王五<${WANG_WU}>、@赵六<${ZHAO_LIU}>、@<${UNKNOWN_ID}> 和 @全体成员`,
   );
 
-  // Quoted message content and slash command args expand mentions as well.
   const quoted = await feed({
     id: "ROBOT1.0_quote_mention",
     member: "M_BOB",
@@ -440,12 +426,10 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
         "```",
       ].join("\n"),
     );
-    // Outbound message_log keeps the original readable text.
     const logged = log.history({ threadId: GROUP }, 10).at(-1)!;
     expect(logged.direction).toBe("out");
     expect((logged.payload as { text: string }).text).toBe(original);
 
-    // Group replyTo uses msg_type=0 (plain text): tags and raw <id> must become readable @name.
     await mdOutbound.post(GROUP, {
       markdown: `回复 @李四<${LI_SI}> 和 <qqbot-at-user id="${SPACE_USER}" />`,
       replyTo: "ROBOT1.0_alice",
@@ -455,7 +439,6 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
     expect(quoteReq.body.content).toBe("回复 @李四 和 @Alice Smith");
     expect(quoteReq.body.message_reference).toEqual({ message_id: "REFIDX_alice", ignore_get_message_error: true });
 
-    // markdown = false sends msg_type=0 and never leaks raw <qqbot-at-user> tags.
     const plainOutbound = makeOutbound(false);
     await plainOutbound.post(GROUP, {
       markdown: `通知 @李四<${LI_SI}> 与 @${LI_SI} 与 <qqbot-at-user id="${LI_SI}" />`,
@@ -464,7 +447,6 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
     expect(plainReq.body.msg_type).toBe(0);
     expect(plainReq.body.content).toBe("通知 @李四 与 @李四 与 @李四");
 
-    // C2C (DM) does not emit <qqbot-at-user> tags even when markdown = true.
     await mdOutbound.post(`qq:c2c/${LI_SI}`, {
       markdown: `私聊提到 @李四<${LI_SI}>`,
     });
@@ -547,7 +529,6 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
   };
 
   try {
-    // Inbound nickname with < > and newline is sanitized.
     const dirty = await feed({
       id: "ROBOT1.0_dirty_nick",
       member: UNKNOWN_HEX,
@@ -568,17 +549,14 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
       `hi ${tagRenamed} ${tagUnseen} ${tagUnseen} ${tagUnseen}`,
     );
 
-    // Plain mode prefers current lookup name over stale displayName and never leaks <id>.
     const plainOutbound = makeOutbound(false);
     await plainOutbound.post(GROUP, { markdown: text });
     const plainReq = sentRequests.at(-1)!;
     expect(plainReq.body.content).toBe(`hi @New Name @Space Unmatched @foo@bar @${LONG_NAME}`);
 
-    // DM mode also uses readable @name without leaking <id>.
     await mdOutbound.post(`qq:c2c/${UNSEEN_HEX}`, { markdown: `dm @Space Unmatched<${UNSEEN_HEX}>` });
     expect((sentRequests.at(-1)!.body.markdown as { content: string }).content).toBe("dm @Space Unmatched");
 
-    // Quote reply mode also uses readable @name without leaking <id>.
     await mdOutbound.post(GROUP, {
       markdown: `quote @Old Name<${RENAMED_HEX}> @Space Unmatched<${UNSEEN_HEX}>`,
       replyTo: "ROBOT1.0_alice",

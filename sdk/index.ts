@@ -3,26 +3,24 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export type Role = "admin" | "member" | "system";
 
 export interface Sender {
-  id: string;                 // identity, for example "telegram:123"
+  id: string;
   name: string;
   role: "admin" | "member";
   isBot: boolean;
 }
 
-/** Profile of one sender as the platform reports it (see `user()`). */
 export interface UserProfile {
-  id: string;                 // identity, same as Sender.id
-  userId: string;             // the platform's own user id
+  id: string;
+  userId: string;
   fullName: string;
   userName: string;
   isBot: boolean;
-  avatarUrl?: string;         // Slack sends the image URL; other platforms only with avatar()
-  email?: string;             // Slack, when the app has users:read.email
+  avatarUrl?: string;
+  email?: string;
 }
 
-/** A sender's avatar downloaded by the gateway into the workspace inbox. */
 export interface Avatar {
-  path: string;               // relative to the workspace dir, for example "inbox/2026-11-02/telegram:123-avatar.jpg"
+  path: string;
   mimeType: string;
   size: number;
 }
@@ -30,21 +28,21 @@ export interface Avatar {
 export interface Attachment {
   type: "image" | "file" | "audio" | "video";
   name: string;
-  path?: string;              // relative to the workspace dir, for example "inbox/2026-10-26/x.pdf"
+  path?: string;
   size?: number;
   mimeType?: string;
-  error?: string;             // download failure
+  error?: string;
 }
 
 export interface InboundMessage {
-  seq: number[];              // seq numbers of every original message (several after a merge)
+  seq: number[];
   kind: "message" | "command" | "reaction";
   id: string;
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
-  thread: string;             // thread id, reply target
+  thread: string;
   sender: Sender;
-  time: string;               // ISO 8601
+  time: string;
   text: string;
   mentionsBot: boolean;
   edited: boolean;
@@ -53,30 +51,29 @@ export interface InboundMessage {
   command?: { name: string; args: string };
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: Attachment[];
-  trigger: boolean;           // whether the message triggers the agent; the gateway sets it, middleware may change it
-  steer?: true;               // an admin's `!steer`: inserted into the sender's own turn whatever the binding's interrupt is
-  context: { from: string; text: string }[];   // extra content for the model
-  meta: Record<string, unknown>;               // data passed between middleware
+  trigger: boolean;
+  steer?: true;
+  context: { from: string; text: string }[];
+  meta: Record<string, unknown>;
 }
 
-/** A button click from an interactive card or inline keyboard; delivered independently of InboundMessage. */
 export interface ActionEvent {
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
-  thread: string;             // thread id, reply target (`${thread}|${messageId}` is the ref of the button message)
-  messageId: string;          // platform id of the message carrying the button
+  thread: string;
+  messageId: string;
   actionId: string;
   value?: string;
   sender: Sender;
-  time: string;               // ISO 8601
+  time: string;
 }
 
 export type Next = (msg: InboundMessage) => void;
 
 export interface MiddlewareControl {
-  drop(msg: InboundMessage, reason: string): void;      // drop, later middleware do not see it
-  merge(msgs: InboundMessage[]): InboundMessage;         // one message from messages of one sender with one role:seq union, texts joined in time order, attachments joined
-  reply(msg: InboundMessage, text: string): Promise<void>; // reply directly without the model (quotes msg.id on Telegram)
+  drop(msg: InboundMessage, reason: string): void;
+  merge(msgs: InboundMessage[]): InboundMessage;
+  reply(msg: InboundMessage, text: string): Promise<void>;
 }
 
 export type InboundMiddleware =
@@ -86,8 +83,8 @@ export interface OutboundReply {
   target: string;
   markdown: string;
   files: string[];
-  replyTo?: string;           // id of the message to quote (Telegram, QQ); set by im_send or post()
-  turn: TurnInfo | null;      // null for im_send and post()
+  replyTo?: string;
+  turn: TurnInfo | null;
 }
 
 export type OutboundMiddleware =
@@ -96,14 +93,14 @@ export type OutboundMiddleware =
 export interface TurnInfo {
   origin: string;
   role: Role;
-  senders: Sender[];          // exactly one for a turn of chat messages, none for prompt() and system turns
+  senders: Sender[];
   messages: InboundMessage[];
 }
 
 export interface PromptRequest {
   text: string;
   role: "admin" | "member";
-  origin?: string;            // reply target; without it the final reply is not sent
+  origin?: string;
   images?: { data: string; mimeType: string }[];
 }
 
@@ -131,7 +128,7 @@ export interface BearbotApi {
   use(middleware: InboundMiddleware, options: { order: number }): Unsubscribe;
   useOutbound(middleware: OutboundMiddleware, options: { order: number }): Unsubscribe;
 
-  prompt(request: PromptRequest): Promise<void>;          // enters the dispatch queue like chat messages
+  prompt(request: PromptRequest): Promise<void>;
   post(target: string, message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }): Promise<{ ref: string; held: false } | { held: true; middleware: string; thread: string }>;
   edit(ref: string, message: { markdown?: string; card?: unknown }): Promise<void>;
   delete(ref: string): Promise<void>;
@@ -144,7 +141,6 @@ export interface BearbotApi {
   diagnostic(entry: { level: "error" | "warning"; message: string; detail?: string }): void;
 }
 
-/** Payload of the `bearbot:connect` event on `pi.events`; bearbot-im answers by calling `resolve` synchronously. */
 export interface BearbotConnectRequest {
   apiVersion: 1;
   name: string;
@@ -156,11 +152,6 @@ export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 const NOT_LOADED = "bearbot-im 未加载";
 const NOT_CONNECTED = "bearbot-im 尚未连接：除注册类方法外，bearbot API 要在 session_start 之后使用";
 
-/**
- * Returns a handle at once. Registrations made before the API is available are buffered and applied in order
- * when `session_start` connects to bearbot-im. Every extension has its own instance of this module, so all state
- * lives in the closure.
- */
 export function useBearbot(pi: ExtensionAPI, options: { name: string }): BearbotApi {
   if (typeof options?.name !== "string" || options.name.trim() === "") {
     throw new Error("useBearbot 需要非空的 name");

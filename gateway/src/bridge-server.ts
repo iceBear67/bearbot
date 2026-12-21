@@ -2,6 +2,7 @@ import { closeSync, constants, readFileSync, realpathSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { isCardElement, type CardElement } from "chat";
+import { z } from "zod";
 import type { AgentState } from "./agent-state.ts";
 import type { BtwAsker, BtwParams } from "./btw.ts";
 import type { ChangeNotifier } from "./commands.ts";
@@ -11,25 +12,10 @@ import { errorText, type PinoLogger } from "./log.ts";
 import type { InboundRow, MessageLog, MessageRow } from "./message-log.ts";
 import { OutboundError, parseRef, type LoadedFile, type Outbound } from "./outbound.ts";
 import type { Platforms } from "./platforms.ts";
-import type { Repo } from "./repo.ts";
-import {
-  APP_ERROR,
-  INVALID_PARAMS,
-  JsonRpcConnection,
-  RpcError,
-  optBool,
-  optInt,
-  optIntArray,
-  optString,
-  paramsObject,
-  reqInt,
-  reqString,
-  type Params,
-  type RequestHandler,
-} from "./rpc.ts";
 import type { UserProfiles } from "./profiles.ts";
+import type { Repo } from "./repo.ts";
+import { APP_ERROR, INVALID_PARAMS, JsonRpcConnection, RpcError, closeServer, listenUnix, nonEmptyString, parseParams, type RequestHandler } from "./rpc.ts";
 import { openNoFollow, type OpenedFile } from "./safe-open.ts";
-import { closeServer, listenUnix } from "./sockets.ts";
 import { isoLocal } from "./time.ts";
 import type { InboundPayload, OutboundPayload, TurnInfo, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
@@ -37,9 +23,16 @@ const PUMP_BATCH = 200;
 const TARGET_THREADS = 10;
 const INBOX_FILE_REPLACED = "文件已被替换，没有读取";
 
+const DONE_ERR = "done must be an array of integers >= 1";
+const doneSeqs = z
+  .array(z.int({ error: DONE_ERR }).min(1, { error: DONE_ERR }), { error: DONE_ERR })
+  .nullish()
+  .transform((v) => v ?? []);
+const cardSchema = z.custom<CardElement>((v) => isCardElement(v), 'card must be a CardElement (type "card")');
+const identitySchema = z.object({ identity: nonEmptyString });
+
 type Active = { conn: JsonRpcConnection; sentSeq: number };
 
-/** gateway.sock (DESIGN 6.8, contracts 5): bearbot-im <-> gateway. */
 export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
   private readonly server: Server;
   private readonly connections = new Set<JsonRpcConnection>();
@@ -71,8 +64,6 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
     await closeServer(this.server);
   }
 
-  // ---- notifications ----
-
   bindingsChanged(): void {
     this.active?.conn.notify("bindings.changed", { bindings: this.deps.repo.wireBindings() });
   }
@@ -86,50 +77,29 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
   }
 
   action(event: WireActionEvent): void {
-    const active = this.active;
-    if (!active || active.conn.closed || this.deps.agentState.state !== "running") {
-      return;
+    if (this.active && !this.active.conn.closed && this.deps.agentState.state === "running") {
+      this.active.conn.notify("action", event);
     }
-    active.conn.notify("action", event);
   }
-
-  // ---- requests ----
 
   askBtw(params: BtwParams): Promise<unknown> | null {
-    const active = this.active;
-    if (!active || active.conn.closed) {
-      return null;
-    }
-    return active.conn.request("btw", params);
+    return this.active && !this.active.conn.closed ? this.active.conn.request("btw", params) : null;
   }
 
-  /**
-   * Delivery rule (contracts 5.3): while the agent is running and bearbot-im is connected, send every
-   * inbound row after sentSeq in seq order, stopping at the first row whose attachments are not finished.
-   * Rows in bridge_done were completed by bearbot-im already and are skipped.
-   */
   pump(): void {
     const { agentState, log, cfg } = this.deps;
     const active = this.active;
-    if (!active || active.conn.closed || agentState.state !== "running") {
-      return;
-    }
+    if (!active || active.conn.closed || agentState.state !== "running") return;
     for (;;) {
       const rows = log.inboundToSend(active.sentSeq, PUMP_BATCH);
       for (const row of rows) {
-        if (row.payload.pending) {
-          return;
-        }
+        if (row.payload.pending) return;
         active.conn.notify("message", this.wireInbound(row, Date.now() - cfg.replayWindowMs));
         active.sentSeq = row.seq;
       }
-      if (rows.length < PUMP_BATCH) {
-        return;
-      }
+      if (rows.length < PUMP_BATCH) return;
     }
   }
-
-  // ---- connections ----
 
   private accept(socket: Socket): void {
     const conn = new JsonRpcConnection(socket, {
@@ -149,18 +119,9 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
     });
   }
 
-  private requireActive(conn: JsonRpcConnection): void {
-    if (this.active?.conn !== conn) {
-      throw new RpcError(APP_ERROR, "请先发送 hello");
-    }
-  }
-
-  /** The channel of a thread or channel id, or null when the id does not belong to an enabled platform. */
   private channelOf(target: string): string | null {
     const adapter = this.deps.platforms.adapterFor(target);
-    if (!adapter) {
-      return null;
-    }
+    if (!adapter) return null;
     try {
       return adapter.channelIdFromThreadId(target);
     } catch (e) {
@@ -169,83 +130,74 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
     }
   }
 
-  /** Target rule (contracts 5.1): a bound channel, or some admin's notify_thread. */
   private checkTarget(target: string): void {
     const channel = this.channelOf(target);
-    if (channel !== null && this.deps.repo.binding(channel)) {
-      return;
-    }
-    if (this.deps.repo.notifyThreads().includes(target)) {
-      return;
-    }
+    if ((channel !== null && this.deps.repo.binding(channel)) || this.deps.repo.notifyThreads().includes(target)) return;
     throw new RpcError(APP_ERROR, `目标 ${target} 不是已绑定的频道，也不是管理员的通知会话串`);
   }
 
-  private async send<T>(fn: () => Promise<T>): Promise<T> {
+  private checkRef(ref: string): string {
+    let threadId: string;
+    try {
+      threadId = parseRef(ref).threadId;
+    } catch (e) {
+      throw new RpcError(INVALID_PARAMS, (e as Error).message);
+    }
+    this.checkTarget(threadId);
+    return ref;
+  }
+
+  private async wrapRpc<T>(prefix: string, logMsg: string, fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
     } catch (e) {
       if (e instanceof RpcError) throw e;
       if (e instanceof OutboundError) throw new RpcError(APP_ERROR, e.message);
-      // DESIGN 6.2.2: a platform send failure goes back to bearbot-im, which reports it as a diagnostic.
-      this.deps.logger.warn({ err: e }, "platform send failed");
-      throw new RpcError(APP_ERROR, `发送失败：${errorText(e)}`);
-    }
-  }
-
-  /** A platform lookup for `user` and `avatar` (DESIGN 6.8); failures of the platform answer -32000. */
-  private async lookup<T>(what: string, fn: () => Promise<T>): Promise<T> {
-    try {
-      return await fn();
-    } catch (e) {
-      if (e instanceof RpcError) throw e;
-      this.deps.logger.warn({ err: e }, `${what} lookup failed`);
-      throw new RpcError(APP_ERROR, `${what}失败：${errorText(e)}`);
+      this.deps.logger.warn({ err: e }, logMsg);
+      throw new RpcError(APP_ERROR, `${prefix}失败：${errorText(e)}`);
     }
   }
 
   private onTurn(params: unknown, conn: JsonRpcConnection): void {
-    if (this.active?.conn !== conn) {
-      return;
-    }
-    const p = paramsObject(params);
-    let turn: TurnInfo;
+    if (this.active?.conn !== conn) return;
+    const p = parseParams(z.looseObject({}), params);
+    let turn: TurnInfo = { active: false };
     if (p.active === true) {
-      const role = p.role;
-      if (role !== "admin" && role !== "member" && role !== "system") {
+      if (p.role !== "admin" && p.role !== "member" && p.role !== "system") {
         this.deps.logger.warn({ params }, "turn notification with an invalid role");
         return;
       }
       turn = {
         active: true,
         origin: typeof p.origin === "string" ? p.origin : null,
-        role,
+        role: p.role,
         startedAt: typeof p.startedAt === "string" ? p.startedAt : new Date().toISOString(),
       };
-    } else {
-      turn = { active: false };
     }
     this.deps.agentState.setTurn(turn);
   }
 
   private handlers(): Record<string, RequestHandler> {
     const { repo, outbound, platforms, logger } = this.deps;
+    const send = <T>(fn: () => Promise<T>) => this.wrapRpc("发送", "platform send failed", fn);
+    const active =
+      <S extends z.ZodType>(schema: S, fn: (p: z.infer<S>) => unknown): RequestHandler =>
+      (params, conn) => {
+        if (this.active?.conn !== conn) throw new RpcError(APP_ERROR, "请先发送 hello");
+        return fn(parseParams(schema, params));
+      };
+
     return {
       hello: (params, conn) => {
         if (this.active && this.active.conn !== conn) {
           logger.warn("hello rejected: another bearbot-im connection is active");
           throw new RpcError(APP_ERROR, "已有 bearbot-im 连接，同一时间只接受一条连接");
         }
-        if (this.active) {
-          throw new RpcError(APP_ERROR, "这条连接已经发送过 hello");
-        }
-        const p = paramsObject(params);
-        const ackedSeq = optInt(p, "ackedSeq", 0) ?? 0;
-        const done = optIntArray(p, "done", 1);
-        const sentSeq = repo.ack(ackedSeq, done);
+        if (this.active) throw new RpcError(APP_ERROR, "这条连接已经发送过 hello");
+        const { ackedSeq, done } = parseParams(z.object({ ackedSeq: z.int().min(0).nullish(), done: doneSeqs }), params);
+        const sentSeq = repo.ack(ackedSeq ?? 0, done);
         this.active = { conn, sentSeq };
-        logger.info({ ackedSeq, done: done.length, sentSeq }, "bearbot-im connected");
-        // Messages follow the hello response.
+        logger.info({ ackedSeq: ackedSeq ?? 0, done: done.length, sentSeq }, "bearbot-im connected");
         setImmediate(() => this.pump());
         return {
           bindings: repo.wireBindings(),
@@ -255,148 +207,112 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
         };
       },
 
-      ack: (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        repo.ack(reqInt(p, "seq", 0), optIntArray(p, "done", 1));
+      ack: active(z.object({ seq: z.int().min(0), done: doneSeqs }), ({ seq, done }) => {
+        repo.ack(seq, done);
         return {};
-      },
+      }),
 
-      post: async (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        const target = reqString(p, "target");
+      post: active(
+        z.object({
+          target: nonEmptyString,
+          markdown: z.string().nullish(),
+          card: cardSchema.nullish(),
+          replyTo: z.string().nullish(),
+          files: z.array(z.object({ path: nonEmptyString, name: z.string().nullish() })).nullish(),
+        }),
+        async (p) => {
+          this.checkTarget(p.target);
+          const files: LoadedFile[] = (p.files ?? []).map((f) => {
+            try {
+              return outbound.loadWorkspaceFile(f.path, f.name ?? undefined);
+            } catch (e) {
+              throw e instanceof OutboundError ? new RpcError(APP_ERROR, e.message) : e;
+            }
+          });
+          if (!p.markdown && files.length === 0 && !p.card) throw new RpcError(INVALID_PARAMS, "post needs markdown, files or card");
+          const ref = await send(() =>
+            outbound.post(p.target, {
+              ...(p.markdown != null ? { markdown: p.markdown } : {}),
+              ...(p.card != null ? { card: p.card } : {}),
+              ...(p.replyTo != null ? { replyTo: p.replyTo } : {}),
+              files,
+            }),
+          );
+          return { ref };
+        },
+      ),
+
+      edit: active(z.object({ ref: nonEmptyString, markdown: z.string().nullish(), card: cardSchema.nullish() }), async (p) => {
+        this.checkRef(p.ref);
+        if (p.markdown == null && p.card == null) throw new RpcError(INVALID_PARAMS, "edit needs markdown or card");
+        await send(() => outbound.edit(p.ref, p.card != null ? { card: p.card } : { markdown: p.markdown! }));
+        return {};
+      }),
+
+      delete: active(z.object({ ref: nonEmptyString }), async ({ ref }) => {
+        await send(() => outbound.delete(this.checkRef(ref)));
+        return {};
+      }),
+
+      react: active(z.object({ ref: nonEmptyString, emoji: nonEmptyString, remove: z.boolean().nullish() }), async ({ ref, emoji, remove }) => {
+        await send(() => outbound.react(this.checkRef(ref), emoji, remove ?? false));
+        return {};
+      }),
+
+      typing: active(z.object({ target: nonEmptyString }), async ({ target }) => {
         this.checkTarget(target);
-        const markdown = optString(p, "markdown");
-        const card = this.cardParam(p);
-        const replyTo = optString(p, "replyTo");
-        const files = this.filesParam(p);
-        if ((markdown === undefined || markdown === "") && files.length === 0 && card === undefined) {
-          throw new RpcError(INVALID_PARAMS, "post needs markdown, files or card");
-        }
-        const ref = await this.send(() =>
-          outbound.post(target, {
-            ...(markdown !== undefined ? { markdown } : {}),
-            ...(card !== undefined ? { card } : {}),
-            ...(replyTo !== undefined ? { replyTo } : {}),
-            files,
-          }),
-        );
-        return { ref };
-      },
-
-      edit: async (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        const ref = this.refParam(p);
-        const markdown = optString(p, "markdown");
-        const card = this.cardParam(p);
-        if (markdown === undefined && card === undefined) {
-          throw new RpcError(INVALID_PARAMS, "edit needs markdown or card");
-        }
-        await this.send(() => outbound.edit(ref, card !== undefined ? { card } : { markdown: markdown! }));
+        await send(() => outbound.typing(target));
         return {};
-      },
+      }),
 
-      delete: async (params, conn) => {
-        this.requireActive(conn);
-        const ref = this.refParam(paramsObject(params));
-        await this.send(() => outbound.delete(ref));
-        return {};
-      },
+      history: active(
+        z.object({
+          target: nonEmptyString,
+          limit: z.int().min(1),
+          before: z.string().regex(/^\d+$/, "before must be a seq number written as a string").nullish(),
+        }),
+        ({ target, limit, before }) => {
+          this.checkTarget(target);
+          const rows = this.deps.log.history(
+            this.channelOf(target) === target ? { channelId: target } : { threadId: target },
+            limit,
+            before != null ? Number(before) : undefined,
+          );
+          return { messages: rows.map((r) => this.wireHistory(r)) };
+        },
+      ),
 
-      react: async (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        const ref = this.refParam(p);
-        const emoji = reqString(p, "emoji");
-        const remove = optBool(p, "remove") ?? false;
-        await this.send(() => outbound.react(ref, emoji, remove));
-        return {};
-      },
+      user: active(identitySchema, async ({ identity }) => ({
+        user: await this.wrapRpc("查询用户资料", "查询用户资料 lookup failed", () => this.deps.profiles.info(identity)),
+      })),
 
-      typing: async (params, conn) => {
-        this.requireActive(conn);
-        const target = reqString(paramsObject(params), "target");
-        this.checkTarget(target);
-        await this.send(() => outbound.typing(target));
-        return {};
-      },
+      avatar: active(identitySchema, async ({ identity }) => ({
+        avatar: await this.wrapRpc("获取头像", "获取头像 lookup failed", () => this.deps.profiles.avatar(identity)),
+      })),
 
-      history: (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        const target = reqString(p, "target");
-        this.checkTarget(target);
-        const limit = reqInt(p, "limit", 1);
-        const beforeText = optString(p, "before");
-        let before: number | undefined;
-        if (beforeText !== undefined) {
-          if (!/^\d+$/.test(beforeText)) {
-            throw new RpcError(INVALID_PARAMS, "before must be a seq number written as a string");
-          }
-          before = Number(beforeText);
-        }
-        const channel = this.channelOf(target);
-        const rows = this.deps.log.history(
-          channel === target ? { channelId: target } : { threadId: target },
-          limit,
-          before,
-        );
-        return { messages: rows.map((r) => this.wireHistory(r)) };
-      },
+      targets: active(z.looseObject({}), () => ({
+        targets: repo.bindings().map((b) => ({
+          channel: b.channelId,
+          name: b.channelName,
+          platform: b.platform,
+          isDM: platforms.adapterFor(b.channelId)?.isDM?.(b.channelId) ?? false,
+          threads: this.deps.log
+            .threadsOf(b.channelId, TARGET_THREADS)
+            .map((t) => ({ thread: t.thread, lastActiveAt: isoLocal(new Date(t.lastActiveAt)) })),
+        })),
+      })),
 
-      user: async (params, conn) => {
-        this.requireActive(conn);
-        const identity = reqString(paramsObject(params), "identity");
-        return { user: await this.lookup("查询用户资料", () => this.deps.profiles.info(identity)) };
-      },
-
-      avatar: async (params, conn) => {
-        this.requireActive(conn);
-        const identity = reqString(paramsObject(params), "identity");
-        return { avatar: await this.lookup("获取头像", () => this.deps.profiles.avatar(identity)) };
-      },
-
-      targets: (_params, conn) => {
-        this.requireActive(conn);
-        return {
-          targets: repo.bindings().map((b) => ({
-            channel: b.channelId,
-            name: b.channelName,
-            platform: b.platform,
-            isDM: platforms.adapterFor(b.channelId)?.isDM?.(b.channelId) ?? false,
-            threads: this.deps.log
-              .threadsOf(b.channelId, TARGET_THREADS)
-              .map((t) => ({ thread: t.thread, lastActiveAt: isoLocal(new Date(t.lastActiveAt)) })),
-          })),
-        };
-      },
-
-      origin: (params, conn) => {
-        this.requireActive(conn);
-        const p = paramsObject(params);
-        const requesters = p.requesters;
-        if (requesters !== null && requesters !== undefined && !(Array.isArray(requesters) && requesters.every((r) => typeof r === "string"))) {
-          throw new RpcError(INVALID_PARAMS, "requesters must be an array of strings or null");
-        }
-        const thread = p.thread;
-        if (thread !== null && thread !== undefined && typeof thread !== "string") {
-          throw new RpcError(INVALID_PARAMS, "thread must be a string or null");
-        }
-        return { target: this.origin((requesters as string[] | null | undefined) ?? null, (thread as string | null | undefined) ?? null) };
-      },
+      origin: active(z.object({ requesters: z.array(z.string()).nullish(), thread: z.string().nullish() }), ({ requesters, thread }) => ({
+        target: this.origin(requesters ?? null, thread ?? null),
+      })),
     };
   }
 
-  /** DESIGN 6.8 `origin`: bound thread, else the first requester's notify_thread, else the first admin's. */
   private origin(requesters: string[] | null, thread: string | null): string | null {
     const { repo } = this.deps;
     if (thread !== null) {
       const channel = this.channelOf(thread);
-      if (channel !== null && repo.binding(channel)) {
-        return thread;
-      }
+      if (channel !== null && repo.binding(channel)) return thread;
     }
     const infos = repo.adminInfos();
     if (requesters !== null) {
@@ -409,59 +325,9 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
     return infos.find((a) => a.notifyThread !== null)?.notifyThread ?? null;
   }
 
-  private refParam(p: Params): string {
-    const ref = reqString(p, "ref");
-    let threadId: string;
-    try {
-      threadId = parseRef(ref).threadId;
-    } catch (e) {
-      throw new RpcError(INVALID_PARAMS, (e as Error).message);
-    }
-    this.checkTarget(threadId);
-    return ref;
-  }
-
-  private cardParam(p: Params): CardElement | undefined {
-    const card = p.card;
-    if (card === undefined || card === null) {
-      return undefined;
-    }
-    if (!isCardElement(card)) {
-      throw new RpcError(INVALID_PARAMS, 'card must be a CardElement (type "card")');
-    }
-    return card;
-  }
-
-  private filesParam(p: Params): LoadedFile[] {
-    const files = p.files;
-    if (files === undefined || files === null) {
-      return [];
-    }
-    if (!Array.isArray(files)) {
-      throw new RpcError(INVALID_PARAMS, "files must be an array");
-    }
-    return files.map((f: unknown) => {
-      const fp = paramsObject(f);
-      const path = reqString(fp, "path");
-      const name = optString(fp, "name");
-      try {
-        return this.deps.outbound.loadWorkspaceFile(path, name);
-      } catch (e) {
-        if (e instanceof OutboundError) {
-          throw new RpcError(APP_ERROR, e.message);
-        }
-        throw e;
-      }
-    });
-  }
-
-  // ---- wire messages ----
-
   private withImageData(a: WireAttachment): WireAttachment {
     const { cfg, logger } = this.deps;
-    if (a.type !== "image" || !a.path || a.error !== undefined || a.size === undefined || a.size > cfg.imageMaxBytes) {
-      return a;
-    }
+    if (a.type !== "image" || !a.path || a.error !== undefined || a.size === undefined || a.size > cfg.imageMaxBytes) return a;
     // The agent can write the inbox: only the regular file at the saved path is read, never a symlink target.
     let expected: string;
     try {
@@ -475,23 +341,14 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       opened = openNoFollow(expected, constants.O_RDONLY);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      // The agent may have removed the inbox file before a replay.
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        return { ...a, error: "文件已不存在" };
-      }
-      if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR") {
-        return { ...a, error: INBOX_FILE_REPLACED };
-      }
+      if (code === "ENOENT" || code === "ENOTDIR") return { ...a, error: "文件已不存在" };
+      if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR") return { ...a, error: INBOX_FILE_REPLACED };
       logger.warn({ path: a.path, code, err: e }, "failed to open inbox image");
       return { ...a, error: errorText(e) };
     }
     try {
-      if (opened.path !== expected || !opened.stats.isFile()) {
-        return { ...a, error: INBOX_FILE_REPLACED };
-      }
-      if (opened.stats.size > cfg.imageMaxBytes) {
-        return a;
-      }
+      if (opened.path !== expected || !opened.stats.isFile()) return { ...a, error: INBOX_FILE_REPLACED };
+      if (opened.stats.size > cfg.imageMaxBytes) return a;
       return { ...a, data: readFileSync(opened.fd).toString("base64") };
     } catch (e) {
       logger.warn({ path: a.path, err: e }, "failed to read inbox image");
@@ -519,7 +376,6 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       return { ...payload, seq: [row.seq], stale: false, direction: "in" };
     }
     const p = row.payload as OutboundPayload;
-    const self = this.deps.platforms.selfNames()[p.platform] ?? this.deps.cfg.userName;
     return {
       seq: [row.seq],
       kind: "message",
@@ -527,7 +383,7 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       platform: p.platform,
       channel: p.channel,
       thread: row.threadId,
-      sender: { id: `${p.platform}:bot`, name: self, role: "member", isBot: true },
+      sender: { id: `${p.platform}:bot`, name: this.deps.platforms.selfNames()[p.platform] ?? this.deps.cfg.userName, role: "member", isBot: true },
       time: isoLocal(new Date(row.createdAt)),
       text: p.text,
       mentionsBot: false,

@@ -13,12 +13,10 @@ import { RpcError } from "./rpc.ts";
 import { localDateTime } from "./time.ts";
 import type { Interrupt, PlatformStatus, ReplyMode, StatusInfo, Trigger } from "./types.ts";
 
-/** Requests from the gateway to bearbotd over gateway-ctl.sock (contracts 4.2). */
 export interface DaemonClient {
   request(method: string, params: object): Promise<unknown>;
 }
 
-/** Notifications to bearbot-im after settings changed (DESIGN 6.7). */
 export interface ChangeNotifier {
   bindingsChanged(): void;
   adminsChanged(): void;
@@ -28,20 +26,16 @@ export interface ChangeNotifier {
 export type CommandContext = {
   adapter: Adapter;
   platform: string;
-  /** Thread the command came from; replies go there. */
   threadId: string;
   channelId: string;
   isDM: boolean;
   sender: { identity: string; name: string };
-  /** Text after "/bb". */
   args: string;
   channelName: string | null;
-  /** Author of the replied-to message (reply-based `/bb admin add`). */
   replyTarget: { identity: string; name: string | null } | null;
 };
 
-/** A user error; the message is the reply. */
-export class CommandError extends Error {
+class CommandError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "CommandError";
@@ -49,12 +43,14 @@ export class CommandError extends Error {
 }
 
 const OPTION_KEYS = ["trigger", "prefix", "reply", "interrupt"] as const;
+const OPTION_FLAGS = new Set(OPTION_KEYS.map((k) => `--${k}`));
 const TRIGGERS: readonly Trigger[] = ["mention", "all", "prefix"];
 const REPLY_MODES: readonly ReplyMode[] = ["final", "each"];
 const INTERRUPTS: readonly Interrupt[] = ["queue", "steer"];
 const IDENTITY = /^(telegram|qq|slack|wecom):\S+$/;
+const MISSING_VALUE = /^Not enough arguments following: (\S+)$/;
 
-export const HELP_TEXT = [
+const HELP_TEXT = [
   "bearbot 管理命令（只有管理员可以使用）：",
   "/bb help：命令列表",
   "/bb here：当前频道、会话串、绑定设置与 agent 状态",
@@ -82,34 +78,17 @@ export const HELP_TEXT = [
 ].join("\n");
 
 type OptionKey = (typeof OPTION_KEYS)[number];
-
-type Parsed = {
-  positional: string[];
-  options: Partial<Record<OptionKey, string>>;
-  /** An option given twice; the subcommands decide whether that is an error. */
-  repeated: OptionKey | null;
-  /** An option given without a value ("/bb attach --prefix"); it is not in `options`. */
-  missing: OptionKey | null;
-};
-
-const MISSING_VALUE = /^Not enough arguments following: (\S+)$/;
+type Parsed = { positional: string[]; options: Partial<Record<OptionKey, string>>; repeated: OptionKey | null; missing: OptionKey | null };
 
 function parse(args: string): Parsed {
   const rawTokens = parseArgsStringToArgv(args);
-  const optionSet = new Set(OPTION_KEYS.map((k) => `--${k}`));
   const tokens: string[] = [];
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i]!;
-    if (optionSet.has(tok) && i + 1 < rawTokens.length) {
-      tokens.push(`${tok}=${rawTokens[i + 1]!}`);
-      i++;
-      continue;
-    }
-    tokens.push(tok);
+    tokens.push(OPTION_FLAGS.has(tok) && i + 1 < rawTokens.length ? `${tok}=${rawTokens[++i]!}` : tok);
   }
   const detailed = yargsParser.detailed(tokens, {
     string: [...OPTION_KEYS],
-    // Each option takes the next word as its value, also when it starts with "-" ("--prefix -ai").
     narg: { trigger: 1, prefix: 1, reply: 1, interrupt: 1 },
     configuration: {
       "camel-case-expansion": false,
@@ -117,77 +96,59 @@ function parse(args: string): Parsed {
       "parse-numbers": false,
       "parse-positional-numbers": false,
       "short-option-groups": false,
-      // Unknown options stay positional, so a snapshot ref starting with "-" reaches the daemon's ref check.
       "unknown-options-as-args": true,
     },
   });
   let missing: OptionKey | null = null;
   if (detailed.error) {
     const m = MISSING_VALUE.exec(detailed.error.message);
-    if (!m || !(OPTION_KEYS as readonly string[]).includes(m[1]!)) {
-      throw detailed.error;
-    }
+    if (!m || !(OPTION_KEYS as readonly string[]).includes(m[1]!)) throw detailed.error;
     missing = m[1] as OptionKey;
   }
-  const argv = detailed.argv;
   const options: Parsed["options"] = {};
   let repeated: OptionKey | null = null;
   for (const key of OPTION_KEYS) {
-    const v: unknown = argv[key];
+    const v: unknown = detailed.argv[key];
     if (v !== undefined) {
-      if (Array.isArray(v)) {
-        repeated ??= key;
-      } else {
-        options[key] = String(v);
-      }
+      if (Array.isArray(v)) repeated ??= key;
+      else options[key] = String(v);
     }
   }
-  return { positional: argv._.map(String), options, repeated, missing };
+  return { positional: detailed.argv._.map(String), options, repeated, missing };
 }
 
-/** Text after the first `count` words of `args`, with its original spacing. */
 function restAfter(args: string, count: number): string {
   let rest = args.trimStart();
-  for (let i = 0; i < count; i++) {
-    rest = rest.replace(/^\S+\s*/, "");
-  }
+  for (let i = 0; i < count; i++) rest = rest.replace(/^\S+\s*/, "");
   return rest.trim();
 }
 
 function oneOf<T extends string>(key: string, value: string, allowed: readonly T[]): T {
-  if (!(allowed as readonly string[]).includes(value)) {
-    throw new CommandError(`--${key} 的取值只能是 ${allowed.join("、")}`);
-  }
+  if (!(allowed as readonly string[]).includes(value)) throw new CommandError(`--${key} 的取值只能是 ${allowed.join("、")}`);
   return value as T;
 }
 
-function describeBinding(b: BindingRow): string {
-  const prefix = b.trigger === "prefix" ? `，prefix=${b.prefix}` : "";
-  return `trigger=${b.trigger}${prefix}，reply=${b.replyMode}，interrupt=${b.interrupt}`;
+const describeBinding = (b: BindingRow): string =>
+  `trigger=${b.trigger}${b.trigger === "prefix" ? `，prefix=${b.prefix}` : ""}，reply=${b.replyMode}，interrupt=${b.interrupt}`;
+
+const time = (iso: string | null): string => (iso === null ? "无" : localDateTime(new Date(iso)));
+
+function formatPlatform(p: PlatformStatus): string {
+  return [
+    `  ${p.name}：${p.state}`,
+    ...(p.since ? [`自 ${time(p.since)}`] : []),
+    ...(p.lastDisconnectAt ? [`最近断开 ${time(p.lastDisconnectAt)}`] : []),
+    ...(p.lastReconnectAt ? [`最近重连 ${time(p.lastReconnectAt)}`] : []),
+    ...(p.lastError ? [`最近错误（${time(p.lastErrorAt)}）：${p.lastError}`] : []),
+  ].join("，");
 }
 
-function textResult(result: unknown): string {
-  const text = (result as { text?: unknown } | null)?.text;
-  if (typeof text !== "string") {
-    throw new Error(`bearbotd 的响应中没有 text：${JSON.stringify(result)}`);
-  }
-  return text;
-}
+const SIMPLE_DAEMON_CMDS = new Map<string, [string, object]>([
+  ["new", ["session", { action: "new" }]],
+  ["restart", ["restart", {}]],
+  ["resume", ["resume", {}]],
+]);
 
-function time(iso: string | null): string {
-  return iso === null ? "无" : localDateTime(new Date(iso));
-}
-
-export function formatPlatform(p: PlatformStatus): string {
-  let line = `  ${p.name}：${p.state}`;
-  if (p.since) line += `，自 ${time(p.since)}`;
-  if (p.lastDisconnectAt) line += `，最近断开 ${time(p.lastDisconnectAt)}`;
-  if (p.lastReconnectAt) line += `，最近重连 ${time(p.lastReconnectAt)}`;
-  if (p.lastError) line += `，最近错误（${time(p.lastErrorAt)}）：${p.lastError}`;
-  return line;
-}
-
-/** `/bb` commands (DESIGN 6.7). Only admins get an answer. */
 export class Commands {
   constructor(
     private readonly deps: {
@@ -226,93 +187,75 @@ export class Commands {
     }
   }
 
+  private async daemonText(method: string, params: object): Promise<string> {
+    const result = await this.deps.daemon.request(method, params);
+    const text = (result as { text?: unknown } | null)?.text;
+    if (typeof text !== "string") throw new Error(`bearbotd 的响应中没有 text：${JSON.stringify(result)}`);
+    return text;
+  }
+
   private async execute(ctx: CommandContext): Promise<string> {
     const p = parse(ctx.args);
     const [sub, ...rest] = p.positional;
-    // compact and repair take a free-text note (restAfter): option words in it belong to the note.
     if (sub !== "compact" && sub !== "repair" && p.repeated !== null) {
       throw new CommandError(`参数 --${p.repeated} 只能给一次`);
     }
-    const noOptions = (): void => {
-      const given = Object.keys(p.options);
-      if (given.length > 0) {
-        throw new CommandError(`/bb ${sub} 不接受参数 --${given[0]}`);
-      }
-      if (p.missing !== null) {
-        throw new CommandError(`/bb ${sub} 不接受参数 --${p.missing}`);
-      }
-    };
     const noExtra = (allowed: number): void => {
-      if (rest.length > allowed) {
-        throw new CommandError(`多余的参数：${rest.slice(allowed).join(" ")}`);
-      }
+      if (rest.length > allowed) throw new CommandError(`多余的参数：${rest.slice(allowed).join(" ")}`);
     };
+    const check = (allowed?: number): void => {
+      const bad = Object.keys(p.options)[0] ?? p.missing;
+      if (bad != null) throw new CommandError(`/bb ${sub} 不接受参数 --${bad}`);
+      if (allowed !== undefined) noExtra(allowed);
+    };
+
+    if (sub === undefined || sub === "help") return HELP_TEXT;
+    const simple = SIMPLE_DAEMON_CMDS.get(sub);
+    if (simple) {
+      check(0);
+      return this.daemonText(simple[0], simple[1]);
+    }
     switch (sub) {
-      case undefined:
-      case "help":
-        return HELP_TEXT;
       case "here":
-        noOptions();
-        noExtra(0);
+        check(0);
         return this.here(ctx);
       case "attach":
         noExtra(0);
         return this.attach(ctx, p.options, p.missing);
       case "detach":
-        noOptions();
-        noExtra(1);
+        check(1);
         return this.detach(ctx.channelId, rest[0]);
-      case "new":
-        noOptions();
-        noExtra(0);
-        return textResult(await this.deps.daemon.request("session", { action: "new" }));
       case "stop":
-        noOptions();
-        noExtra(0);
+        check(0);
         return this.stop();
       case "compact": {
         const instructions = restAfter(ctx.args, 1);
-        return textResult(
-          await this.deps.daemon.request("session", instructions === "" ? { action: "compact" } : { action: "compact", instructions }),
-        );
+        return this.daemonText("session", instructions === "" ? { action: "compact" } : { action: "compact", instructions });
       }
-      case "restart":
-        noOptions();
-        noExtra(0);
-        return textResult(await this.deps.daemon.request("restart", {}));
       case "status":
-        noOptions();
-        noExtra(0);
+        check(0);
         return this.status();
       case "repair": {
-        // Only the word "--force" right after "repair" in the original text is the option; the rest is the note.
         const afterSub = restAfter(ctx.args, 1);
         const force = /^--force(\s|$)/.test(afterSub);
         const note = force ? restAfter(afterSub, 1) : afterSub;
-        const params: { note?: string; force?: true } = {};
-        if (note !== "") params.note = note;
-        if (force) params.force = true;
-        return textResult(await this.deps.daemon.request("repair", params));
+        return this.daemonText("repair", { ...(note !== "" ? { note } : {}), ...(force ? { force: true as const } : {}) });
       }
-      case "resume":
-        noOptions();
-        noExtra(0);
-        return textResult(await this.deps.daemon.request("resume", {}));
-      case "rollback": {
-        noOptions();
-        noExtra(1);
-        const params: Record<string, string> = { requester: ctx.sender.identity, thread: ctx.threadId };
-        if (rest[0] !== undefined) params.snapshot = rest[0];
-        return textResult(await this.deps.daemon.request("rollback", params));
-      }
+      case "rollback":
+        check(1);
+        return this.daemonText("rollback", {
+          requester: ctx.sender.identity,
+          thread: ctx.threadId,
+          ...(rest[0] !== undefined ? { snapshot: rest[0] } : {}),
+        });
       case "snapshot":
-        noOptions();
+        check();
         return this.snapshot(rest);
       case "admin":
-        noOptions();
+        check();
         return this.admin(ctx, rest);
       case "classifier":
-        noOptions();
+        check();
         return this.classifier(ctx, rest);
       default:
         throw new CommandError(`未知的命令：/bb ${sub}，发送 /bb help 查看命令列表`);
@@ -334,23 +277,16 @@ export class Commands {
 
   private attach(ctx: CommandContext, options: Parsed["options"], missing: OptionKey | null): string {
     const { repo, notifier } = this.deps;
-    if (missing !== null) {
-      throw new CommandError(`参数 --${missing} 需要一个值`);
-    }
+    if (missing !== null) throw new CommandError(`参数 --${missing} 需要一个值`);
     for (const [key, value] of Object.entries(options)) {
-      if (value === "") {
-        throw new CommandError(`参数 --${key} 需要一个值`);
-      }
+      if (value === "") throw new CommandError(`参数 --${key} 需要一个值`);
     }
     const existing = repo.binding(ctx.channelId);
     const trigger = options.trigger !== undefined ? oneOf("trigger", options.trigger, TRIGGERS) : (existing?.trigger ?? (ctx.isDM ? "all" : "mention"));
     const replyMode = options.reply !== undefined ? oneOf("reply", options.reply, REPLY_MODES) : (existing?.replyMode ?? "final");
-    const interrupt =
-      options.interrupt !== undefined ? oneOf("interrupt", options.interrupt, INTERRUPTS) : (existing?.interrupt ?? "queue");
+    const interrupt = options.interrupt !== undefined ? oneOf("interrupt", options.interrupt, INTERRUPTS) : (existing?.interrupt ?? "queue");
     const prefix = options.prefix ?? existing?.prefix ?? null;
-    if (trigger === "prefix" && (prefix === null || prefix === "")) {
-      throw new CommandError("trigger 为 prefix 时需要用 --prefix 指定前缀");
-    }
+    if (trigger === "prefix" && !prefix) throw new CommandError("trigger 为 prefix 时需要用 --prefix 指定前缀");
     repo.putBinding({
       channelId: ctx.channelId,
       platform: ctx.platform,
@@ -363,15 +299,12 @@ export class Commands {
     });
     notifier.bindingsChanged();
     const b = repo.binding(ctx.channelId)!;
-    const name = b.channelName ? `（${b.channelName}）` : "";
-    return `${existing ? "已更新绑定" : "已绑定"} ${b.channelId}${name}：${describeBinding(b)}`;
+    return `${existing ? "已更新绑定" : "已绑定"} ${b.channelId}${b.channelName ? `（${b.channelName}）` : ""}：${describeBinding(b)}`;
   }
 
   private detach(currentChannel: string, target?: string): string {
     const channelId = target ?? currentChannel;
-    if (channelId === CONSOLE_CHANNEL) {
-      throw new CommandError("控制台频道始终绑定");
-    }
+    if (channelId === CONSOLE_CHANNEL) throw new CommandError("控制台频道始终绑定");
     if (!this.deps.repo.deleteBinding(channelId)) {
       throw new CommandError(target === undefined ? "当前频道没有绑定" : `频道 ${channelId} 没有绑定`);
     }
@@ -381,10 +314,8 @@ export class Commands {
 
   private async stop(): Promise<string> {
     const turn = this.deps.agentState.turn;
-    const text = textResult(await this.deps.daemon.request("session", { action: "abort" }));
-    if (!turn.active) {
-      return text;
-    }
+    const text = await this.daemonText("session", { action: "abort" });
+    if (!turn.active) return text;
     if (turn.origin === null) {
       return `${text}\n该回合由扩展发起，没有回复目标（角色 ${turn.role}，开始于 ${time(turn.startedAt)}）`;
     }
@@ -403,44 +334,38 @@ export class Commands {
       lines.push(`无法取得 bearbotd 的状态：${errorText(e)}`);
     }
     if (info) {
-      lines.push(`agent：${info.state}${info.reason ? `（${info.reason}）` : ""}`);
-      if (info.pid !== null) {
-        lines.push(`进程：pid ${info.pid}，启动于 ${time(info.startedAt)}，重启 ${info.restarts} 次，窗口内意外退出 ${info.crashesInWindow} 次`);
-      } else {
-        lines.push(`进程：没有运行，重启 ${info.restarts} 次，窗口内意外退出 ${info.crashesInWindow} 次`);
-      }
-      if (info.probationUntil) lines.push(`观察期：至 ${time(info.probationUntil)}`);
-      lines.push(`会话：${info.sessionId ?? "无"}`);
-      lines.push(`快照：当前 ${info.runningSnapshot ?? "无"}，last-good ${info.lastGood ?? "无"}`);
-      if (info.pendingApply) lines.push(`待应用：${info.pendingApply.snapshot}：${info.pendingApply.summary}`);
       lines.push(
+        `agent：${info.state}${info.reason ? `（${info.reason}）` : ""}`,
+        info.pid !== null
+          ? `进程：pid ${info.pid}，启动于 ${time(info.startedAt)}，重启 ${info.restarts} 次，窗口内意外退出 ${info.crashesInWindow} 次`
+          : `进程：没有运行，重启 ${info.restarts} 次，窗口内意外退出 ${info.crashesInWindow} 次`,
+        ...(info.probationUntil ? [`观察期：至 ${time(info.probationUntil)}`] : []),
+        `会话：${info.sessionId ?? "无"}`,
+        `快照：当前 ${info.runningSnapshot ?? "无"}，last-good ${info.lastGood ?? "无"}`,
+        ...(info.pendingApply ? [`待应用：${info.pendingApply.snapshot}：${info.pendingApply.summary}`] : []),
         info.incident
           ? `当前故障：${info.incident.id}，触发：${info.incident.trigger}，已尝试修复 ${info.incident.attempts} 次`
           : "当前故障：无",
-      );
-      lines.push(
         info.maintenance
           ? `维护状态：${info.maintenance.reason}${info.maintenance.incidentId ? `（故障 ${info.maintenance.incidentId}）` : ""}，开始于 ${time(info.maintenance.since)}`
           : "维护状态：否",
+        ...(info.rollback
+          ? [`回滚记录：#${info.rollback.id}，目标 ${info.rollback.target}，${info.rollback.notified ? "已通知 agent" : "尚未通知 agent"}`]
+          : []),
+        `控制台：${info.console ? "启用" : "没有启用"}`,
       );
-      if (info.rollback) {
-        lines.push(`回滚记录：#${info.rollback.id}，目标 ${info.rollback.target}，${info.rollback.notified ? "已通知 agent" : "尚未通知 agent"}`);
-      }
-      lines.push(`控制台：${info.console ? "启用" : "没有启用"}`);
     } else if (agentState.state !== null) {
       lines.push(`agent（gateway 最近收到的状态）：${agentState.state}${agentState.reason ? `（${agentState.reason}）` : ""}`);
     }
     const turn = agentState.turn;
-    lines.push(turn.active ? `当前回合：${turn.origin ?? "扩展发起"}，角色 ${turn.role}，开始于 ${time(turn.startedAt)}` : "当前回合：无");
-    lines.push("平台：");
-    for (const p of platforms.statuses()) {
-      lines.push(formatPlatform(p));
-    }
     const bindings = repo.bindings();
-    lines.push(`绑定的频道（${bindings.length}）：`);
-    for (const b of bindings) {
-      lines.push(`  ${b.channelId}${b.channelName ? `（${b.channelName}）` : ""}：${describeBinding(b)}`);
-    }
+    lines.push(
+      turn.active ? `当前回合：${turn.origin ?? "扩展发起"}，角色 ${turn.role}，开始于 ${time(turn.startedAt)}` : "当前回合：无",
+      "平台：",
+      ...platforms.statuses().map(formatPlatform),
+      `绑定的频道（${bindings.length}）：`,
+      ...bindings.map((b) => `  ${b.channelId}${b.channelName ? `（${b.channelName}）` : ""}：${describeBinding(b)}`),
+    );
     return lines.join("\n");
   }
 
@@ -448,12 +373,12 @@ export class Commands {
     const [action, ref, ref2, ...extra] = rest;
     if (action === "list") {
       if (rest.length > 1) throw new CommandError(`多余的参数：${rest.slice(1).join(" ")}`);
-      return textResult(await this.deps.daemon.request("snapshot.list", {}));
+      return this.daemonText("snapshot.list", {});
     }
     if (action === "diff") {
       if (ref === undefined) throw new CommandError("用法：/bb snapshot diff <引用> [引用]");
       if (extra.length > 0) throw new CommandError(`多余的参数：${extra.join(" ")}`);
-      return textResult(await this.deps.daemon.request("snapshot.diff", ref2 === undefined ? { ref } : { ref, ref2 }));
+      return this.daemonText("snapshot.diff", ref2 === undefined ? { ref } : { ref, ref2 });
     }
     throw new CommandError("用法：/bb snapshot list 或 /bb snapshot diff <引用> [引用]");
   }
@@ -461,57 +386,34 @@ export class Commands {
   private admin(ctx: CommandContext, rest: string[]): string {
     const { repo, notifier } = this.deps;
     const [action, target, ...extra] = rest;
-    if (extra.length > 0) {
-      throw new CommandError(`多余的参数：${extra.join(" ")}`);
-    }
+    if (extra.length > 0) throw new CommandError(`多余的参数：${extra.join(" ")}`);
     switch (action) {
       case "list": {
         if (target !== undefined) throw new CommandError(`多余的参数：${target}`);
-        const lines = ["管理员："];
-        for (const a of repo.adminInfos()) {
+        const rows = repo.adminInfos().map((a) => {
           const name = a.displayName ? `（${a.displayName}）` : "";
-          if (a.builtin) {
-            lines.push(`  ${a.identity}${name}：内置，通知会话串 ${a.notifyThread}`);
-          } else {
-            lines.push(
-              `  ${a.identity}${name}：通知会话串 ${a.notifyThread ?? "无"}，由 ${a.addedBy ?? "未知"} 添加于 ${time(a.addedAt)}`,
-            );
-          }
-        }
-        if (lines.length === 1) lines.push("  （无）");
-        return lines.join("\n");
+          return a.builtin
+            ? `  ${a.identity}${name}：内置，通知会话串 ${a.notifyThread}`
+            : `  ${a.identity}${name}：通知会话串 ${a.notifyThread ?? "无"}，由 ${a.addedBy ?? "未知"} 添加于 ${time(a.addedAt)}`;
+        });
+        return ["管理员：", ...(rows.length > 0 ? rows : ["  （无）"])].join("\n");
       }
       case "add": {
-        let identity: string;
-        let name: string | null = null;
-        if (target !== undefined) {
-          identity = target;
-        } else if (ctx.replyTarget) {
-          identity = ctx.replyTarget.identity;
-          name = ctx.replyTarget.name;
-        } else {
-          throw new CommandError("用法：/bb admin add <身份>，或回复某人的消息发送 /bb admin add");
-        }
-        if (identity === CONSOLE_OPERATOR) {
-          throw new CommandError("console:operator 是内置管理员，不需要添加");
-        }
+        const identity = target ?? ctx.replyTarget?.identity;
+        const name = target === undefined ? (ctx.replyTarget?.name ?? null) : null;
+        if (identity === undefined) throw new CommandError("用法：/bb admin add <身份>，或回复某人的消息发送 /bb admin add");
+        if (identity === CONSOLE_OPERATOR) throw new CommandError("console:operator 是内置管理员，不需要添加");
         if (!IDENTITY.test(identity)) {
           throw new CommandError(`身份格式不正确：${identity}，应为 <平台>:<用户 id>，例如 telegram:123456`);
         }
-        if (!repo.addAdmin({ identity, displayName: name, addedBy: ctx.sender.identity })) {
-          return `${identity} 已经是管理员`;
-        }
+        if (!repo.addAdmin({ identity, displayName: name, addedBy: ctx.sender.identity })) return `${identity} 已经是管理员`;
         notifier.adminsChanged();
         return `已添加管理员 ${identity}${name ? `（${name}）` : ""}`;
       }
       case "remove": {
         if (target === undefined) throw new CommandError("用法：/bb admin remove <身份>");
-        if (target === CONSOLE_OPERATOR) {
-          throw new CommandError("内置管理员 console:operator 不能移除");
-        }
-        if (!repo.removeAdmin(target)) {
-          throw new CommandError(`${target} 不是管理员`);
-        }
+        if (target === CONSOLE_OPERATOR) throw new CommandError("内置管理员 console:operator 不能移除");
+        if (!repo.removeAdmin(target)) throw new CommandError(`${target} 不是管理员`);
         notifier.adminsChanged();
         return `已移除管理员 ${target}`;
       }
@@ -531,11 +433,12 @@ export class Commands {
         const source = setting
           ? `数据库设置，${setting.updatedBy} 修改于 ${localDateTime(new Date(setting.updatedAt))}`
           : "配置文件默认值";
-        const lines = [`classifier：${info.enabled ? "开启" : "关闭"}（${source}）`, "规则："];
-        for (const r of info.rules) lines.push(`  ${r.action} ${r.pattern}`);
-        if (info.rules.length === 0) lines.push("  （无）");
-        lines.push(`CLASSIFIER.md：${this.rulesFile(cfg.workspaceDir)}`);
-        return lines.join("\n");
+        return [
+          `classifier：${info.enabled ? "开启" : "关闭"}（${source}）`,
+          "规则：",
+          ...(info.rules.length > 0 ? info.rules.map((r) => `  ${r.action} ${r.pattern}`) : ["  （无）"]),
+          `CLASSIFIER.md：${this.rulesFile(cfg.workspaceDir)}`,
+        ].join("\n");
       }
       case "on":
       case "off":
@@ -553,10 +456,10 @@ export class Commands {
         if (patterns.length === 0) throw new CommandError("用法：/bb classifier clear <工具模式…>");
         const { removed, missing } = repo.clearRules(patterns);
         if (removed.length > 0) notifier.classifierChanged();
-        const parts: string[] = [];
-        if (removed.length > 0) parts.push(`已删除规则：${removed.join("、")}`);
-        if (missing.length > 0) parts.push(`没有这些规则：${missing.join("、")}`);
-        return parts.join("\n");
+        return [
+          ...(removed.length > 0 ? [`已删除规则：${removed.join("、")}`] : []),
+          ...(missing.length > 0 ? [`没有这些规则：${missing.join("、")}`] : []),
+        ].join("\n");
       }
       default:
         throw new CommandError("用法：/bb classifier status | on | off | allow <工具模式…> | deny <工具模式…> | clear <工具模式…>");
@@ -568,9 +471,7 @@ export class Commands {
     try {
       st = lstatSync(join(workspaceDir, "CLASSIFIER.md"));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-        return "不存在";
-      }
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return "不存在";
       throw e;
     }
     const kind = st.isFile() ? "普通文件" : st.isSymbolicLink() ? "符号链接" : st.isDirectory() ? "目录" : "其他类型的文件";

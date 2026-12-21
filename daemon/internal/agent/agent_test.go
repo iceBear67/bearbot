@@ -35,10 +35,6 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// TestSubscribeSeesTheNewestState (contracts 6 GET /v1/bridge/events): an events connection opened while the state
-// changes starts with the new state or receives the change, so its last state record is always the current state.
-// The supervisor and its gateway link are real; the gateway is not started (AgentStateChanged only queues the
-// agent.state request).
 func TestSubscribeSeesTheNewestState(t *testing.T) {
 	e := testenv.New(t)
 	u := e.Users(t)
@@ -155,7 +151,6 @@ func TestExitedProcessNotMarkedExpectedOnStopOrRollback(t *testing.T) {
 		t.Fatalf("unexpected exit not recorded: lastExit=%v crashes=%v", st.Deliver.LastExit, st.Crashes)
 	}
 
-	// Test monitor when ap.p.Done() and rollbackCh are ready concurrently.
 	p2, err := proc.Start(proc.Spec{
 		Path:      "/bin/sh",
 		Args:      []string{"-c", "exit 1"},
@@ -240,7 +235,6 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Modify ext.ts and add extra.ts after init.
 	if err := os.WriteFile(extFile, []byte("v2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +256,6 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 	s.cur = &agentProc{gen: 1}
 	s.mu.Unlock()
 
-	// 1. Explicit empty paths []string{} must restore nothing.
 	res, err := s.SnapshotRestore(ctx, snapshot.InitTag, []string{})
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +269,6 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 		t.Fatalf("empty paths modified files: ext=%q extra=%q", gotExt, gotExtra)
 	}
 
-	// 2. Specific path restores only that path.
 	res2, err := s.SnapshotRestore(ctx, snapshot.InitTag, []string{"workspace/.pi/extensions/ext.ts"})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +284,6 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 		t.Fatalf("extra.ts should still exist: %v", err)
 	}
 
-	// 3. Nil paths restores all restart-effective paths, removing extra.ts.
 	res3, err := s.SnapshotRestore(ctx, snapshot.InitTag, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -349,13 +340,11 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 		t.Fatalf("RequireGen = %d, %v", gen1, err)
 	}
 
-	// Process 1 exits and finishExit clears s.cur.
 	_ = p1.Stop(time.Second)
 	if err := s.afterExit(ap1); err != nil {
 		t.Fatal(err)
 	}
 
-	// Late request from gen1 must be rejected with ConflictError without writing pending turn.
 	if _, err := s.ClassifierTurnStart(gen1, "turn-late", []string{"u1"}); err == nil {
 		t.Fatal("late ClassifierTurnStart succeeded, want error")
 	} else if varErr := (*ConflictError)(nil); !errors.As(err, &varErr) {
@@ -368,7 +357,6 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 		t.Fatalf("state.ClassifierTurn = %+v, want nil", st.ClassifierTurn)
 	}
 
-	// Start process 2 (gen 2).
 	p2, err := proc.Start(proc.Spec{Path: "/bin/sh", Args: []string{"-c", "sleep 5"}, Dir: e.Paths.WorkspaceDir, StdinPipe: true})
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +378,6 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 	if _, err := s.ClassifierTurnStart(gen2, "turn-new", []string{"u2"}); err != nil {
 		t.Fatalf("gen2 ClassifierTurnStart = %v", err)
 	}
-	// Late ClassifierTurnEnd from gen1 must also be rejected.
 	if _, err := s.ClassifierTurnEnd(gen1, "turn-new"); err == nil {
 		t.Fatal("late ClassifierTurnEnd succeeded, want error")
 	}

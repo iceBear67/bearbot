@@ -1,7 +1,3 @@
-// Slack events through the real Slack adapter of the gateway, fed with routeSocketEvent(body, "events_api", ack), the
-// call its socket mode loop makes for every envelope, on a real Chat with the gateway's Ingest, Commands, Repo and
-// database. The tokens are made up, so the adapter's own Web API calls fail and are only logged; `chat` is unset on
-// the adapter until initialize(), which is why the test sets `botUserId` and lets the adapter parse users by id.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { Chat, type WebhookOptions } from "chat";
@@ -23,7 +19,6 @@ import { Repo } from "../src/repo.ts";
 import { createSqliteState } from "../src/state/sqlite-state.ts";
 import { Tokens } from "../src/tokens.ts";
 
-/** The protected socket mode entry point, called the way @slack/socket-mode calls it for every envelope. */
 type SocketFeed = {
   routeSocketEvent(
     body: Record<string, unknown>,
@@ -52,8 +47,6 @@ let bot: Chat;
 let eventId = 1;
 
 beforeAll(async () => {
-  // Socket mode never connects in the test: the Web API address points at a closed local port, so auth and socket
-  // startup fail fast and are only logged by the ConnectLoop.
   process.env.SLACK_API_URL = "http://127.0.0.1:9/";
   root = mkdtempSync("/tmp/bbslack");
   mkdirSync(join(root, "ws"));
@@ -79,7 +72,6 @@ beforeAll(async () => {
       platforms: { slack: { botToken: "xoxb-not-a-real-token", appToken: "xapp-not-a-real-token" } },
     }),
   );
-  // The same objects main.ts builds; the sockets are not opened, so bearbotd counts as not connected.
   const logger = createLogger("silent");
   const chatLogger = toChatLogger(logger);
   db = openDb(cfg.database);
@@ -112,9 +104,6 @@ beforeAll(async () => {
   bot.onNewMessage(/[\s\S]*/, (thread, message) => ingest.message(thread, message));
   bot.onSlashCommand((event) => ingest.command(event));
   bot.onMessageUpdated((thread, message) => ingest.message(thread, message));
-  // initialize() starts the connection loop in the background and never rejects; the socket never connects. The
-  // bot user id is what the adapter's own auth.test would have filled in, without which it cannot tell the bot's
-  // own messages apart.
   (platforms.slack as unknown as { _botUserId: string })._botUserId = BOT_USER_ID;
   (platforms.slack as unknown as { _botId: string })._botId = BOT_ID;
   await bot.initialize();
@@ -132,7 +121,6 @@ beforeEach(() => {
   repo.setClassifierEnabled(true, "test");
 });
 
-/** A Slack message event body as socket mode delivers it inside `events_api`. */
 type SlackEvent = {
   type?: string;
   subtype?: string;
@@ -148,7 +136,6 @@ type SlackEvent = {
   previous_message?: Record<string, unknown>;
 };
 
-/** Feeds one socket mode envelope and waits for the handlers. */
 async function feed(event: SlackEvent, retryNum?: number): Promise<void> {
   const tasks: Promise<unknown>[] = [];
   const body = { type: "event_callback", team_id: "T_BEARBOT", event_id: `Ev${eventId++}`, event: { type: "message", ...event } };
@@ -162,7 +149,6 @@ async function feed(event: SlackEvent, retryNum?: number): Promise<void> {
   await Promise.all(tasks);
 }
 
-/** A member message. */
 function message(text: string, extra: Partial<SlackEvent> = {}): SlackEvent {
   const ts = `${Date.now() / 1000}`;
   return { type: "message", user: ALICE, channel: CHANNEL, channel_type: "channel", ts, text, ...extra };
@@ -230,7 +216,6 @@ test("a DM is a DM even when the channel has no thread timestamp", async () => {
   const row = rows().find((r) => r.payload.text === "在吗")!;
   expect(row.threadId).toBe("slack:D_DIRECT:");
   expect(row.payload.channel.isDM).toBe(true);
-  // In a DM a binding with the mention trigger still fires without a mention.
   expect(row.payload.trigger).toBe(true);
 });
 
@@ -238,7 +223,6 @@ test("a Slack token claimed by a DM makes the sender an admin; identities are sl
   const { token } = tokens.create(600_000);
   await feed({ type: "message", user: ALICE, channel: "D_CLAIM", channel_type: "im", ts: "1720000300.000100", text: token });
   expect(repo.adminIdentities()).toEqual([`slack:${ALICE}`]);
-  // The token message is not recorded as an inbound message.
   expect(rows().some((r) => r.payload.channel.id === "slack:D_CLAIM")).toBe(false);
 });
 
@@ -246,7 +230,6 @@ test("/bb in plain text works without a registered Slack slash command", async (
   repo.putAdmin({ identity: `slack:${ALICE}`, displayName: "Alice", notifyThread: "slack:D_ADMIN", addedBy: "test" });
   await feed({ type: "message", user: ALICE, channel: "D_ADMIN", channel_type: "im", ts: "1720000400.000100", text: "/bb classifier off" });
   expect(repo.classifier().enabled).toBe(false);
-  // The /bb command is not recorded as an inbound message.
   expect(rows().some((r) => r.payload.channel.id === "slack:D_ADMIN")).toBe(false);
 });
 
@@ -274,7 +257,6 @@ test("an edited Slack message is recorded with edited: true and never triggers; 
   expect(edited.payload.edited).toBe(true);
   expect(edited.payload.trigger).toBe(false);
 
-  // The same event delivered again as a retry (retry_num > 0) is dropped by the adapter's event dedupe.
   const twice = message(`<@${BOT_USER_ID}> 只出现一次`, { ts: "1720000500.000300" });
   await feed(twice);
   await feed(twice, 1);
@@ -299,7 +281,6 @@ test("replyTo to a Slack message that is not in message_log fails before anythin
   });
   const target = "slack:C_BEARBOT_REPLY:1720000700.000100";
   const before = log.inboundAfter(0, 1000).length;
-  // The Web API refuses the send, so a successful lookup of a known message would fail with a Slack error instead.
   await expect(outbound.post(target, { text: "回答", replyTo: "1720000799.000000" })).rejects.toThrow(
     "找不到要回复的消息：1720000799.000000",
   );
@@ -356,11 +337,9 @@ test("Slack replyTo resolves channel targets, thread replies, and DM top-level m
   await feed({ type: "message", user: BOB, channel: "C_REPLY_TARGET", channel_type: "channel", ts: replyTs, thread_ts: rootTs, text: "线程回复" });
   await feed({ type: "message", user: ALICE, channel: "D_REPLY_DM", channel_type: "im", ts: dmTs, text: "私聊顶层" });
 
-  // Channel target finds both top-level and thread reply messages.
   expect(log.findMessageInChannel("slack:C_REPLY_TARGET", rootTs)?.threadId).toBe(`slack:C_REPLY_TARGET:${rootTs}`);
   expect(log.findMessageInChannel("slack:C_REPLY_TARGET", replyTs)?.threadId).toBe(`slack:C_REPLY_TARGET:${rootTs}`);
 
-  // Channel target with replyTo finds the message and proceeds to Web API (ECONNREFUSED, not 找不到要回复的消息).
   await expect(outbound.post("slack:C_REPLY_TARGET", { text: "回复顶层", replyTo: rootTs })).rejects.toThrow(/ECONNREFUSED|request error/i);
   await expect(outbound.post(`slack:C_REPLY_TARGET:${rootTs}`, { text: "回复线程内", replyTo: replyTs })).rejects.toThrow(
     /ECONNREFUSED|request error/i,
@@ -391,11 +370,9 @@ test("Slack !steer with leading @bot mention preserves body and other @mentions 
   expect(steered.payload.trigger).toBe(true);
   expect(steered.payload.text).toBe(`补充一句 @${BOB}`);
 
-  // !steer@other_bot is ignored.
   await feed(message(`<@${BOT_USER_ID}> !steer@other_bot 忽略这条`, { ts: "1720000900.000200" }));
   expect(rows().some((r) => r.payload.id === "1720000900.000200")).toBe(false);
 
-  // Formatted *!steer* is not treated as steer.
   await feed(message(`<@${BOT_USER_ID}> *!steer* 带格式`, { ts: "1720000900.000300" }));
   expect(rows().find((r) => r.payload.id === "1720000900.000300")?.payload.steer).toBeUndefined();
 });

@@ -1,7 +1,3 @@
-// Test side of the protocols against the built gateway process: the tests send the requests and notifications
-// bearbotd (gateway-ctl.sock, console fds) and bearbot-im (gateway.sock) send. Requests from the gateway to
-// bearbotd are only recorded and get no answer; /bb commands that need bearbotd's answer are tested in daemon/e2e
-// with the real bearbotd.
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -11,10 +7,8 @@ import { fileURLToPath } from "node:url";
 
 export const GATEWAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const MAIN_JS = join(GATEWAY_DIR, "dist", "main.js");
-/** Time zone of the gateway processes; dates the gateway computes (inbox/, console-files/) use it. */
 export const GATEWAY_TZ = process.env.TZ ?? "Asia/Shanghai";
 
-/** YYYY-MM-DD of `date` in the gateway's time zone. */
 export function gatewayDate(date = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: GATEWAY_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
 }
@@ -37,7 +31,6 @@ export type Env = {
   config: Record<string, unknown>;
 };
 
-/** A fresh root under /tmp (unix socket paths must stay short). */
 export function makeEnv(overrides: Record<string, unknown> = {}): Env {
   const root = mkdtempSync("/tmp/bbgw");
   const workspace = join(root, "ws");
@@ -92,7 +85,6 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/** Polls `check` until it returns a value other than undefined. */
 export async function waitFor<T>(what: string, check: () => T | undefined, timeoutMs = 10_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -114,7 +106,6 @@ export function stripAnsi(s: string): string {
   return s.replace(ANSI, "");
 }
 
-/** The gateway process with the console on two pipes (line mode), like bearbotd starts it with `docker run -i`. */
 export class GatewayProcess {
   readonly child: ChildProcess;
   consoleOut = "";
@@ -163,7 +154,6 @@ export class GatewayProcess {
     this.consoleIn.end();
   }
 
-  /** Waits until the console output after `from` matches; returns the match. */
   async waitConsole(pattern: RegExp, from = 0, timeoutMs = 10_000): Promise<RegExpMatchArray> {
     return waitFor(`console output ${pattern} in:\n${this.consoleOut.slice(from)}\n--- log tail ---\n${this.logOut.slice(-3000)}`, () => {
       const m = this.consoleOut.slice(from).match(pattern);
@@ -204,11 +194,6 @@ export class RpcCallError extends Error {
 
 type Notification = { method: string; params: any };
 
-/**
- * Newline-delimited JSON-RPC 2.0 peer used by the tests. On gateway-ctl.sock it connects like bearbotd (ids
- * "d<n>"); requests from the gateway are recorded in `requests` and answered only when a test calls `respond`. On
- * gateway.sock it connects like bearbot-im (numeric ids).
- */
 export class RpcPeer {
   private buffer = "";
   private nextId = 1;
@@ -290,12 +275,10 @@ export class RpcPeer {
     return waitFor(`request ${method}`, () => this.requests.find((r) => r.method === method)?.params, timeoutMs);
   }
 
-  /** The `n`th request (from 0) of `method` from the gateway, with the id to answer it with `respond`. */
   async waitRequestEntry(method: string, n = 0, timeoutMs = 10_000): Promise<{ id: string | number; params: any }> {
     return waitFor(`request ${method} #${n}`, () => this.requests.filter((r) => r.method === method)[n], timeoutMs);
   }
 
-  /** Answers a request from the gateway with a result or with a -32000 error. */
   respond(id: string | number, answer: { result: unknown } | { error: string }): void {
     const body = "result" in answer ? { result: answer.result } : { error: { code: -32000, message: answer.error } };
     this.socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`);
@@ -328,7 +311,6 @@ export class RpcPeer {
   }
 }
 
-/** Connects as bearbotd: hello, then agent.state like the daemon does after every hello. */
 export async function connectDaemon(env: Env, state = "running"): Promise<RpcPeer> {
   const ctl = await RpcPeer.connect(env.ctlSocket, "d");
   await ctl.request("hello", {});
@@ -336,7 +318,6 @@ export async function connectDaemon(env: Env, state = "running"): Promise<RpcPee
   return ctl;
 }
 
-/** Connects as bearbot-im and sends hello. */
 export async function connectBridge(env: Env, ackedSeq?: number, done?: number[]): Promise<{ peer: RpcPeer; hello: any }> {
   const peer = await RpcPeer.connect(env.gatewaySocket);
   const hello = await peer.request("hello", { ...(ackedSeq === undefined ? {} : { ackedSeq }), ...(done === undefined ? {} : { done }) });

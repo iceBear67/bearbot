@@ -9,7 +9,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// probationUntil returns the probation end of state.json; the test fails when there is none.
 func (b *bed) probationUntil() time.Time {
 	b.t.Helper()
 	st := b.state()
@@ -19,7 +18,6 @@ func (b *bed) probationUntil() time.Time {
 	return *st.ProbationUntil
 }
 
-// requireProbation checks that state.json and GET /v1/status show the probation end.
 func (b *bed) requireProbation(end time.Time) {
 	b.t.Helper()
 	if got := b.probationUntil(); !got.Equal(end) {
@@ -35,7 +33,6 @@ func (b *bed) requireProbation(end time.Time) {
 	}
 }
 
-// requireNoProbation checks that state.json and GET /v1/status show no probation.
 func (b *bed) requireNoProbation() {
 	b.t.Helper()
 	if st := b.state(); st.ProbationUntil != nil || st.LastGoodPending {
@@ -52,7 +49,6 @@ func (b *bed) lastGoodIs(ref string) bool {
 	return code == 200 && info.LastGood != nil && *info.LastGood == ref
 }
 
-// lastGoodMovesAt checks that last-good is not ref one second before end and is ref within two seconds after end.
 func (b *bed) lastGoodMovesAt(ref string, end time.Time) {
 	b.t.Helper()
 	if time.Until(end) < 2*time.Second {
@@ -68,15 +64,6 @@ func (b *bed) lastGoodMovesAt(ref string, end time.Time) {
 	}
 }
 
-// TestProbationWindowAcrossRestarts (DESIGN 5.4 观察期, 5.2 step 9, 5.9 runningSnapshot): the probation after an apply,
-// a resume or a rollback ends at a fixed time, the ready time of that start plus [agent] probation, stored in
-// state.json.
-//   - `bearbotd restart` inside the probation keeps the end, and last-good moves at it;
-//   - `/bb restart` keeps it too, and a SIGKILL of the restarted process before the end opens an incident
-//     (观察期内退出);
-//   - bearbotd stopped with SIGTERM and started again before the end keeps it;
-//   - bearbotd started again after the end does not run in probation: a SIGKILL restarts the agent, and last-good
-//     moves after a continuous run of [agent] probation.
 func TestProbationWindowAcrossRestarts(t *testing.T) {
 	const probation = 25 * time.Second
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
@@ -84,7 +71,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
 	b.waitState("running", 90*time.Second)
 
-	// The end of the probation of apply/1 is the ready time of the apply restart plus probation.
 	b.ext("good.ts", goodExtension)
 	applying := time.Now()
 	b.apply("第一次应用", "apply/1")
@@ -95,8 +81,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	}
 	b.requireProbation(end)
 
-	// bearbotd restart inside the probation keeps the end: a probation that began again at the restart would end at
-	// least 5 s later.
 	time.Sleep(5 * time.Second)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 已重启") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -109,7 +93,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	b.lastGoodMovesAt("apply/1", end)
 	b.requireNoProbation()
 
-	// /bb restart inside the probation of apply/2 keeps its end; a SIGKILL before the end opens an incident.
 	b.ext("good2.ts", commandExtension("e2e-good-2"))
 	b.apply("第二次应用", "apply/2")
 	b.waitRunningWith(*restarted.PID, "apply/2", 60*time.Second)
@@ -137,8 +120,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 		t.Fatal("last-good moved although the probation of apply/2 ended with an incident")
 	}
 
-	// resume begins a probation; bearbotd stopped with SIGTERM and started again before its end keeps it, and the
-	// incident closes at the end.
 	if out, stderr, code := b.cli("resume"); code != 0 || !strings.Contains(out, "agent 已启动，进入观察期") {
 		t.Fatalf("resume: %d %s %s", code, out, stderr)
 	}
@@ -158,7 +139,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 		t.Fatalf("incident after the probation of resume/1: %+v", rec)
 	}
 
-	// The end of the probation of apply/3 passes while bearbotd is stopped: the next start is not in probation.
 	b.ext("good3.ts", commandExtension("e2e-good-3"))
 	b.apply("第三次应用", "apply/3")
 	b.waitRunningWith(0, "apply/3", 60*time.Second)
@@ -180,7 +160,6 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	if info.CrashesInWindow != 1 || info.Incident != nil {
 		t.Fatalf("status after the SIGKILL: %+v", info)
 	}
-	// last-good moves after the first continuous run of probation since bearbotd started.
 	time.Sleep(time.Until(ready.Add(probation - 2*time.Second)))
 	if b.lastGoodIs("apply/3") {
 		t.Fatal("last-good moved before a continuous run of probation")

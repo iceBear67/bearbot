@@ -20,7 +20,6 @@ export default function (_pi: ExtensionAPI) {
 }
 `
 
-// hookScript writes the BEARBOT_* variables of a maintenance hook into out.
 func hookScript(out string) string {
 	return "#!/bin/sh\nenv | grep '^BEARBOT_' | sort > " + out + "\necho hook done\n"
 }
@@ -71,10 +70,6 @@ func (b *bed) waitMaintenance(timeout time.Duration) string {
 	return *b.state().Maintenance.IncidentID
 }
 
-// TestStartFailureMaintenanceResumeRollback: an extension that throws in its factory makes the restart fail; the
-// incident's recovery cannot run without credentials, so the bot enters the maintenance state (the on_enter hook
-// runs, the administrators are notified). resume fails again; rollback without an apply needs a snapshot; rollback
-// to init removes the extension, the agent runs in probation and the incident is closed afterwards.
 func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	var enterOut, exitOut string
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
@@ -121,7 +116,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	d.WaitOutputContains(t, 20*time.Second, "bearbot 进入维护状态")
 	d.WaitOutputContains(t, 20*time.Second, "agent：repairing → maintenance")
 
-	// Trigger messages in maintenance get the maintenance notice, once per channel during the maintenance state.
 	const notice = "bearbot 正在修复，暂时无法回复。"
 	skip := len(d.Output())
 	d.Send(t, "维护期间的第一条消息")
@@ -132,7 +126,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 		t.Fatalf("%d maintenance notices for two messages:\n%s", n, strings.Join(d.Output()[skip:], "\n"))
 	}
 
-	// agent.sock refuses everything in maintenance.
 	var errBody map[string]string
 	if code := b.call("POST", "/v1/check", map[string]any{}, &errBody); code != 409 || errBody["error"] != "当前状态为 maintenance，不接受这个请求" {
 		t.Fatalf("check in maintenance: %d %v", code, errBody)
@@ -145,13 +138,11 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "触发：启动失败") || !strings.Contains(out, "factory boom e2e") {
 		t.Fatalf("incident show: %s", out)
 	}
-	// A refused restart prints no progress line.
 	out, stderr, code = b.cli("restart")
 	if code != 1 || out != "" || !strings.Contains(stderr, "当前状态为 maintenance，不能执行 restart") {
 		t.Fatalf("restart in maintenance: %d %q %s", code, out, stderr)
 	}
 
-	// resume: the extension is still there, so the start fails and a new incident opens.
 	lines := len(d.Output())
 	b.console("/bb resume", "已提交快照 resume/1，但 agent 启动失败", 60*time.Second)
 	b.waitFor("on_exit hook", 20*time.Second, func() bool { return fileExists(exitOut) })
@@ -170,9 +161,7 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 		t.Fatal("resume/1 missing")
 	}
 
-	// rollback without a snapshot needs an apply.
 	b.console("/bb rollback", "还没有任何应用记录，请指定要回滚到的快照", 30*time.Second)
-	// Invalid references are rejected everywhere.
 	if code := b.call("POST", "/v1/snapshot", map[string]any{"action": "diff", "ref": "-x"}, &errBody); code != 409 {
 		t.Fatalf("snapshot in maintenance: %d", code)
 	}
@@ -185,7 +174,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 		t.Fatalf("snapshot diff -x: %d %s", code, stderr)
 	}
 	b.console("/bb snapshot diff apply/1;rm", "无效的快照引用", 30*time.Second)
-	// The console passes references that start with "-" on as references.
 	b.console("/bb rollback -x", `无效的快照引用 "-x"`, 30*time.Second)
 	b.console("/bb snapshot diff -x", `无效的快照引用 "-x"`, 30*time.Second)
 	output := filepath.Join(b.env.Root, "diff-output")
@@ -199,7 +187,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 		}
 	}
 
-	// rollback to init from the console.
 	lines = len(d.Output())
 	b.console("/bb rollback init", "把 bot 回滚到了快照 init", 90*time.Second)
 	b.outputAfter(lines, "agent 已重新启动，进入观察期", 30*time.Second)
@@ -222,7 +209,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	if hook := b.readFile(exitOut); !strings.Contains(hook, "BEARBOT_REPORT=回滚到 init（管理员 console:operator）") {
 		t.Fatalf("exit hook after the rollback: %s", hook)
 	}
-	// Probation ends: last-good moves to rollback/1/after, the incident is closed.
 	b.waitFor("incident closed", 30*time.Second, func() bool { return b.state().OpenIncident == nil })
 	if rec := b.incident(id2); rec.Status != "closed" || rec.Resolution == nil || rec.Resolution.Kind != "rollback" {
 		t.Fatalf("second incident = %+v", rec)
@@ -233,7 +219,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	})
 	d.WaitOutputContains(t, 10*time.Second, "故障 "+id2)
 
-	// The rollback record is acknowledged by bearbot-im after an administrator turn; here through agent.sock.
 	if code := b.call("POST", "/v1/rollback/ack", map[string]any{"id": 7}, &errBody); code != 409 || !strings.Contains(errBody["error"], "不能确认 7") {
 		t.Fatalf("ack of a wrong id: %d %v", code, errBody)
 	}
@@ -248,11 +233,6 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	}
 }
 
-// TestForceRepair (DESIGN 5.8 repair --force): while a turn runs, another message waits in bearbot-im's queue and a
-// restart waits in DRAINING, `bearbotd repair --force <说明>` replaces the restart, stops the agent process as an
-// expected exit and opens an incident with the trigger 管理员要求; recovery cannot run without credentials, so the bot
-// enters the maintenance state. In maintenance --force changes nothing. After resume, `/bb repair --force` from the
-// console in RUNNING opens a new incident with its note.
 func TestForceRepair(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		turnModelProfile(t, e)
@@ -265,7 +245,6 @@ func TestForceRepair(t *testing.T) {
 	starts := func() int { return b.countLines(rpcLog, `"type":"agent_start"`) }
 	marker := filepath.Join(b.env.Paths.WorkspaceDir, ".queued")
 
-	// Without --force repair is refused outside the maintenance state.
 	if out, stderr, code := b.cli("repair"); code != 1 || out != "" || !strings.Contains(stderr, "当前状态为 running，不能执行 repair") {
 		t.Fatalf("repair in running: %d %q %s", code, out, stderr)
 	}
@@ -274,22 +253,17 @@ func TestForceRepair(t *testing.T) {
 	n := starts()
 	b.apply("队列标记", "apply/1")
 	info := b.waitRunningWith(0, "apply/1", 60*time.Second)
-	// The confirmation turn after the apply restart stays open while pi retries the model request; it is stopped so
-	// that the console's own turn runs.
 	b.waitFor("agent_start of the confirmation turn", 60*time.Second, func() bool { return starts() > n })
 	b.console("/bb stop", "已中止正在进行的回合。", 30*time.Second)
 	n = starts()
 	d.Send(t, "第一个回合")
 	b.waitFor("agent_start of the console turn", 60*time.Second, func() bool { return starts() > n })
-	// The second line waits in bearbot-im's queue (the console binding has interrupt=queue).
 	d.Send(t, "排队的消息")
 	b.waitFor("the console line queued in bearbot-im", 30*time.Second, func() bool { return fileExists(marker) })
 
-	// A restart waits in DRAINING for the turn; the forced repair replaces it.
 	restart := b.cliAsync("restart")
 	b.waitState("draining", 30*time.Second)
 	lines := len(d.Output())
-	// --force counts only before the note, as in /bb repair.
 	out, stderr, code := b.cli("repair", "--force", "先看", "--force")
 	if code != 0 || !strings.Contains(out, "正在运行 recovery 修复，可能需要较长时间……") || !strings.Contains(out, "没有修复，bot 仍处于维护状态") {
 		t.Fatalf("repair --force: %d\n%s\n%s", code, out, stderr)
@@ -340,7 +314,6 @@ func TestForceRepair(t *testing.T) {
 	}
 }
 
-// slowFactoryExtension keeps the trial run of a check busy for 10 seconds, so the check holds the change lock.
 const slowFactoryExtension = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (_pi: ExtensionAPI) {
@@ -349,9 +322,6 @@ export default function (_pi: ExtensionAPI) {
 }
 `
 
-// TestIncidentStopWhileWaitingForLock (DESIGN 5.7 建立故障): `repair --force` stops the agent while a check holds the
-// change lock, and bearbotd is stopped while the new incident waits for the lock. The incident id is allocated only
-// under the lock, so no incident directory is left without incident.json and no incident is open.
 func TestIncidentStopWhileWaitingForLock(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()

@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// exitLaterExtension exits with code 7 once the test created the marker file .go-exit in the workspace (outside the
-// trial), so the exit comes after the agent became ready.
 const exitLaterExtension = `import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -27,16 +25,11 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// marker creates a marker file in the workspace that a test extension waits for.
 func (b *bed) marker(name string) {
 	b.t.Helper()
 	b.env.WriteFile(b.t, "/bearbot/workspace/"+name, "")
 }
 
-// TestProbationExitAndDefaultRollback: an applied extension that exits soon after the start makes the process exit
-// in probation: incident, maintenance (no recovery credentials). The default rollback target apply/1^ equals
-// last-good; rolling back to it restores the files. A second rollback before the acknowledgement is merged into the
-// record.
 func TestProbationExitAndDefaultRollback(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -55,7 +48,6 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 	if code := b.call("POST", "/v1/apply", map[string]any{"summary": "会退出的扩展", "origin": map[string]any{"thread": "console:main", "requester": "console:operator"}}, &applied); code != 200 || !applied.Accepted {
 		t.Fatalf("apply: %d %+v", code, applied)
 	}
-	// The apply restart is ready (probation runs for 4 s); then the extension exits.
 	b.waitRunningWith(0, "apply/1", 60*time.Second)
 	b.marker(".go-exit")
 	id := b.waitMaintenance(90 * time.Second)
@@ -84,10 +76,8 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 	if b.state().Maintenance != nil {
 		t.Fatal("still in maintenance")
 	}
-	// The applied extension is still in the snapshot history.
 	b.console("/bb snapshot diff init apply/1", "workspace/.pi/extensions/exit-later.ts", 30*time.Second)
 
-	// A second rollback from the command line before bearbot-im acknowledged the first one.
 	out, stderr, code := b.cli("rollback", "init")
 	if code != 0 || !strings.Contains(out, "管理员通过命令行把 bot 回滚到了快照 init") || !strings.Contains(out, "被撤销的应用：apply/1：会退出的扩展") {
 		t.Fatalf("rollback init: %d\n%s\n%s", code, out, stderr)
@@ -102,7 +92,6 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 			t.Fatalf("tag %s missing in %v", tag, tags)
 		}
 	}
-	// rollback/1/before keeps the reverted extension.
 	files := b.gitFiles("rollback/1/before")
 	if !contains(files, "workspace/.pi/extensions/exit-later.ts") {
 		t.Fatalf("rollback/1/before files %v", files)
@@ -119,8 +108,6 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 	}
 }
 
-// TestRollbackNpmFailure (DESIGN 16): the restored package.json references a package that does not exist, npm
-// install fails, and the rollback enters the maintenance state with the failing step and npm's output.
 func TestRollbackNpmFailure(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -151,7 +138,6 @@ func TestRollbackNpmFailure(t *testing.T) {
 	if !contains(b.gitTags(), "rollback/1/before") || contains(b.gitTags(), "rollback/1/after") {
 		t.Fatalf("tags %v", b.gitTags())
 	}
-	// repair without an incident opens one with the trigger 管理员要求; recovery has no credentials.
 	out, _, code = b.cli("repair")
 	if code != 0 || !strings.Contains(out, "没有修复，bot 仍处于维护状态") {
 		t.Fatalf("repair: %d %s", code, out)
@@ -162,9 +148,6 @@ func TestRollbackNpmFailure(t *testing.T) {
 	}
 }
 
-// TestRollbackDuringApplyCheck (DESIGN 16): a rollback that arrives while an apply runs its check waits for the
-// change lock, then runs; the apply returns an error and commits no snapshot. The open member turn is compared when
-// the rollback stops the agent.
 func TestRollbackDuringApplyCheck(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -180,7 +163,6 @@ func TestRollbackDuringApplyCheck(t *testing.T) {
 
 	checks := b.checkDirs()
 	applyDone := b.callAsync("POST", "/v1/apply", map[string]any{"summary": "检查期间被回滚", "origin": map[string]any{"thread": nil, "requester": nil}})
-	// The rollback arrives while the check of this apply runs.
 	b.waitCheckRunning(checks)
 	out, stderr, code := b.cli("rollback", "init")
 	if code != 0 || !strings.Contains(out, "回滚到了快照 init") {
@@ -206,12 +188,8 @@ func TestRollbackDuringApplyCheck(t *testing.T) {
 	}
 }
 
-// commandExtension is goodExtension with another command name.
 func commandExtension(name string) string { return strings.ReplaceAll(goodExtension, "e2e-good", name) }
 
-// TestRequestsQueuedBehindRollback (DESIGN 5.6 apply step 1, 5.12): an apply and a restore of the agent process wait
-// for the change lock behind a rollback. After the rollback stopped that process and started a new one, both are
-// refused: no apply/ snapshot is committed and the restored files stay as the rollback left them.
 func TestRequestsQueuedBehindRollback(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -221,7 +199,6 @@ func TestRequestsQueuedBehindRollback(t *testing.T) {
 	b.waitRunningWith(0, "apply/1", 60*time.Second)
 	good2 := b.ext("good2.ts", commandExtension("e2e-good-2"))
 
-	// A check holds the change lock; the rollback waits for it, the apply and the restore wait behind the rollback.
 	checks := b.checkDirs()
 	checkDone := b.callAsync("POST", "/v1/check", map[string]any{})
 	b.waitCheckRunning(checks)
@@ -257,10 +234,6 @@ func TestRequestsQueuedBehindRollback(t *testing.T) {
 	}
 }
 
-// TestNoAppliedAfterFailedApplyStart (contracts 6 `applied` once after the apply restart): the restart of an apply
-// fails, the incident ends in maintenance (no recovery credentials) and a rollback reverts the apply. The apply is
-// never confirmed as applied: state.json keeps no deliver.applied, and the bridge/ready after the rollback has no
-// applied.
 func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -282,9 +255,6 @@ func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
 	}
 }
 
-// TestRollbackDocumentsAndSecondApply (DESIGN 16 管理员回滚): AGENTS.md changed after the apply stays as it is and the
-// reply lists its difference from the target; the console shows rolling_back. After a second apply, a rollback
-// without a snapshot goes to the state before the second apply, which is the first rollback's after.
 func TestRollbackDocumentsAndSecondApply(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()

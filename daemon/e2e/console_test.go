@@ -9,8 +9,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// TestConsoleInputClosed (DESIGN 16 控制台): closing the input pipe ends the console input; bearbotd, the agent and
-// the gateway keep running, and the console reports that its input ended.
 func TestConsoleInputClosed(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -35,8 +33,6 @@ func TestConsoleInputClosed(t *testing.T) {
 	}
 }
 
-// TestConsoleWithoutInput (DESIGN 5.13, 16): with /dev/null as stdin (`docker run -d`) the console is not enabled:
-// status reports it, gateway.json has no console entry, and console:operator is not an administrator.
 func TestConsoleWithoutInput(t *testing.T) {
 	b := newBed(t, nil)
 	b.d = b.env.StartDaemonNoInput(t)
@@ -62,8 +58,6 @@ func TestConsoleWithoutInput(t *testing.T) {
 	}
 }
 
-// TestConsoleDisabledOnTerminal (DESIGN 5.13, 16): [platforms.console] enabled = false with a terminal as stdin
-// (`docker run -it`): every line typed gets the notice that the console is unavailable.
 func TestConsoleDisabledOnTerminal(t *testing.T) {
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.ConsoleEnabled = false })
 	d := b.env.StartDaemonOnTerminal(t)
@@ -74,9 +68,6 @@ func TestConsoleDisabledOnTerminal(t *testing.T) {
 	d.WaitText(t, 20*time.Second, n, "控制台不可用")
 }
 
-// TestConsoleTerminal (DESIGN 5.13, 16): bearbotd in the foreground of a terminal (`docker run -it`). Ctrl-C clears
-// the line being typed and shows the hint; bearbotd keeps running. The agent process has no controlling terminal and
-// runs in a session of its own.
 func TestConsoleTerminal(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.env.StartDaemonOnTerminal(t)
@@ -97,7 +88,6 @@ func TestConsoleTerminal(t *testing.T) {
 	}
 	d.Type(t, "/bb status\r")
 	d.WaitText(t, 30*time.Second, n, "agent：running")
-	// A line sent as a message would start an administrator turn, which fails without a model.
 	if strings.Contains(d.Text()[n:], "No API key found") {
 		t.Fatalf("the line cleared with Ctrl-C was sent:\n%s", d.Text()[n:])
 	}

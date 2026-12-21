@@ -11,7 +11,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// gitIn runs the system git in dir for the test itself, without the user's git configuration.
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.name=e2e", "-c", "user.email=e2e@localhost", "-c", "commit.gpgSign=false", "-c", "init.defaultBranch=main"}, args...)...)
@@ -24,10 +23,6 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-// TestSnapshotStoresClonedPackage (DESIGN 5.9): an apply stores a package cloned into .pi/git file by file, although
-// its own .gitignore and workspace/.gitignore hide it from git and it has its own .git; the rollback restores its
-// files through the hidden helper subcommand of bearbotd and leaves its .git alone. The helper subcommand is not in
-// the help text.
 func TestSnapshotStoresClonedPackage(t *testing.T) {
 	help, err := exec.Command(testenv.DaemonBinary(t), "--help").CombinedOutput()
 	if err != nil || strings.Contains(string(help), snapshot.HelperCommand) {

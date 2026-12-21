@@ -1,6 +1,3 @@
-// Console interactive mode (DESIGN 6.2.4) on a real pseudo terminal: util-linux `script` runs the gateway
-// with the pty as fds 3 and 4, the test types into the pty master. Screen contents are checked in tmux, a real
-// terminal emulator.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +25,6 @@ function gatewayLog(env: Env): string {
   return existsSync(file) ? readFileSync(file, "utf8") : "";
 }
 
-/** pid of the gateway from its "gateway starting" log line. */
 function gatewayPid(env: Env): number {
   const m = /"pid":(\d+)[^\n]*"msg":"gateway starting"/.exec(gatewayLog(env));
   if (!m) {
@@ -52,7 +48,6 @@ class PtyGateway {
   raw = "";
   readonly exited: Promise<void>;
 
-  /** `ownSession`: the gateway runs in its own session without a controlling terminal, as bearbotd starts it. */
   constructor(
     readonly env: Env,
     readonly ownSession = false,
@@ -93,7 +88,6 @@ class PtyGateway {
   }
 }
 
-/** The gateway in a tmux pane of a fixed size; `screen` is what the terminal shows. */
 class TmuxGateway {
   private readonly socket: string;
 
@@ -107,10 +101,6 @@ class TmuxGateway {
     return execFileSync("tmux", ["-S", this.socket, ...args], { encoding: "utf8", env: env ?? PTY_ENV });
   }
 
-  /**
-   * Rows of the screen without trailing spaces and trailing empty rows (capture-pane drops them too); clock times
-   * and message numbers replaced by T and #N.
-   */
   rows(): string[] {
     const rows = this.tmux(["capture-pane", "-p", "-t", "gw"])
       .split("\n")
@@ -131,12 +121,10 @@ class TmuxGateway {
     }
   }
 
-  /** Literal text, written to the terminal in one piece (like a paste without bracketed paste). */
   text(s: string): void {
     this.tmux(["send-keys", "-t", "gw", "-l", s]);
   }
 
-  /** One key press per character. */
   typeKeys(s: string): void {
     for (const c of s) this.tmux(["send-keys", "-t", "gw", "-l", c]);
   }
@@ -145,7 +133,6 @@ class TmuxGateway {
     this.tmux(["send-keys", "-t", "gw", name]);
   }
 
-  /** Ends the pane and its gateway; nothing to do when the server already exited with its only pane. */
   kill(): void {
     if (spawnSync("tmux", ["-S", this.socket, "has-session"], { env: PTY_ENV }).status === 0) {
       this.tmux(["kill-server"]);
@@ -239,7 +226,6 @@ describe("interactive console (util-linux script provides the pty)", () => {
   test("bracketed paste is turned on again before each fresh prompt (a terminal attached later)", async () => {
     const { pty } = await start();
     let from = pty.raw.length;
-    // DESIGN 5.13: after docker attach the operator presses Enter to get a prompt.
     pty.keys("\r");
     await waitFor("\\x1b[?2004h after Enter", () => (pty.raw.slice(from).includes("\x1b[?2004h") ? true : undefined));
     from = pty.raw.length;
@@ -258,14 +244,11 @@ describe("interactive console (util-linux script provides the pty)", () => {
     pty.keys("\x1a");
     await pty.waitScreen(new RegExp(`${HINT}\\n> $`), from);
     from = pty.raw.length;
-    // In cooked mode this Ctrl-C would be SIGINT for the terminal's foreground process group (here the gateway,
-    // in the container bearbotd, which shuts down on SIGINT).
     pty.keys("\x03");
     await pty.waitScreen(new RegExp(`${HINT}\\n> $`), from);
     pty.keys("after ctrl-z\r");
     await peer.waitMessage((m) => m.text === "after ctrl-z");
     expect(gatewayLog(env)).not.toMatch(/"msg":"shutting down"/);
-    // Raw mode: the typed text was echoed once, by readline.
     expect(pty.screen.split("after ctrl-z").length - 1).toBe(1);
   });
 
@@ -285,7 +268,6 @@ describe("interactive console (util-linux script provides the pty)", () => {
   test("a terminal hangup ends the console input; the gateway keeps running", async () => {
     const { env, pty, ctl } = await start(true);
     const pid = gatewayPid(env);
-    // The terminal goes away: script dies and the pty master is closed.
     pty.child.kill("SIGKILL");
     await pty.exited;
     let status: any;
@@ -322,20 +304,17 @@ describe("interactive console screen (tmux as the terminal)", () => {
     cleanups.push(() => void ctl.close());
     const { peer } = await connectBridge(env);
     cleanups.push(() => void peer.close());
-    // "> " and 62 characters: two rows in 40 columns.
     const line = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const edited = ["> abcdefghijklmnopqrstuvwxyz0123456789AB", "CDEFGHIJKLMNOPQRSTUVWXYZ"];
     const start = ["[T 状态] 控制台已连接", "[T 状态] agent：running"];
     await tm.waitRows([...start, ">"]);
 
-    // The line arrives in one piece, so readline redraws nothing while it is entered.
     tm.text(line);
     await tm.waitRows([...start, ...edited]);
     await peer.request("post", { target: "console:main", markdown: "reply-one\nreply-two" });
     await peer.request("post", { target: "console:main", markdown: "reply-three" });
     const replies = ["[T bearbot #N]", "reply-one", "reply-two", "[T bearbot #N]", "reply-three"];
     await tm.waitRows([...start, ...replies, ...edited]);
-    // The longer typing prompt (11 columns), then a reply that turns it off.
     await peer.request("typing", { target: "console:main" });
     await tm.waitRows([...start, ...replies, "(处理中) > abcdefghijklmnopqrstuvwxyz012", "3456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"]);
     await peer.request("post", { target: "console:main", markdown: "reply-four" });
@@ -345,13 +324,11 @@ describe("interactive console screen (tmux as the terminal)", () => {
     await peer.waitMessage((m) => m.text === line);
     await tm.waitRows([...start, ...replies, ...four, ...edited, ">"]);
 
-    // The same line key by key: readline redraws after every key.
     tm.typeKeys(line);
     await tm.waitRows([...start, ...replies, ...four, ...edited, ...edited]);
     await peer.request("post", { target: "console:main", markdown: "reply-five" });
     await peer.request("post", { target: "console:main", markdown: "reply-six" });
     await tm.waitRows([...start, ...replies, ...four, ...edited, "[T bearbot #N]", "reply-five", "[T bearbot #N]", "reply-six", ...edited]);
-    // Editing in the middle of the line still lands at the cursor.
     for (let i = 0; i < 26; i++) tm.key("Left");
     tm.text("XX");
     tm.key("Enter");

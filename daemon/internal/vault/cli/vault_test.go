@@ -59,8 +59,6 @@ func executeCLI(t *testing.T, sock, stdin string, args ...string) (string, strin
 	return stdout.String(), stderr.String(), err
 }
 
-// TestVaultHelp checks that the vault command tree is registered through
-// internal/cli.Commands and prints every subcommand (VAULT_DESIGN 5.3, 12).
 func TestVaultHelp(t *testing.T) {
 	stdout, stderr, err := executeCLI(t, "", "", "vault", "--help")
 	if err != nil {
@@ -73,8 +71,6 @@ func TestVaultHelp(t *testing.T) {
 	}
 }
 
-// TestVaultCommandsDisabled checks every vault command against a real admin
-// server whose vault runtime is disabled (VAULT_DESIGN 5.3).
 func TestVaultCommandsDisabled(t *testing.T) {
 	vaultLog := filepath.Join(t.TempDir(), "vault.log")
 	sock := startAdminCLIServer(t, &api.Server{Paths: layout.Paths{VaultLog: vaultLog}})

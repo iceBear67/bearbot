@@ -1,5 +1,3 @@
-// DESIGN 6.6 token flow on a real gateway database. IM platforms are needed to send a token as a chat
-// user end to end; here the claim path of tokens.ts runs against the same tables the gateway uses.
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -43,7 +41,6 @@ test("claim makes the sender an admin with notify_thread = the thread, once", ()
   expect(admin.notifyThread).toBe("telegram:42");
   expect(admin.displayName).toBe("Alice");
   expect(admin.addedBy).toBe("token");
-  // single use
   expect(tokens.claim(token, { identity: "telegram:43", displayName: "Bob", thread: "telegram:-100" })).toBe("invalid");
   expect(repo.isAdmin("telegram:43")).toBe(false);
   const used = db.$client.prepare("select used_by, used_at from admin_token").get() as { used_by: string; used_at: number };

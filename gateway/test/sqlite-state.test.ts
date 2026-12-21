@@ -1,5 +1,3 @@
-// DESIGN 16 "SQLite state": the same operation sequences against createSqliteState and
-// @chat-adapter/state-memory must give the same results.
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryState } from "@chat-adapter/state-memory";
@@ -25,7 +23,6 @@ afterEach(() => {
 
 type Op = (s: StateAdapter) => Promise<unknown>;
 
-/** Runs the steps on both adapters in lock step (same wall clock) and returns both result lists. */
 async function compare(steps: (Op | { sleep: number })[]): Promise<{ memory: unknown[]; sqlite: unknown[] }> {
   const memory = createMemoryState();
   const sqlite = createSqliteState(db);
@@ -45,7 +42,6 @@ async function compare(steps: (Op | { sleep: number })[]): Promise<{ memory: unk
   return results;
 }
 
-/** Lock tokens and times differ between implementations; compare their meaning. */
 function normalize(v: unknown): unknown {
   if (v && typeof v === "object" && "token" in v && "expiresAt" in v && "threadId" in v) {
     const lock = v as Lock;
@@ -73,7 +69,6 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
   });
 
   test("locks: acquire, conflict, extend, release by token, force release, expiry", async () => {
-    // Locks returned by each implementation, by name, for the later extend/release calls.
     const locks = new Map<StateAdapter, Map<string, Lock | null>>();
     const keep = (name: string, s: StateAdapter, l: Lock | null) => {
       if (!locks.has(s)) locks.set(s, new Map());

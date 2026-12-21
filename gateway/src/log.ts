@@ -2,8 +2,8 @@ import { pino, type Logger as PinoLogger } from "pino";
 import type { Logger as ChatLogger } from "chat";
 
 export type { PinoLogger };
+export type LogObserver = (level: "debug" | "info" | "warn" | "error", message: string, args: unknown[]) => void;
 
-/** JSON lines on stdout; bearbotd writes the gateway's stdout into logs/gateway.log. */
 export function createLogger(level: string): PinoLogger {
   return pino({
     level,
@@ -13,22 +13,15 @@ export function createLogger(level: string): PinoLogger {
 }
 
 function fields(args: unknown[]): object {
-  if (args.length === 0) {
-    return {};
-  }
+  if (args.length === 0) return {};
   if (args.length === 1) {
     const [only] = args;
-    if (only instanceof Error) {
-      return { error: only };
-    }
-    if (typeof only === "object" && only !== null) {
-      return only;
-    }
+    if (only instanceof Error) return { error: only };
+    if (typeof only === "object" && only !== null) return only;
   }
   return { args };
 }
 
-/** chat-sdk calls child("telegram") with a string and log methods as (message, ...args) (chat-sdk-core.md 2.3). */
 export function toChatLogger(base: PinoLogger): ChatLogger {
   return {
     child: (prefix: string) => toChatLogger(base.child({ scope: prefix })),
@@ -39,28 +32,17 @@ export function toChatLogger(base: PinoLogger): ChatLogger {
   };
 }
 
-export type LogObserver = (level: "debug" | "info" | "warn" | "error", message: string, args: unknown[]) => void;
-
-/** A chat logger that also reports every call to `observer` (used for connection status of the QQ adapter). */
 export function observedLogger(inner: ChatLogger, observer: LogObserver): ChatLogger {
+  const wrap = (level: "debug" | "info" | "warn" | "error") => (message: string, ...args: unknown[]) => {
+    inner[level](message, ...args);
+    observer(level, message, args);
+  };
   return {
     child: (prefix: string) => observedLogger(inner.child(prefix), observer),
-    debug: (message: string, ...args: unknown[]) => {
-      inner.debug(message, ...args);
-      observer("debug", message, args);
-    },
-    info: (message: string, ...args: unknown[]) => {
-      inner.info(message, ...args);
-      observer("info", message, args);
-    },
-    warn: (message: string, ...args: unknown[]) => {
-      inner.warn(message, ...args);
-      observer("warn", message, args);
-    },
-    error: (message: string, ...args: unknown[]) => {
-      inner.error(message, ...args);
-      observer("error", message, args);
-    },
+    debug: wrap("debug"),
+    info: wrap("info"),
+    warn: wrap("warn"),
+    error: wrap("error"),
   };
 }
 

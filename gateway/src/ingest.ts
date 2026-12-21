@@ -18,13 +18,12 @@ import type { MessageLog } from "./message-log.ts";
 import type { Outbound } from "./outbound.ts";
 import { GatewayQQAdapter, type GatewaySlackAdapter } from "./platforms.ts";
 import { expandQQInboundMentions, qqMentionLookup, rememberQQUsers } from "./qq-mentions.ts";
-import { CONSOLE_CHANNEL_NAME, CONSOLE_OPERATOR, type BindingRow, type Repo } from "./repo.ts";
+import { CONSOLE_CHANNEL_NAME, CONSOLE_OPERATOR, type Repo } from "./repo.ts";
 import { openNoFollow } from "./safe-open.ts";
 import { isoLocal, localDate } from "./time.ts";
 import { TOKEN_LIKE, type Tokens } from "./tokens.ts";
-import type { InboundPayload, MessageKind, Role, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
+import type { InboundPayload, Role, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
-/** Sends finished message_log rows and standalone events to bearbot-im (implemented by the bridge server). */
 export interface Delivery {
   pump(): void;
   adminsChanged(): void;
@@ -32,254 +31,121 @@ export interface Delivery {
 }
 
 class DownloadTimeout extends Error {}
+type Sender = { identity: string; name: string; isBot: boolean };
+type SlackMessage = { text?: string };
 
-/**
- * The QQ adapter gives the user id "unknown" when an event carries no openid. Every such sender would share the
- * identity `qq:unknown`, so the event is rejected; chat-sdk logs the error and the event is not processed (DESIGN 6.5).
- */
+const QQ_LEADING_MENTION = /^(?:<@!?[^>\s]+>\s*|<qqbot-at-user\s+id=(?:"[^"]+"|'[^']+')[^>]*\/>\s*|@\S+\s+)/u;
+const SLACK_LEADING_MENTION = /^(?:<@[^>\s|]+(?:\|[^>]*)?>|<![^>\s]+>)\s*/u;
+const PREFIX_CMD = /^(\/bb|!bb|!steer)(?:@(\S+))?(?:\s([\s\S]*))?$/i;
+const STEER_RE = /^!steer(?:@(\S+))?(?:\s([\s\S]*))?$/i;
+const STEER_USAGE = "用法：!steer <文本>，把这条消息插入自己正在进行的回合";
+const writeFd = promisify(writeFile);
+
 function identityOf(platform: string, author: Author): string {
-  if (platform === "qq" && author.userId === "unknown") {
-    throw new Error("QQ 事件中没有发送者的 openid，不处理这个事件");
-  }
+  if (platform === "qq" && author.userId === "unknown") throw new Error("QQ 事件中没有发送者的 openid，不处理这个事件");
   return `${platform}:${author.userId}`;
 }
 
-function nameOf(author: Author): string {
-  return author.fullName || author.userName || author.userId;
-}
+const nameOf = (author: Author): string => author.fullName || author.userName || author.userId;
+const chatSender = (chat: TelegramChat) => ({ identity: `telegram:chat:${chat.id}`, name: chat.title ?? chat.username ?? String(chat.id) });
 
-type Sender = { identity: string; name: string; isBot: boolean };
-
-/** Identity and name of a Telegram chat that sent a message on its own behalf. */
-function chatSender(chat: TelegramChat): { identity: string; name: string } {
-  return { identity: `telegram:chat:${chat.id}`, name: chat.title ?? chat.username ?? String(chat.id) };
-}
-
-/**
- * Sender of a message or command. A Telegram message sent on behalf of a chat (anonymous group admin, post as a
- * channel, automatic forward from a linked channel) carries a fake `from` user that is the same for every chat,
- * so the chat in `sender_chat` is the sender: `telegram:chat:<id>` (DESIGN 1, 15).
- */
 function senderOf(platform: string, author: Author, raw: unknown): Sender {
   if (platform === "telegram") {
     const chat = (raw as TelegramMessage).sender_chat;
-    if (chat) {
-      return { ...chatSender(chat), isBot: false };
-    }
+    if (chat) return { ...chatSender(chat), isBot: false };
   }
   return { identity: identityOf(platform, author), name: nameOf(author), isBot: author.isBot === true };
 }
 
-/** In forum topics Telegram sets reply_to_message to the topic root for messages that are not explicit replies. */
-function isTopicRootReply(raw: TelegramMessage): boolean {
-  return raw.is_topic_message === true && raw.reply_to_message?.message_id === raw.message_thread_id;
-}
+const isTopicRootReply = (raw: TelegramMessage): boolean =>
+  raw.is_topic_message === true && raw.reply_to_message?.message_id === raw.message_thread_id;
 
-/** Leading mention markup of QQ group messages, removed the same way the adapter does for commands. */
-function stripQQMentions(text: string): string {
+function stripLeading(text: string, pattern: RegExp): string {
   let out = text.trimStart();
-  let previous: string;
-  do {
-    previous = out;
-    out = out
-      .replace(/^<@!?[^>\s]+>\s*/u, "")
-      .replace(/^<qqbot-at-user\s+id=(?:"[^"]+"|'[^']+')[^>]*\/>\s*/u, "")
-      .replace(/^@\S+\s+/u, "")
-      .trimStart();
-  } while (out !== previous);
+  for (let m: RegExpExecArray | null; (m = pattern.exec(out)); ) out = out.slice(m[0].length).trimStart();
   return out;
-}
-
-/**
- * Leading mentions of a Slack message, removed before token and /bb detection the way Slack marks them:
- * `<@U123>` (optionally `<@U123|name>`) and `<!channel>`-style special mentions (DESIGN 6.2.3).
- */
-function stripSlackMentions(text: string): string {
-  let out = text.trimStart();
-  let previous: string;
-  do {
-    previous = out;
-    out = out.replace(/^<@[^>\s|]+(?:\|[^>]*)?>\s*/u, "").replace(/^<![^>\s]+>\s*/u, "").trimStart();
-  } while (out !== previous);
-  return out;
-}
-
-function countLeadingSlackMentions(rawText: string): number {
-  let count = 0;
-  let rest = rawText.trimStart();
-  while (true) {
-    const m = /^(?:<@[^>\s|]+(?:\|[^>]*)?>|<![^>\s]+>)\s*/u.exec(rest);
-    if (!m) {
-      break;
-    }
-    count += 1;
-    rest = rest.slice(m[0].length);
-  }
-  return count;
 }
 
 function stripLeadingSlackMentionsFromParsed(parsedText: string, rawSlackText: string): string {
-  const count = countLeadingSlackMentions(rawSlackText);
-  if (count === 0) {
-    return parsedText;
+  let count = 0;
+  for (let rest = rawSlackText.trimStart(), m: RegExpExecArray | null; (m = SLACK_LEADING_MENTION.exec(rest)); rest = rest.slice(m[0].length)) {
+    count += 1;
   }
+  if (count === 0) return parsedText;
   let out = parsedText.trimStart();
   for (let i = 0; i < count; i += 1) {
     const m = /^@\S+\s*/u.exec(out);
-    if (!m) {
-      break;
-    }
+    if (!m) break;
     out = out.slice(m[0].length);
   }
-  if (/^!steer(?:@\S+)?(?:\s|$)/i.test(out)) {
-    return out;
-  }
-  // Display names may contain spaces (e.g. "@My Bot !steer text"): locate the first unformatted !steer token.
+  if (/^!steer(?:@\S+)?(?:\s|$)/i.test(out)) return out;
   const trimmed = parsedText.trimStart();
   if (trimmed.startsWith("@")) {
     const match = /(?:^|\s)(!steer(?:@\S+)?(?:\s[\s\S]*)?$)/i.exec(trimmed);
-    if (match) {
-      return match[1]!;
-    }
+    if (match) return match[1]!;
   }
   return parsedText;
 }
 
-/** The text part of a Slack message event; `app_mention` and `message` events both carry `text`. */
-type SlackMessage = { text?: string };
-
-/** Untouched message text for token and /bb detection (chat-platforms.md 5.1). */
 function rawTextOf(platform: string, message: Message): string {
-  if (platform === "telegram") {
-    const raw = message.raw as TelegramMessage;
-    return raw.text ?? raw.caption ?? "";
-  }
+  if (platform === "telegram") return (message.raw as TelegramMessage).text ?? (message.raw as TelegramMessage).caption ?? "";
   if (platform === "qq") {
     const raw = message.raw as QQRawMessage;
-    const content = raw.content ?? "";
-    return raw._chat_is_mention === true ? stripQQMentions(content) : content;
+    return raw._chat_is_mention === true ? stripLeading(raw.content ?? "", QQ_LEADING_MENTION) : (raw.content ?? "");
   }
-  if (platform === "slack") {
-    // A leading @bot before "/bb" or a token is not part of the command.
-    return stripSlackMentions((message.raw as SlackMessage).text ?? "");
-  }
+  if (platform === "slack") return stripLeading((message.raw as SlackMessage).text ?? "", SLACK_LEADING_MENTION);
   return message.text;
 }
 
-export function channelNameOf(platform: string, raw: unknown): string | null {
+function parsedTextOf(platform: string, message: Message): string {
+  if (platform === "qq" && (message.raw as QQRawMessage)._chat_is_mention === true) return stripLeading(message.text, QQ_LEADING_MENTION);
+  if (platform === "slack") return stripLeadingSlackMentionsFromParsed(message.text, (message.raw as SlackMessage).text ?? "");
+  return message.text;
+}
+
+function channelNameOf(platform: string, raw: unknown): string | null {
   if (platform === "telegram") {
     const chat = (raw as TelegramMessage).chat;
     const personal = [chat.first_name, chat.last_name].filter(Boolean).join(" ");
-    return chat.title ?? (personal !== "" ? personal : (chat.username ?? null));
+    return chat.title ?? (personal || (chat.username ?? null));
   }
-  if (platform === "console") {
-    return CONSOLE_CHANNEL_NAME;
-  }
-  return null;
+  return platform === "console" ? CONSOLE_CHANNEL_NAME : null;
 }
 
-/** QQ quote index of the message itself: the `msg_idx=` item of `message_scene.ext` (DESIGN 6.2.2). */
-function qqQuoteIdOf(raw: unknown): string | null {
+function qqQuoteIdOf(platform: string, raw: unknown): string | null {
+  if (platform !== "qq") return null;
   const item = (raw as QQRawMessage).message_scene?.ext?.find((e) => e.startsWith("msg_idx="));
   return item !== undefined ? item.slice("msg_idx=".length) : null;
 }
 
-/** replyTo of a Telegram or console message; QQ quotes are resolved by `Ingest.replyTo`. */
-function replyToOf(platform: string, message: Message): WireMessage["replyTo"] {
-  if (platform === "telegram" && isTopicRootReply(message.raw as TelegramMessage)) {
-    return undefined;
-  }
-  const r = message.replyTo;
-  if (!r) {
-    return undefined;
-  }
-  const sender = senderOf(platform, r.author, r.raw);
-  return { id: r.id, sender: sender.identity, name: sender.name, text: r.text };
-}
-
-/** Author of the replied-to message, for reply-based `/bb admin add`. */
 function replyTargetOf(platform: string, raw: unknown, replyTo: Message | undefined): CommandContext["replyTarget"] {
   if (platform === "telegram") {
     const message = raw as TelegramMessage;
-    if (isTopicRootReply(message)) {
-      return null;
-    }
-    const chat = message.reply_to_message?.sender_chat;
-    if (chat) {
-      return chatSender(chat);
-    }
+    if (isTopicRootReply(message)) return null;
+    if (message.reply_to_message?.sender_chat) return chatSender(message.reply_to_message.sender_chat);
     const from = message.reply_to_message?.from;
     return from ? { identity: `telegram:${from.id}`, name: [from.first_name, from.last_name].filter(Boolean).join(" ") || null } : null;
   }
-  if (replyTo) {
-    return { identity: identityOf(platform, replyTo.author), name: nameOf(replyTo.author) };
-  }
-  return null;
+  return replyTo ? { identity: identityOf(platform, replyTo.author), name: nameOf(replyTo.author) } : null;
 }
 
-/** "/bb", "/bb@name" followed by arguments. */
-const BB = /^\/bb(?:@(\S+))?(?:\s([\s\S]*))?$/i;
-
-/** "!bb", "!bb@name" followed by a question. */
-const BTW = /^!bb(?:@(\S+))?(?:\s([\s\S]*))?$/i;
-
-/** "!steer", "!steer@name" followed by the text to insert into the sender's own turn. */
-const STEER = /^!steer(?:@(\S+))?(?:\s([\s\S]*))?$/i;
-
-export const STEER_USAGE = "用法：!steer <文本>，把这条消息插入自己正在进行的回合";
-
-/**
- * The text the adapter parsed (Telegram entities written as markdown, QQ plain text), with the leading mention
- * markup of QQ removed the way the QQ adapter does for slash commands. The body of "!steer" comes from it, so it has
- * the format of the text of other messages.
- */
-function parsedTextOf(platform: string, message: Message): string {
-  if (platform === "qq" && (message.raw as QQRawMessage)._chat_is_mention === true) {
-    return stripQQMentions(message.text);
-  }
-  if (platform === "slack") {
-    return stripLeadingSlackMentionsFromParsed(message.text, (message.raw as SlackMessage).text ?? "");
-  }
-  return message.text;
-}
-
-function defaultAttachmentName(a: Attachment, index: number): string {
-  const ext = a.mimeType ? mime.getExtension(a.mimeType) : null;
-  return `${a.type}-${index + 1}${ext ? `.${ext}` : ""}`;
-}
-
-const writeFd = promisify(writeFile);
-
-/** Creates `path` when it is missing; it must be a real directory, a symlink is refused. */
 async function realDirectory(path: string): Promise<void> {
   let st: Stats;
   try {
     st = await lstat(path);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw e;
-    }
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     try {
       await mkdir(path, { mode: 0o775 });
     } catch (e2) {
-      // Created in the meantime by another download or by the agent; checked below like an existing entry.
-      if ((e2 as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw e2;
-      }
+      if ((e2 as NodeJS.ErrnoException).code !== "EEXIST") throw e2;
     }
     st = await lstat(path);
   }
-  if (!st.isDirectory()) {
-    throw new Error(`${path} 不是目录，附件没有保存`);
-  }
+  if (!st.isDirectory()) throw new Error(`${path} 不是目录，附件没有保存`);
 }
 
-/**
- * Saves an attachment as bearbot-gw into the inbox, which the agent can write (DESIGN 15). The inbox directories
- * must be real directories, the data goes into a new temporary file checked after opening, and rename(2) puts it
- * at the final name: an earlier file or a symlink there is replaced without being followed, so an edited message
- * still replaces its earlier file.
- */
+/** Saves an attachment as bearbot-gw into <workspace>/inbox/<date>/<fileName> without following symlinks. */
 export async function saveInboxFile(workspaceDir: string, date: string, fileName: string, data: Buffer): Promise<void> {
   const inbox = join(realpathSync(workspaceDir), "inbox");
   const dir = join(inbox, date);
@@ -298,7 +164,7 @@ export async function saveInboxFile(workspaceDir: string, date: string, fileName
   await rename(tmp, join(dir, fileName));
 }
 
-/** Inbound processing (DESIGN 6.5). Handlers only write message_log and return. */
+/** Handlers only write message_log and return. */
 export class Ingest {
   constructor(
     private readonly deps: {
@@ -315,116 +181,94 @@ export class Ingest {
     },
   ) {}
 
-  private roleOf(identity: string): Role {
-    return this.deps.repo.isAdmin(identity) ? "admin" : "member";
+  private wireSender(sender: Sender): WireMessage["sender"] {
+    const role: Role = this.deps.repo.isAdmin(sender.identity) ? "admin" : "member";
+    return { id: sender.identity, name: sender.name, role, isBot: sender.isBot };
   }
 
-  /**
-   * Channel name for the message record and the binding (DESIGN 6.2.3). Slack message events carry no name; the
-   * name of a channel seen for the first time is looked up in the background and used from the next message on,
-   * so ingestion never waits for the Web API.
-   */
+  private channelInfo(id: string, isDM: boolean, name: string | null): WireMessage["channel"] {
+    return name !== null ? { id, name, isDM } : { id, isDM };
+  }
+
+  private rememberIfQQ(adapter: Adapter, raw: unknown, userId: string, name: string): void {
+    if (adapter instanceof GatewayQQAdapter) rememberQQUsers(adapter, raw as QQRawMessage, userId, name, adapter.userName);
+  }
+
   private channelNameFor(adapter: Adapter, threadId: string, raw: unknown): string | null {
     if (adapter.name === "slack") {
       const slack = adapter as GatewaySlackAdapter;
       const name = slack.cachedChannelName(threadId);
-      if (name === null) {
-        void slack.refreshChannelName(threadId);
-      }
+      if (name === null) void slack.refreshChannelName(threadId);
       return name;
     }
     return channelNameOf(adapter.name, raw);
   }
 
-  /**
-   * replyTo of an inbound message. A QQ quote gives only the quote index and text of the quoted message, so the
-   * message id and sender come from the message_log row with that index; without such a row they are empty (DESIGN 6.2.2).
-   */
+  private expandQQ(adapter: Adapter, text: string, raw: unknown): string {
+    return adapter instanceof GatewayQQAdapter
+      ? expandQQInboundMentions(text, raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log))
+      : text;
+  }
+
   private replyTo(adapter: Adapter, threadId: string, message: Message): WireMessage["replyTo"] {
     if (adapter.name !== "qq") {
-      return replyToOf(adapter.name, message);
+      if (adapter.name === "telegram" && isTopicRootReply(message.raw as TelegramMessage)) return undefined;
+      const r = message.replyTo;
+      if (!r) return undefined;
+      const sender = senderOf(adapter.name, r.author, r.raw);
+      return { id: r.id, sender: sender.identity, name: sender.name, text: r.text };
     }
     const quoted = (message.raw as QQRawMessage)._chat_quoted_message;
-    if (!quoted) {
-      return undefined;
-    }
-    const rawQuoted = quoted.content ?? "";
-    const text =
-      adapter instanceof GatewayQQAdapter
-        ? expandQQInboundMentions(rawQuoted, message.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log))
-        : rawQuoted;
+    if (!quoted) return undefined;
+    const text = this.expandQQ(adapter, quoted.content ?? "", message.raw);
     const row = this.deps.log.findByQuoteId(threadId, quoted.msgIdx);
-    if (!row) {
-      return { id: "", sender: "", name: "", text };
-    }
-    if (row.direction === "out") {
-      return { id: row.messageId, sender: "qq:bot", name: adapter.userName, text };
-    }
+    if (!row) return { id: "", sender: "", name: "", text };
+    if (row.direction === "out") return { id: row.messageId, sender: "qq:bot", name: adapter.userName, text };
     const { sender } = row.payload as InboundPayload;
     return { id: row.messageId, sender: sender.id, name: sender.name, text };
   }
 
-  /** onDirectMessage / onNewMention / onNewMessage. */
   async message(thread: Thread, message: Message): Promise<void> {
     const adapter = thread.adapter;
     const platform = adapter.name;
     const sender = senderOf(platform, message.author, message.raw);
-    if (adapter instanceof GatewayQQAdapter) {
-      rememberQQUsers(adapter, message.raw as QQRawMessage, message.author.userId, sender.name, adapter.userName);
-    }
-    const identity = sender.identity;
+    this.rememberIfQQ(adapter, message.raw, message.author.userId, sender.name);
     const rawText = rawTextOf(platform, message).trim();
 
-    // 1. admin token
     if (TOKEN_LIKE.test(rawText)) {
-      this.claimToken(rawText, identity, sender.name, thread.id);
+      this.claimToken(rawText, sender.identity, sender.name, thread.id);
       return;
     }
 
-    // 2. /bb in plain text (for example "/bb@other_bot", or an edited command)
-    const bb = BB.exec(rawText);
-    if (bb) {
-      if (bb[1] !== undefined && bb[1].toLowerCase() !== adapter.userName.toLowerCase()) {
-        return; // addressed to another bot
-      }
-      this.runCommand({
-        adapter,
-        platform,
-        threadId: thread.id,
-        channelId: thread.channelId,
-        isDM: thread.isDM,
-        sender: { identity, name: sender.name },
-        args: (bb[2] ?? "").trim(),
-        channelName: this.channelNameFor(adapter, thread.id, message.raw),
-        replyTarget: replyTargetOf(platform, message.raw, message.replyTo),
-      });
-      return;
-    }
-
-    // 2. !bb: a question about the agent's work that does not interrupt it
-    const btw = BTW.exec(rawText);
-    if (btw) {
-      if (btw[1] !== undefined && btw[1].toLowerCase() !== adapter.userName.toLowerCase()) {
-        return; // addressed to another bot
-      }
-      // Not awaited: bearbot-im answers with a model call, polling must go on.
-      void this.deps.btw.run({ threadId: thread.id, sender: { identity, name: sender.name }, question: (btw[2] ?? "").trim() });
-      return;
-    }
-
-    // 2. !steer: an admin message that goes on as a trigger message marked to be inserted into the sender's own
-    // turn (DESIGN 6.10)
     let steerText: string | null = null;
-    const steer = STEER.exec(rawText);
-    if (steer) {
-      if (steer[1] !== undefined && steer[1].toLowerCase() !== adapter.userName.toLowerCase()) {
-        return; // addressed to another bot
-      }
-      if (!this.deps.repo.isAdmin(identity)) {
-        this.deps.logger.info({ sender: identity, thread: thread.id }, "!steer from a non-admin ignored");
+    const cmdMatch = PREFIX_CMD.exec(rawText);
+    if (cmdMatch) {
+      if (cmdMatch[2] !== undefined && cmdMatch[2].toLowerCase() !== adapter.userName.toLowerCase()) return;
+      const cmd = cmdMatch[1]!.toLowerCase();
+      const args = (cmdMatch[3] ?? "").trim();
+      if (cmd === "/bb") {
+        void this.deps.commands.run({
+          adapter,
+          platform,
+          threadId: thread.id,
+          channelId: thread.channelId,
+          isDM: thread.isDM,
+          sender: { identity: sender.identity, name: sender.name },
+          args,
+          channelName: this.channelNameFor(adapter, thread.id, message.raw),
+          replyTarget: replyTargetOf(platform, message.raw, message.replyTo),
+        });
         return;
       }
-      const parsed = STEER.exec(parsedTextOf(platform, message).trim());
+      if (cmd === "!bb") {
+        void this.deps.btw.run({ threadId: thread.id, sender: { identity: sender.identity, name: sender.name }, question: args });
+        return;
+      }
+      if (!this.deps.repo.isAdmin(sender.identity)) {
+        this.deps.logger.info({ sender: sender.identity, thread: thread.id }, "!steer from a non-admin ignored");
+        return;
+      }
+      const parsed = STEER_RE.exec(parsedTextOf(platform, message).trim());
       if (!parsed) {
         this.deps.outbound.postNotice(thread.id, "!steer 本身带有格式（例如加粗、代码或链接），无法取得后面的正文，请发送不带格式的 !steer");
         return;
@@ -436,72 +280,50 @@ export class Ingest {
       }
     }
 
-    // 3. binding
     const binding = this.deps.repo.binding(thread.channelId);
     if (!binding) {
-      if (steerText !== null) {
-        this.deps.outbound.postNotice(thread.id, "当前频道没有绑定，无法插入当前回合");
-      }
+      if (steerText !== null) this.deps.outbound.postNotice(thread.id, "当前频道没有绑定，无法插入当前回合");
       return;
     }
 
-    // 4. role, 5. trigger
-    const role = this.roleOf(identity);
     const edited = message.metadata.edited;
     let text = steerText ?? message.text;
-    let trigger: boolean;
-    if (steerText !== null) {
-      trigger = true;
-    } else {
-      switch (binding.trigger) {
-        case "mention":
-          trigger = message.isMention === true || thread.isDM;
-          break;
-        case "all":
-          trigger = true;
-          break;
-        case "prefix": {
-          const body = text.trimStart();
-          trigger = binding.prefix !== null && body.startsWith(binding.prefix);
-          if (trigger) {
-            text = body.slice(binding.prefix!.length).trimStart();
-          }
-          break;
-        }
+    let trigger = steerText !== null;
+    if (!trigger) {
+      if (binding.trigger === "mention") trigger = message.isMention === true || thread.isDM;
+      else if (binding.trigger === "all") trigger = true;
+      else {
+        const body = text.trimStart();
+        trigger = binding.prefix !== null && body.startsWith(binding.prefix);
+        if (trigger) text = body.slice(binding.prefix!.length).trimStart();
       }
     }
-    if (edited) {
-      trigger = false;
-    }
-    if (adapter instanceof GatewayQQAdapter) {
-      text = expandQQInboundMentions(text, message.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log));
-    }
+    if (edited) trigger = false;
 
-    const payload: InboundPayload = {
-      kind: "message",
-      id: message.id,
-      platform,
-      channel: this.channelInfo(binding, thread.isDM, this.channelNameFor(adapter, thread.id, message.raw)),
-      thread: thread.id,
-      sender: { id: identity, name: sender.name, role, isBot: sender.isBot },
-      time: isoLocal(message.metadata.dateSent),
-      text,
-      mentionsBot: message.isMention === true,
-      edited,
-      attachments: [],
-      trigger,
-    };
     const replyTo = this.replyTo(adapter, thread.id, message);
-    if (replyTo) {
-      payload.replyTo = replyTo;
-    }
-    if (steerText !== null && !edited) {
-      payload.steer = true;
-    }
-    this.record("message", payload, binding.channelId, message.attachments, platform === "qq" ? qqQuoteIdOf(message.raw) : null);
+    this.record(
+      {
+        kind: "message",
+        id: message.id,
+        platform,
+        channel: this.channelInfo(binding.channelId, thread.isDM, this.channelNameFor(adapter, thread.id, message.raw) ?? binding.channelName),
+        thread: thread.id,
+        sender: this.wireSender(sender),
+        time: isoLocal(message.metadata.dateSent),
+        text: this.expandQQ(adapter, text, message.raw),
+        mentionsBot: message.isMention === true,
+        edited,
+        attachments: [],
+        trigger,
+        ...(replyTo ? { replyTo } : {}),
+        ...(steerText !== null && !edited ? { steer: true as const } : {}),
+      },
+      binding.channelId,
+      message.attachments,
+      qqQuoteIdOf(platform, message.raw),
+    );
   }
 
-  /** onSlashCommand: thread = event.channel.id (contracts 9.4). */
   async command(event: SlashCommandEvent): Promise<void> {
     const adapter = event.adapter;
     const platform = adapter.name;
@@ -509,21 +331,18 @@ export class Ingest {
     const channelId = adapter.channelIdFromThreadId(threadId);
     const isDM = adapter.isDM?.(threadId) ?? false;
     const sender = senderOf(platform, event.user, event.raw);
-    if (adapter instanceof GatewayQQAdapter) {
-      rememberQQUsers(adapter, event.raw as QQRawMessage, event.user.userId, sender.name, adapter.userName);
-    }
-    const identity = sender.identity;
+    this.rememberIfQQ(adapter, event.raw, event.user.userId, sender.name);
     const args = this.commandArgs(event);
+    const parsed = event.raw != null ? adapter.parseMessage(platform === "console" ? (event.raw as ConsoleRaw) : event.raw) : null;
 
     if (event.command.toLowerCase() === "/bb") {
-      const parsed = this.parseRaw(adapter, event.raw);
-      this.runCommand({
+      void this.deps.commands.run({
         adapter,
         platform,
         threadId,
         channelId,
         isDM,
-        sender: { identity, name: sender.name },
+        sender: { identity: sender.identity, name: sender.name },
         args,
         channelName: this.channelNameFor(adapter, threadId, event.raw),
         replyTarget: replyTargetOf(platform, event.raw, parsed?.replyTo),
@@ -532,95 +351,74 @@ export class Ingest {
     }
 
     const binding = this.deps.repo.binding(channelId);
-    if (!binding) {
-      return;
-    }
-    const parsed = this.parseRaw(adapter, event.raw);
-    const commandArgs =
-      adapter instanceof GatewayQQAdapter
-        ? expandQQInboundMentions(args, event.raw as QQRawMessage, adapter.userName, qqMentionLookup(adapter, this.deps.log))
-        : args;
-    const payload: InboundPayload = {
-      kind: "command",
-      id: parsed?.id ?? event.triggerId ?? "",
-      platform,
-      channel: this.channelInfo(binding, isDM, this.channelNameFor(adapter, threadId, event.raw)),
-      thread: threadId,
-      sender: { id: identity, name: sender.name, role: this.roleOf(identity), isBot: sender.isBot },
-      time: isoLocal(parsed ? parsed.metadata.dateSent : new Date()),
-      text: commandArgs === "" ? event.command : `${event.command} ${commandArgs}`,
-      mentionsBot: true,
-      edited: false,
-      command: { name: event.command, args: commandArgs },
-      attachments: [],
-      trigger: true,
-    };
+    if (!binding) return;
+    const commandArgs = this.expandQQ(adapter, args, event.raw);
     const replyTo = parsed ? this.replyTo(adapter, threadId, parsed) : undefined;
-    if (replyTo) {
-      payload.replyTo = replyTo;
-    }
-    this.record("command", payload, channelId, parsed?.attachments ?? [], platform === "qq" ? qqQuoteIdOf(event.raw) : null);
+    this.record(
+      {
+        kind: "command",
+        id: parsed?.id ?? event.triggerId ?? "",
+        platform,
+        channel: this.channelInfo(binding.channelId, isDM, this.channelNameFor(adapter, threadId, event.raw) ?? binding.channelName),
+        thread: threadId,
+        sender: this.wireSender(sender),
+        time: isoLocal(parsed ? parsed.metadata.dateSent : new Date()),
+        text: commandArgs === "" ? event.command : `${event.command} ${commandArgs}`,
+        mentionsBot: true,
+        edited: false,
+        command: { name: event.command, args: commandArgs },
+        attachments: [],
+        trigger: true,
+        ...(replyTo ? { replyTo } : {}),
+      },
+      channelId,
+      parsed?.attachments ?? [],
+      qqQuoteIdOf(platform, event.raw),
+    );
   }
 
-  /** onAction: standalone button-click event delivered directly to bearbot-im without entering message_log (DESIGN 6.5). */
+  /** Delivered directly to bearbot-im without entering message_log. */
   async action(event: ActionEvent): Promise<void> {
-    if (!event.threadId) {
-      return;
-    }
+    if (!event.threadId) return;
     const adapter = event.adapter;
     const channelId = adapter.channelIdFromThreadId(event.threadId);
     const binding = this.deps.repo.binding(channelId);
-    if (!binding && !this.deps.repo.notifyThreads().includes(event.threadId)) {
-      return;
-    }
-    const identity = identityOf(adapter.name, event.user);
-    const isDM = adapter.isDM?.(event.threadId) ?? false;
-    const telegramMessage = adapter.name === "telegram" ? (event.raw as { message?: TelegramMessage } | undefined)?.message : undefined;
+    if (!binding && !this.deps.repo.notifyThreads().includes(event.threadId)) return;
+    const tgMsg = adapter.name === "telegram" ? (event.raw as { message?: TelegramMessage } | undefined)?.message : undefined;
     const platformName =
       adapter.name === "telegram"
-        ? telegramMessage?.chat !== undefined
-          ? channelNameOf("telegram", telegramMessage)
-          : null
+        ? tgMsg?.chat !== undefined ? channelNameOf("telegram", tgMsg) : null
         : this.channelNameFor(adapter, event.threadId, event.raw);
-    const channelName = platformName ?? binding?.channelName ?? null;
-    const channel: WireActionEvent["channel"] = channelName !== null ? { id: channelId, name: channelName, isDM } : { id: channelId, isDM };
-    const payload: WireActionEvent = {
+    this.deps.delivery.action({
       platform: adapter.name,
-      channel,
+      channel: this.channelInfo(channelId, adapter.isDM?.(event.threadId) ?? false, platformName ?? binding?.channelName ?? null),
       thread: event.threadId,
       messageId: event.messageId,
       actionId: event.actionId,
       ...(event.value !== undefined ? { value: event.value } : {}),
-      sender: { id: identity, name: nameOf(event.user), role: this.roleOf(identity), isBot: event.user.isBot === true },
+      sender: this.wireSender({ identity: identityOf(adapter.name, event.user), name: nameOf(event.user), isBot: event.user.isBot === true }),
       time: isoLocal(new Date()),
-    };
-    this.deps.delivery.action(payload);
+    });
   }
 
-  /** onReaction: kind "reaction", trigger false. */
   async reaction(event: ReactionEvent): Promise<void> {
     const adapter = event.adapter;
     const channelId = adapter.channelIdFromThreadId(event.threadId);
     const binding = this.deps.repo.binding(channelId);
-    if (!binding) {
-      return;
-    }
-    const identity = identityOf(adapter.name, event.user);
-    const emoji = event.rawEmoji !== "" ? event.rawEmoji : event.emoji.name;
+    if (!binding) return;
     this.record(
-      "reaction",
       {
         kind: "reaction",
         id: event.messageId,
         platform: adapter.name,
-        channel: this.channelInfo(binding, adapter.isDM?.(event.threadId) ?? false, null),
+        channel: this.channelInfo(binding.channelId, adapter.isDM?.(event.threadId) ?? false, binding.channelName),
         thread: event.threadId,
-        sender: { id: identity, name: nameOf(event.user), role: this.roleOf(identity), isBot: event.user.isBot === true },
+        sender: this.wireSender({ identity: identityOf(adapter.name, event.user), name: nameOf(event.user), isBot: event.user.isBot === true }),
         time: isoLocal(new Date()),
         text: "",
         mentionsBot: false,
         edited: false,
-        reaction: { emoji, added: event.added, messageId: event.messageId },
+        reaction: { emoji: event.rawEmoji || event.emoji.name, added: event.added, messageId: event.messageId },
         attachments: [],
         trigger: false,
       },
@@ -630,74 +428,49 @@ export class Ingest {
     );
   }
 
-  /** Command arguments with original spacing: QQ strips markdown from event.text, so its raw content is used. */
   private commandArgs(event: SlashCommandEvent): string {
     if (event.adapter.name === "qq") {
       const raw = event.raw as QQRawMessage;
-      const content = raw._chat_is_mention === true ? stripQQMentions(raw.content ?? "") : (raw.content ?? "").trimStart();
-      const m = /^\/\S+(?:\s([\s\S]*))?$/.exec(content.trim());
-      return (m?.[1] ?? "").trim();
+      const content = raw._chat_is_mention === true ? stripLeading(raw.content ?? "", QQ_LEADING_MENTION) : (raw.content ?? "").trimStart();
+      return (/^\/\S+(?:\s([\s\S]*))?$/.exec(content.trim())?.[1] ?? "").trim();
     }
     return event.text.trim();
   }
 
-  private parseRaw(adapter: Adapter, raw: unknown): Message | null {
-    if (raw === undefined || raw === null) {
-      return null;
-    }
-    if (adapter.name === "console") {
-      return adapter.parseMessage(raw as ConsoleRaw);
-    }
-    return adapter.parseMessage(raw);
-  }
-
-  private channelInfo(binding: BindingRow, isDM: boolean, platformName: string | null): WireMessage["channel"] {
-    const name = platformName ?? binding.channelName;
-    return name !== null ? { id: binding.channelId, name, isDM } : { id: binding.channelId, isDM };
-  }
-
-  private runCommand(ctx: CommandContext): void {
-    // Not awaited: commands may wait for the daemon (restart, repair), polling must go on.
-    void this.deps.commands.run(ctx);
-  }
-
   private claimToken(token: string, identity: string, displayName: string, threadId: string): void {
-    const { repo, tokens, outbound, delivery } = this.deps;
+    const { repo, tokens, outbound, delivery, logger } = this.deps;
     if (identity === CONSOLE_OPERATOR) {
       outbound.postNotice(threadId, "控制台用户是内置管理员，不需要领取令牌");
       return;
     }
-    const result = tokens.claim(token, { identity, displayName, thread: threadId });
-    if (result === "claimed") {
-      this.deps.logger.info({ identity, thread: threadId }, "admin token claimed");
+    if (tokens.claim(token, { identity, displayName, thread: threadId }) === "claimed") {
+      logger.info({ identity, thread: threadId }, "admin token claimed");
       delivery.adminsChanged();
       outbound.postNotice(threadId, "已成为 bearbot 管理员");
     } else {
-      this.deps.logger.warn({ identity, thread: threadId, admin: repo.isAdmin(identity) }, "invalid admin token");
+      logger.warn({ identity, thread: threadId, admin: repo.isAdmin(identity) }, "invalid admin token");
       outbound.postNotice(threadId, "令牌无效、已经使用或已经过期");
     }
   }
 
-  /** Steps 6-8: insert in a transaction, download attachments in the background, deliver, maintenance notice. */
-  private record(kind: MessageKind, payload: InboundPayload, channelId: string, sources: Attachment[], quoteId: string | null): void {
+  private record(payload: InboundPayload, channelId: string, sources: Attachment[], quoteId: string | null): void {
     const { log, delivery, agentState, outbound, cfg } = this.deps;
     const names = new Set<string>();
     payload.attachments = sources.map((a, i): WireAttachment => {
-      let name = a.name && a.name !== "" ? a.name : defaultAttachmentName(a, i);
-      if (names.has(name)) {
-        name = `${i + 1}-${name}`;
-      }
+      const ext = a.mimeType ? mime.getExtension(a.mimeType) : null;
+      let name = a.name || `${a.type}-${i + 1}${ext ? `.${ext}` : ""}`;
+      if (names.has(name)) name = `${i + 1}-${name}`;
       names.add(name);
-      const att: WireAttachment = { type: a.type, name };
-      if (a.size !== undefined) att.size = a.size;
-      if (a.mimeType !== undefined) att.mimeType = a.mimeType;
-      return att;
+      return {
+        type: a.type,
+        name,
+        ...(a.size !== undefined ? { size: a.size } : {}),
+        ...(a.mimeType !== undefined ? { mimeType: a.mimeType } : {}),
+      };
     });
-    if (sources.length > 0) {
-      payload.pending = true;
-    }
+    if (sources.length > 0) payload.pending = true;
     const seq = log.insertInbound({
-      kind,
+      kind: payload.kind,
       threadId: payload.thread,
       channelId,
       messageId: payload.id,
@@ -705,20 +478,15 @@ export class Ingest {
       createdAt: Date.now(),
       quoteId,
     });
-    if (sources.length > 0) {
-      void this.download(seq, payload, sources);
-    } else {
-      delivery.pump();
-    }
-    if (payload.trigger && agentState.takeNotice(channelId)) {
-      outbound.postNotice(payload.thread, cfg.maintenanceNotice);
-    }
+    if (sources.length > 0) void this.download(seq, payload, sources);
+    else delivery.pump();
+    if (payload.trigger && agentState.takeNotice(channelId)) outbound.postNotice(payload.thread, cfg.maintenanceNotice);
   }
 
-  /** Step 7: attachments one by one into <workspace>/inbox/<date>/<msgid>-<name>. */
   private async download(seq: number, payload: InboundPayload, sources: Attachment[]): Promise<void> {
     const { cfg, log, delivery } = this.deps;
     const date = localDate(new Date());
+    const limit = cfg.attachmentTimeoutMs % 1000 === 0 ? `${cfg.attachmentTimeoutMs / 1000} 秒` : `${cfg.attachmentTimeoutMs} 毫秒`;
     for (const [i, source] of sources.entries()) {
       const att = payload.attachments[i]!;
       const fileName = `${safeFileName(payload.id)}-${safeFileName(att.name)}`;
@@ -730,9 +498,6 @@ export class Ingest {
         att.mimeType ??= mime.getType(att.name) ?? undefined;
         if (att.mimeType === undefined) delete att.mimeType;
       } catch (e) {
-        // DESIGN 6.5 step 7: a failed download is recorded as {error}; the message is still sent.
-        const limit =
-          cfg.attachmentTimeoutMs % 1000 === 0 ? `${cfg.attachmentTimeoutMs / 1000} 秒` : `${cfg.attachmentTimeoutMs} 毫秒`;
         att.error = e instanceof DownloadTimeout ? `下载超时（${limit}）` : errorText(e);
         this.deps.logger.warn({ seq, attachment: att.name, err: e }, "attachment download failed");
       }
@@ -744,28 +509,18 @@ export class Ingest {
 
   private fetchWithTimeout(source: Attachment, platform: string): Promise<Buffer> {
     const timeoutMs = this.deps.cfg.attachmentTimeoutMs;
-    const fetching = this.fetchBytes(source, platform, timeoutMs);
+    const opts = { platform: platform as unknown as PlatformName };
+    const fetching = (async () => {
+      if (source.data !== undefined) return (await toBuffer(source.data, opts))!;
+      if (source.fetchData) return (await toBuffer(await source.fetchData(), opts))!;
+      if (source.url) return downloadAttachment(source.url, { adapter: platform, timeoutMs });
+      throw new Error("平台没有提供附件内容");
+    })();
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new DownloadTimeout()), timeoutMs);
     });
-    // A download that lost the race keeps running; its late result is dropped here.
     fetching.catch((e: unknown) => this.deps.logger.debug({ err: e }, "late attachment download result"));
     return Promise.race([fetching, timeout]).finally(() => clearTimeout(timer));
-  }
-
-  private async fetchBytes(source: Attachment, platform: string, timeoutMs: number): Promise<Buffer> {
-    const opts = { platform: platform as unknown as PlatformName };
-    if (source.data !== undefined) {
-      return (await toBuffer(source.data, opts))!;
-    }
-    if (source.fetchData) {
-      return (await toBuffer(await source.fetchData(), opts))!;
-    }
-    if (source.url) {
-      // QQ attachments carry only a URL (contracts 9.4).
-      return downloadAttachment(source.url, { adapter: platform, timeoutMs });
-    }
-    throw new Error("平台没有提供附件内容");
   }
 }

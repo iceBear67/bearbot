@@ -12,8 +12,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// turnModelProfile gives the agent profile the unreachable test model with retries: a console message starts a turn
-// that stays open while pi retries the refused model request (4 s, 8 s, 16 s, ...).
 func turnModelProfile(t *testing.T, e *testenv.Env) {
 	t.Helper()
 	if err := os.MkdirAll(e.Paths.AgentDir, 0o775); err != nil {
@@ -28,9 +26,6 @@ func turnModelProfile(t *testing.T, e *testenv.Env) {
 	}
 }
 
-// queueMarkerExtension is an inbound middleware that writes the marker file .queued into the workspace after it passed
-// on a message whose text starts with "排队": bearbot-im has queued the message (or steered it) by then, because next
-// routes the message synchronously when no later middleware is registered.
 func queueMarkerExtension(sdk string) string {
 	return `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { writeFileSync } from "node:fs";
@@ -47,14 +42,6 @@ export default function (pi: ExtensionAPI) {
 `
 }
 
-// TestTurnInProgress (DESIGN 16 管理员回滚, 5.4 DRAINING, 5.2 shutdown, 6.7 /bb stop): with a turn running,
-//   - /bb stop aborts the turn, naming who started it, also when bearbot-im starts a queued turn right after the
-//     aborted one (pi answers abort only after that turn; contracts 4.2), and the queued turn still runs;
-//   - /bb snapshot list shows the default target;
-//   - an apply waits in DRAINING, the turn is aborted at drain_timeout and the agent restarts with the apply;
-//   - /bb rollback aborts the turn before the stop;
-//   - an exit of the agent process while bearbotd waits for the turn at its shutdown is an unexpected exit, delivered
-//     as lastExit after bearbotd started again.
 func TestTurnInProgress(t *testing.T) {
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		turnModelProfile(t, e)
@@ -66,7 +53,6 @@ func TestTurnInProgress(t *testing.T) {
 	b.waitState("running", 90*time.Second)
 	rpcLog := b.env.Paths.AgentRPCEventsLog
 	starts := func() int { return b.countLines(rpcLog, `"type":"agent_start"`) }
-	// waitStart waits for a run that started after n runs had started.
 	waitStart := func(n int) {
 		t.Helper()
 		b.waitFor("agent_start of a run", 60*time.Second, func() bool { return starts() > n })
@@ -84,9 +70,6 @@ func TestTurnInProgress(t *testing.T) {
 	n := starts()
 	b.apply("三个扩展", "apply/1")
 	b.waitRunningWith(0, "apply/1", 60*time.Second)
-	// The restart delivers applied, and bearbot-im's confirmation turn stays open. A console line typed now waits in
-	// bearbot-im's queue (the console binding has interrupt=queue). bearbot-im dispatches it from its agent_settled
-	// handler of the aborted confirmation turn, before pi answers abort.
 	waitStart(n)
 	n = starts()
 	d.Send(t, "排队的回合")
@@ -122,7 +105,6 @@ func TestTurnInProgress(t *testing.T) {
 		t.Fatal("the drain did not end at drain_timeout")
 	}
 
-	// The confirmation turn of apply/2 runs; /bb rollback aborts it before the stop.
 	waitStart(n)
 	aborted := b.countLines(rpcLog, `"aborted":true`)
 	n = starts()
@@ -135,7 +117,6 @@ func TestTurnInProgress(t *testing.T) {
 		t.Fatalf("tags %v", tags)
 	}
 
-	// bearbot-im's rollback turn runs while bearbotd shuts down.
 	waitStart(n)
 	info, _ := b.agentStatus()
 	if err := d.Process().Signal(syscall.SIGTERM); err != nil {

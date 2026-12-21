@@ -1,6 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readlinkSync, type Stats } from "node:fs";
 
-/** An open descriptor, the path the kernel opened (without symlinks) and its fstat. */
 export type OpenedFile = { fd: number; path: string; stats: Stats };
 
 /**

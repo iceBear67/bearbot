@@ -389,7 +389,6 @@ markdown = false
 	}
 }
 
-// TestListenForms: the forms the gateway accepts for [gateway.http] listen, and millisecond durations.
 func TestSlackEnabled(t *testing.T) {
 	t.Setenv("BB_SLACK_BOT", "xoxb-bot")
 	t.Setenv("BB_SLACK_APP", "xapp-app")
@@ -416,7 +415,6 @@ enabled = true
 	}
 }
 
-// TestDisabledSlackNotExpanded: a disabled [platforms.slack] is not substituted and its tokens are dropped.
 func TestDisabledSlackNotExpanded(t *testing.T) {
 	cfg := mustLoad(t, minimal+`
 [platforms.slack]

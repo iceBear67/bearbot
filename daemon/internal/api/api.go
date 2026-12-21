@@ -1,6 +1,3 @@
-// Package api serves agent.sock (contracts 6) and admin.sock (contracts 7) over HTTP on unix sockets, and handles
-// the requests the gateway sends on gateway-ctl.sock (contracts 4.2). agent.sock accepts each endpoint only in the
-// states of contracts 6.
 package api
 
 import (
@@ -22,9 +19,9 @@ import (
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/vault"
+	"bearbot/daemon/internal/wire"
 )
 
-// Server holds what the three APIs need.
 type Server struct {
 	Sup       *agent.Supervisor
 	Gateway   *gateway.Supervisor
@@ -33,13 +30,9 @@ type Server struct {
 	Config    *config.Config
 	Log       *slog.Logger
 	DaemonLog *proc.LogWriter
-	// Ctx is the daemon's lifetime: operations run with it, not with the request, so a lost connection does not
-	// interrupt them (DESIGN 3).
-	Ctx context.Context
+	Ctx       context.Context // daemon lifetime so lost connections do not interrupt operations (DESIGN 3)
 }
 
-// ListenUnix creates a unix socket at path (a stale socket file is removed first) with the given mode and owner;
-// the owner is not changed in rootless mode.
 func ListenUnix(path string, mode os.FileMode, uid, gid uint32, users *layout.Users) (*net.UnixListener, error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("删除旧的 %s 失败：%w", path, err)
@@ -69,25 +62,32 @@ func NewHTTPServer(h http.Handler, log *slog.Logger) *http.Server {
 	}
 }
 
-// requestError is a bad request body or query (HTTP 400).
-type requestError struct{ msg string }
+type (
+	requestError struct{ msg string }
+	idBody       struct {
+		ID string `json:"id"`
+	}
+)
 
-func (e *requestError) Error() string { return e.msg }
-
+func (e *requestError) Error() string             { return e.msg }
 func badRequest(format string, args ...any) error { return &requestError{fmt.Sprintf(format, args...)} }
 
-// decode reads a JSON body into v; unknown fields are rejected. An empty body is read as {}.
+func decodeStrict(data []byte, v any) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		trimmed = []byte("{}")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
 func decode(r io.Reader, v any) error {
 	data, err := io.ReadAll(io.LimitReader(r, 16<<20))
 	if err != nil {
 		return badRequest("读取请求失败：%v", err)
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = []byte("{}")
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := decodeStrict(data, v); err != nil {
 		return badRequest("请求不是有效的 JSON：%v", err)
 	}
 	return nil
@@ -106,4 +106,51 @@ func statusOf(err error) int {
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+func textResult(t string, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	return wire.TextResult{Text: t}, nil
+}
+
+func ifElse(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func orDefault(s *string, def string) string {
+	if s == nil {
+		return def
+	}
+	return *s
+}
+
+func optWrap(prefix string, s *string, suffix string) string {
+	if s == nil {
+		return ""
+	}
+	return prefix + *s + suffix
+}
+
+func localTime(t time.Time) string { return t.Local().Format(time.DateTime) }
+
+func isoLocal(s *string) string {
+	if s == nil {
+		return "无"
+	}
+	if t, err := time.Parse(time.RFC3339Nano, *s); err == nil {
+		return localTime(t)
+	}
+	return *s
+}
+
+func optLocal(prefix string, s *string) string {
+	if s == nil {
+		return ""
+	}
+	return prefix + isoLocal(s)
 }

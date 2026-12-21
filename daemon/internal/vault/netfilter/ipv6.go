@@ -21,37 +21,25 @@ func readDisableIPv6(path string) (bool, error) {
 		}
 		return false, fmt.Errorf("读取 %s 失败：%w", path, err)
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
+	switch v, err := strconv.Atoi(strings.TrimSpace(string(data))); {
+	case err != nil:
 		return false, fmt.Errorf("解析 %s 失败：%w", path, err)
-	}
-	switch v {
-	case 0:
+	case v == 0:
 		return false, nil
-	case 1:
+	case v == 1:
 		return true, nil
 	default:
 		return false, fmt.Errorf("%s 的值 %d 不合法", path, v)
 	}
 }
 
-// IPv6Available reports whether IPv6 is enabled for all interfaces and the
-// loopback interface and loopback has an IPv6 address (VAULT_DESIGN 3.3).
 // Missing proc IPv6 entries mean the kernel has IPv6 disabled and yield false.
 func IPv6Available() (bool, error) {
-	allDisabled, err := readDisableIPv6(ipv6AllDisablePath)
-	if err != nil {
-		return false, err
-	}
-	if allDisabled {
-		return false, nil
-	}
-	loDisabled, err := readDisableIPv6(ipv6LoDisablePath)
-	if err != nil {
-		return false, err
-	}
-	if loDisabled {
-		return false, nil
+	for _, path := range []string{ipv6AllDisablePath, ipv6LoDisablePath} {
+		disabled, err := readDisableIPv6(path)
+		if err != nil || disabled {
+			return false, err
+		}
 	}
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {
@@ -62,16 +50,7 @@ func IPv6Available() (bool, error) {
 		return false, fmt.Errorf("查询回环接口地址失败：%w", err)
 	}
 	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		default:
-			continue
-		}
-		if ip != nil && ip.To4() == nil && ip.To16() != nil {
+		if ip := addrIP(a); ip != nil && ip.To4() == nil && ip.To16() != nil {
 			return true, nil
 		}
 	}

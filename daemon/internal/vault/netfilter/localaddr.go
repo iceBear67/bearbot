@@ -7,8 +7,17 @@ import (
 	"net/netip"
 )
 
-// IsLocalAddr reports whether addr is a loopback address or one of the
-// container's own interface addresses (VAULT_DESIGN 3.2).
+func addrIP(a net.Addr) net.IP {
+	switch v := a.(type) {
+	case *net.IPNet:
+		return v.IP
+	case *net.IPAddr:
+		return v.IP
+	default:
+		return nil
+	}
+}
+
 func IsLocalAddr(addr netip.Addr) (bool, error) {
 	if !addr.IsValid() {
 		return false, errors.New("地址无效")
@@ -27,20 +36,7 @@ func IsLocalAddr(addr netip.Addr) (bool, error) {
 			return false, fmt.Errorf("列出接口 %s 的地址失败：%w", iface.Name, err)
 		}
 		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			default:
-				continue
-			}
-			local, ok := netip.AddrFromSlice(ip)
-			if !ok {
-				continue
-			}
-			if local.Unmap().WithZone("") == addr {
+			if local, ok := netip.AddrFromSlice(addrIP(a)); ok && local.Unmap().WithZone("") == addr {
 				return true, nil
 			}
 		}

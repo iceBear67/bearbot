@@ -14,8 +14,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// TestMain runs snapshot.HelperCommand when the snapshot repository of a test starts this test binary as its helper
-// (the repository runs the running executable, as it runs bearbotd in production).
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == snapshot.HelperCommand {
 		if err := snapshot.RunHelper(os.Args[2:]); err != nil {
@@ -45,7 +43,6 @@ func TestMerge(t *testing.T) {
 	if !reflect.DeepEqual(r2.Reverted, []state.Reverted{{Ref: "apply/2", Summary: "二"}, {Ref: "apply/1", Summary: "一"}}) {
 		t.Fatalf("reverted = %v", r2.Reverted)
 	}
-	// From the command line: no requester, thread null; the earlier requesters stay.
 	r3 := Merge(r2, 3, "init", "rollback/3/before", nil, nil, nil)
 	if r3.Thread != nil || !reflect.DeepEqual(r3.Requesters, []string{alice, bob}) || len(r3.Reverted) != 2 {
 		t.Fatalf("merged from the command line = %+v", r3)

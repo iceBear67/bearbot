@@ -319,7 +319,6 @@ func TestInit(t *testing.T) {
 		t.Errorf("venv without pip: %v", err)
 	}
 
-	// Second start: nothing is rewritten, user edits stay.
 	if err := os.WriteFile(e.Paths.AgentSettingsFile, []byte("{\"x\":1}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -387,8 +386,6 @@ func TestInitErrors(t *testing.T) {
 	})
 }
 
-// otherPython finds an interpreter whose version differs from the image's /usr/bin/python3.14, among the uv managed
-// installations; when there is none, uv installs CPython 3.13 into a temporary directory.
 func otherPython(t *testing.T, e *testenv.Env) string {
 	t.Helper()
 	ctx := context.Background()
@@ -420,7 +417,6 @@ func TestPythonVersionChangeAndRebuild(t *testing.T) {
 	if _, err := layout.Init(ctx, e.Paths, u); err != nil {
 		t.Fatal(err)
 	}
-	// The agent installs a package into the persistent environment.
 	if _, err := proc.RunChecked(ctx, proc.RunSpec{
 		Path:    e.Paths.Uv,
 		Args:    []string{"pip", "install", "six==1.17.0"},
@@ -435,7 +431,6 @@ func TestPythonVersionChangeAndRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The image now ships another interpreter behind /usr/local/bin/python3.14.
 	other := otherPython(t, e)
 	if err := os.Remove(e.Paths.Python); err != nil {
 		t.Fatal(err)
@@ -481,7 +476,6 @@ func TestPythonVersionChangeAndRebuild(t *testing.T) {
 		t.Fatalf("Init after rebuild: %v", err)
 	}
 
-	// A second rebuild with the same old version must not overwrite the first backup.
 	if err := os.MkdirAll(filepath.Join(e.Paths.ProfileDir, "python."+venvVersion(t, e.Paths.PythonVenv)+".old"), 0o755); err != nil {
 		t.Fatal(err)
 	}

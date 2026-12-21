@@ -31,8 +31,6 @@ func runVaultCLIWithStdin(t *testing.T, root, stdin string, args ...string) (str
 	return "", "", 0
 }
 
-// TestVaultCLIDisabled runs the vault management commands and `logs vault`
-// against a rootless daemon with [vault] disabled (VAULT_DESIGN 5.3, 8.2).
 func TestVaultCLIDisabled(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -98,7 +96,6 @@ func TestVaultCLIDisabled(t *testing.T) {
 		t.Fatalf("vault bogus: %d\n%s\n%s", code, out, stderr)
 	}
 
-	// The enabled preflight returns before prompting for a secret.
 	cmd := exec.Command(testenv.DaemonBinary(t), "--root", b.env.Root, "--rootless", "vault", "rotate", "github")
 	tty, err := pty.Start(cmd)
 	if err != nil {

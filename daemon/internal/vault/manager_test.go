@@ -99,7 +99,6 @@ func TestManagerCRUDAndSync(t *testing.T) {
 		t.Fatalf("rotated beta = %+v", beta2)
 	}
 
-	// The snapshot captured before mutations stays unchanged.
 	oldAlpha, ok := oldSnap.Lookup("alpha")
 	if !ok || oldAlpha.Secret != "secret-1" || len(oldAlpha.Hosts) != 1 {
 		t.Fatalf("old snapshot mutated: %+v", oldAlpha)
@@ -520,7 +519,6 @@ func TestManagerCallbackSerializationAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Add times out while Sync is still running in background.
 	res, err := m.Add("a", "sec-a", []string{"a.example.com"}, nil, nil, false)
 	if err != nil {
 		t.Fatalf("Add: %v", err)
@@ -530,7 +528,6 @@ func TestManagerCallbackSerializationAndClose(t *testing.T) {
 	}
 	<-syncStarted
 
-	// 2. Concurrent ClearHosts must wait for the timed-out Sync to finish before OnClearHosts runs.
 	clearDone := make(chan error, 1)
 	go func() {
 		clearDone <- m.ClearHosts()
@@ -542,13 +539,11 @@ func TestManagerCallbackSerializationAndClose(t *testing.T) {
 	}
 	close(syncRelease)
 
-	// Now OnClearHosts starts and blocks until clearRelease.
 	<-clearStarted
 	if err := <-clearDone; err == nil {
 		t.Fatal("expected ClearHosts timeout error")
 	}
 
-	// 3. Close must wait for the timed-out OnClearHosts callback to finish.
 	closeDone := make(chan error, 1)
 	go func() {
 		closeDone <- m.Close()

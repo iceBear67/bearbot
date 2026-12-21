@@ -37,8 +37,6 @@ func discardSlog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// startControlServer exposes endpoint on a real unix socket and returns a
-// bidirectional jsonrpc2 client connection to it.
 func startControlServer(t *testing.T, endpoint jsonrpc2.Handler) (*jsonrpc2.Conn, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "bvc")
@@ -303,13 +301,11 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Generation 0 accepted initially.
 	var ack AckResult
 	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"gen0.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("gen0 report: %+v, %v", ack, err)
 	}
 
-	// Begin clear (pendingGen = 1): gen 0 must be discarded, gen 1 accepted.
 	gen, commit := endpoint.beginHostsClear()
 	if gen != 1 {
 		t.Fatalf("beginHostsClear gen = %d, want 1", gen)
@@ -325,7 +321,6 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 		t.Fatalf("stale host was written during clear: %v", hosts)
 	}
 
-	// Abort clear: gen 0 accepted again.
 	commit(false)
 	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"after-abort.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("gen0 after abort: %+v, %v", ack, err)
@@ -338,7 +333,6 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 		t.Fatalf("hosts after abort = %v", hosts)
 	}
 
-	// Commit clear: gen 0 discarded, gen 1 accepted.
 	gen, commit = endpoint.beginHostsClear()
 	commit(true)
 	if err := audit.ClearHosts(); err != nil {

@@ -13,8 +13,6 @@ import (
 
 var testEnv = []string{"PATH=/usr/bin:/bin"}
 
-// startScript starts sh -c script and reads the PIDs the script prints (one per line) until it printed want of
-// them.
 func startScript(t *testing.T, script string, want int) (*Process, []int) {
 	t.Helper()
 	p, err := Start(Spec{Path: "/bin/sh", Args: []string{"-c", script}, Env: testEnv, Dir: "/", StdinPipe: true, Stderr: os.Stderr})
@@ -38,7 +36,6 @@ func startScript(t *testing.T, script string, want int) (*Process, []int) {
 	if len(pids) < want {
 		t.Fatalf("script printed %d pids, want %d (%v)", len(pids), want, sc.Err())
 	}
-	// Keep draining stdout so that the script never blocks on it.
 	go func() {
 		for sc.Scan() {
 		}
@@ -101,8 +98,6 @@ func requireInTree(t *testing.T, root int, pids []int) {
 	}
 }
 
-// The child prints the PIDs of a background sleep, of a sleep in its own session started by a nested shell (a
-// grandchild of the root), and of that nested shell.
 const treeScript = `
 sleep 300 &
 echo $!
@@ -111,7 +106,6 @@ nested=$!
 `
 
 func TestStopAfterStdinClose(t *testing.T) {
-	// The root exits as soon as stdin is closed and leaves its descendants behind.
 	p, pids := startScript(t, treeScript+"echo $nested\nread line\nexit 0\n", 3)
 	requireInTree(t, p.PID(), pids)
 	entries := entriesOf(t, pids)
@@ -129,7 +123,6 @@ func TestStopAfterStdinClose(t *testing.T) {
 }
 
 func TestStopSigtermRoot(t *testing.T) {
-	// The root ignores stdin and is ended by SIGTERM.
 	p, pids := startScript(t, treeScript+"echo $nested\nwhile :; do sleep 0.05; done\n", 3)
 	entries := entriesOf(t, pids)
 	start := time.Now()
@@ -148,7 +141,6 @@ func TestStopSigtermRoot(t *testing.T) {
 }
 
 func TestStopSigkillSurvivors(t *testing.T) {
-	// Root and nested shell ignore SIGTERM; everything must end with SIGKILL after two grace periods.
 	script := `
 trap '' TERM
 sleep 300 &
@@ -284,7 +276,6 @@ func TestNewSession(t *testing.T) {
 	}
 	stat := lines[0]
 	fields := strings.Fields(stat[strings.LastIndexByte(stat, ')')+2:])
-	// fields[3] is the session id (field 6), fields[4] tty_nr (field 7).
 	if fields[3] != strconv.Itoa(p.PID()) {
 		t.Fatalf("session = %s, want %d", fields[3], p.PID())
 	}
@@ -295,7 +286,6 @@ func TestNewSession(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	ctx := context.Background()
-	// stdout and stderr are separate pipes: the pause lets the daemon read "a" before "b" is written.
 	res, err := Run(ctx, RunSpec{Path: "/bin/sh", Args: []string{"-c", "echo a; sleep 0.5; echo b >&2; exit 3"}, Env: testEnv, Dir: "/", Timeout: 10 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -320,11 +310,8 @@ func TestRun(t *testing.T) {
 	}
 }
 
-// TestRunStdinAndStdout: Stdin reaches the command and is closed after the last byte, Stdout receives stdout instead
-// of the result, and a command that succeeds without reading its stdin is an error.
 func TestRunStdinAndStdout(t *testing.T) {
 	ctx := context.Background()
-	// More than a pipe buffer, so the copy has to wait for the reader.
 	input := strings.Repeat("0123456789abcdef", 64*1024)
 	res, err := RunChecked(ctx, RunSpec{Path: "/bin/sh", Args: []string{"-c", "wc -c; echo done >&2"}, Env: testEnv, Dir: "/", Stdin: strings.NewReader(input), Timeout: 10 * time.Second})
 	if err != nil {
@@ -352,7 +339,6 @@ func TestRunStdinAndStdout(t *testing.T) {
 	if _, err := RunChecked(ctx, RunSpec{Path: "/bin/true", Env: testEnv, Dir: "/", Stdin: strings.NewReader(input), Timeout: 10 * time.Second}); err == nil || !strings.Contains(err.Error(), "没有读完标准输入") {
 		t.Fatalf("unread stdin: %v", err)
 	}
-	// A failing command reports its own exit, not the unread input.
 	if _, err := RunChecked(ctx, RunSpec{Path: "/bin/false", Env: testEnv, Dir: "/", Stdin: strings.NewReader(input), Timeout: 10 * time.Second}); err == nil || !strings.Contains(err.Error(), "退出码 1") {
 		t.Fatalf("failing command with stdin: %v", err)
 	}
@@ -421,7 +407,6 @@ func TestRunContextCancel(t *testing.T) {
 }
 
 func TestRunLingeringPipeHolder(t *testing.T) {
-	// A background process keeps stdout open after the command exited; Run must still return.
 	start := time.Now()
 	res, err := Run(context.Background(), RunSpec{Path: "/bin/sh", Args: []string{"-c", "sleep 5 & echo hi"}, Env: testEnv, Dir: "/", Timeout: time.Minute})
 	if err != nil {

@@ -1,4 +1,3 @@
-// Types of the gateway-ctl.sock and gateway.sock protocols (contracts sections 4 and 5).
 
 export const AGENT_WIRE_STATES = [
   "stopped",
@@ -14,7 +13,6 @@ export const AGENT_WIRE_STATES = [
 
 export type AgentWireState = (typeof AGENT_WIRE_STATES)[number];
 
-/** States in which triggering messages get the maintenance notice (DESIGN 5.8, 6.5). */
 export const MAINTENANCE_STATES: ReadonlySet<AgentWireState> = new Set<AgentWireState>([
   "incident",
   "repairing",
@@ -40,14 +38,7 @@ export type StatusInfo = {
   console: boolean;
 };
 
-export type PlatformState =
-  | "connecting"
-  | "connected"
-  | "disconnected"
-  | "error"
-  | "interactive"
-  | "line"
-  | "input-ended";
+export type PlatformState = "connecting" | "connected" | "disconnected" | "error" | "interactive" | "line" | "input-ended";
 
 export type PlatformStatus = {
   name: string;
@@ -113,12 +104,10 @@ export type WireMessage = {
   reaction?: { emoji: string; added: boolean; messageId: string };
   attachments: WireAttachment[];
   trigger: boolean;
-  /** `!steer`: inserted into the sender's own turn whatever the binding's interrupt is (DESIGN 6.10). */
   steer?: true;
   direction?: "in" | "out";
 };
 
-/** Standalone button-click event delivered via the gateway.sock `action` notification (DESIGN 6.5, 6.8). */
 export type WireActionEvent = {
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };
@@ -130,9 +119,7 @@ export type WireActionEvent = {
   time: string;
 };
 
-/** One sender's profile from the platform (DESIGN 6.8 `user`): the chat-sdk UserInfo fields plus the identity. */
 export type WireUserInfo = {
-  /** Identity used by bearbot, for example "telegram:123" or "telegram:chat:-100123". */
   identity: string;
   userId: string;
   fullName: string;
@@ -142,33 +129,18 @@ export type WireUserInfo = {
   email?: string;
 };
 
-/** What a platform can tell about one user, before the identity is attached. */
 export type ProfileInfo = Omit<WireUserInfo, "identity">;
 
-/** `avatar` of gateway.sock (DESIGN 6.8): an avatar downloaded into the workspace inbox. */
-export type WireAvatar = {
-  identity: string;
-  /** Relative to the workspace dir, for example "inbox/2026-11-02/telegram:123-avatar.jpg". */
-  path: string;
-  mimeType: string;
-  size: number;
-};
-
+export type WireAvatar = { identity: string; path: string; mimeType: string; size: number };
 export type ClassifierRuleInfo = { pattern: string; action: "allow" | "deny" };
-
 export type ClassifierInfo = { enabled: boolean; rules: ClassifierRuleInfo[] };
 
 export type TurnInfo =
   | { active: true; origin: string | null; role: "admin" | "member" | "system"; startedAt: string }
   | { active: false };
 
-/** Stored in message_log.payload for inbound rows: the wire message without seq and stale. */
-export type InboundPayload = Omit<WireMessage, "seq" | "stale" | "direction"> & {
-  /** Attachment downloads are still running; the row is not delivered yet. */
-  pending?: boolean;
-};
+export type InboundPayload = Omit<WireMessage, "seq" | "stale" | "direction"> & { pending?: boolean };
 
-/** Stored in message_log.payload for outbound rows. */
 export type OutboundPayload = {
   platform: string;
   channel: { id: string; name?: string; isDM: boolean };

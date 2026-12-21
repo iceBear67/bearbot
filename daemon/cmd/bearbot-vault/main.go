@@ -1,11 +1,8 @@
-// Command bearbot-vault is the transparent credential proxy process. It runs
-// as the bearbot-vault user, receives the root CA and credential snapshots
-// only in memory over /run/bearbot/vault-ctl.sock and serves the loopback
-// transparent port (VAULT_DESIGN 2, 3, 8.2, 8.3).
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -56,8 +53,11 @@ func main() {
 }
 
 func run(ctlSock string) error {
-	if err := disableCoreDumps(); err != nil {
-		return err
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: 0}); err != nil {
+		return fmt.Errorf("设置 core dump 限制失败：%w", err)
+	}
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return fmt.Errorf("设置 PR_SET_DUMPABLE 失败：%w", err)
 	}
 	logger := log.New(os.Stderr, "bearbot-vault ", log.LstdFlags)
 	app := newVaultApp(context.Background(), logger)
@@ -81,21 +81,35 @@ func run(ctlSock string) error {
 	return app.shutdown()
 }
 
-func disableCoreDumps() error {
-	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: 0}); err != nil {
-		return fmt.Errorf("设置 core dump 限制失败：%w", err)
-	}
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
-		return fmt.Errorf("设置 PR_SET_DUMPABLE 失败：%w", err)
-	}
-	return nil
-}
-
 func attachControlConn(app *vaultApp, nc net.Conn, logger *log.Logger) *jsonrpc2.Conn {
 	conn := jsonrpc2.NewConn(app.ctx, jsonrpc2.NewPlainObjectStream(nc),
 		jsonrpc2.AsyncHandler(app), jsonrpc2.SetLogger(logger))
-	app.setConn(conn)
+	app.connMu.Lock()
+	app.conn = conn
+	app.connMu.Unlock()
 	return conn
+}
+
+func invalidParamsErr(msg string) error {
+	return &vault.RPCError{Code: vault.CodeInvalidParams, Message: msg}
+}
+func internalRPCErr(msg string) error { return &vault.RPCError{Code: vault.CodeInternal, Message: msg} }
+
+func dispatchRPC[P any](raw *json.RawMessage, fn func(P) (any, error)) (any, error) {
+	var params P
+	if err := vault.DecodeParams(raw, &params); err != nil {
+		return nil, invalidParamsErr(err.Error())
+	}
+	return fn(params)
+}
+
+func dispatchAckRPC[P any](raw *json.RawMessage, fn func(P) error) (any, error) {
+	return dispatchRPC(raw, func(p P) (any, error) {
+		if err := fn(p); err != nil {
+			return nil, err
+		}
+		return vault.AckResult{OK: true}, nil
+	})
 }
 
 type vaultApp struct {
@@ -103,20 +117,14 @@ type vaultApp struct {
 	cancel context.CancelFunc
 	logger *log.Logger
 
-	connMu sync.Mutex
-	conn   *jsonrpc2.Conn
-
-	initMu sync.Mutex
-	snapMu sync.Mutex
-
-	mu             sync.Mutex
-	closed         bool
-	initialized    bool
-	server         *proto.Server
-	reporter       *vault.AuditReporter
-	interceptPorts map[uint16]struct{}
-	listeners      []net.Listener
-	snapshot       atomic.Pointer[vault.Snapshot]
+	connMu, initMu, snapMu, mu sync.Mutex
+	conn                       *jsonrpc2.Conn
+	closed, initialized        bool
+	server                     *proto.Server
+	reporter                   *vault.AuditReporter
+	interceptPorts             map[uint16]struct{}
+	listeners                  []net.Listener
+	snapshot                   atomic.Pointer[vault.Snapshot]
 
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
@@ -127,152 +135,125 @@ func newVaultApp(parent context.Context, logger *log.Logger) *vaultApp {
 	return &vaultApp{ctx: ctx, cancel: cancel, logger: logger}
 }
 
-func (a *vaultApp) setConn(conn *jsonrpc2.Conn) {
-	a.connMu.Lock()
-	a.conn = conn
-	a.connMu.Unlock()
-}
-
-// Handle implements jsonrpc2.Handler for daemon requests on the control
-// connection.
 func (a *vaultApp) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
-	if req.Notif {
-		a.logger.Printf("忽略控制通知 %s", req.Method)
-		return
-	}
-	result, err := a.dispatch(ctx, conn, req)
-	if err != nil {
-		code, message := vault.CodeInternal, err.Error()
-		var rpcErr *vault.RPCError
-		if errors.As(err, &rpcErr) {
-			code, message = rpcErr.Code, rpcErr.Message
+	vault.ReplyRPC(ctx, conn, req, a.dispatch, func(method string, err error) {
+		if err == nil {
+			a.logger.Printf("忽略控制通知 %s", method)
+		} else {
+			a.logger.Printf("回复 %s 失败：%v", method, err)
 		}
-		if err := conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: code, Message: message}); err != nil {
-			a.logger.Printf("回复 %s 失败：%v", req.Method, err)
-		}
-		return
-	}
-	if err := conn.Reply(ctx, req.ID, result); err != nil {
-		a.logger.Printf("回复 %s 失败：%v", req.Method, err)
-	}
+	})
 }
 
 func (a *vaultApp) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
 	switch req.Method {
 	case vault.MethodInit:
-		var params vault.InitParams
-		if err := vault.DecodeParams(req.Params, &params); err != nil {
-			return nil, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
-		}
-		return a.handleInit(ctx, conn, params)
+		return dispatchRPC(req.Params, func(p vault.InitParams) (any, error) { return a.handleInit(ctx, conn, p) })
 	case vault.MethodSnapshotUpdate:
-		var params vault.SnapshotUpdateParams
-		if err := vault.DecodeParams(req.Params, &params); err != nil {
-			return nil, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
-		}
-		return a.handleSnapshotUpdate(params)
+		return dispatchRPC(req.Params, func(p vault.SnapshotUpdateParams) (any, error) { return a.handleSnapshotUpdate(p) })
 	case vault.MethodHostsClear:
-		var params vault.HostsClearParams
-		if err := vault.DecodeParams(req.Params, &params); err != nil {
-			return nil, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
-		}
-		if err := a.handleHostsClear(params); err != nil {
-			return nil, err
-		}
-		return vault.AckResult{OK: true}, nil
+		return dispatchAckRPC(req.Params, a.handleHostsClear)
 	case vault.MethodCloseIdleConnections:
-		var params vault.CloseIdleConnectionsParams
-		if err := vault.DecodeParams(req.Params, &params); err != nil {
-			return nil, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
-		}
-		if err := a.handleCloseIdleConnections(params); err != nil {
-			return nil, err
-		}
-		return vault.AckResult{OK: true}, nil
+		return dispatchAckRPC(req.Params, a.handleCloseIdleConnections)
 	default:
 		return nil, &vault.RPCError{Code: vault.CodeMethodNotFound, Message: "Method not found: " + req.Method}
 	}
 }
 
+func listenLoopback(port int, ipv6 bool) ([]net.Listener, error) {
+	v4, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		return nil, internalRPCErr(fmt.Sprintf("监听 127.0.0.1:%d 失败：%v", port, err))
+	}
+	listeners := []net.Listener{v4}
+	if ipv6 {
+		v6, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: port})
+		if err != nil {
+			_ = v4.Close()
+			return nil, internalRPCErr(fmt.Sprintf("监听 [::1]:%d 失败：%v", port, err))
+		}
+		listeners = append(listeners, v6)
+	}
+	return listeners, nil
+}
+
 func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params vault.InitParams) (vault.SnapshotResult, error) {
 	if err := params.Validate(); err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
 	if err := proto.ValidateUpstreamProxy(params.UpstreamProxy); err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
 	if params.ListenPort != config.VaultListenPort {
-		return vault.SnapshotResult{}, &vault.RPCError{
-			Code:    vault.CodeInvalidParams,
-			Message: fmt.Sprintf("vault 监听端口必须为 %d，收到 %d", config.VaultListenPort, params.ListenPort),
-		}
+		return vault.SnapshotResult{}, invalidParamsErr(
+			fmt.Sprintf("vault 监听端口必须为 %d，收到 %d", config.VaultListenPort, params.ListenPort))
 	}
 	ca, err := proto.ParseCA([]byte(params.CACertPEM), []byte(params.CAKeyPEM))
 	if err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
 	snap, err := vault.NewSnapshot(params.Snapshot.Version, params.Snapshot.Credentials)
 	if err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
 
 	a.initMu.Lock()
 	defer a.initMu.Unlock()
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 正在关闭"}
-	}
-	if a.initialized {
-		a.mu.Unlock()
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: "vault 已经初始化"}
-	}
+	closed, initialized := a.closed, a.initialized
 	a.mu.Unlock()
-
-	v4, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: params.ListenPort})
-	if err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{
-			Code:    vault.CodeInternal,
-			Message: fmt.Sprintf("监听 127.0.0.1:%d 失败：%v", params.ListenPort, err),
-		}
+	if closed {
+		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
 	}
-	listeners := []net.Listener{v4}
-	if params.IPv6Available {
-		v6, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: params.ListenPort})
-		if err != nil {
-			_ = v4.Close()
-			return vault.SnapshotResult{}, &vault.RPCError{
-				Code:    vault.CodeInternal,
-				Message: fmt.Sprintf("监听 [::1]:%d 失败：%v", params.ListenPort, err),
-			}
-		}
-		listeners = append(listeners, v6)
+	if initialized {
+		return vault.SnapshotResult{}, invalidParamsErr("vault 已经初始化")
 	}
 
+	var listeners []net.Listener
+	var reporter *vault.AuditReporter
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		a.mu.Lock()
+		if a.reporter == reporter {
+			a.reporter = nil
+		}
+		if len(a.listeners) == len(listeners) {
+			a.listeners = nil
+		}
+		a.server, a.interceptPorts, a.initialized = nil, nil, false
+		a.snapshot.Store(nil)
+		a.mu.Unlock()
+		closeListeners(listeners)
+		if reporter != nil {
+			_ = reporter.Close()
+		}
+	}()
+
+	if listeners, err = listenLoopback(params.ListenPort, params.IPv6Available); err != nil {
+		return vault.SnapshotResult{}, err
+	}
 	ports := make(map[uint16]struct{}, len(params.InterceptTCPPorts))
 	for _, port := range params.InterceptTCPPorts {
 		ports[uint16(port)] = struct{}{}
 	}
-	reporter, err := vault.NewAuditReporter(vault.AuditReporterOptions{
+	reporter, err = vault.NewAuditReporter(vault.AuditReporterOptions{
 		InitialGeneration: params.AuditGeneration,
 		ReportWithGeneration: func(rctx context.Context, hosts []string, generation uint64) error {
 			return vault.SendAuditReportWithGeneration(rctx, conn, hosts, generation)
 		},
 	})
 	if err != nil {
-		closeListeners(listeners)
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: err.Error()}
+		return vault.SnapshotResult{}, internalRPCErr(err.Error())
 	}
 	server, err := proto.NewServer(proto.Options{
-		Snapshot:      func() *vault.Snapshot { return a.snapshot.Load() },
-		CA:            ca,
-		Audit:         reporter.Observe,
-		UpstreamProxy: params.UpstreamProxy,
+		Snapshot: func() *vault.Snapshot { return a.snapshot.Load() },
+		CA:       ca, Audit: reporter.Observe, UpstreamProxy: params.UpstreamProxy,
 	})
 	if err != nil {
-		_ = reporter.Close()
-		closeListeners(listeners)
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: err.Error()}
+		return vault.SnapshotResult{}, internalRPCErr(err.Error())
 	}
 
 	a.snapMu.Lock()
@@ -280,43 +261,25 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 	if a.closed {
 		a.mu.Unlock()
 		a.snapMu.Unlock()
-		_ = reporter.Close()
-		closeListeners(listeners)
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 正在关闭"}
+		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
 	}
 	a.snapshot.Store(snap)
-	a.server = server
-	a.reporter = reporter
-	a.interceptPorts = ports
-	a.listeners = listeners
+	a.server, a.reporter, a.interceptPorts, a.listeners = server, reporter, ports, listeners
 	a.mu.Unlock()
 	a.snapMu.Unlock()
 
 	readyCtx, cancel := context.WithTimeout(ctx, vaultReadyTimeout)
 	defer cancel()
-	readyParams := vault.ReadyParams{
-		Version:       snap.Version(),
-		ListenPort:    params.ListenPort,
-		IPv6Available: params.IPv6Available,
-	}
-	var ack vault.AckResult
-	if err := conn.Call(readyCtx, vault.MethodReady, readyParams, &ack); err != nil {
-		a.abortInit(listeners, reporter)
-		return vault.SnapshotResult{}, &vault.RPCError{
-			Code:    vault.CodeInternal,
-			Message: "向 daemon 报告就绪失败：" + err.Error(),
-		}
-	}
-	if !ack.OK {
-		a.abortInit(listeners, reporter)
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "daemon 未确认就绪"}
+	if err := vault.CallAck(readyCtx, conn, vault.MethodReady, vault.ReadyParams{
+		Version: snap.Version(), ListenPort: params.ListenPort, IPv6Available: params.IPv6Available,
+	}, "向 daemon 报告就绪失败", "daemon 未确认就绪"); err != nil {
+		return vault.SnapshotResult{}, internalRPCErr(err.Error())
 	}
 
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		a.abortInit(listeners, reporter)
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 正在关闭"}
+		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
 	}
 	a.initialized = true
 	a.wg.Add(len(listeners))
@@ -324,39 +287,23 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 		go a.acceptLoop(ln)
 	}
 	a.mu.Unlock()
+	committed = true
 	return vault.SnapshotResult{Version: snap.Version()}, nil
-}
-
-func (a *vaultApp) abortInit(listeners []net.Listener, reporter *vault.AuditReporter) {
-	a.mu.Lock()
-	if a.reporter == reporter {
-		a.reporter = nil
-	}
-	if len(a.listeners) == len(listeners) {
-		a.listeners = nil
-	}
-	a.server = nil
-	a.interceptPorts = nil
-	a.snapshot.Store(nil)
-	a.initialized = false
-	a.mu.Unlock()
-	closeListeners(listeners)
-	_ = reporter.Close()
 }
 
 func (a *vaultApp) handleSnapshotUpdate(params vault.SnapshotUpdateParams) (vault.SnapshotResult, error) {
 	if params.Snapshot.Credentials == nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: "缺少凭据列表"}
+		return vault.SnapshotResult{}, invalidParamsErr("缺少凭据列表")
 	}
 	a.mu.Lock()
 	initialized := a.initialized
 	a.mu.Unlock()
 	if !initialized {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
+		return vault.SnapshotResult{}, internalRPCErr("vault 尚未初始化")
 	}
 	snap, err := vault.NewSnapshot(params.Snapshot.Version, params.Snapshot.Credentials)
 	if err != nil {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInvalidParams, Message: err.Error()}
+		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
 	a.snapMu.Lock()
 	defer a.snapMu.Unlock()
@@ -364,28 +311,21 @@ func (a *vaultApp) handleSnapshotUpdate(params vault.SnapshotUpdateParams) (vaul
 	stillInitialized := a.initialized && !a.closed
 	a.mu.Unlock()
 	if !stillInitialized {
-		return vault.SnapshotResult{}, &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
+		return vault.SnapshotResult{}, internalRPCErr("vault 尚未初始化")
 	}
-	cur := a.snapshot.Load()
-	if cur != nil {
+	if cur := a.snapshot.Load(); cur != nil {
 		switch {
 		case snap.Version() < cur.Version():
-			return vault.SnapshotResult{}, &vault.RPCError{
-				Code:    vault.CodeInvalidParams,
-				Message: fmt.Sprintf("快照版本 %d 已过期，当前版本为 %d", snap.Version(), cur.Version()),
-			}
+			return vault.SnapshotResult{}, invalidParamsErr(
+				fmt.Sprintf("快照版本 %d 已过期，当前版本为 %d", snap.Version(), cur.Version()))
 		case snap.Version() == cur.Version():
 			if !snapshotsEqual(cur, snap) {
-				return vault.SnapshotResult{}, &vault.RPCError{
-					Code:    vault.CodeInvalidParams,
-					Message: fmt.Sprintf("快照版本 %d 内容与当前快照不一致", snap.Version()),
-				}
+				return vault.SnapshotResult{}, invalidParamsErr(
+					fmt.Sprintf("快照版本 %d 内容与当前快照不一致", snap.Version()))
 			}
 			return vault.SnapshotResult{Version: cur.Version()}, nil
 		}
 	}
-	// Snapshots are immutable: requests that already loaded the previous
-	// pointer keep using it while new connections see the replacement.
 	a.snapshot.Store(snap)
 	return vault.SnapshotResult{Version: snap.Version()}, nil
 }
@@ -397,32 +337,18 @@ func snapshotsEqual(a, b *vault.Snapshot) bool {
 	if a == nil || b == nil || a.Version() != b.Version() {
 		return false
 	}
-	ca := a.Credentials()
-	cb := b.Credentials()
-	if len(ca) != len(cb) {
-		return false
-	}
-	for i := range ca {
-		if ca[i].Name != cb[i].Name ||
-			ca[i].Secret != cb[i].Secret ||
-			ca[i].Dummy != cb[i].Dummy ||
-			ca[i].ApplyToHTTP != cb[i].ApplyToHTTP ||
-			!slices.Equal(ca[i].Hosts, cb[i].Hosts) ||
-			!slices.Equal(ca[i].PathPrefixes, cb[i].PathPrefixes) ||
-			!slices.Equal(ca[i].Placements, cb[i].Placements) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(a.Credentials(), b.Credentials(), func(x, y vault.Credential) bool {
+		return x.Name == y.Name && x.Secret == y.Secret && x.Dummy == y.Dummy && x.ApplyToHTTP == y.ApplyToHTTP &&
+			slices.Equal(x.Hosts, y.Hosts) && slices.Equal(x.PathPrefixes, y.PathPrefixes) && slices.Equal(x.Placements, y.Placements)
+	})
 }
 
 func (a *vaultApp) handleHostsClear(params vault.HostsClearParams) error {
 	a.mu.Lock()
-	initialized := a.initialized
-	reporter := a.reporter
+	initialized, reporter := a.initialized, a.reporter
 	a.mu.Unlock()
 	if !initialized || reporter == nil {
-		return &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
+		return internalRPCErr("vault 尚未初始化")
 	}
 	reporter.ClearToGeneration(params.AuditGeneration)
 	return nil
@@ -430,20 +356,19 @@ func (a *vaultApp) handleHostsClear(params vault.HostsClearParams) error {
 
 func (a *vaultApp) handleCloseIdleConnections(params vault.CloseIdleConnectionsParams) error {
 	if params.Hosts == nil {
-		return &vault.RPCError{Code: vault.CodeInvalidParams, Message: "缺少 hosts 数组"}
+		return invalidParamsErr("缺少 hosts 数组")
 	}
 	a.mu.Lock()
-	initialized := a.initialized
-	server := a.server
+	initialized, server := a.initialized, a.server
 	a.mu.Unlock()
 	if !initialized || server == nil {
-		return &vault.RPCError{Code: vault.CodeInternal, Message: "vault 尚未初始化"}
+		return internalRPCErr("vault 尚未初始化")
 	}
 	hosts := make([]string, 0, len(params.Hosts))
 	for _, host := range params.Hosts {
 		normalized, err := vault.NormalizeHost(host)
 		if err != nil || normalized != host {
-			return &vault.RPCError{Code: vault.CodeInvalidParams, Message: "主机名不合法或未规范化"}
+			return invalidParamsErr("主机名不合法或未规范化")
 		}
 		hosts = append(hosts, normalized)
 	}
@@ -493,14 +418,11 @@ func (a *vaultApp) handleConnection(client net.Conn) {
 		_ = client.Close()
 		return
 	}
-	local, err := netfilter.IsLocalAddr(orig.Addr())
-	if err != nil || local {
+	if local, err := netfilter.IsLocalAddr(orig.Addr()); err != nil || local {
 		_ = client.Close()
 		return
 	}
 	if err := server.ServeConn(a.ctx, client, orig); err != nil && !errors.Is(err, context.Canceled) {
-		// The error may describe client-controlled bytes (host, SNI); log only
-		// the connection-level failure without request content (VAULT_DESIGN 6.5).
 		a.logger.Printf("代理连接处理失败")
 	}
 }
@@ -516,15 +438,9 @@ func (a *vaultApp) shutdown() error {
 			_ = conn.Close()
 		}
 		a.mu.Lock()
-		a.closed = true
-		a.initialized = false
-		listeners := a.listeners
-		a.listeners = nil
-		server := a.server
-		a.server = nil
-		reporter := a.reporter
-		a.reporter = nil
-		a.interceptPorts = nil
+		a.closed, a.initialized = true, false
+		listeners, server, reporter := a.listeners, a.server, a.reporter
+		a.listeners, a.server, a.reporter, a.interceptPorts = nil, nil, nil, nil
 		a.mu.Unlock()
 		closeListeners(listeners)
 		if server != nil {

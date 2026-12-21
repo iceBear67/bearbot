@@ -1,7 +1,7 @@
 package layout
 
 import (
-	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,70 +17,51 @@ import (
 	"bearbot/daemon/internal/proc"
 )
 
-// Time limits of the Python helper commands.
 const (
 	VenvTimeout          = 10 * time.Minute
 	PythonVersionTimeout = time.Minute
 	PipInstallTimeout    = time.Hour
+	RebuildCommand       = "docker run --rm <挂载参数> bearbot python rebuild"
+	maxPyvenvCfgBytes    = 1 << 20
 )
 
-// RebuildCommand is printed when the virtual environment does not match the image's interpreter (DESIGN 4.7).
-const RebuildCommand = "docker run --rm <挂载参数> bearbot python rebuild"
-
-// PythonMismatchError means the virtual environment cannot be used with the image's interpreter. Its message holds
-// the reason and the rebuild command.
-type PythonMismatchError struct {
-	Reason string
-}
+type PythonMismatchError struct{ Reason string }
 
 func (e *PythonMismatchError) Error() string {
 	return e.Reason + "\n请执行以下命令重建 Python 虚拟环境：\n  " + RebuildCommand
 }
 
-// RunSpec returns the description of a helper command that runs as who (without Credential in rootless mode), for
-// proc.Run and proc.RunChecked.
+type Package struct{ Name, Version string }
+
 func (u *Users) RunSpec(who User, path string, args, env []string, dir string, timeout time.Duration) proc.RunSpec {
 	return proc.RunSpec{Path: path, Args: args, Env: env, Dir: dir, Credential: u.Credential(who), Timeout: timeout}
 }
 
-func (p Paths) asBearbot(u *Users, path string, args []string, env []string, timeout time.Duration) proc.RunSpec {
+func (p Paths) asBearbot(u *Users, path string, args, env []string, timeout time.Duration) proc.RunSpec {
 	return u.RunSpec(u.Bearbot, path, args, env, p.BearbotHome, timeout)
 }
 
 func ensureVenv(ctx context.Context, p Paths, u *Users) (bool, error) {
 	info, err := os.Lstat(p.PythonVenv)
-	create := false
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		create = true
-	case err != nil:
-		return false, fmt.Errorf("无法访问 %s：%w", p.PythonVenv, err)
-	case !info.IsDir():
-		return false, fmt.Errorf("%s 应当是目录，实际是 %s", p.PythonVenv, describeMode(info.Mode()))
-	default:
-		empty, err := dirEmpty(p.PythonVenv)
+	create := errors.Is(err, os.ErrNotExist)
+	if !create {
 		if err != nil {
+			return false, fmt.Errorf("无法访问 %s：%w", p.PythonVenv, err)
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("%s 应当是目录，实际是 %s", p.PythonVenv, describeMode(info.Mode()))
+		}
+		if create, err = dirEmpty(p.PythonVenv); err != nil {
 			return false, err
 		}
-		create = empty
 	}
 	if create {
-		if err := CreateVenv(ctx, p, u); err != nil {
-			return false, err
-		}
-		return true, nil
+		return true, CreateVenv(ctx, p, u)
 	}
-	if _, err := EnsureDir(p.VenvDir(), u); err != nil {
-		return false, err
-	}
-	return false, nil
+	_, err = EnsureDir(p.VenvDir(), u)
+	return false, err
 }
 
-// CreateVenv creates the virtual environment directory (owner bearbot, 0775) when it is missing and runs
-// `uv venv --seed --python <interpreter> <PythonVenv>` as bearbot (DESIGN 4.7). The directory must be missing or
-// empty. The interpreter is the resolved target of Python: uv records the path it is given, and a venv bound to
-// the symlink /usr/local/bin/python3.14 would silently run whatever interpreter a newer image puts behind it, so
-// the version check could never see the change.
 func CreateVenv(ctx context.Context, p Paths, u *Users) error {
 	if _, err := EnsureDir(p.VenvDir(), u); err != nil {
 		return err
@@ -90,24 +71,20 @@ func CreateVenv(ctx context.Context, p Paths, u *Users) error {
 		return fmt.Errorf("找不到镜像中的 Python 解释器 %s：%w", p.Python, err)
 	}
 	env := append(p.ToolEnv(nil), "UV_LINK_MODE=copy")
-	spec := p.asBearbot(u, p.Uv, []string{"venv", "--seed", "--python", interpreter, p.PythonVenv}, env, VenvTimeout)
-	if _, err := proc.RunChecked(ctx, spec); err != nil {
+	if _, err := proc.RunChecked(ctx, p.asBearbot(u, p.Uv, []string{"venv", "--seed", "--python", interpreter, p.PythonVenv}, env, VenvTimeout)); err != nil {
 		return fmt.Errorf("创建 Python 虚拟环境 %s 失败：%w", p.PythonVenv, err)
 	}
 	return nil
 }
 
 func pythonVersion(ctx context.Context, p Paths, u *Users, python string) (string, error) {
-	spec := p.asBearbot(u, python, []string{"-c", "import sys; print(sys.version)"}, p.ToolEnv(nil), PythonVersionTimeout)
-	res, err := proc.RunChecked(ctx, spec)
+	res, err := proc.RunChecked(ctx, p.asBearbot(u, python, []string{"-c", "import sys; print(sys.version)"}, p.ToolEnv(nil), PythonVersionTimeout))
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
-// CheckPython compares sys.version of the virtual environment's interpreter with the image's interpreter, both run
-// as bearbot (DESIGN 4.7). A failure or a difference returns *PythonMismatchError. It returns the version.
 func CheckPython(ctx context.Context, p Paths, u *Users) (string, error) {
 	image, err := pythonVersion(ctx, p, u, p.Python)
 	if err != nil {
@@ -123,29 +100,14 @@ func CheckPython(ctx context.Context, p Paths, u *Users) (string, error) {
 	return venv, nil
 }
 
-// listPackagesScript prints the [name, version] pairs of the distributions in the directory given as argv[1],
-// without pip, as JSON.
-const listPackagesScript = `
-import importlib.metadata, json, re, sys
+const listPackagesScript = `import importlib.metadata, json, re, sys
 found = {}
 for dist in importlib.metadata.distributions(path=[sys.argv[1]]):
     name = dist.metadata["Name"]
-    if not name:
-        sys.exit("distribution without a name: %s" % dist._path)
+    if not name: sys.exit("distribution without a name: %s" % dist._path)
     key = re.sub(r"[-_.]+", "-", name).lower()
-    if key == "pip":
-        continue
-    found[key] = [name, dist.version]
-print(json.dumps(sorted(found.values())))
-`
-
-// Package is an installed Python distribution.
-type Package struct {
-	Name    string
-	Version string
-}
-
-const maxPyvenvCfgBytes = 1 << 20
+    if key != "pip": found[key] = [name, dist.version]
+print(json.dumps(sorted(found.values())))`
 
 var (
 	validPythonVersionRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]*$`)
@@ -153,16 +115,6 @@ var (
 	validPkgVersionRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+!_-]*$`)
 )
 
-func validatePythonVersion(v string) error {
-	if v == "" || len(v) > 128 || v == "." || v == ".." ||
-		strings.ContainsAny(v, "/\\\x00") || !validPythonVersionRe.MatchString(v) {
-		return fmt.Errorf("pyvenv.cfg 中的 Python 版本 %q 不合法", v)
-	}
-	return nil
-}
-
-// venvVersion reads version_info (uv) or version (python -m venv) from pyvenv.cfg
-// without following symlinks or blocking on special files.
 func venvVersion(venv string) (string, error) {
 	cfgPath := filepath.Join(venv, "pyvenv.cfg")
 	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -188,31 +140,21 @@ func venvVersion(venv string) (string, error) {
 		return "", fmt.Errorf("%s 大小超过 %d 字节", cfgPath, maxPyvenvCfgBytes)
 	}
 	values := map[string]string{}
-	sc := bufio.NewScanner(strings.NewReader(string(data)))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), "=")
-		if ok {
+	for line := range strings.Lines(string(data)) {
+		if k, v, ok := strings.Cut(line, "="); ok {
 			values[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return "", err
+	v := cmp.Or(values["version_info"], values["version"])
+	if v == "" {
+		return "", fmt.Errorf("%s 中没有 version_info 或 version", cfgPath)
 	}
-	for _, k := range []string{"version_info", "version"} {
-		if v := values[k]; v != "" {
-			if err := validatePythonVersion(v); err != nil {
-				return "", err
-			}
-			return v, nil
-		}
+	if len(v) > 128 || v == "." || v == ".." || strings.ContainsAny(v, "/\\\x00") || !validPythonVersionRe.MatchString(v) {
+		return "", fmt.Errorf("pyvenv.cfg 中的 Python 版本 %q 不合法", v)
 	}
-	return "", fmt.Errorf("%s 中没有 version_info 或 version", cfgPath)
+	return v, nil
 }
 
-// PythonRebuild rebuilds the virtual environment (DESIGN 4.7, `bearbotd python rebuild`): list the packages of the
-// old environment with the image's interpreter, rename the old environment to python.<old version>.old, create a
-// new environment, and install the same versions with `uv pip install`. Progress is written to out. On failure the
-// old environment stays at its new name.
 func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error {
 	info, err := os.Lstat(p.PythonVenv)
 	if err != nil {
@@ -245,8 +187,7 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	}
 	fmt.Fprintf(out, "旧虚拟环境：%s（Python %s）\n", p.PythonVenv, oldVersion)
 
-	spec := p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, siteReal}, p.ToolEnv(nil), PythonVersionTimeout)
-	res, err := proc.RunChecked(ctx, spec)
+	res, err := proc.RunChecked(ctx, p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, siteReal}, p.ToolEnv(nil), PythonVersionTimeout))
 	if err != nil {
 		return fmt.Errorf("列出旧虚拟环境中的包失败：%w", err)
 	}
@@ -254,24 +195,22 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	if err := json.Unmarshal(res.Stdout, &pairs); err != nil {
 		return fmt.Errorf("无法解析包列表 %q：%w", res.Stdout, err)
 	}
-	packages := make([]Package, 0, len(pairs))
+	specs := make([]string, 0, len(pairs))
 	for _, pr := range pairs {
 		if !validPkgNameRe.MatchString(pr[0]) || !validPkgVersionRe.MatchString(pr[1]) {
 			return fmt.Errorf("旧虚拟环境包含不合法的包标识：%q==%q", pr[0], pr[1])
 		}
-		packages = append(packages, Package{Name: pr[0], Version: pr[1]})
+		specs = append(specs, pr[0]+"=="+pr[1])
 	}
-	fmt.Fprintf(out, "旧虚拟环境中有 %d 个包（不含 pip）\n", len(packages))
-	for _, pkg := range packages {
-		fmt.Fprintf(out, "  %s==%s\n", pkg.Name, pkg.Version)
+	fmt.Fprintf(out, "旧虚拟环境中有 %d 个包（不含 pip）\n", len(specs))
+	for _, s := range specs {
+		fmt.Fprintf(out, "  %s\n", s)
 	}
 
 	backup := filepath.Join(p.ProfileDir, "python."+oldVersion+".old")
 	base := filepath.Base(backup)
 	if filepath.Dir(backup) != filepath.Clean(p.ProfileDir) ||
-		!strings.HasPrefix(base, "python.") ||
-		!strings.HasSuffix(base, ".old") ||
-		strings.ContainsAny(base, "/\\") {
+		!strings.HasPrefix(base, "python.") || !strings.HasSuffix(base, ".old") || strings.ContainsAny(base, "/\\") {
 		return fmt.Errorf("备份路径 %s 超出允许范围", backup)
 	}
 	if _, err := os.Lstat(backup); err == nil {
@@ -292,14 +231,9 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 		return fmt.Errorf("新虚拟环境的解释器无法执行：%w", err)
 	}
 	fmt.Fprintf(out, "已创建新虚拟环境：%s（Python %s）\n", p.PythonVenv, version)
-
-	if len(packages) > 0 {
-		args := []string{"pip", "install"}
-		for _, pkg := range packages {
-			args = append(args, pkg.Name+"=="+pkg.Version)
-		}
+	if len(specs) > 0 {
 		env := append(p.ToolEnv(nil), "VIRTUAL_ENV="+p.PythonVenv, "UV_LINK_MODE=copy")
-		res, err := proc.RunChecked(ctx, p.asBearbot(u, p.Uv, args, env, PipInstallTimeout))
+		res, err := proc.RunChecked(ctx, p.asBearbot(u, p.Uv, append([]string{"pip", "install"}, specs...), env, PipInstallTimeout))
 		if err != nil {
 			return fmt.Errorf("安装旧虚拟环境中的包失败：%w", err)
 		}

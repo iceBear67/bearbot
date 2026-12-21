@@ -1,17 +1,18 @@
 package proto
 
 import (
-	"container/list"
 	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"bearbot/daemon/internal/vault"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 const (
@@ -27,39 +28,30 @@ type upstreamKey struct {
 	forceH1 bool
 }
 
-type pooledTransport struct {
-	key upstreamKey
-	tr  *http.Transport
-}
-
 type upstreamPools struct {
 	server *Server
-	max    int
-
-	mu      sync.Mutex
-	order   *list.List
-	entries map[upstreamKey]*list.Element
+	mu     sync.Mutex
+	cache  *simplelru.LRU[upstreamKey, *http.Transport]
 }
 
 func newUpstreamPools(server *Server, max int) *upstreamPools {
 	if max <= 0 {
 		max = defaultPoolCapacity
 	}
-	return &upstreamPools{
-		server:  server,
-		max:     max,
-		order:   list.New(),
-		entries: make(map[upstreamKey]*list.Element),
+	cache, err := simplelru.NewLRU(max, func(_ upstreamKey, tr *http.Transport) {
+		tr.CloseIdleConnections()
+	})
+	if err != nil {
+		panic(err)
 	}
+	return &upstreamPools{server: server, cache: cache}
 }
 
 func (p *upstreamPools) get(key upstreamKey, forceH1 bool) *http.Transport {
 	key.addr = key.addr.Unmap()
 	key.forceH1 = forceH1
 	p.mu.Lock()
-	if el, ok := p.entries[key]; ok {
-		p.order.MoveToFront(el)
-		tr := el.Value.(*pooledTransport).tr
+	if tr, ok := p.cache.Get(key); ok {
 		p.mu.Unlock()
 		return tr
 	}
@@ -67,40 +59,22 @@ func (p *upstreamPools) get(key upstreamKey, forceH1 bool) *http.Transport {
 
 	tr := p.newTransport(key)
 	p.mu.Lock()
-	if el, ok := p.entries[key]; ok {
-		p.order.MoveToFront(el)
-		existing := el.Value.(*pooledTransport).tr
+	if existing, ok := p.cache.Get(key); ok {
 		p.mu.Unlock()
 		tr.CloseIdleConnections()
 		return existing
 	}
-	el := p.order.PushFront(&pooledTransport{key: key, tr: tr})
-	p.entries[key] = el
-	var evicted *http.Transport
-	for p.order.Len() > p.max {
-		back := p.order.Back()
-		p.order.Remove(back)
-		item := back.Value.(*pooledTransport)
-		delete(p.entries, item.key)
-		evicted = item.tr
-	}
+	p.cache.Add(key, tr)
 	p.mu.Unlock()
-	if evicted != nil {
-		evicted.CloseIdleConnections()
-	}
 	return tr
 }
 
 func (p *upstreamPools) newTransport(key upstreamKey) *http.Transport {
 	addrPort := netip.AddrPortFrom(key.addr, key.port)
-	network := "tcp4"
-	if key.addr.Is6() {
-		network = "tcp6"
-	}
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return p.server.dialTarget(ctx, network, addrPort)
+			return p.server.dialTarget(ctx, addrPort)
 		},
 		DisableCompression:    true,
 		MaxIdleConns:          8,
@@ -120,7 +94,6 @@ func (p *upstreamPools) newTransport(key upstreamKey) *http.Transport {
 		if key.forceH1 {
 			tlsConf.NextProtos = []string{"http/1.1"}
 			tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-			tr.ForceAttemptHTTP2 = false
 		} else {
 			tr.ForceAttemptHTTP2 = true
 		}
@@ -130,23 +103,12 @@ func (p *upstreamPools) newTransport(key upstreamKey) *http.Transport {
 
 func (p *upstreamPools) closeAll() {
 	p.mu.Lock()
-	transports := make([]*http.Transport, 0, len(p.entries))
-	for _, el := range p.entries {
-		transports = append(transports, el.Value.(*pooledTransport).tr)
-	}
-	p.order.Init()
-	p.entries = make(map[upstreamKey]*list.Element)
-	p.mu.Unlock()
-	for _, tr := range transports {
-		tr.CloseIdleConnections()
-	}
+	defer p.mu.Unlock()
+	p.cache.Purge()
 }
 
 func hostMatchesSuffix(host, suffix string) bool {
-	if suffix == "" {
-		return true
-	}
-	return host == suffix || strings.HasSuffix(host, "."+suffix)
+	return suffix == "" || host == suffix || strings.HasSuffix(host, "."+suffix)
 }
 
 func (p *upstreamPools) closeHosts(hosts []string) {
@@ -158,53 +120,29 @@ func (p *upstreamPools) closeHosts(hosts []string) {
 	for _, h := range hosts {
 		if h == "" {
 			normalized = append(normalized, "")
-			continue
+		} else if n, err := vault.NormalizeHost(h); err == nil {
+			normalized = append(normalized, n)
 		}
-		n, err := vault.NormalizeHost(h)
-		if err != nil {
-			continue
-		}
-		normalized = append(normalized, n)
 	}
 	p.mu.Lock()
-	var closing []*http.Transport
-	for key, el := range p.entries {
-		matched := false
-		for _, h := range normalized {
-			if hostMatchesSuffix(key.sni, h) || hostMatchesSuffix(key.host, h) {
-				matched = true
-				break
-			}
+	defer p.mu.Unlock()
+	for _, key := range p.cache.Keys() {
+		if slices.ContainsFunc(normalized, func(h string) bool {
+			return hostMatchesSuffix(key.sni, h) || hostMatchesSuffix(key.host, h)
+		}) {
+			p.cache.Remove(key)
 		}
-		if !matched {
-			continue
-		}
-		closing = append(closing, el.Value.(*pooledTransport).tr)
-		p.order.Remove(el)
-		delete(p.entries, key)
-	}
-	p.mu.Unlock()
-	for _, tr := range closing {
-		tr.CloseIdleConnections()
 	}
 }
 
-// CloseIdleConnections closes every idle upstream connection. It is called
-// after a credential is removed (VAULT_DESIGN 8.3).
 func (s *Server) CloseIdleConnections() {
-	if s == nil || s.pool == nil {
-		return
+	if s != nil && s.pool != nil {
+		s.pool.closeAll()
 	}
-	s.pool.closeAll()
 }
 
-// CloseIdleConnectionsForHosts closes idle upstream connections whose SNI or
-// normalized host is one of hosts or a subdomain of a host suffix. An empty
-// hosts slice means a credential without host restrictions and closes all idle
-// connections.
 func (s *Server) CloseIdleConnectionsForHosts(hosts []string) {
-	if s == nil || s.pool == nil {
-		return
+	if s != nil && s.pool != nil {
+		s.pool.closeHosts(hosts)
 	}
-	s.pool.closeHosts(hosts)
 }

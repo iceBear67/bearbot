@@ -16,17 +16,13 @@ import (
 	"time"
 )
 
-// upstreamProxy sends every upstream TCP connection through an HTTP proxy with
-// CONNECT (VAULT_DESIGN 7.4). It is configured from [vault] upstream_proxy; the
-// password, when present, only lives in this process's memory and the
-// Proxy-Authorization header sent to the proxy.
+// The proxy password only lives in this process's memory and the Proxy-Authorization header sent to the proxy.
 type upstreamProxy struct {
 	addr string
 	auth string
 }
 
-// ValidateUpstreamProxy checks the upstream_proxy option without exposing the
-// raw URL in error messages (which may contain credentials).
+// Does not expose the raw URL in error messages, which may contain credentials.
 func ValidateUpstreamProxy(raw string) error {
 	_, err := parseUpstreamProxy(raw)
 	return err
@@ -53,15 +49,11 @@ func parseUpstreamProxy(raw string) (*upstreamProxy, error) {
 	auth := ""
 	if u.User != nil {
 		password, _ := u.User.Password()
-		token := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
-		auth = "Basic " + token
+		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password))
 	}
 	return &upstreamProxy{addr: net.JoinHostPort(u.Hostname(), port), auth: auth}, nil
 }
 
-// dial opens a CONNECT tunnel for target through the HTTP proxy. The deadline
-// for dialing and the CONNECT exchange is bounded by timeout and ctx; after
-// the tunnel is established the connection is returned with deadlines cleared.
 func (p *upstreamProxy) dial(ctx context.Context, dialer *net.Dialer, target netip.AddrPort, timeout time.Duration) (net.Conn, error) {
 	conn, err := dialer.DialContext(ctx, "tcp", p.addr)
 	if err != nil {
@@ -90,19 +82,11 @@ func (p *upstreamProxy) dial(ctx context.Context, dialer *net.Dialer, target net
 	}
 
 	targetText := target.String()
-	var req strings.Builder
-	req.WriteString("CONNECT ")
-	req.WriteString(targetText)
-	req.WriteString(" HTTP/1.1\r\nHost: ")
-	req.WriteString(targetText)
-	req.WriteString("\r\n")
+	authHeader := ""
 	if p.auth != "" {
-		req.WriteString("Proxy-Authorization: ")
-		req.WriteString(p.auth)
-		req.WriteString("\r\n")
+		authHeader = "Proxy-Authorization: " + p.auth + "\r\n"
 	}
-	req.WriteString("\r\n")
-	if _, err := io.WriteString(conn, req.String()); err != nil {
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", targetText, targetText, authHeader); err != nil {
 		return failed(fmt.Errorf("发送上游代理 CONNECT 请求失败：%w", err))
 	}
 
@@ -115,11 +99,7 @@ func (p *upstreamProxy) dial(ctx context.Context, dialer *net.Dialer, target net
 		return failed(fmt.Errorf("上游代理拒绝 CONNECT 到 %s：HTTP %d", targetText, resp.StatusCode))
 	}
 	if !stop() {
-		_ = conn.Close()
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("上游代理 %s 连接已取消：%w", p.addr, ctx.Err())
-		}
-		return nil, errors.New("上游代理 CONNECT 连接被取消")
+		return failed(errors.New("上游代理 CONNECT 连接被取消"))
 	}
 	if !deadline.IsZero() {
 		if err := conn.SetDeadline(time.Time{}); err != nil {
@@ -128,35 +108,34 @@ func (p *upstreamProxy) dial(ctx context.Context, dialer *net.Dialer, target net
 		}
 	}
 	if br.Buffered() > 0 {
-		return &bufferedConn{Conn: conn, r: br}, nil
+		return &readerConn{Conn: conn, r: br}, nil
 	}
 	return conn, nil
 }
 
-// bufferedConn preserves bytes already read into a bufio.Reader while
-// performing the CONNECT response exchange. It keeps CloseWrite for the raw
-// byte relay's half-close handling.
-type bufferedConn struct {
+// Preserves CloseWrite for raw byte relay half-close handling.
+type readerConn struct {
 	net.Conn
-	r *bufio.Reader
+	r io.Reader
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *readerConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-func (c *bufferedConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+func (c *readerConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
 		return cw.CloseWrite()
 	}
 	return nil
 }
 
-// dialTarget connects to target directly or through the configured upstream
-// proxy. network is tcp4 or tcp6 for direct connections; proxied connections
-// resolve the proxy address with the container's normal DNS.
-func (s *Server) dialTarget(ctx context.Context, network string, target netip.AddrPort) (net.Conn, error) {
+func (s *Server) dialTarget(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: s.dialTimeout, KeepAlive: 30 * time.Second}
 	if s.proxy != nil {
 		return s.proxy.dial(ctx, dialer, target, s.dialTimeout)
+	}
+	network := "tcp4"
+	if target.Addr().Is6() {
+		network = "tcp6"
 	}
 	return dialer.DialContext(ctx, network, target.String())
 }

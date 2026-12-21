@@ -9,8 +9,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TestCommandsIncludeManagementSubcommands checks the registered subcommand
-// tree and the logs target description stay intact (DESIGN 5.11, VAULT_DESIGN 5.3).
 func TestCommandsIncludeManagementSubcommands(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root := &cobra.Command{Use: "bearbotd", SilenceUsage: true, SilenceErrors: true}

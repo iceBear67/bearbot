@@ -50,8 +50,6 @@ function skillSource(name: string): string {
 	return `---\nname: ${name}\ndescription: ${name} must not be loaded into recovery.\n---\n\n${name}\n`;
 }
 
-// Builds the directories of contracts section 1.1 under a fresh root prefix, the recovery agent dir prepared the way
-// DESIGN 10.1 describes (template copied), and content that a recovery process must not load.
 function makeLayout(): RecoveryLayout {
 	const root = mkdtempSync("/tmp/bb");
 	roots.push(root);
@@ -98,7 +96,6 @@ function childPath(layout: RecoveryLayout): string {
 	return [...new Set(entries)].join(":");
 }
 
-// Environment of contracts section 2.3 without [recovery.env] entries.
 function recoveryEnvironment(layout: RecoveryLayout, incidentId: string): Record<string, string> {
 	const env: Record<string, string> = {
 		HOME: layout.home,

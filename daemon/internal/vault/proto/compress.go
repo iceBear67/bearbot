@@ -25,8 +25,7 @@ func parseContentEncoding(header http.Header) (contentCoding, bool) {
 	var values []string
 	for _, v := range header.Values("Content-Encoding") {
 		for _, part := range strings.Split(v, ",") {
-			t := strings.ToLower(strings.TrimSpace(part))
-			if t != "" {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
 				values = append(values, t)
 			}
 		}
@@ -56,34 +55,46 @@ const (
 	deflateRaw
 )
 
-func isZlibHeader(b []byte) bool {
-	if len(b) < 2 {
-		return false
+func newCodingDecoder(r io.Reader, coding contentCoding) (io.Reader, func() error, deflateFormat, error) {
+	switch coding {
+	case codingIdentity:
+		return r, func() error { return nil }, deflateZlib, nil
+	case codingGzip:
+		gr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("解压 gzip 数据失败：%w", err)
+		}
+		return gr, gr.Close, deflateZlib, nil
+	case codingDeflate:
+		br := bufio.NewReader(r)
+		head, err := br.Peek(2)
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(head) == 0 {
+				return bytes.NewReader(nil), func() error { return nil }, deflateZlib, nil
+			}
+			return nil, nil, 0, fmt.Errorf("读取 deflate 头失败：%w", err)
+		}
+		if cmf, flg := head[0], head[1]; cmf&0x0f == 8 && cmf>>4 <= 7 && (int(cmf)<<8|int(flg))%31 == 0 {
+			zr, err := zlib.NewReader(br)
+			if err != nil {
+				return nil, nil, 0, fmt.Errorf("解压 deflate 数据失败：%w", err)
+			}
+			return zr, zr.Close, deflateZlib, nil
+		}
+		fr := flate.NewReader(br)
+		return fr, fr.Close, deflateRaw, nil
+	default:
+		return nil, nil, 0, errors.New("不支持的 Content-Encoding")
 	}
-	cmf, flg := b[0], b[1]
-	if cmf&0x0f != 8 || cmf>>4 > 7 {
-		return false
-	}
-	return (int(cmf)<<8|int(flg))%31 == 0
 }
 
-func newDeflateDecoder(r io.Reader) (io.ReadCloser, deflateFormat, error) {
-	br := bufio.NewReader(r)
-	head, err := br.Peek(2)
-	if err != nil {
-		if errors.Is(err, io.EOF) && len(head) == 0 {
-			return io.NopCloser(bytes.NewReader(nil)), deflateZlib, nil
-		}
-		return nil, 0, fmt.Errorf("读取 deflate 头失败：%w", err)
+func drainCompressedTail(src io.Reader, coding contentCoding) (bool, error) {
+	if coding == codingIdentity {
+		return true, nil
 	}
-	if isZlibHeader(head) {
-		zr, err := zlib.NewReader(br)
-		if err != nil {
-			return nil, 0, fmt.Errorf("解压 deflate 数据失败：%w", err)
-		}
-		return zr, deflateZlib, nil
-	}
-	return io.NopCloser(flate.NewReader(br)), deflateRaw, nil
+	const maxDrain = 64 << 10
+	n, err := io.Copy(io.Discard, io.LimitReader(src, maxDrain))
+	return n < maxDrain, err
 }
 
 type encoderFlusher interface {
@@ -92,57 +103,32 @@ type encoderFlusher interface {
 	Close() error
 }
 
-func newDeflateEncoder(w io.Writer, format deflateFormat) (encoderFlusher, error) {
-	if format == deflateRaw {
-		return flate.NewWriter(w, flate.DefaultCompression)
-	}
-	return zlib.NewWriter(w), nil
-}
-
-func newGzipEncoder(w io.Writer) encoderFlusher {
-	return gzip.NewWriter(w)
-}
-
 func newEncodingWriter(dst io.Writer, coding contentCoding, deflateFmt deflateFormat) (encoderFlusher, error) {
 	switch coding {
 	case codingIdentity:
 		return nopEncoderFlusher{Writer: dst}, nil
 	case codingGzip:
-		return newGzipEncoder(dst), nil
+		return gzip.NewWriter(dst), nil
 	case codingDeflate:
-		return newDeflateEncoder(dst, deflateFmt)
+		if deflateFmt == deflateRaw {
+			return flate.NewWriter(dst, flate.DefaultCompression)
+		}
+		return zlib.NewWriter(dst), nil
 	default:
 		return nil, errors.New("不支持的 Content-Encoding")
 	}
 }
 
-type nopEncoderFlusher struct {
-	io.Writer
-}
+type nopEncoderFlusher struct{ io.Writer }
 
 func (nopEncoderFlusher) Flush() error { return nil }
 func (nopEncoderFlusher) Close() error { return nil }
 
 func isSSEContentType(contentType string) bool {
-	if contentType == "" {
-		return false
-	}
-	mt := contentType
-	if i := strings.IndexByte(mt, ';'); i >= 0 {
-		mt = mt[:i]
-	}
+	mt, _, _ := strings.Cut(contentType, ";")
 	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
 }
 
 func isBlankLine(line []byte) bool {
-	if len(line) == 0 {
-		return false
-	}
-	if line[len(line)-1] == '\n' {
-		line = line[:len(line)-1]
-	}
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
-	return len(line) == 0
+	return len(line) > 0 && len(bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))) == 0
 }

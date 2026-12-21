@@ -259,7 +259,6 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 		t.Fatalf("被拒绝的请求不应发往上游，命中数 = %d", upstreamHits.Load())
 	}
 
-	// Header larger than 64 KiB.
 	conn := dialProxyPlain(t, proxyAddr)
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	huge := strings.Repeat("a", 70*1024)
@@ -279,7 +278,6 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 		t.Fatalf("超大请求头不应发往上游，命中数 = %d", upstreamHits.Load())
 	}
 
-	// Request line larger than 64 KiB on an intercepted H1 connection returns 431.
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -321,7 +319,6 @@ func TestLocalHTTPSHostAndH2AuthorityMustMatchSNI(t *testing.T) {
 	srv, proxyRoots := newProxyForTest(t, pki, snap, nil)
 	proxyAddr := startProxyFront(t, srv, upstream.addr)
 
-	// HTTP/1.1 Host does not match TLS SNI.
 	conn := dialProxyTLS(t, proxyAddr, "a.example.test", proxyRoots, []string{"http/1.1"})
 	writeAllTest(t, conn, []byte("GET / HTTP/1.1\r\nHost: b.example.test\r\nConnection: close\r\n\r\n"))
 	br := bufio.NewReader(conn)
@@ -334,7 +331,6 @@ func TestLocalHTTPSHostAndH2AuthorityMustMatchSNI(t *testing.T) {
 		t.Fatal("Host 与 SNI 不一致的请求不应发往上游")
 	}
 
-	// HTTP/1.1 Host carries an invalid port.
 	conn = dialProxyTLS(t, proxyAddr, "a.example.test", proxyRoots, []string{"http/1.1"})
 	writeAllTest(t, conn, []byte("GET / HTTP/1.1\r\nHost: a.example.test:bad\r\nConnection: close\r\n\r\n"))
 	br = bufio.NewReader(conn)
@@ -344,7 +340,6 @@ func TestLocalHTTPSHostAndH2AuthorityMustMatchSNI(t *testing.T) {
 		t.Fatalf("Host 含无效端口应返回 400：%d", resp.StatusCode)
 	}
 
-	// HTTP/2 :authority does not match TLS SNI.
 	client := newProxyHTTPClient(t, proxyAddr, "a.example.test", proxyRoots, true)
 	req, err := http.NewRequest("GET", "https://b.example.test/", nil)
 	if err != nil {
@@ -548,7 +543,6 @@ func TestLocalUpstreamTLSVerificationFailure(t *testing.T) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, secret)
 	}))
-	// Proxy trusts only the trusted test CA, not rogue.
 	opts := Options{}
 	srv, proxyRoots, _ := newProxyForTestWithOptions(t, trusted, snap, nil, opts)
 	proxyAddr := startProxyFront(t, srv, upstream.addr)

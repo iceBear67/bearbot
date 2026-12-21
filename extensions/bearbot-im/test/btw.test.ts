@@ -4,7 +4,6 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { buildDaemon, Daemon, TestRoot } from "./daemon-env.ts";
 import { removeTempDirs, tempDir } from "./helpers.ts";
 
-// `!bb <问题>` through the real bearbotd, gateway, bearbot-im and pi (DESIGN 6.9, 7.11).
 
 afterAll(removeTempDirs);
 
@@ -34,7 +33,6 @@ function newRoot(): TestRoot {
   return env;
 }
 
-/** Contents of the agent's session files, by path. */
 function sessionFiles(env: TestRoot): Record<string, string> {
   const files: Record<string, string> = {};
   const walk = (dir: string): void => {

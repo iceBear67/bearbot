@@ -45,7 +45,6 @@ func (f *fixture) writeClassifier(t *testing.T, content string) {
 	}
 }
 
-// rulesMaxBytes is the default of [classifier] rules_max_bytes.
 const rulesMaxBytes = 32768
 
 func (f *fixture) start(t *testing.T) *StartResult {
@@ -92,7 +91,6 @@ func (f *fixture) requireOriginal(t *testing.T) {
 	if err != nil || string(data) != original {
 		t.Fatalf("content = %q, %v", data, err)
 	}
-	// No temporary file is left in the workspace.
 	matches, _ := filepath.Glob(filepath.Join(f.env.Paths.WorkspaceDir, ".CLASSIFIER.md.restore-*"))
 	if len(matches) != 0 {
 		t.Fatalf("temporary files left: %v", matches)
@@ -120,7 +118,6 @@ func TestUnchanged(t *testing.T) {
 	if !res.Exists || !res.Regular || res.Size != int64(len(original)) || res.Content == nil || *res.Content != original {
 		t.Fatalf("start = %+v", res)
 	}
-	// Rewriting the same content into a new inode is not a change.
 	f.writeClassifier(t, original)
 	end := f.end(t)
 	if end.Changed || end.Restored || end.Detail != "" || end.Record != nil {
@@ -213,7 +210,6 @@ func TestReplacedByHardlink(t *testing.T) {
 }
 
 func TestLinkedToAnotherPath(t *testing.T) {
-	// Same content, but the file got a second name: the link is cut by the restore.
 	f := newFixture(t)
 	f.writeClassifier(t, original)
 	f.start(t)
@@ -246,7 +242,6 @@ func TestReplacedByDirectory(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.path(), "sub", "x.md"), []byte("x"), 0o664); err != nil {
 		t.Fatal(err)
 	}
-	// A symlink inside the directory must not be followed by the recursive delete.
 	keep := f.env.WriteFile(t, "/bearbot/workspace/docs/keep.md", "keep\n")
 	if err := os.Symlink(filepath.Dir(keep), filepath.Join(f.path(), "docs-link")); err != nil {
 		t.Fatal(err)
@@ -306,7 +301,6 @@ func TestNotRegularAtStart(t *testing.T) {
 	if !res.Exists || res.Regular || res.Content != nil || res.Size != int64(len(target)) {
 		t.Fatalf("start = %+v", res)
 	}
-	// Unchanged symlink: no report.
 	if end := f.end(t); end.Changed {
 		t.Fatalf("end = %+v", end)
 	}
@@ -326,7 +320,6 @@ func TestNotRegularAtStart(t *testing.T) {
 		t.Fatal("a file that was not regular at the start was restored")
 	}
 
-	// A directory at the start.
 	if err := os.Remove(f.path()); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +369,6 @@ func TestLargeContentAndTruncatedDiff(t *testing.T) {
 	f := newFixture(t)
 	big := strings.Repeat("规则行\n", 300000)
 	f.writeClassifier(t, big)
-	// The record keeps the whole content; the answer leaves it out above rules_max_bytes.
 	res := f.start(t)
 	if res.Size != int64(len(big)) || !res.Exists || !res.Regular || res.Content != nil {
 		t.Fatalf("start = size %d, content given %v", res.Size, res.Content != nil)
@@ -419,7 +411,6 @@ func TestRecordErrorsAndRestart(t *testing.T) {
 		t.Fatal("End with another turn id accepted")
 	}
 	f.writeClassifier(t, "changed while the daemon was down\n")
-	// A new daemon process finds the record and ends the turn itself.
 	again := New(f.env.Paths, f.env.Users(t))
 	pending, err := again.Pending()
 	if err != nil || pending == nil || pending.TurnID != "turn-1" || string(pending.File.Content) != original {
@@ -432,8 +423,6 @@ func TestRecordErrorsAndRestart(t *testing.T) {
 	f.requireOriginal(t)
 }
 
-// TestStartSenders (DESIGN 7.10): the record keeps the sender of the start for a daemon started again, and the end
-// comparison names it.
 func TestStartSenders(t *testing.T) {
 	f := newFixture(t)
 	f.writeClassifier(t, original)
@@ -450,8 +439,6 @@ func TestStartSenders(t *testing.T) {
 	f.requireOriginal(t)
 }
 
-// TestHugeFileAtEnd: a turn makes CLASSIFIER.md a 1 GiB sparse file. The end comparison reads only a bounded
-// prefix, restores the start content and reports the real size.
 func TestHugeFileAtEnd(t *testing.T) {
 	f := newFixture(t)
 	f.writeClassifier(t, original)

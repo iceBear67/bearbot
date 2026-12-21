@@ -24,7 +24,8 @@
     "mime": "4.1.2",
     "pino": "10.4.0",
     "string-argv": "0.4.0",
-    "yargs-parser": "22.0.1"
+    "yargs-parser": "22.0.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@chat-adapter/state-memory": "4.49.0",

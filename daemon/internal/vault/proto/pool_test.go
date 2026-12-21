@@ -207,7 +207,7 @@ func TestLocalUpstreamPoolBounded(t *testing.T) {
 		}
 	}
 	srv.pool.mu.Lock()
-	n := len(srv.pool.entries)
+	n := srv.pool.cache.Len()
 	srv.pool.mu.Unlock()
 	if n > 3 {
 		t.Fatalf("上游连接池条目未受限于 3：%d", n)
@@ -302,7 +302,6 @@ func TestLocalDispatcherCustomHandlerAndRawFallback(t *testing.T) {
 	snap := mustSnapshot(t, 1)
 	echo, received := startEchoUpstream(t)
 
-	// 1) Custom handler accepts 'Z' and writes a response itself.
 	writeHandler := &testHandlerFunc{
 		name: "custom-z",
 		detect: func(prefix []byte, dst Addr) bool {
@@ -331,8 +330,6 @@ func TestLocalDispatcherCustomHandlerAndRawFallback(t *testing.T) {
 		t.Fatal("自定义处理器处理时不应转发到上游")
 	}
 
-	// 2) A handler that returns ErrNotHandled before writing allows the next
-	// handler to run.
 	errNotHandled := &testHandlerFunc{
 		name: "not-handled",
 		detect: func(prefix []byte, dst Addr) bool {
@@ -367,8 +364,6 @@ func TestLocalDispatcherCustomHandlerAndRawFallback(t *testing.T) {
 	}
 	_ = conn2.Close()
 
-	// 3) ErrNotHandled with no further handler falls back to original raw
-	// forwarding, preserving the consumed prefix.
 	opts3 := Options{Handlers: []ProtocolHandler{errNotHandled}}
 	srv3, _, _ := newProxyForTestWithOptions(t, pki, snap, nil, opts3)
 	proxyAddr3 := startProxyFront(t, srv3, echo.addr)

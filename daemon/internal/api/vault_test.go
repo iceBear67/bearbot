@@ -57,7 +57,6 @@ func newTestVaultRuntime(t *testing.T, enabled bool) *vault.Runtime {
 	return rt
 }
 
-// startAdminTestServer serves s.AdminHandler over a real unix socket.
 func startAdminTestServer(t *testing.T, s *Server) (string, *bytes.Buffer) {
 	t.Helper()
 	logs := &bytes.Buffer{}
@@ -216,7 +215,6 @@ func TestVaultEndpointsStrictJSON(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"/admin/v1/vault/status", "/admin/v1/vault/hosts"} {
-		// A GET with a JSON body is parsed strictly as an empty object.
 		res := callAdminTest(t, client, http.MethodGet, path, `{"extra":true}`)
 		if res.ok || !strings.Contains(res.err, "请求不是有效的 JSON") {
 			t.Fatalf("GET %s with body = ok %v err %q", path, res.ok, res.err)

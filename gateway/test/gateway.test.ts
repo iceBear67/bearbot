@@ -1,5 +1,3 @@
-// The built gateway (node dist/main.js --config <tmp>) with the console in line mode on pipes (fds 3 and 4).
-// The test connects to gateway-ctl.sock like bearbotd and to gateway.sock like bearbot-im.
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
@@ -42,7 +40,6 @@ import {
 
 const ISO_LOCAL = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/;
 const ID = /^\d+-\d+$/;
-/** A 1x1 PNG. */
 const PNG = Buffer.from(
   "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082",
   "hex",
@@ -168,7 +165,6 @@ describe("hello, agent.state and console messages", () => {
     gw.endInput();
     await waitFor("console input-ended", () => (/console input ended/.test(gw.logOut) ? true : undefined));
     expect(await ctl.request("platforms.status", {})).toMatchObject({ platforms: [{ name: "console", state: "input-ended" }] });
-    // Output keeps working after the input ended.
     await peer.request("post", { target: "console:main", markdown: "输入结束后" });
     await gw.waitConsole(/输入结束后\n/, from);
   });
@@ -223,7 +219,6 @@ describe("hello, agent.state and console messages", () => {
     gw.type(":file missing.txt");
     await gw.waitConsole(new RegExp(`\\[${CLOCK} 错误\\] 无法读取文件 .*missing\\.txt`));
 
-    // Strict seq order: a message after one with a running download waits for it.
     writeFileSync(join(env.workspace, "big.bin"), Buffer.alloc(32 * 1024 * 1024, 1));
     gw.type(":file big.bin 大文件");
     gw.type("在大文件之后");
@@ -278,14 +273,12 @@ describe("delivery rule", () => {
     await peer.waitMessage((x) => x.text === "m3");
     await peer.close();
 
-    // Reconnect: everything after the acked seq 1 comes again, in order.
     const second = await connectBridge(env);
     track(second.peer);
     await second.peer.waitMessage((x) => x.text === "m3");
     expect(second.peer.messages().map((x) => x.text)).toEqual(["m2", "m3"]);
     await second.peer.close();
 
-    // ackedSeq from bearbot-im is honoured and stored.
     const third = await connectBridge(env, 3);
     track(third.peer);
     gw.type("m4");
@@ -301,7 +294,6 @@ describe("delivery rule", () => {
     for (const text of ["m1", "m2", "m3"]) gw.type(text);
     await peer.waitMessage((x) => x.text === "m3");
     expect(peer.messages().map((x) => x.seq[0])).toEqual([1, 2, 3]);
-    // seq 2 is still queued in bearbot-im while seqs 1 and 3 are complete.
     expect(await peer.request("ack", { seq: 1, done: [3] })).toEqual({});
     await peer.close();
 
@@ -312,7 +304,6 @@ describe("delivery rule", () => {
     expect(second.peer.messages().map((x) => x.text)).toEqual(["m2", "m4"]);
     await second.peer.close();
 
-    // hello carries the completed seqs as well.
     const third = await connectBridge(env, 1, [2]);
     track(third.peer);
     gw.type("m5");
@@ -325,7 +316,6 @@ describe("delivery rule", () => {
     const { env, gw } = await start({ replayWindowMs: 500 });
     track(await connectDaemon(env));
     gw.type("old message");
-    // chat-sdk logs this line in the same synchronous run that records the row, so the age counts from here.
     await gw.waitLog(/"Direct message received/);
     await sleep(800);
     const { peer } = await connectBridge(env);
@@ -353,7 +343,6 @@ describe("delivery rule", () => {
     track(peer);
     expect((await peer.waitMessage((x) => x.text === "before restart")).seq).toEqual([1]);
     second.gw.type("after restart");
-    // seq 2 is the maintenance notice sent before the restart (outbound rows share the seq space).
     expect((await peer.waitMessage((x) => x.text === "after restart")).seq).toEqual([3]);
     expect(peer.messages().map((x) => x.text)).toEqual(["before restart", "after restart"]);
   });
@@ -364,7 +353,6 @@ describe("delivery rule", () => {
     const first = await start({}, env);
     track(await connectDaemon(env, "repairing"));
     first.gw.type("before kill");
-    // The maintenance notice is posted after the row is recorded.
     await first.gw.waitConsole(/bearbot 正在修复，暂时无法回复。\n/);
     await first.gw.kill();
     expect(first.gw.exitSignal).toBe("SIGKILL");
@@ -381,11 +369,9 @@ describe("delivery rule", () => {
     cleanups.push(() => removeEnv(env));
     const first = await start({}, env);
     track(await connectDaemon(env, "repairing"));
-    // A sparse file: reading and saving 256 MiB takes far longer than the kill below.
     const big = join(env.workspace, "big.bin");
     writeFileSync(big, "");
     truncateSync(big, 256 * 1024 * 1024);
-    // Killed as soon as the maintenance notice (posted right after the row is recorded) appears.
     const consoleOut = first.gw.child.stdio[4] as Readable;
     consoleOut.on("data", (d: string) => {
       if (d.includes("bearbot 正在修复，暂时无法回复。")) {
@@ -423,7 +409,6 @@ describe("maintenance notice", () => {
     await sleep(500);
     expect(notices(gw)).toBe(1);
 
-    // DESIGN 5.5: bearbotd restarts a killed gateway and sends agent.state again; the period goes on.
     await gw.kill();
     const again = (await start({}, env)).gw;
     const ctl2 = track(await connectDaemon(env, "maintenance"));
@@ -438,12 +423,10 @@ describe("maintenance notice", () => {
     await peer.waitMessage((x) => x.text === "after kill");
     expect(peer.messages().map((x) => x.text)).toEqual(["one", "two", "three", "after kill"]);
 
-    // A new maintenance period: the channel gets the notice again, once.
     await ctl2.request("agent.state", { state: "rolling_back", reason: "管理员回滚" });
     again.type("four");
     await waitFor("notice in the new period", () => (notices(again) === 1 ? true : undefined));
     again.type("five");
-    // "after kill", "four", "five" were received by this process.
     await waitFor("five received", () => (again.logOut.split('"Direct message received').length - 1 === 3 ? true : undefined));
     await sleep(500);
     expect(notices(again)).toBe(1);
@@ -500,7 +483,6 @@ describe("gateway.sock rules", () => {
     const { env } = await start();
     const { peer } = await connectBridge(env);
     track(peer);
-    // Only the console is enabled in this environment.
     expect((await peer.requestError("user", { identity: "telegram:1" })).message).toMatch(/平台 telegram 没有启用/);
     expect((await peer.requestError("avatar", { identity: "qq:MEMBER" })).message).toMatch(/平台 qq 没有启用/);
     expect((await peer.requestError("user", { identity: "nocolon" })).code).toBe(-32602);
@@ -563,7 +545,6 @@ describe("gateway.sock rules", () => {
   test("origin uses an IM admin's notify_thread before the console admin's (DESIGN 6.2.4)", async () => {
     const env = makeEnv();
     cleanups.push(() => removeEnv(env));
-    // An admin who claimed a token in a Telegram DM, written to the gateway database before the gateway starts.
     const db = openDb(env.database);
     new Repo(db, { consoleEnabled: true, classifierEnabledDefault: true, platforms: new Set(["telegram", "console"]) }).putAdmin({
       identity: "telegram:42",
@@ -594,7 +575,6 @@ describe("gateway.sock rules", () => {
     for (const m of sent) {
       expect(Buffer.from(m.attachments[0].data, "base64").equals(PNG)).toBe(true);
     }
-    // Nothing was acked, so the next hello sends all four again. Meanwhile the agent changes the inbox files.
     await first.peer.close();
     const inboxFile = (i: number) => join(env.workspace, sent[i].attachments[0].path);
     unlinkSync(inboxFile(0));
@@ -613,10 +593,8 @@ describe("gateway.sock rules", () => {
       return { ...saved, ...extra };
     };
     expect(again).toEqual([
-      // A symlink to a file of bearbot-gw and a FIFO are not read.
       withoutData(0, { error: "文件已被替换，没有读取" }),
       withoutData(1, { error: "文件已被替换，没有读取" }),
-      // image_max_bytes applies to the file as it is now.
       withoutData(2, {}),
       withoutData(3, { error: "文件已不存在" }),
     ]);
@@ -664,7 +642,6 @@ describe("gateway.sock rules", () => {
     const { peer } = await connectBridge(env);
     track(peer);
     writeFileSync(join(env.workspace, "a.txt"), "附件内容");
-    // Files of bearbot-gw outside the workspace, for example gateway.db.
     const db = join(env.root, "outside.db");
     writeFileSync(db, "管理员与绑定");
     const outsideDir = join(env.root, "outside-dir");
@@ -672,7 +649,6 @@ describe("gateway.sock rules", () => {
 
     gw.type("first");
     const m1 = await peer.waitMessage((x) => x.text === "first");
-    // Console message ids are "<start>-<n>"; the next input gets n + 1 (no output was sent in between).
     const [base, n] = m1.id.split("-");
     const nextId = `${base}-${Number(n) + 1}`;
     const date = gatewayDate();
@@ -688,7 +664,6 @@ describe("gateway.sock rules", () => {
     expect(readFileSync(saved, "utf8")).toBe("附件内容");
     expect(readdirSync(join(env.workspace, "inbox", date))).toEqual([`${nextId}-a.txt`]);
 
-    // The inbox directory itself replaced by a symlink.
     rmSync(join(env.workspace, "inbox"), { recursive: true });
     symlinkSync(outsideDir, join(env.workspace, "inbox"));
     gw.type(":file a.txt 第三条");
@@ -708,7 +683,6 @@ describe("gateway.sock rules", () => {
     writeFileSync(join(outside, "f.txt"), "SECRET-SECRET-SECRET");
     mkdirSync(join(env.workspace, "a"));
     writeFileSync(join(env.workspace, "a", "f.txt"), "inside");
-    // Another process keeps swapping workspace/a between the real directory and a symlink to `outside`.
     const swapper = spawn(
       process.execPath,
       [
@@ -750,7 +724,6 @@ describe("gateway.sock rules", () => {
     track(peer);
     await peer.request("post", { target: "console:main", markdown: "visible" });
     await gw.waitConsole(/visible\n/);
-    // The reader of bearbotd's standard output went away.
     (gw.child.stdio[4] as Readable).destroy();
     expect((await peer.requestError("post", { target: "console:main", markdown: "lost-1" })).message).toMatch(/^发送失败：/);
     expect((await peer.requestError("post", { target: "console:main", markdown: "lost-2" })).message).toMatch(
@@ -760,7 +733,6 @@ describe("gateway.sock rules", () => {
     expect(platforms).toEqual([expect.objectContaining({ name: "console", state: "line", lastError: expect.any(String), lastErrorAt: expect.any(String) })]);
     const history = await peer.request("history", { target: "console:main", limit: 10 });
     expect(history.messages.map((x: any) => [x.direction, x.text])).toEqual([["out", "visible"]]);
-    // Input and the other directions keep working.
     gw.type("still typing");
     await peer.waitMessage((x) => x.text === "still typing");
   });
@@ -871,7 +843,6 @@ describe("/bb commands from the console", () => {
     gw.type("/bb here");
     await gw.waitConsole(/频道：console:main（控制台）\n会话串：console:main\n私聊：是\n绑定：trigger=all，reply=each，interrupt=steer\nagent 状态：running/);
 
-    // Prefix trigger strips the prefix.
     gw.type("/bb attach --trigger prefix --prefix '!bot'");
     await gw.waitConsole(/trigger=prefix，prefix=!bot/);
     gw.type("!bot 你好");
@@ -979,7 +950,6 @@ describe("/bb commands from the console", () => {
     await gw.waitConsole(/未知的命令：\/bb nosuch，发送 \/bb help 查看命令列表/);
     expect(ctl.requests).toEqual([]);
 
-    // The requests the gateway sends to bearbotd (recorded, not answered here; daemon/e2e checks the answers).
     gw.type("/bb compact 保留 --reply 记忆");
     expect(await ctl.waitRequest("session")).toEqual({ action: "compact", instructions: "保留 --reply 记忆" });
     gw.type("/bb repair 检查 --prefix=x 参数");
@@ -1116,7 +1086,6 @@ describe("files, sockets, retention, webhook server", () => {
 
     mkdirSync(join(env.consoleFilesDir, "2020-01-01"), { recursive: true });
     writeFileSync(join(env.consoleFilesDir, "2020-01-01", "1-old.txt"), "old");
-    // Today in the gateway's time zone, which can differ from the zone of this process.
     const todayDir = gatewayDate();
     mkdirSync(join(env.consoleFilesDir, todayDir), { recursive: true });
     env.config.messageRetentionMs = 1000;
@@ -1194,7 +1163,6 @@ describe("migration 0004", () => {
       const rows = log.history({ threadId: "telegram:1" }, 10);
       expect(rows.map((r) => [r.seq, r.kind])).toEqual([[1, "message"]]);
 
-      // The next seq stays above the deleted action row's seq (2).
       const nextSeq = log.insertInbound({
         kind: "message",
         threadId: "telegram:1",
@@ -1219,7 +1187,6 @@ describe("migration 0004", () => {
       });
       expect(nextSeq).toBe(3);
 
-      // The updated CHECK constraint rejects kind = 'action'.
       expect(() =>
         db.$client
           .prepare(

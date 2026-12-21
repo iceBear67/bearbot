@@ -66,7 +66,6 @@ func TestPrepareProfile(t *testing.T) {
 		t.Fatalf("provider %q %v", provider, err)
 	}
 
-	// Overrides replace the template; files left by a previous run are removed.
 	if err := os.WriteFile(filepath.Join(p.RecoveryAgentDir, "stale.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +96,6 @@ func TestPrepareProfile(t *testing.T) {
 		t.Fatalf("provider %q %v", provider, err)
 	}
 
-	// RemoveProfile removes the profile with the credentials; removing it again is no error.
 	for range 2 {
 		if err := RemoveProfile(p); err != nil {
 			t.Fatal(err)
@@ -119,7 +117,6 @@ func TestCheckCredentials(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "没有 anthropic 的可用凭据") {
 		t.Fatalf("without credentials: %v", err)
 	}
-	// [recovery.env] provides the key.
 	c := testenv.DefaultConfig()
 	c.RecoveryEnv = map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"}
 	f.env.WriteConfig(t, c)
@@ -130,7 +127,6 @@ func TestCheckCredentials(t *testing.T) {
 	if err := CheckCredentials(ctx, p, f.users, cfg, f.node, "inc-20261027083000"); err != nil {
 		t.Fatalf("with [recovery.env]: %v", err)
 	}
-	// models.json with an API key in the override directory.
 	f.env.InstallModel(t, testenv.Model{BaseURL: "http://127.0.0.1:9/v1", APIKey: "k", ID: "m1"})
 	if err := PrepareProfile(p, f.users); err != nil {
 		t.Fatal(err)
@@ -140,8 +136,6 @@ func TestCheckCredentials(t *testing.T) {
 	}
 }
 
-// TestProcess starts the real recovery process with bearbot-recovery: get_state answers, a prompt without
-// credentials is refused, Close stops it.
 func TestProcess(t *testing.T) {
 	f := newFixture(t)
 	p := f.env.Paths

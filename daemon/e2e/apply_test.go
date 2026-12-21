@@ -23,8 +23,6 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// bridgeCounts counts the connection records of bearbot-im: gateway.sock hellos accepted and refused (gateway.log),
-// bridge/ready calls and ended events connections (daemon.log).
 type bridgeCounts struct {
 	connected, refused, ready, eventsEnded int
 }
@@ -64,13 +62,10 @@ type checkReport struct {
 	ReportPath string `json:"reportPath"`
 }
 
-// TestCheckAndApply: POST /v1/check with a good and a broken extension, then POST /v1/apply: snapshot apply/1, the
-// restart after the (idle) turn, the applied delivery, probation, and last-good moved to apply/1 at its end.
 func TestCheckAndApply(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
-	// The first continuous run after the daemon started moves last-good to init.
 	b.waitFor("last-good at init", 30*time.Second, func() bool {
 		info, _ := b.agentStatus()
 		return info.LastGood != nil && *info.LastGood == "init"
@@ -78,7 +73,6 @@ func TestCheckAndApply(t *testing.T) {
 
 	b.ext("good.ts", goodExtension)
 	var rep checkReport
-	// The trial process neither connects to the gateway nor calls agent.sock (DESIGN 16 检查).
 	connections := b.bridgeConnections()
 	if code := b.call("POST", "/v1/check", map[string]any{}, &rep); code != 200 || !rep.Passed || !rep.Typecheck.Ran || !rep.Trial.Ran || !rep.Trial.Passed {
 		t.Fatalf("check of a good extension: %d %+v", code, rep)
@@ -99,7 +93,6 @@ func TestCheckAndApply(t *testing.T) {
 		t.Fatalf("type errors = %+v", rep.Typecheck.Errors)
 	}
 
-	// A factory that throws passes the type check and fails the trial start.
 	if err := os.Remove(bad); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +110,6 @@ func TestCheckAndApply(t *testing.T) {
 	}
 	bad = b.ext("bad.ts", typeErrorExtension)
 
-	// An apply whose check fails changes nothing.
 	var applied struct {
 		Accepted bool         `json:"accepted"`
 		Snapshot string       `json:"snapshot"`
@@ -143,7 +135,6 @@ func TestCheckAndApply(t *testing.T) {
 	if code := b.call("POST", "/v1/apply", map[string]any{"summary": "添加 e2e-good 命令", "origin": origin}, &applied); code != 200 || !applied.Accepted || applied.Snapshot != "apply/1" {
 		t.Fatalf("apply: %d %+v", code, applied)
 	}
-	// The agent drains and restarts with the same session.
 	b.waitFor("restart after the apply", 60*time.Second, func() bool {
 		info, code := b.agentStatus()
 		return code == 200 && info.State == "running" && info.PID != nil && *info.PID != *before.PID
@@ -173,7 +164,6 @@ func TestCheckAndApply(t *testing.T) {
 		t.Fatalf("apply/1 files %q %v", show, err)
 	}
 
-	// Probation ends: last-good moves to apply/1.
 	b.waitFor("last-good at apply/1", 30*time.Second, func() bool {
 		info, _ := b.agentStatus()
 		return info.LastGood != nil && *info.LastGood == "apply/1" && info.ProbationUntil == nil
@@ -193,7 +183,6 @@ func TestCheckAndApply(t *testing.T) {
 		t.Fatalf("snapshot diff apply/1: %s", out)
 	}
 
-	// POST /v1/snapshot from the agent.
 	var text struct {
 		Text  string `json:"text"`
 		Error string `json:"error"`
@@ -213,7 +202,6 @@ func TestCheckAndApply(t *testing.T) {
 	if code := b.call("POST", "/v1/snapshot", map[string]any{"action": "restore", "ref": "init", "paths": []string{"workspace/AGENTS.md"}}, &text); code != 400 || !strings.Contains(text.Error, "只能恢复重启生效路径") {
 		t.Fatalf("restore of AGENTS.md: %d %+v", code, text)
 	}
-	// paths are relative to /bearbot.
 	if code := b.call("POST", "/v1/snapshot", map[string]any{"action": "restore", "ref": "apply/1^", "paths": []string{b.env.Paths.WorkspaceDir + "/.pi/extensions/good.ts"}}, &text); code != 400 || !strings.Contains(text.Error, "相对 /bearbot 的路径") {
 		t.Fatalf("restore of an absolute path: %d %+v", code, text)
 	}
@@ -227,7 +215,6 @@ func TestCheckAndApply(t *testing.T) {
 	if fileExists(b.env.Paths.WorkspaceDir + "/.pi/extensions/good.ts") {
 		t.Fatal("good.ts still there after restoring apply/1^")
 	}
-	// The running process keeps its extension until the next apply.
 	if info, _ := b.agentStatus(); info.State != "running" || *info.PID != *after.PID {
 		t.Fatalf("restore restarted the agent: %+v", info)
 	}

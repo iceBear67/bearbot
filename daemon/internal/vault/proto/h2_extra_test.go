@@ -218,8 +218,6 @@ func TestLocalH2ResponseTrailerCleaning(t *testing.T) {
 		t.Fatalf("HTTP/2 响应 trailer 未清洗：%q（全部 %v）", got, resp.Trailer)
 	}
 
-	// Same upstream over an HTTP/1.1 client connection: proxy converts the
-	// HTTP/2 response into chunked HTTP/1.1 including trailers.
 	conn := dialProxyTLS(t, proxyAddr, "trail.example.test", proxyRoots, []string{"http/1.1"})
 	defer conn.Close()
 	writeAllTest(t, conn, []byte("GET / HTTP/1.1\r\nHost: trail.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n"))

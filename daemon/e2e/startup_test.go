@@ -13,8 +13,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// TestStartupConsoleAndShutdown starts bearbotd with the console on pipes: the console connects, the agent becomes
-// RUNNING, /bb status and /bb here answer on the console, the CLI works, and SIGTERM stops everything.
 func TestStartupConsoleAndShutdown(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -35,7 +33,6 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 	if st.SessionFile == "" || !strings.HasPrefix(st.SessionFile, b.env.Paths.AgentSessionsDir+"/") {
 		t.Fatalf("session file %q is not in %s", st.SessionFile, b.env.Paths.AgentSessionsDir)
 	}
-	// Templates of DESIGN 4.4 in the empty workspace, the default settings.
 	if !strings.HasPrefix(b.readFile(b.env.Paths.AgentsMD), "# 记忆") || !strings.HasPrefix(b.readFile(b.env.Paths.ClassifierMD), "# classifier 补充规则") {
 		t.Fatal("workspace templates missing")
 	}
@@ -43,7 +40,6 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 	if err := json.Unmarshal([]byte(b.readFile(b.env.Paths.AgentSettingsFile)), &settings); err != nil || settings["defaultProjectTrust"] != "never" {
 		t.Fatalf("settings.json = %v %v", settings, err)
 	}
-	// gateway.json: mode 0600, console entry, no platforms.
 	gwInfo, err := os.Stat(b.env.Paths.GatewayConfig)
 	if err != nil || gwInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("gateway.json: %v %v", gwInfo, err)
@@ -65,8 +61,6 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 		}
 	}
 
-	// /bb commands from the console (the console user is the built-in administrator). The gateway answers status
-	// with bearbotd's status, its own platforms and bindings; snapshot list and compact are answered by bearbotd.
 	lines := len(d.Output())
 	b.console("/bb status", "agent：running", 30*time.Second)
 	for _, want := range []string{
@@ -80,10 +74,8 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 	}
 	b.console("/bb here", "console:main", 30*time.Second)
 	b.console("/bb snapshot list", "rollback 不指定快照时的默认目标：没有", 30*time.Second)
-	// The option words stay part of the compact instructions; the empty session has nothing to compact.
 	b.console("/bb compact 保留 --reply 记忆", "会话内容太少，不需要压缩（Nothing to compact）。", 30*time.Second)
 
-	// The CLI over admin.sock.
 	out, stderr, code := b.cli("status")
 	if code != 0 || !strings.Contains(out, "gateway：已连接") || !strings.Contains(out, "agent：running") || !strings.Contains(out, "console：") || !strings.Contains(out, "控制台：已启用") {
 		t.Fatalf("status: %d\n%s\n%s", code, out, stderr)
@@ -112,13 +104,11 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "init") || !strings.Contains(out, "rollback 不指定快照时的默认目标：没有") {
 		t.Fatalf("snapshot list: %d\n%s", code, out)
 	}
-	// A refused repair prints no progress line.
 	out, stderr, code = b.cli("repair")
 	if code != 1 || out != "" || !strings.Contains(stderr, "当前状态为 running，不能执行 repair") {
 		t.Fatalf("repair in running: %d %q %s", code, out, stderr)
 	}
 
-	// agent.sock: logs of the agent are allowed in RUNNING, other sources are not.
 	var logs struct {
 		Lines []string `json:"lines"`
 	}
@@ -133,7 +123,6 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 		t.Fatalf("recovery report in running: %d %v", code, errBody)
 	}
 
-	// SIGTERM: the agent and the gateway stop, the daemon exits with 0.
 	agentPID := *info.PID
 	gwPID, _ := strconv.Atoi(gatewayPID[1])
 	d.Stop(t)
@@ -157,8 +146,6 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 	}
 }
 
-// TestConsoleDisabled: with [platforms.console] enabled = false and stdin a pipe, every input line gets the notice
-// that the console is unavailable; the agent runs without the console.
 func TestConsoleDisabled(t *testing.T) {
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.ConsoleEnabled = false })
 	d := b.start()

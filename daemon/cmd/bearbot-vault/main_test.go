@@ -473,13 +473,10 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatalf("initial snapshot = %v", oldSnap)
 	}
 
-	// A second init is rejected.
 	if err := iv.conn.Call(ctx, vault.MethodInit, params, &res); err == nil {
 		t.Fatal("second init succeeded")
 	}
 
-	// Invalid update keeps the old snapshot and does not leak secrets in the
-	// error response.
 	badCred := []vault.Credential{{
 		Name:   "bad",
 		Secret: "SECRET-MUST-NOT-LEAK",
@@ -499,7 +496,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatal("failed snapshot.update replaced the snapshot")
 	}
 
-	// An unknown field is rejected strictly.
 	err = iv.conn.Call(ctx, vault.MethodSnapshotUpdate, map[string]any{
 		"snapshot": vault.SnapshotData{Version: 2, Credentials: params.Snapshot.Credentials},
 		"extra":    true,
@@ -508,8 +504,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatalf("unknown field error = %v", err)
 	}
 
-	// A valid update atomically replaces the snapshot; old references keep
-	// their immutable version.
 	dummy := params.Snapshot.Credentials[0].Dummy
 	newCreds := []vault.Credential{{
 		Name:         "example",
@@ -538,7 +532,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatalf("new snapshot credential = %+v ok=%v", newCred, ok)
 	}
 
-	// Audit reports from the vault reporter reach the daemon peer.
 	if iv.app.reporter == nil {
 		t.Fatal("reporter not initialized")
 	}
@@ -555,8 +548,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, &ack); err != nil || !ack.OK {
 		t.Fatalf("hosts.clear = %+v, %v", ack, err)
 	}
-	// hosts.clear resets the vault's LRU, so the same host observed again
-	// within 60 seconds is reported immediately.
 	iv.app.reporter.Observe("observed.example.com")
 	select {
 	case hosts := <-iv.peer.auditCh:
@@ -567,7 +558,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatal("audit.report after hosts.clear not received")
 	}
 
-	// Idle connection control validates hosts and accepts empty lists.
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
 		vault.CloseIdleConnectionsParams{Hosts: []string{"bad host"}}, &ack); err == nil {
 		t.Fatal("connections.close accepted an invalid host")
@@ -583,7 +573,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 		t.Fatalf("connections.close all = %+v, %v", ack, err)
 	}
 
-	// Unknown methods are rejected.
 	if err := iv.conn.Call(ctx, "nope", struct{}{}, &ack); err == nil {
 		t.Fatal("unknown method succeeded")
 	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeMethodNotFound {
@@ -624,7 +613,6 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 		t.Fatalf("after v3: res=%+v app=%d", res, iv.app.snapshot.Load().Version())
 	}
 
-	// Same version with identical content is idempotent.
 	if err := iv.conn.Call(ctx, vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: snap3}, &res); err != nil {
 		t.Fatalf("repeat v3: %v", err)
 	}
@@ -632,7 +620,6 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 		t.Fatalf("repeat v3 version = %d, want 3", res.Version)
 	}
 
-	// Same version with different content is rejected.
 	conflict3 := snap3
 	conflict3.Credentials = []vault.Credential{{
 		Name:   "c3",
@@ -647,7 +634,6 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 		t.Fatalf("conflicting v3 error = %v", err)
 	}
 
-	// Older version is rejected and snapshot stays at v3.
 	d2 := "bbv1_" + strings.Repeat("b", 32)
 	stale2 := vault.SnapshotData{
 		Version: 2,

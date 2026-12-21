@@ -16,9 +16,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// TestUnexpectedExitNewSessionRestart: SIGKILL of the agent is an unexpected exit: restart with the same session,
-// lastExit given to the next bridge/ready, crash counted. /bb new restarts with a new session id; `bearbotd restart`
-// keeps it.
 func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -50,7 +47,6 @@ func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 		t.Fatal("lastExit was not delivered with bridge/ready")
 	}
 
-	// /bb new: a new session id, the process restarts.
 	lines := len(d.Output())
 	b.console("/bb new", "已开启新会话 bearbot-", 60*time.Second)
 	newSession := b.state().SessionID
@@ -68,7 +64,6 @@ func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 		t.Fatalf("session file %q does not belong to %s", st.SessionFile, newSession)
 	}
 
-	// bearbotd restart keeps the session.
 	before := *info.PID
 	out, stderr, code := b.cli("restart")
 	if code != 0 || !strings.Contains(out, "agent 已重启") {
@@ -78,15 +73,11 @@ func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 	if *info.PID == before || *info.SessionID != newSession || info.State != "running" {
 		t.Fatalf("after restart: %+v", info)
 	}
-	// /bb restart from the console replies after the new process is ready.
 	b.console("/bb restart", "agent 已重启（PID", 60*time.Second)
-	// abort and compact with an idle agent.
 	b.console("/bb stop", "当前没有正在进行的回合", 30*time.Second)
 	b.console("/bb compact", "会话内容太少，不需要压缩", 30*time.Second)
 }
 
-// busyLoopExtension blocks the event loop once the test created the marker file .go-busy in the workspace (outside
-// the trial), so the loop starts after the agent became ready.
 const busyLoopExtension = `import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -105,8 +96,6 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// TestHeartbeatTimeoutCrashLimit: an extension that blocks the event loop makes get_state time out; the daemon kills
-// the process tree and restarts it; at crash_limit the unexpected exits open an incident.
 func TestHeartbeatTimeoutCrashLimit(t *testing.T) {
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
 		c.CrashLimit = 2
@@ -142,8 +131,6 @@ func TestHeartbeatTimeoutCrashLimit(t *testing.T) {
 	}
 }
 
-// TestSignalDuringStartup (DESIGN 5.2): SIGTERM while bearbotd is still starting, before the gateway is ready, stops
-// bearbotd; no gateway process stays behind.
 func TestSignalDuringStartup(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -169,8 +156,6 @@ func TestSignalDuringStartup(t *testing.T) {
 	}
 }
 
-// garbageExtension writes a line to stdout that is not an RPC record once the test created the marker file
-// .go-garbage (fd 1 bypasses pi's output guard).
 const garbageExtension = `import { existsSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -189,9 +174,6 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// TestStdoutProtocolViolation (DESIGN 5.3): the agent process writes a line to stdout that is not an RPC record and
-// keeps running. The daemon can no longer read its stdout, kills the process tree and handles it as an unexpected
-// exit: a restart, a counted crash and lastExit for the next bridge/ready.
 func TestStdoutProtocolViolation(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -218,8 +200,6 @@ func TestStdoutProtocolViolation(t *testing.T) {
 	}
 }
 
-// mcpServer waits for the MCP stdio server (sleep 300) among the descendants of the running agent process and
-// checks that it runs in a session of its own; it returns its PID.
 func (b *bed) mcpServer(notPID int) int {
 	b.t.Helper()
 	server, agent := 0, 0
@@ -248,9 +228,6 @@ func (b *bed) mcpServer(notPID int) int {
 	return server
 }
 
-// TestMCPServerProcessTree (DESIGN 5.3, 16): pi runs MCP stdio servers in sessions of their own. The daemon stops
-// the whole process tree, so the server ends with the agent process after `bearbotd restart`, after the heartbeat
-// kill and when bearbotd stops.
 func TestMCPServerProcessTree(t *testing.T) {
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
 		c.HeartbeatInterval = "1s"
@@ -305,10 +282,6 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// TestStartFailureVariants (DESIGN 16 启动失败与 recovery, DESIGN 5.3): an extension with a syntax error, two
-// extensions that register the same tool, and an extension in the profile's extensions directory each make the agent
-// start fail; every case opens an incident (启动失败) with its snapshot and ends in maintenance without recovery
-// credentials. resume after removing the files starts the agent again.
 func TestStartFailureVariants(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -358,7 +331,6 @@ func TestStartFailureVariants(t *testing.T) {
 	}
 }
 
-// hangingStartExtension never finishes its session_start handler outside the trial: the boot get_state waits for it.
 const hangingStartExtension = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
@@ -369,8 +341,6 @@ export default function (pi: ExtensionAPI) {
 }
 `
 
-// gatewayHello connects to gateway.sock and completes hello, like bearbot-im does; the gateway accepts one such
-// connection at a time.
 func (b *bed) gatewayHello() net.Conn {
 	b.t.Helper()
 	conn, err := net.Dial("unix", b.env.Paths.GatewaySock)
@@ -393,9 +363,6 @@ func (b *bed) gatewayHello() net.Conn {
 	return conn
 }
 
-// TestReadinessTimeouts (DESIGN 5.3 就绪): a session_start handler that never ends keeps the boot get_state from
-// being answered, so the start fails at start_timeout; while another connection holds gateway.sock, bearbot-im cannot
-// call /v1/bridge/ready, so the start fails at ready_timeout.
 func TestReadinessTimeouts(t *testing.T) {
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
 		c.StartTimeout = "10s"

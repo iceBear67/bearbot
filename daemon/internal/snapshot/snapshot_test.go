@@ -17,8 +17,6 @@ import (
 
 var ctx = context.Background()
 
-// TestMain runs HelperCommand when the repository starts this test binary as its helper (Repo.self is the running
-// executable, as bearbotd is in production).
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == HelperCommand {
 		if err := RunHelper(os.Args[2:]); err != nil {
@@ -156,7 +154,6 @@ func TestInitAndTrackedPaths(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o755 {
 		t.Fatalf("git dir mode = %v, %v", info.Mode(), err)
 	}
-	// Everything in the repository must be readable by other users (bearbot reads it with git log).
 	err = filepath.WalkDir(f.env.Paths.SnapshotsGit, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -411,7 +408,6 @@ func TestRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The apply edits, adds and deletes files, adds a models.json and an extension directory.
 	f.write(t, "workspace/.pi/extensions/keep.ts", "keep v2\n")
 	if err := os.Remove(filepath.Join(f.env.Paths.SnapshotWorkTree, "workspace/.pi/extensions/gone.ts")); err != nil {
 		t.Fatal(err)
@@ -422,7 +418,6 @@ func TestRestore(t *testing.T) {
 	f.write(t, "workspace/AGENTS.md", "memory after\n")
 	f.write(t, "workspace/CLASSIFIER.md", "rules after\n")
 	commit(t, f, ApplyTag(1), "改动")
-	// Files written after the last snapshot are removed too.
 	f.write(t, "workspace/.pi/extensions/uncommitted.ts", "new\n")
 	f.write(t, "workspace/.pi/extensions/added/node_modules/x/index.js", "ignored\n")
 
@@ -461,7 +456,6 @@ func TestRestore(t *testing.T) {
 		t.Fatalf("second restore = %+v, %v", again, err)
 	}
 
-	// Restore of a single path brings only that path forward.
 	res, err = f.repo.Restore(ctx, ApplyTag(1), []string{"workspace/.pi/extensions/keep.ts"})
 	if err != nil || strings.Join(res.Restored, " ") != "workspace/.pi/extensions/keep.ts" {
 		t.Fatalf("single restore = %+v, %v", res, err)
@@ -475,7 +469,6 @@ func TestRestore(t *testing.T) {
 			t.Errorf("Restore path %q = %v", bad, err)
 		}
 	}
-	// Paths are relative to the work tree (/bearbot); absolute paths are rejected, also inside it.
 	for _, bad := range []string{"/etc/passwd", filepath.Join(f.env.Paths.WorkspaceDir, ".pi/extensions/keep.ts"), filepath.Join(f.env.Root, "bearbot/config/bearbot.toml")} {
 		if _, err := f.repo.Restore(ctx, InitTag, []string{bad}); err == nil || !strings.Contains(err.Error(), "相对 /bearbot 的路径") {
 			t.Errorf("Restore path %q = %v", bad, err)
@@ -492,7 +485,6 @@ func TestRestoreRunsNpm(t *testing.T) {
 	if _, err := f.repo.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// An extension with a local dependency and a lock file (npm ci), and one without a lock file (npm install).
 	ext := "workspace/.pi/extensions/withdep"
 	f.write(t, ext+"/index.ts", "export default function () {}\n")
 	f.write(t, ext+"/localdep/package.json", `{"name": "localdep", "version": "1.0.0"}`+"\n")
@@ -511,7 +503,6 @@ func TestRestoreRunsNpm(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(f.env.Paths.SnapshotWorkTree, ext, "node_modules")); err != nil {
 		t.Fatal(err)
 	}
-	// Change both package.json files, then go back to apply/1.
 	f.write(t, ext+"/package.json", `{"name": "withdep", "version": "2.0.0", "private": true}`+"\n")
 	f.write(t, other+"/package.json", `{"name": "nolock", "version": "2.0.0", "private": true}`+"\n")
 	res2, err := f.repo.Restore(ctx, ApplyTag(1), nil)
@@ -528,7 +519,6 @@ func TestRestoreRunsNpm(t *testing.T) {
 		t.Fatal("npm ci did not install the dependency")
 	}
 
-	// A package.json whose dependency cannot be installed makes the restore fail with npm's output.
 	f.write(t, ext+"/package.json", `{"name": "withdep", "version": "1.0.0", "private": true, "dependencies": {"missing": "file:./does-not-exist.tgz"}}`+"\n")
 	if err := os.Remove(filepath.Join(f.env.Paths.SnapshotWorkTree, ext, "package-lock.json")); err != nil {
 		t.Fatal(err)
@@ -541,8 +531,6 @@ func TestRestoreRunsNpm(t *testing.T) {
 	}
 }
 
-// TestSummaryControlCharacters: a summary with the ASCII record and unit separators is kept as it is and the history
-// stays readable (list, applies after a target, describe); a summary or origin with NUL is rejected before git runs.
 func TestSummaryControlCharacters(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.repo.Init(ctx); err != nil {
@@ -591,8 +579,6 @@ func TestSummaryControlCharacters(t *testing.T) {
 	}
 }
 
-// TestTrailerLikeSummary: requester and thread come only from the final paragraph the daemon writes, so a summary
-// whose last paragraph looks like trailers changes neither.
 func TestTrailerLikeSummary(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.repo.Init(ctx); err != nil {
@@ -623,8 +609,6 @@ func TestTrailerLikeSummary(t *testing.T) {
 	}
 }
 
-// TestConcurrentRestoreAndCommit: a restore and commits from other goroutines run at the same time; each git
-// sequence runs alone, so all of them succeed and every tag points at its own commit.
 func TestConcurrentRestoreAndCommit(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/.pi/extensions/a.ts", "v1\n")

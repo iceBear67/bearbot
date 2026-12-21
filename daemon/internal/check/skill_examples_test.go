@@ -12,9 +12,6 @@ import (
 	"testing"
 )
 
-// TestSkillExamplesTypecheck runs the real type check (DESIGN 5.6 step 2) on every extension example of the bundled
-// skills, so an example that would not pass bearbot_check fails here. The croner example needs a package that only
-// the agent installs, so it is the one example that is skipped.
 func TestSkillExamplesTypecheck(t *testing.T) {
 	f := newFixture(t)
 	f.requireSDK(t)

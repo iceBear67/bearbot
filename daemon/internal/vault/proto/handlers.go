@@ -7,21 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"time"
 
 	"bearbot/daemon/internal/vault"
+	"golang.org/x/net/http/httpguts"
 )
-
-type prefixConn struct {
-	net.Conn
-	r io.Reader
-}
-
-func (c *prefixConn) Read(p []byte) (int, error) {
-	return c.r.Read(p)
-}
 
 type httpsHandler struct {
 	server *Server
@@ -29,57 +20,40 @@ type httpsHandler struct {
 
 func (h *httpsHandler) Name() string { return "https" }
 
-func (h *httpsHandler) Detect(prefix []byte, dst Addr) bool {
-	if len(prefix) == 0 || prefix[0] != tlsRecordTypeHandshake {
-		return false
+func (h *httpsHandler) matchSNI(prefix []byte, snap *vault.Snapshot) (string, bool) {
+	if snap == nil || len(prefix) == 0 || prefix[0] != tlsRecordTypeHandshake {
+		return "", false
 	}
 	hello, err := parseClientHelloRaw(prefix)
 	if err != nil {
-		return false
+		return "", false
 	}
 	sni := hello.normalizedSNI()
 	if sni == "" || !hello.allowsALPN() {
-		return false
-	}
-	snap := h.server.snapshot()
-	if snap == nil {
-		return false
+		return "", false
 	}
 	matcher, err := snap.Matcher(sni, vault.SchemeHTTPS)
 	if err != nil || !matcher.HasCandidates() {
-		return false
+		return "", false
 	}
-	return true
+	return sni, true
+}
+
+func (h *httpsHandler) Detect(prefix []byte, dst Addr) bool {
+	_, ok := h.matchSNI(prefix, h.server.snapshot())
+	return ok
 }
 
 func (h *httpsHandler) Serve(ctx Context, stream Stream) error {
 	s := h.server
 	prefix := stream.Prefix()
-	if len(prefix) == 0 || prefix[0] != tlsRecordTypeHandshake {
-		return ErrNotHandled
-	}
-	hello, err := parseClientHelloRaw(prefix)
-	if err != nil {
-		return ErrNotHandled
-	}
-	sni := hello.normalizedSNI()
-	if sni == "" || !hello.allowsALPN() {
-		return ErrNotHandled
-	}
-	snap := stream.Snapshot()
-	if snap == nil {
-		return ErrNotHandled
-	}
-	matcher, err := snap.Matcher(sni, vault.SchemeHTTPS)
-	if err != nil || !matcher.HasCandidates() {
+	sni, ok := h.matchSNI(prefix, stream.Snapshot())
+	if !ok {
 		return ErrNotHandled
 	}
 
 	rawConn := stream.ClientConn()
-	pc := &prefixConn{
-		Conn: rawConn,
-		r:    io.MultiReader(bytes.NewReader(prefix), rawConn),
-	}
+	pc := &readerConn{Conn: rawConn, r: io.MultiReader(bytes.NewReader(prefix), rawConn)}
 	tlsConn := tls.Server(pc, s.tlsConfig)
 	handshakeCtx, cancel := context.WithTimeout(ctx, s.handshakeTimeout)
 	defer cancel()
@@ -112,67 +86,39 @@ type httpHandler struct {
 
 func (h *httpHandler) Name() string { return "http" }
 
-func (h *httpHandler) Detect(prefix []byte, dst Addr) bool {
-	line, hasNewline := splitFirstLine(prefix)
-	if !hasNewline {
+func isHTTP1Prefix(prefix []byte) bool {
+	idx := bytes.IndexByte(prefix, '\n')
+	if idx < 0 {
 		return false
 	}
-	_, _, _, ok := parseRequestLine(line)
+	_, _, _, ok := parseRequestLine(strings.TrimSuffix(string(prefix[:idx]), "\r"))
 	return ok
 }
 
+func (h *httpHandler) Detect(prefix []byte, dst Addr) bool {
+	return isHTTP1Prefix(prefix)
+}
+
 func (h *httpHandler) Serve(ctx Context, stream Stream) error {
-	line, hasNewline := splitFirstLine(stream.Prefix())
-	if !hasNewline {
-		return ErrNotHandled
-	}
-	if _, _, _, ok := parseRequestLine(line); !ok {
+	if !isHTTP1Prefix(stream.Prefix()) {
 		return ErrNotHandled
 	}
 	return h.server.serveH1(ctx, stream.ClientConn(), stream.Reader(), stream.OriginalDst(), connParams{scheme: vault.SchemeHTTP})
-}
-
-func splitFirstLine(data []byte) (string, bool) {
-	idx := bytes.IndexByte(data, '\n')
-	if idx < 0 {
-		line := strings.TrimSuffix(string(data), "\r")
-		return line, false
-	}
-	line := string(data[:idx])
-	line = strings.TrimSuffix(line, "\r")
-	return line, true
 }
 
 func parseRequestLine(line string) (method, target, proto string, ok bool) {
 	if line == "" || strings.ContainsRune(line, '\r') {
 		return "", "", "", false
 	}
-	first := strings.IndexByte(line, ' ')
-	if first <= 0 {
-		return "", "", "", false
-	}
-	rest := line[first+1:]
-	second := strings.IndexByte(rest, ' ')
-	if second <= 0 {
-		return "", "", "", false
-	}
-	method = line[:first]
-	target = rest[:second]
-	proto = rest[second+1:]
-	if !validHTTPToken(method) {
-		return "", "", "", false
-	}
-	if target == "" || proto != "HTTP/1.1" {
+	method, rest, found1 := strings.Cut(line, " ")
+	target, proto, found2 := strings.Cut(rest, " ")
+	if !found1 || !found2 || !httpguts.ValidHeaderFieldName(method) || target == "" || proto != "HTTP/1.1" {
 		return "", "", "", false
 	}
 	for i := 0; i < len(target); i++ {
-		c := target[i]
-		if c < 0x21 || c == 0x7f {
+		if c := target[i]; c < 0x21 || c == 0x7f {
 			return "", "", "", false
 		}
-	}
-	if method == "PRI" && target == "*" && proto == "HTTP/2.0" {
-		return "", "", "", false
 	}
 	return method, target, proto, true
 }

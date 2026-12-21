@@ -166,7 +166,6 @@ func TestLocalLargeRequestBodyStreamingAcrossChunks(t *testing.T) {
 	cred := vault.Credential{Name: "large", Secret: secret, Dummy: dummy, Hosts: []string{"large.example.test"}, ApplyToHTTP: true}
 	snap := mustSnapshot(t, 1, cred)
 
-	// Place the placeholder across a 32 KiB boundary to exercise tail retention.
 	prefix := strings.Repeat("a", 32*1024-10)
 	suffix := strings.Repeat("b", 300*1024)
 	wantBody := prefix + secret + suffix
@@ -193,7 +192,6 @@ func TestLocalLargeRequestBodyStreamingAcrossChunks(t *testing.T) {
 	req := fmt.Sprintf("POST /big HTTP/1.1\r\nHost: large.example.test\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(reqBody))
 	writeAllTest(t, conn, []byte(req))
 	go func() {
-		// Split across multiple network writes.
 		chunk := 10 * 1024
 		for off := 0; off < len(reqBody); off += chunk {
 			end := off + chunk
@@ -204,7 +202,6 @@ func TestLocalLargeRequestBodyStreamingAcrossChunks(t *testing.T) {
 			time.Sleep(1 * time.Millisecond)
 		}
 	}()
-	// Wait a bit for writes before reading response.
 	time.Sleep(20 * time.Millisecond)
 	br := bufio.NewReader(conn)
 	resp, respBody := readHTTPResponseRaw(t, br, "POST")
@@ -734,7 +731,6 @@ func TestLocalH1KeepAliveSingleReaderAndUpgrade(t *testing.T) {
 		}
 	}
 
-	// Send upgrade request followed immediately by tunnel bytes in the same write.
 	upgReq := "GET /ws HTTP/1.1\r\nHost: ka.example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\npipelined-ws"
 	writeAllTest(t, conn, []byte(upgReq))
 	resp, err := http.ReadResponse(br, &http.Request{Method: "GET"})
@@ -882,7 +878,6 @@ func TestLocalRequestTrailersReplacedWithoutBodyScan(t *testing.T) {
 		plainProxyAddr := startProxyFront(t, srv, plainUpstream.addr)
 		tlsProxyAddr := startProxyFront(t, srv, tlsUpstream.addr)
 
-		// 1. HTTP/1.1 chunked without Content-Type.
 		conn := dialProxyPlain(t, plainProxyAddr)
 		req1 := "POST /noct HTTP/1.1\r\nHost: tronly.example.test\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: " + dummy + "\r\n\r\n"
 		writeAllTest(t, conn, []byte(req1))
@@ -892,7 +887,6 @@ func TestLocalRequestTrailersReplacedWithoutBodyScan(t *testing.T) {
 			t.Fatalf("无 Content-Type 状态码 = %d", resp1.StatusCode)
 		}
 
-		// 2. HTTP/1.1 chunked with application/octet-stream.
 		conn2 := dialProxyPlain(t, plainProxyAddr)
 		req2 := "POST /bin HTTP/1.1\r\nHost: tronly.example.test\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\nConnection: close\r\n\r\n3\r\nxyz\r\n0\r\nX-Trailer: " + dummy + "\r\n\r\n"
 		writeAllTest(t, conn2, []byte(req2))
@@ -902,7 +896,6 @@ func TestLocalRequestTrailersReplacedWithoutBodyScan(t *testing.T) {
 			t.Fatalf("octet-stream 状态码 = %d", resp2.StatusCode)
 		}
 
-		// 3. HTTP/2 zero-length body with trailer.
 		h2Client := newProxyHTTPClient(t, tlsProxyAddr, "tronly.example.test", roots, true)
 		h2Req, err := http.NewRequest("POST", "https://tronly.example.test/h2zero", io.NopCloser(bytes.NewReader(nil)))
 		if err != nil {

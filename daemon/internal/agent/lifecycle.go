@@ -14,71 +14,53 @@ import (
 	"bearbot/daemon/internal/wire"
 )
 
-// drainQuiet is how long no agent_start may follow agent_settled before a draining agent is restarted (DESIGN 5.4).
 const drainQuiet = time.Second
 
-// opResult is the reply of a lifecycle command.
 type opResult struct {
 	text string
 	err  error
 }
 
-// command is a request handed to the lifecycle goroutine.
-type command interface {
-	op() string
-	reject(err error)
+type cmdKind int
+
+const (
+	cmdRestart cmdKind = iota
+	cmdNewSession
+	cmdApplyDrain
+	cmdRepair
+	cmdResume
+)
+
+type command struct {
+	kind     cmdKind
+	op       string
+	snapshot string
+	note     string
+	force    bool
+	reply    chan opResult
 }
 
-type restartCmd struct{ reply chan opResult }
-type newSessionCmd struct{ reply chan opResult }
-type applyDrainCmd struct{ snapshot string }
-type repairCmd struct {
-	note string
-	// force stops the agent process in RUNNING or DRAINING; it changes nothing in MAINTENANCE.
-	force bool
-	reply chan opResult
+func (c command) reject(err error) {
+	if c.reply != nil {
+		c.reply <- opResult{err: err}
+	}
 }
-type resumeCmd struct{ reply chan opResult }
 
-func (restartCmd) op() string    { return "restart" }
-func (newSessionCmd) op() string { return "session new" }
-func (applyDrainCmd) op() string { return "apply" }
-func (repairCmd) op() string     { return "repair" }
-func (resumeCmd) op() string     { return "resume" }
-
-func (c restartCmd) reject(err error)    { c.reply <- opResult{err: err} }
-func (c newSessionCmd) reject(err error) { c.reply <- opResult{err: err} }
-func (applyDrainCmd) reject(error)       {}
-func (c repairCmd) reject(err error)     { c.reply <- opResult{err: err} }
-func (c resumeCmd) reject(err error)     { c.reply <- opResult{err: err} }
-
-// rollbackCmd is a rollback whose requester holds the change lock.
 type rollbackCmd struct {
 	req    rollback.Request
 	target string
 	reply  chan opResult
 }
 
-// pendingRollback is a rollback request that waits for the change lock or for the lifecycle goroutine.
 type pendingRollback struct{ cancel context.CancelFunc }
 
-// Steps of the lifecycle loop.
-type step interface{}
-
-type startReplyKind int
-
-const (
-	replyRestart startReplyKind = iota
-	replyNewSession
-)
-
 type startReply struct {
-	kind startReplyKind
-	ch   chan opResult
+	newSession bool
+	ch         chan opResult
 }
 
-// startStep starts the agent process; with probation the start begins a new probation, otherwise it keeps the
-// stored one (DESIGN 5.4 观察期).
+type step any
+
 type startStep struct {
 	probation bool
 	replies   []startReply
@@ -89,9 +71,6 @@ type continueStep struct{}
 type maintenanceStep struct{}
 type stopStep struct{}
 
-// Run is the lifecycle goroutine. It returns nil after ctx was cancelled and the agent was stopped (the shutdown
-// of DESIGN 5.2: wait for the turn up to shutdown_grace, then the stop procedure), or the error that makes the
-// daemon exit.
 func (s *Supervisor) Run(ctx context.Context) error {
 	next := s.initialStep()
 	for {
@@ -111,8 +90,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			err := s.stopLeftover()
 			s.setWire(wire.Stopped, "")
 			return err
-		default:
-			panic(fmt.Sprintf("unknown lifecycle step %T", next))
 		}
 		if err != nil {
 			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
@@ -126,8 +103,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 }
 
-// stopLeftover stops an agent process that is still running when the lifecycle ends: the daemon exits and the
-// process must not stay behind.
 func (s *Supervisor) stopLeftover() error {
 	s.mu.Lock()
 	ap := s.cur
@@ -149,13 +124,10 @@ func (s *Supervisor) initialStep() step {
 	case st.OpenIncident != nil && st.OpenIncident.State == state.IncidentRepairing:
 		return continueStep{}
 	default:
-		// A start that began a probation and was not ready when bearbotd stopped begins it with this start; a stored
-		// probation end is kept or has passed (probationAtReady).
 		return startStep{probation: st.LastGoodPending && st.ProbationUntil == nil}
 	}
 }
 
-// flowStep converts the outcome of an incident flow into the next step.
 func flowStep(o incident.Outcome, err error) (step, error) {
 	if err != nil {
 		return nil, err
@@ -176,10 +148,10 @@ func (s *Supervisor) runStart(ctx context.Context, n startStep) (step, error) {
 		return nil, err
 	}
 	var f *incident.Failure
-	if errors.As(err, &f) {
-		return incidentStep{failure: f}, nil
+	if !errors.As(err, &f) {
+		f = &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: err.Error()}
 	}
-	return incidentStep{failure: &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: err.Error()}}, nil
+	return incidentStep{failure: f}, nil
 }
 
 func (s *Supervisor) replyStart(replies []startReply, err error) {
@@ -202,17 +174,16 @@ func (s *Supervisor) replyStart(replies []startReply, err error) {
 	}
 	restart := false
 	for _, r := range replies {
-		restart = restart || r.kind == replyRestart
+		restart = restart || !r.newSession
 		switch {
 		case text == "":
 			r.ch <- opResult{err: fmt.Errorf("重启没有完成：%w", err)}
-		case r.kind == replyNewSession && err == nil:
+		case r.newSession && err == nil:
 			r.ch <- opResult{text: fmt.Sprintf("已开启新会话 %s，%s", s.stateCopy().SessionID, text)}
 		default:
 			r.ch <- opResult{text: text}
 		}
 	}
-	// The result of a restart also goes to every administrator (DESIGN 3).
 	if text != "" && restart {
 		s.notify(text)
 	}
@@ -224,8 +195,6 @@ func rejectReplies(replies []startReply, err error) {
 	}
 }
 
-// setListening marks whether the lifecycle goroutine takes commands. When it stops listening, waiting commands are
-// rejected and pending rollbacks are cancelled.
 func (s *Supervisor) setListening(on bool) {
 	s.mu.Lock()
 	s.listening = on
@@ -245,14 +214,13 @@ func (s *Supervisor) setListening(on bool) {
 	for {
 		select {
 		case c := <-s.cmds:
-			c.reject(&StateError{State: s.CurrentState(), Op: c.op()})
+			c.reject(&StateError{State: s.CurrentState(), Op: c.op})
 		default:
 			return
 		}
 	}
 }
 
-// drain is the DRAINING state (DESIGN 5.4).
 type drain struct {
 	quiet      *time.Timer
 	quietArmed bool
@@ -264,37 +232,24 @@ func (s *Supervisor) beginDrain(ap *agentProc, reason string) *drain {
 	s.setWire(wire.Draining, reason)
 	d := &drain{quiet: time.NewTimer(time.Hour), deadline: time.NewTimer(s.cfg.Agent.DrainTimeout)}
 	d.quiet.Stop()
-	d.activity(ap.isBusy())
+	d.activity(ap.busy.Load())
 	return d
 }
 
-// activity re-arms the quiet window when the agent is idle and disarms it while a run is active.
 func (d *drain) activity(busy bool) {
+	d.quietArmed = !busy
 	if busy {
 		d.quiet.Stop()
-		d.quietArmed = false
-		return
+	} else {
+		d.quiet.Reset(drainQuiet)
 	}
-	d.quiet.Reset(drainQuiet)
-	d.quietArmed = true
-}
-
-func (d *drain) channels() (quiet, deadline <-chan time.Time) {
-	if d == nil {
-		return nil, nil
-	}
-	if d.quietArmed {
-		quiet = d.quiet.C
-	}
-	return quiet, d.deadline.C
 }
 
 func (d *drain) stop() {
-	if d == nil {
-		return
+	if d != nil {
+		d.quiet.Stop()
+		d.deadline.Stop()
 	}
-	d.quiet.Stop()
-	d.deadline.Stop()
 }
 
 func (d *drain) takeReplies() []startReply {
@@ -311,12 +266,9 @@ type heartbeat struct {
 	err error
 }
 
-// monitor watches the running agent process (RUNNING and DRAINING): heartbeat, probation, drain, commands, exits.
 func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 	s.mu.Lock()
-	ap := s.cur
-	needLastGood := s.needLastGood
-	probationUntil := s.st.ProbationUntil
+	ap, needLastGood, probationUntil := s.cur, s.needLastGood, s.st.ProbationUntil
 	s.mu.Unlock()
 	if ap == nil {
 		return nil, errors.New("monitor: no agent process")
@@ -326,12 +278,9 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 
 	beat := time.NewTicker(s.cfg.Agent.HeartbeatInterval)
 	defer beat.Stop()
-	beats := make(chan heartbeat, 1)
-	beating := false
+	beats, beating := make(chan heartbeat, 1), false
 	var lastGood <-chan time.Time
 	if needLastGood {
-		// In probation last-good moves at the stored end of the probation, otherwise after a continuous run of
-		// [agent] probation (DESIGN 5.2 step 9).
 		end := ap.readyAt.Add(s.cfg.Agent.Probation)
 		if ap.probation {
 			if probationUntil == nil {
@@ -347,14 +296,18 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 	defer func() { dr.stop() }()
 
 	for {
-		quietC, deadlineC := dr.channels()
+		var quietC, deadlineC <-chan time.Time
+		if dr != nil {
+			deadlineC = dr.deadline.C
+			if dr.quietArmed {
+				quietC = dr.quiet.C
+			}
+		}
 		select {
 		case <-ap.p.Done():
 			return s.unexpectedExit(ap, "", dr.takeReplies())
 
 		case <-ap.rpc.Done():
-			// stdout ended or pi wrote a record the client cannot read: no get_state can be answered any more
-			// (DESIGN 5.3 heartbeat). A crash closes stdout just before the exit, so the exit gets term_grace.
 			grace := time.NewTimer(s.cfg.Daemon.TermGrace)
 			select {
 			case <-ap.p.Done():
@@ -363,10 +316,7 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 			case <-grace.C:
 			}
 			s.log.Error("pi stdout can no longer be read while the process runs, killing the agent process tree", "pid", ap.p.PID(), "err", ap.rpc.Err())
-			if err := ap.p.KillTree(); err != nil {
-				return nil, err
-			}
-			return s.unexpectedExit(ap, fmt.Sprintf("；daemon 无法继续读取 stdout（%v），终止了整个进程树", ap.rpc.Err()), dr.takeReplies())
+			return s.killAndExit(ap, dr, fmt.Sprintf("；daemon 无法继续读取 stdout（%v），终止了整个进程树", ap.rpc.Err()))
 
 		case <-beat.C:
 			if !beating {
@@ -388,28 +338,22 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 				continue
 			}
 			if !errors.Is(b.err, context.DeadlineExceeded) {
-				// The stream ended: the exit of the process follows.
 				continue
 			}
 			s.log.Error("heartbeat timeout, killing the agent process tree", "pid", ap.p.PID(), "rpcTimeout", s.cfg.Agent.RPCTimeout)
-			if err := ap.p.KillTree(); err != nil {
-				return nil, err
-			}
-			return s.unexpectedExit(ap, fmt.Sprintf("；心跳超时：rpc_timeout（%s）内没有响应 get_state（Node 事件循环可能被同步代码占住），daemon 终止了整个进程树", s.cfg.Agent.RPCTimeout), dr.takeReplies())
+			return s.killAndExit(ap, dr, fmt.Sprintf("；心跳超时：rpc_timeout（%s）内没有响应 get_state（Node 事件循环可能被同步代码占住），daemon 终止了整个进程树", s.cfg.Agent.RPCTimeout))
 
 		case <-lastGood:
 			lastGood = nil
-			if ap.p.Exited() {
-				// The process exited before its run reached the end; the exit is handled next.
-				continue
-			}
-			if err := s.probationEnded(ctx, ap); err != nil {
-				return nil, err
+			if !ap.p.Exited() {
+				if err := s.probationEnded(ctx, ap); err != nil {
+					return nil, err
+				}
 			}
 
 		case <-ap.activity:
 			if dr != nil {
-				dr.activity(ap.isBusy())
+				dr.activity(ap.busy.Load())
 			}
 
 		case <-quietC:
@@ -425,31 +369,29 @@ func (s *Supervisor) monitor(ctx context.Context) (step, error) {
 			return s.restartAfterDrain(ap, dr)
 
 		case c := <-s.cmds:
-			switch c := c.(type) {
-			case applyDrainCmd:
+			switch c.kind {
+			case cmdApplyDrain:
 				if dr == nil {
 					dr = s.beginDrain(ap, "应用 "+c.snapshot+"，本轮结束后重启")
 				}
-			case restartCmd:
+			case cmdRestart:
 				if dr == nil {
 					dr = s.beginDrain(ap, "重启，等待当前回合结束")
 				}
-				dr.replies = append(dr.replies, startReply{kind: replyRestart, ch: c.reply})
-			case newSessionCmd:
-				// contracts 4.2: only in RUNNING; a command queued before the drain began is refused.
+				dr.replies = append(dr.replies, startReply{ch: c.reply})
+			case cmdNewSession:
 				if dr != nil {
-					c.reject(&StateError{State: wire.Draining, Op: c.op()})
+					c.reject(&StateError{State: wire.Draining, Op: c.op})
 				} else {
 					return s.newSession(ap, c)
 				}
-			case repairCmd:
-				if !c.force {
-					c.reject(&StateError{State: s.CurrentState(), Op: c.op()})
-				} else {
+			case cmdRepair:
+				if c.force {
 					return s.forceRepair(ctx, ap, dr, c)
 				}
+				c.reject(&StateError{State: s.CurrentState(), Op: c.op})
 			default:
-				c.reject(&StateError{State: s.CurrentState(), Op: c.op()})
+				c.reject(&StateError{State: s.CurrentState(), Op: c.op})
 			}
 
 		case rb := <-s.rollbackCh:
@@ -480,13 +422,10 @@ func (s *Supervisor) restartAfterDrain(ap *agentProc, dr *drain) (step, error) {
 		rejectReplies(replies, err)
 		return nil, err
 	}
-	// The restart keeps the stored probation; a pending apply makes it the apply restart, which begins a new one.
 	return startStep{replies: replies}, nil
 }
 
-// newSession handles `/bb new` (contracts 4.2): abort, a new session id in state.json, the stop procedure and a
-// start with the new id.
-func (s *Supervisor) newSession(ap *agentProc, c newSessionCmd) (step, error) {
+func (s *Supervisor) newSession(ap *agentProc, c command) (step, error) {
 	s.setWire(wire.Restarting, "开启新会话")
 	s.setListening(false)
 	ctx, cancel := s.rpcCtx(context.Background())
@@ -495,31 +434,24 @@ func (s *Supervisor) newSession(ap *agentProc, c newSessionCmd) (step, error) {
 	}
 	cancel()
 	id := state.NewSessionID(time.Now())
-	if err := s.update(func(x *state.State) {
-		x.SessionID = id
-		x.SessionFile = ""
-	}); err != nil {
-		c.reply <- opResult{err: err}
+	if err := s.update(func(x *state.State) { x.SessionID, x.SessionFile = id, "" }); err != nil {
+		c.reject(err)
 		return nil, err
 	}
 	s.log.Info("new session id", "session", id)
 	if err := s.stopAgent(ap, false); err != nil {
 		if errors.Is(err, errAlreadyExited) {
-			c.reply <- opResult{err: errors.New("agent 进程已经自行退出，按意外退出处理，没有开启新会话")}
+			c.reject(errors.New("agent 进程已经自行退出，按意外退出处理，没有开启新会话"))
 			return s.unexpectedExit(ap, "", nil)
 		}
-		c.reply <- opResult{err: err}
+		c.reject(err)
 		return nil, err
 	}
-	return startStep{replies: []startReply{{kind: replyNewSession, ch: c.reply}}}, nil
+	return startStep{replies: []startReply{{newSession: true, ch: c.reply}}}, nil
 }
 
-// forceRepair handles `repair --force` in RUNNING or DRAINING (DESIGN 5.8): a restart waiting in the drain is
-// rejected, the agent process is stopped like the rollback stops it, and an incident with the trigger "管理员要求" runs
-// the repair flow with the note.
-func (s *Supervisor) forceRepair(ctx context.Context, ap *agentProc, dr *drain, c repairCmd) (step, error) {
+func (s *Supervisor) forceRepair(ctx context.Context, ap *agentProc, dr *drain, c command) (step, error) {
 	if ap.p.Exited() {
-		// The exit and the command were ready together: the exit is unexpected and keeps its own handling.
 		c.reject(errors.New("agent 进程已经自行退出，按意外退出处理，没有执行 repair --force"))
 		return s.unexpectedExit(ap, "", dr.takeReplies())
 	}
@@ -531,22 +463,31 @@ func (s *Supervisor) forceRepair(ctx context.Context, ap *agentProc, dr *drain, 
 	if err := s.abortAndStop(ap); err != nil {
 		if errors.Is(err, errAlreadyExited) {
 			c.reject(errors.New("agent 进程已经自行退出，按意外退出处理，没有执行 repair --force"))
-			return s.unexpectedExit(ap, "", dr.takeReplies())
+			return s.unexpectedExit(ap, "", nil)
 		}
-		c.reply <- opResult{err: err}
+		c.reject(err)
 		return nil, err
 	}
 	outcome, text, err := s.incidents.ForceRepair(ctx, c.note, ap.stderr.Lines(incidentStderrLines))
+	return s.finishRepair(c, outcome, text, err)
+}
+
+func (s *Supervisor) killAndExit(ap *agentProc, dr *drain, extra string) (step, error) {
+	if err := ap.p.KillTree(); err != nil {
+		return nil, err
+	}
+	return s.unexpectedExit(ap, extra, dr.takeReplies())
+}
+
+func (s *Supervisor) finishRepair(c command, outcome incident.Outcome, text string, err error) (step, error) {
 	if err != nil {
-		c.reply <- opResult{err: err}
+		c.reject(err)
 		return nil, err
 	}
 	c.reply <- opResult{text: text}
 	return flowStep(outcome, nil)
 }
 
-// unexpectedExit handles an exit the daemon did not ask for (DESIGN 5.4): lastExit, then an incident when the
-// process was in probation or crash_limit is reached, otherwise a restart.
 func (s *Supervisor) unexpectedExit(ap *agentProc, extra string, replies []startReply) (step, error) {
 	s.setListening(false)
 	if err := s.afterExit(ap); err != nil {
@@ -575,12 +516,8 @@ func (s *Supervisor) unexpectedExit(ap *agentProc, extra string, replies []start
 	return startStep{}, nil
 }
 
-// recordUnexpectedExit stores the "上次退出" record of an unexpected exit for the next bridge/ready and, outside
-// probation, counts the exit in crash_window (DESIGN 5.4). It returns the number of exits in the window.
 func (s *Supervisor) recordUnexpectedExit(ap *agentProc) (int, error) {
-	exit := ap.p.Exit()
-	now := time.Now()
-	count := 0
+	exit, now, count := ap.p.Exit(), time.Now(), 0
 	err := s.update(func(x *state.State) {
 		x.Deliver.LastExit = &state.LastExit{Code: exit.Code, Signal: exit.Signal, StderrTail: strings.Join(ap.stderr.Lines(lastExitStderrLines), "\n"), At: now}
 		if !ap.probation {
@@ -591,40 +528,29 @@ func (s *Supervisor) recordUnexpectedExit(ap *agentProc) (int, error) {
 	return count, err
 }
 
-// probationEnded moves last-good to runningSnapshot at the end of the probation, or after the process ran for
-// probation (DESIGN 5.4, 5.2 step 9), and closes an incident in probation, pushing its notice to bearbot-im
-// (contracts 6).
 func (s *Supervisor) probationEnded(ctx context.Context, ap *agentProc) error {
-	// The git commands are short; they finish even when the shutdown begins meanwhile.
 	ctx = context.WithoutCancel(ctx)
-	st := s.stateCopy()
-	if st.RunningSnapshot == "" {
+	running := s.stateCopy().RunningSnapshot
+	if running == "" {
 		return errors.New("state.json 中没有 runningSnapshot，无法移动 last-good")
 	}
-	if err := s.repo.MoveLastGood(ctx, st.RunningSnapshot); err != nil {
+	if err := s.repo.MoveLastGood(ctx, running); err != nil {
 		return err
 	}
-	if err := s.update(func(x *state.State) {
-		x.LastGoodPending = false
-		x.ProbationUntil = nil
-	}); err != nil {
+	if err := s.update(func(x *state.State) { x.LastGoodPending, x.ProbationUntil = false, nil }); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.needLastGood = false
-	ap.probation = false
+	s.needLastGood, ap.probation = false, false
 	s.mu.Unlock()
-	name, err := s.repo.NameOf(ctx, st.RunningSnapshot)
+	name, err := s.repo.NameOf(ctx, running)
 	if err != nil {
 		return err
 	}
 	s.log.Info("probation ended, last-good moved", "lastGood", name)
 	notice, err := s.incidents.ProbationEnded()
-	if err != nil {
+	if err != nil || notice == nil {
 		return err
-	}
-	if notice == nil {
-		return nil
 	}
 	if s.hub.pushIncident(ap.gen, wire.BridgeEvent{Type: wire.EventIncident, Incident: notice}) {
 		s.log.Info("incident notice pushed on bridge events", "incident", notice.ID)
@@ -634,8 +560,6 @@ func (s *Supervisor) probationEnded(ctx context.Context, ap *agentProc) error {
 	return s.update(func(x *state.State) { x.Deliver.Incident = notice })
 }
 
-// shutdownAgent stops the agent for the daemon's shutdown: wait for the running turn up to shutdown_grace, then
-// the stop procedure.
 func (s *Supervisor) shutdownAgent(ap *agentProc, dr *drain) (step, error) {
 	rejectReplies(dr.takeReplies(), errors.New("bearbotd 正在关闭"))
 	dr.stop()
@@ -644,7 +568,7 @@ func (s *Supervisor) shutdownAgent(ap *agentProc, dr *drain) (step, error) {
 	grace := time.NewTimer(s.cfg.Daemon.ShutdownGrace)
 	defer grace.Stop()
 wait:
-	for ap.isBusy() {
+	for ap.busy.Load() {
 		select {
 		case <-ap.activity:
 		case <-ap.p.Done():
@@ -654,10 +578,10 @@ wait:
 			break wait
 		}
 	}
-	if ap.p.Exited() {
-		// The process exited by itself before the stop procedure began: an unexpected exit (DESIGN 5.4). Its record
-		// is delivered with the first bridge/ready after the daemon starts again; the daemon is shutting down, so
-		// there is no restart and no incident.
+	if err := s.stopAgent(ap, true); err != nil {
+		if !errors.Is(err, errAlreadyExited) {
+			return nil, err
+		}
 		if err := s.afterExit(ap); err != nil {
 			return nil, err
 		}
@@ -666,59 +590,37 @@ wait:
 			return nil, err
 		}
 		s.log.Warn("unexpected agent exit during the shutdown wait", "pid", ap.p.PID(), "exit", ap.p.Exit().String(), "probation", ap.probation, "crashesInWindow", count)
-		return stopStep{}, nil
-	}
-	if err := s.stopAgent(ap, true); err != nil {
-		if errors.Is(err, errAlreadyExited) {
-			if err := s.afterExit(ap); err != nil {
-				return nil, err
-			}
-			if _, err := s.recordUnexpectedExit(ap); err != nil {
-				return nil, err
-			}
-			return stopStep{}, nil
-		}
-		return nil, err
 	}
 	return stopStep{}, nil
 }
 
-// maintenance waits in MAINTENANCE for repair, resume or rollback (DESIGN 5.8 step 5).
 func (s *Supervisor) maintenance(ctx context.Context) (step, error) {
 	s.setListening(true)
 	defer s.setListening(false)
 	for {
 		select {
 		case c := <-s.cmds:
-			switch c := c.(type) {
-			case repairCmd:
+			switch c.kind {
+			case cmdRepair:
 				s.setListening(false)
 				outcome, text, err := s.incidents.Repair(ctx, c.note)
-				if err != nil {
-					c.reply <- opResult{err: err}
-					return nil, err
-				}
-				c.reply <- opResult{text: text}
-				return flowStep(outcome, nil)
-			case resumeCmd:
+				return s.finishRepair(c, outcome, text, err)
+			case cmdResume:
 				s.setListening(false)
 				text, err := s.incidents.Resume(ctx)
 				var f *incident.Failure
-				switch {
-				case err == nil:
-					c.reply <- opResult{text: text}
-					s.notify(text)
-					return monitorStep{}, nil
-				case errors.As(err, &f):
-					c.reply <- opResult{text: text}
-					s.notify(text)
-					return incidentStep{failure: f}, nil
-				default:
-					c.reply <- opResult{err: err}
+				if err != nil && !errors.As(err, &f) {
+					c.reject(err)
 					return nil, err
 				}
+				c.reply <- opResult{text: text}
+				s.notify(text)
+				if f != nil {
+					return incidentStep{failure: f}, nil
+				}
+				return monitorStep{}, nil
 			default:
-				c.reject(&StateError{State: s.CurrentState(), Op: c.op()})
+				c.reject(&StateError{State: s.CurrentState(), Op: c.op})
 			}
 		case rb := <-s.rollbackCh:
 			return s.runRollback(ctx, rb, true)
@@ -733,7 +635,7 @@ func (s *Supervisor) runRollback(ctx context.Context, rb *rollbackCmd, fromMaint
 	s.mu.Lock()
 	s.rollbacks++
 	s.mu.Unlock()
-	res, err := rollback.Run(ctx, &host{s}, s.incidents, rb.req, rb.target, fromMaintenance)
+	res, err := rollback.Run(ctx, s.incidents, rb.req, rb.target, fromMaintenance)
 	if err != nil {
 		rb.reply <- opResult{err: err}
 		return nil, err

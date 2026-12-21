@@ -19,8 +19,6 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// otherPython returns a CPython whose version differs from /usr/bin/python3.14: a uv managed one, or CPython 3.13
-// installed by uv into a temporary directory.
 func otherPython(t *testing.T, e *testenv.Env) string {
 	t.Helper()
 	ctx := context.Background()
@@ -45,15 +43,11 @@ func otherPython(t *testing.T, e *testenv.Env) string {
 	return strings.TrimSpace(string(res.Stdout))
 }
 
-// TestPythonVersionChange (DESIGN 4.7, 16): after the image's interpreter changed, `bearbotd run` exits with a
-// non-zero status and the rebuild command; `bearbotd python rebuild` reinstalls the packages of the old environment
-// and the daemon starts again.
 func TestPythonVersionChange(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
 	b.waitState("running", 90*time.Second)
 	ctx := context.Background()
-	// The agent installed a package into the persistent environment.
 	if _, err := proc.RunChecked(ctx, proc.RunSpec{
 		Path:    b.env.Paths.Uv,
 		Args:    []string{"pip", "install", "six==1.17.0"},
@@ -99,7 +93,6 @@ func TestPythonVersionChange(t *testing.T) {
 	}
 }
 
-// ptyReader collects the output of a pseudo-terminal.
 type ptyReader struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -124,8 +117,6 @@ func (r *ptyReader) wait(t *testing.T, timeout time.Duration, want string) {
 	}
 }
 
-// TestLogin runs `bearbotd login` in a pseudo-terminal: interactive pi -ne with the agent profile, /login opens the
-// authentication dialog, and the interactive start writes into the profile's settings.json.
 func TestLogin(t *testing.T) {
 	b := newBed(t, nil)
 	if err := os.MkdirAll(b.env.Paths.AgentDir, 0o775); err != nil {
@@ -154,7 +145,6 @@ func TestLogin(t *testing.T) {
 			}
 		}
 	}()
-	// Each key goes in after the screen shows the state it is meant for.
 	r.wait(t, 30*time.Second, "Use /login")
 	if _, err := tty.WriteString("/login"); err != nil {
 		t.Fatal(err)
@@ -170,7 +160,6 @@ func TestLogin(t *testing.T) {
 	r.wait(t, 20*time.Second, "Select provider to configure")
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	// Close both dialogs, then quit pi on the empty editor.
 	keys := []string{"\x1b", "\x1b", "\x1b", "\x04", "\x03", "\x03", "\x04"}
 	var waitErr error
 	ended := false

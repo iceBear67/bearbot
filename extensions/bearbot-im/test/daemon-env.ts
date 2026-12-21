@@ -19,19 +19,15 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { REPO } from "./helpers.ts";
 
-// The rootless test root of contracts section 10 with the real bearbotd, gateway and pi, for tests that send
-// messages through gateway -> bearbot-im -> pi. It follows daemon/internal/testenv.
 
 const run = promisify(execFile);
 
-/** `go build -o <dir>/bearbotd ./cmd/bearbotd` in the daemon module. */
 export async function buildDaemon(dir: string): Promise<string> {
   const out = join(dir, "bearbotd");
   await run("go", ["build", "-o", out, "./cmd/bearbotd"], { cwd: join(REPO, "daemon"), timeout: 600_000 });
   return out;
 }
 
-// Path under R -> target; targets starting with "@" are relative to the repository.
 const SYMLINKS: [string, string][] = [
   ["/opt/bearbot/gateway", "@gateway"],
   ["/opt/bearbot/extensions", "@extensions"],
@@ -46,7 +42,6 @@ const SYMLINKS: [string, string][] = [
   ["/usr/local/bin/uvx", "/usr/bin/uvx"],
 ];
 
-/** The test values of daemon/e2e (testenv.DefaultConfig with the short timeouts of fastConfig). */
 function config(errorNotice: string, queuedSummaryAfter: number): string {
   const q = (value: string) => JSON.stringify(value);
   return `[daemon]
@@ -126,11 +121,9 @@ hook_timeout = "10s"
 
 export const ERROR_NOTICE = "处理时出现错误，已通知管理员。";
 
-/** A root prefix R under /tmp (unix socket paths must stay short). */
 export class TestRoot {
   readonly root: string;
 
-  /** `queuedSummaryAfter` is `[bridge] queued_summary_after` (default 10, as testenv.DefaultConfig). */
   constructor(options: { queuedSummaryAfter?: number } = {}) {
     const gatewayMain = join(REPO, "gateway", "dist", "main.js");
     if (!existsSync(gatewayMain)) throw new Error(`${gatewayMain} 不存在：请先在仓库根目录执行 npm run build -w gateway`);
@@ -193,7 +186,6 @@ export class TestRoot {
     return this.path("/bearbot/profile/bearbot/logs/agent/classifier.jsonl");
   }
 
-  /** Writes a file under the workspace, creating parent directories. */
   writeWorkspaceFile(rel: string, content: string): string {
     const file = join(this.workspace, rel);
     mkdirSync(dirname(file), { recursive: true });
@@ -201,7 +193,6 @@ export class TestRoot {
     return file;
   }
 
-  /** Writes a file under the agent profile (PI_CODING_AGENT_DIR), creating parent directories. */
   writeAgentProfileFile(rel: string, content: string): string {
     const file = join(this.path("/bearbot/profile/agent"), rel);
     mkdirSync(dirname(file), { recursive: true });
@@ -213,12 +204,10 @@ export class TestRoot {
     return existsSync(file) ? readFileSync(file, "utf8") : "";
   }
 
-  /** Records of the bearbot-im diagnostics file. */
   diagnostics(): { source: string; level: string; message: string; detail?: string }[] {
     return this.readLog(this.diagnosticsFile).split("\n").filter((line) => line !== "").map((line) => JSON.parse(line));
   }
 
-  /** The gateway's bridge_cursor and the newest inbound seq of message_log. */
   cursor(): { acked: number; done: number[]; newestInbound: number } {
     const db = new DatabaseSync(this.path("/bearbot/profile/bearbot/gateway/gateway.db"), { readOnly: true });
     try {
@@ -241,7 +230,6 @@ export interface AgentAnswer<T> {
   body: T;
 }
 
-/** A JSON request to agent.sock. */
 export function callAgent<T>(socket: string, method: "GET" | "POST", path: string, body?: unknown): Promise<AgentAnswer<T>> {
   const payload = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -281,7 +269,6 @@ function socketAccepts(path: string): Promise<boolean> {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Polls cond every 200 ms until it returns true. */
 export async function waitFor(what: string, timeoutMs: number, cond: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await cond())) {
@@ -292,7 +279,6 @@ export async function waitFor(what: string, timeoutMs: number, cond: () => boole
 
 export type AgentStatus = { state: string; pid: number | null };
 
-/** Every process whose parent chain leads to pid. */
 function descendants(pid: number): number[] {
   const parents = new Map<number, number>();
   for (const name of readdirSync("/proc")) {
@@ -301,7 +287,6 @@ function descendants(pid: number): number[] {
     try {
       stat = readFileSync(`/proc/${name}/stat`, "utf8");
     } catch (error) {
-      // The process exited while the list was read.
       if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ESRCH") continue;
       throw error;
     }
@@ -353,7 +338,6 @@ export class Daemon {
     const fifo = env.path("/console.in");
     const output = env.path("/console.out");
     await run("mkfifo", [fifo]);
-    // Opened for reading and writing, so neither open blocks; the test writes through its own descriptor.
     const stdin = openSync(fifo, "r+");
     const input = openSync(fifo, "w");
     const stdout = openSync(output, "w");
@@ -363,23 +347,19 @@ export class Daemon {
     return daemon;
   }
 
-  /** Console output lines written so far (complete lines only). */
   get lines(): string[] {
     const text = readFileSync(this.output, "utf8");
     return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").slice(0, -1);
   }
 
-  /** Writes one console input line. */
   send(line: string): void {
     writeSync(this.input, `${line}\n`);
   }
 
-  /** Console output lines from index `from` on that contain `text`. */
   linesWith(text: string, from = 0): string[] {
     return this.lines.slice(from).filter((line) => line.includes(text));
   }
 
-  /** Waits for a console output line from index `from` on that contains `text` and returns its index. */
   async waitLine(text: string, timeoutMs: number, from = 0): Promise<number> {
     const found = { index: -1 };
     await waitFor(`控制台输出“${text}”`, timeoutMs, () => {
@@ -396,7 +376,6 @@ export class Daemon {
     return callAgent<AgentStatus & { error?: string }>(this.env.agentSock, "GET", "/v1/status");
   }
 
-  /** Waits until GET /v1/status reports `running` (and, when given, a PID other than `notPid`). */
   async waitRunning(timeoutMs: number, notPid: number | null = null): Promise<AgentStatus> {
     const seen: { status: AgentStatus | null } = { status: null };
     await waitFor("agent 进入 running", timeoutMs, async () => {
@@ -411,18 +390,15 @@ export class Daemon {
     return seen.status;
   }
 
-  /** Waits until bearbot-im of the current agent process called bridge/ready `count` times since the daemon started. */
   async waitReady(count: number, timeoutMs: number): Promise<void> {
     await waitFor(`第 ${count} 次 bridge/ready`, timeoutMs, () => this.env.readLog(this.env.daemonLog).split("\n").filter((line) => line.includes(" msg=bridge/ready ")).length >= count);
   }
 
-  /** Runs a management subcommand of the same binary. */
   async cli(...args: string[]): Promise<string> {
     const { stdout } = await run(this.bin, ["--root", this.env.root, "--rootless", ...args], { timeout: 180_000 });
     return stdout;
   }
 
-  /** SIGTERM, then up to 60 seconds for the shutdown; kills the remaining process tree when it takes longer. */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;

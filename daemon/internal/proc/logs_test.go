@@ -173,7 +173,6 @@ func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
 		t.Fatalf("sub = %q, want partial|l3", got)
 	}
 
-	// Concurrent writes while SubscribeTail is called.
 	const total = 500
 	doneWrite := make(chan struct{})
 	go func() {
@@ -209,7 +208,6 @@ func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
 	}
 	sub2.Close()
 
-	// Verify combined is strictly contiguous and matches the file tail.
 	all, err := TailFile(path, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +222,6 @@ func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
 		}
 	}
 
-	// Closed writer still returns tail and closed subscription.
 	closedTail, closedSub, err := w.SubscribeTail(2)
 	if err != nil {
 		t.Fatal(err)

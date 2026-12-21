@@ -17,8 +17,6 @@ import (
 
 const pi = "workspace/.pi/"
 
-// gitCmd runs the system git for the test itself (a cloned extension, a repository with a work tree in its
-// configuration), without the user's git configuration, and returns its output.
 func gitCmd(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgSign=false", "-c", "init.defaultBranch=main"}, args...)...)
@@ -31,7 +29,6 @@ func gitCmd(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-// entries returns the tree entries of the snapshot ref by path.
 func (f *fixture) entries(t *testing.T, ref string) map[string]entry {
 	t.Helper()
 	commit, err := f.repo.Resolve(ctx, ref)
@@ -101,7 +98,6 @@ func requireRestored(t *testing.T, res *RestoreResult, want ...string) {
 	}
 }
 
-// dirContents returns every entry below dir with its mode and content (link target for a symlink).
 func dirContents(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
@@ -137,9 +133,6 @@ func dirContents(t *testing.T, dir string) map[string]string {
 	return out
 }
 
-// TestGitControlFilesDoNotChangeContent (decision 1): .gitignore files in the workspace, in .pi and in an extension
-// hide nothing, and .gitattributes rules (text, eol, ident, filter, working-tree-encoding) change neither the stored
-// blobs nor the restored files.
 func TestGitControlFilesDoNotChangeContent(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/.gitignore", ".pi/\n*\n")
@@ -182,10 +175,6 @@ func TestGitControlFilesDoNotChangeContent(t *testing.T) {
 	}
 }
 
-// TestClonedExtensionStoredFileByFile (decision 1): a package cloned by pi into .pi/git and a cloned extension (real
-// repositories with their own .git) are stored file by file, never as a gitlink, including files their own
-// .gitignore hides; pi's npm directory keeps its package.json without node_modules. A restore brings the files of the
-// clone back, removes a file added to it, and leaves its .git as it is.
 func TestClonedExtensionStoredFileByFile(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.repo.Init(ctx); err != nil {
@@ -225,7 +214,6 @@ func TestClonedExtensionStoredFileByFile(t *testing.T) {
 			t.Errorf("%s has mode %s", e.path, e.mode)
 		}
 	}
-	// The daemon's index has no gitlink either.
 	staged, err := f.repo.run(ctx, "ls-files", "-s", "-z")
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +255,6 @@ func TestClonedExtensionStoredFileByFile(t *testing.T) {
 			t.Fatalf(".git%s changed: %q -> %q", p, v, gitAfter[p])
 		}
 	}
-	// The clone matches its own HEAD again.
 	if out := gitCmd(t, f.abs(cloned), "status", "--porcelain"); out != "" {
 		t.Fatalf("git status of the clone:\n%s", out)
 	}
@@ -276,8 +263,6 @@ func TestClonedExtensionStoredFileByFile(t *testing.T) {
 	}
 }
 
-// TestLeftOutPaths (decision 1): exactly .git (a directory or a file), node_modules directories, *.db and *.log are
-// left out; a file or symlink named node_modules is stored.
 func TestLeftOutPaths(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, pi+"keep.ts", "keep\n")
@@ -307,8 +292,6 @@ func TestLeftOutPaths(t *testing.T) {
 	}
 }
 
-// TestSymlinksAndExecutableBit (decision 1): a symlink is stored as a symlink (mode 120000, the blob is the link
-// target, also when the target does not exist), an executable file as 100755; a restore brings both back.
 func TestSymlinksAndExecutableBit(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, pi+"bin/run.sh", "#!/bin/sh\necho hi\n")
@@ -351,8 +334,6 @@ func TestSymlinksAndExecutableBit(t *testing.T) {
 	}
 }
 
-// TestSpecialFilesAreErrors (decision 1): a FIFO or a socket below .pi, or a file the scan user cannot read, makes the
-// snapshot fail with an error that names the path; no snapshot is tagged.
 func TestSpecialFilesAreErrors(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Fatal("这个测试需要以普通用户运行：root 可以读取权限为 0000 的文件")
@@ -398,9 +379,6 @@ func TestSpecialFilesAreErrors(t *testing.T) {
 	commit(t, f, ApplyTag(1), "readable again")
 }
 
-// TestSymlinkTargetsAreNeverRead (decision 2): files and a directory of the agent replaced by symlinks to files
-// outside the work tree (one readable, one with mode 0000) are stored as symlinks; the snapshot succeeds although one
-// target cannot be read, and no object of the repository holds the content of any target.
 func TestSymlinkTargetsAreNeverRead(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.repo.Init(ctx); err != nil {
@@ -450,9 +428,6 @@ func TestSymlinkTargetsAreNeverRead(t *testing.T) {
 	}
 }
 
-// TestRestoreNeverWritesThroughSymlinks (decision 2): an extension directory, and then the whole .pi, replaced by a
-// symlink to a directory outside the work tree: the restore replaces the symlink with a real directory and creates
-// nothing outside, also for a single path below the symlink.
 func TestRestoreNeverWritesThroughSymlinks(t *testing.T) {
 	f := newFixture(t)
 	ext := pi + "extensions/ext"
@@ -516,9 +491,6 @@ func TestRestoreNeverWritesThroughSymlinks(t *testing.T) {
 	}
 }
 
-// TestRestoreSwitchesFilesAndDirectories: a file of the snapshot where the work tree has a directory, and the other
-// way round. A directory with left out content (here node_modules) is not replaced; the restore fails and changes
-// nothing.
 func TestRestoreSwitchesFilesAndDirectories(t *testing.T) {
 	f := newFixture(t)
 	thing := pi + "extensions/thing"
@@ -560,8 +532,6 @@ func TestRestoreSwitchesFilesAndDirectories(t *testing.T) {
 	}
 }
 
-// TestRestoreRefusesGitlink: a commit whose tree has a gitlink below the restored paths (git add stores a nested
-// repository that way) has no file content for it; the restore fails and changes nothing.
 func TestRestoreRefusesGitlink(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, pi+"a.ts", "a\n")
@@ -598,8 +568,6 @@ func TestRestoreRefusesGitlink(t *testing.T) {
 	}
 }
 
-// TestInitMakesRepositoryBare: a repository whose configuration names the work tree (git init --work-tree) is made
-// bare by Init, and snapshots continue on its history.
 func TestInitMakesRepositoryBare(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, pi+"a.ts", "a\n")
@@ -632,8 +600,6 @@ func TestInitMakesRepositoryBare(t *testing.T) {
 	}
 }
 
-// TestDaemonGitHasNoWorkTree (decision 2): the daemon's git commands have no work tree and run in the repository;
-// the helper runs with bearbot's credential when the daemon is not rootless.
 func TestDaemonGitHasNoWorkTree(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.repo.Init(ctx); err != nil {
@@ -675,8 +641,6 @@ func TestDaemonGitHasNoWorkTree(t *testing.T) {
 	}
 }
 
-// TestUnusualFileNames: names with a newline, a trailing carriage return, quotes, backslashes, pathspec magic and
-// glob characters are stored and restored exactly; a restore of a path with glob characters is literal.
 func TestUnusualFileNames(t *testing.T) {
 	f := newFixture(t)
 	names := []string{"new\nline.ts", "quote\"d.ts", `back\slash.ts`, "cr\r", "-dash.ts", "star*.ts", ":(glob)magic.ts", "space name.ts", "中文.ts", "tab\tname.ts", "\"leading-quote"}
@@ -719,8 +683,6 @@ func TestUnusualFileNames(t *testing.T) {
 	}
 }
 
-// TestHelperOutputIsChecked: the daemon rejects an entry list or a restore result that names anything but stored
-// files below the requested paths.
 func TestHelperOutputIsChecked(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	good := entry{mode: modeFile, sha: sha, path: pi + "a.ts"}.record()

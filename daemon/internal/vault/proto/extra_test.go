@@ -275,8 +275,6 @@ func TestLocalUnsupportedEncodingWithoutReplacementPassesThrough(t *testing.T) {
 	srv, _ := newProxyForTest(t, pki, snap, nil)
 	proxyAddr := startProxyFront(t, srv, upstream.addr)
 	conn := dialProxyPlain(t, proxyAddr)
-	// No matching placeholder in the request, so replaced set is empty and the
-	// unknown encoding must pass through unchanged.
 	writeAllTest(t, conn, []byte("GET / HTTP/1.1\r\nHost: brpass.example.test\r\nConnection: close\r\n\r\n"))
 	br := bufio.NewReader(conn)
 	resp, body := readHTTPResponseRaw(t, br, "GET")

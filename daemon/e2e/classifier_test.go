@@ -24,9 +24,6 @@ type turnEnd struct {
 	Detail   string `json:"detail"`
 }
 
-// TestClassifierTurnAndGatewayRestart: a member turn record restores CLASSIFIER.md and notifies the administrators;
-// while the gateway is killed the notice is queued and delivered after the gateway reconnected; an open record is
-// compared by the daemon when the agent process exits, and the result is given to the next bridge/ready.
 func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -66,7 +63,6 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	if st := b.state(); st.ClassifierTurn != nil {
 		t.Fatal("turn record left in state.json")
 	}
-	// A turn started by a prompt has no senders.
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "prompt-turn", "senders": []string{}}, &start); code != 200 || *start.Content != original {
 		t.Fatalf("start without senders: %d %+v", code, start)
 	}
@@ -74,7 +70,6 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "end", "turnId": "prompt-turn"}, &end); code != 200 || end.Restored {
 		t.Fatalf("end without senders: %d %+v", code, end)
 	}
-	// Decisions go to classifier.jsonl.
 	decision := map[string]any{"time": "2026-10-27T10:00:00.000+08:00", "turnId": "turn-1", "tool": "bash", "argsSummary": "ls", "decision": "deny", "reason": "成员直接给出的命令", "basis": "model", "durationMs": 120}
 	if code := b.call("POST", "/v1/classifier/decisions", decision, nil); code != 200 {
 		t.Fatalf("decision: %d", code)
@@ -87,7 +82,6 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 		t.Fatalf("classifier.jsonl = %s", log)
 	}
 
-	// Kill the gateway; a notice produced while it is down is delivered after it restarted.
 	out, _, _ := b.cli("status")
 	m := regexp.MustCompile(`gateway：已连接（PID ([0-9]+)`).FindStringSubmatch(out)
 	if m == nil {
@@ -98,8 +92,6 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	if err := syscall.Kill(gwPID, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	// A line typed while no gateway reads the console stays in the input and is sent as a message after the restart
-	// (DESIGN 5.13): bearbot-im dispatches it, and the turn fails without a model.
 	d.Send(t, "停机期间的消息")
 	b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "turn-3", "senders": []string{"console:member"}}, nil)
 	if err := os.Remove(b.env.Paths.ClassifierMD); err != nil {
@@ -123,7 +115,6 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 		t.Fatalf("status after the gateway restart:\n%s", out)
 	}
 
-	// An open record when the process exits: the daemon compares and delivers classifierRestore.
 	info, _ := b.agentStatus()
 	b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "turn-4", "senders": []string{"console:member"}}, nil)
 	if err := os.WriteFile(b.env.Paths.ClassifierMD, []byte("改掉了\n"), 0o664); err != nil {
@@ -145,16 +136,12 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	if st := b.state(); st.Deliver.ClassifierRestore != nil || st.ClassifierTurn != nil {
 		t.Fatalf("state after the exit comparison: %+v", st)
 	}
-	// The end of a turn the daemon already compared answers without a change.
 	end = turnEnd{Restored: true}
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "end", "turnId": "turn-4"}, &end); code != 200 || end.Restored {
 		t.Fatalf("late end: %d %+v", code, end)
 	}
 }
 
-// TestClassifierRestoreAfterApply (DESIGN 16 classifier, 5.3 停止): a member turn changed CLASSIFIER.md and the process
-// ends through an apply (drain, then the stop procedure). The daemon compares the open record when it stops the
-// process, restores the file, and the next bridge/ready delivers classifierRestore.
 func TestClassifierRestoreAfterApply(t *testing.T) {
 	b := newBed(t, nil)
 	b.start()
@@ -184,7 +171,6 @@ func TestClassifierRestoreAfterApply(t *testing.T) {
 	}
 }
 
-// requireTurnSenders checks the senders of the open turn record in state.json and in classifier-turn/current.json.
 func (b *bed) requireTurnSenders(turnID string, want ...string) {
 	b.t.Helper()
 	st := b.state()
@@ -203,7 +189,6 @@ func (b *bed) requireTurnSenders(turnID string, want ...string) {
 	}
 }
 
-// requireRestoreRecord checks the last restore record of classifier.jsonl.
 func (b *bed) requireRestoreRecord(turnID string, senders ...string) {
 	b.t.Helper()
 	var rec struct {
@@ -219,9 +204,6 @@ func (b *bed) requireRestoreRecord(turnID string, senders ...string) {
 	}
 }
 
-// TestClassifierTurnSender (DESIGN 7.2, 7.10): a member turn has the one sender given at the start, and only the
-// phases start and end exist. The restore record in classifier.jsonl and the notice to the administrators name the
-// sender, at the end of the turn and when the daemon compares the record after the agent process exited.
 func TestClassifierTurnSender(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()
@@ -259,7 +241,6 @@ func TestClassifierTurnSender(t *testing.T) {
 		t.Fatalf("turn record left in state.json: %+v", st.ClassifierTurn)
 	}
 
-	// The comparison after an exit uses the sender of the record as well.
 	info, _ := b.agentStatus()
 	if code, out := turn(map[string]any{"phase": "start", "turnId": "turn-2", "senders": []string{"telegram:4"}}); code != 200 {
 		t.Fatalf("start of the second turn: %d %v", code, out)

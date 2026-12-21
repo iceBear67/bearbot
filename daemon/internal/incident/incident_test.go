@@ -187,28 +187,23 @@ func TestCheckProblems(t *testing.T) {
 	}
 }
 
-type testHost struct {
-	e      *testenv.Env
-	u      *layout.Users
-	repo   *snapshot.Repo
-	st     state.State
-	log    *slog.Logger
-	notify []string
+func newTestHost(e *testenv.Env, u *layout.Users, repo *snapshot.Repo, st *state.State) *Host {
+	return &Host{
+		Paths:       e.Paths,
+		Users:       u,
+		Config:      &config.Config{},
+		Node:        "node",
+		Repo:        repo,
+		Logger:      slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		State:       func() *state.State { return st },
+		Update:      func(fn func(*state.State)) error { fn(st); return nil },
+		SetWire:     func(wire.AgentState, string) {},
+		Notify:      func(string) {},
+		Check:       func(context.Context) (*check.Report, error) { return nil, nil },
+		StartAgent:  func(context.Context, bool) error { return nil },
+		LockChanges: func(context.Context) (func(), error) { return func() {}, nil },
+	}
 }
-
-func (h *testHost) Paths() layout.Paths                          { return h.e.Paths }
-func (h *testHost) Users() *layout.Users                         { return h.u }
-func (h *testHost) Config() *config.Config                       { return &config.Config{} }
-func (h *testHost) Node() string                                 { return "node" }
-func (h *testHost) Repo() *snapshot.Repo                         { return h.repo }
-func (h *testHost) Logger() *slog.Logger                         { return h.log }
-func (h *testHost) State() *state.State                          { return &h.st }
-func (h *testHost) Update(fn func(*state.State)) error           { fn(&h.st); return nil }
-func (h *testHost) SetWire(wire.AgentState, string)              {}
-func (h *testHost) Notify(msg string)                            { h.notify = append(h.notify, msg) }
-func (h *testHost) Check(context.Context) (*check.Report, error) { return nil, nil }
-func (h *testHost) StartAgent(context.Context, bool) error       { return nil }
-func (h *testHost) LockChanges(context.Context) (func(), error)  { return func() {}, nil }
 
 func TestMaintenanceAtomicExitOnResolveAndPrepareRepair(t *testing.T) {
 	e := prepare(t)
@@ -227,30 +222,25 @@ func TestMaintenanceAtomicExitOnResolveAndPrepareRepair(t *testing.T) {
 	if err := rec.Save(e.Paths); err != nil {
 		t.Fatal(err)
 	}
-	h := &testHost{
-		e:   e,
-		u:   e.Users(t),
-		log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
-		st: state.State{
-			Maintenance: &state.Maintenance{Reason: "测试维护", IncidentID: &incID, Since: time.Now()},
-			OpenIncident: &state.OpenIncident{
-				ID:      incID,
-				Trigger: TriggerStartFailure,
-				State:   state.IncidentMaintenance,
-			},
+	st := state.State{
+		Maintenance: &state.Maintenance{Reason: "测试维护", IncidentID: &incID, Since: time.Now()},
+		OpenIncident: &state.OpenIncident{
+			ID:      incID,
+			Trigger: TriggerStartFailure,
+			State:   state.IncidentMaintenance,
 		},
 	}
-	m := New(h)
+	m := New(newTestHost(e, e.Users(t), nil, &st))
 
 	if err := m.prepareRepair(rec, "管理员说明", "测试维护", true); err != nil {
 		t.Fatal(err)
 	}
-	if h.st.Maintenance != nil || h.st.OpenIncident.State != state.IncidentRepairing {
-		t.Fatalf("状态未原子切换：maint=%v open=%+v", h.st.Maintenance, h.st.OpenIncident)
+	if st.Maintenance != nil || st.OpenIncident.State != state.IncidentRepairing {
+		t.Fatalf("状态未原子切换：maint=%v open=%+v", st.Maintenance, st.OpenIncident)
 	}
 
-	h.st.Maintenance = &state.Maintenance{Reason: "回滚前维护", IncidentID: &incID, Since: time.Now()}
-	h.st.OpenIncident.State = state.IncidentMaintenance
+	st.Maintenance = &state.Maintenance{Reason: "回滚前维护", IncidentID: &incID, Since: time.Now()}
+	st.OpenIncident.State = state.IncidentMaintenance
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	how := "回滚到 init"
@@ -258,8 +248,8 @@ func TestMaintenanceAtomicExitOnResolveAndPrepareRepair(t *testing.T) {
 	if err == nil {
 		t.Fatal("已取消的上下文应返回错误")
 	}
-	if h.st.Maintenance != nil || h.st.OpenIncident.State != state.IncidentProbation {
-		t.Fatalf("回滚原子提交失败：maint=%v open=%+v", h.st.Maintenance, h.st.OpenIncident)
+	if st.Maintenance != nil || st.OpenIncident.State != state.IncidentProbation {
+		t.Fatalf("回滚原子提交失败：maint=%v open=%+v", st.Maintenance, st.OpenIncident)
 	}
 }
 
@@ -300,18 +290,11 @@ func TestCreateOriginFromWorkspaceTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := &testHost{
-		e:    e,
-		u:    u,
-		repo: repo,
-		log:  slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
-		st: state.State{
-			RunningSnapshot: initCommit, // pending apply / repair --force during draining
-		},
+	st := state.State{
+		RunningSnapshot: initCommit,
 	}
-	m := New(h)
+	m := New(newTestHost(e, u, repo, &st))
 
-	// 1. Workspace tree matches apply/1 even though RunningSnapshot is still init.
 	rec1, err := m.create(ctx, TriggerAdmin, "force repair", nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -320,8 +303,7 @@ func TestCreateOriginFromWorkspaceTree(t *testing.T) {
 		t.Fatalf("pending apply origin = %+v, want %s / %s", rec1.Origin, thread, requester)
 	}
 
-	// 2. Unapplied edit in workspace while RunningSnapshot == applyCommit -> Origin must be nil.
-	h.st.RunningSnapshot = applyCommit
+	st.RunningSnapshot = applyCommit
 	if err := os.WriteFile(extFile, []byte("export default () => { /* edited */ }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +315,6 @@ func TestCreateOriginFromWorkspaceTree(t *testing.T) {
 		t.Fatalf("unapplied edit origin = %+v, want nil", rec2.Origin)
 	}
 
-	// 3. Snapshot restore to init while RunningSnapshot == applyCommit -> Origin must be nil.
 	if _, err := repo.Restore(ctx, snapshot.InitTag, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +326,6 @@ func TestCreateOriginFromWorkspaceTree(t *testing.T) {
 		t.Fatalf("after restore origin = %+v, want nil", rec3.Origin)
 	}
 
-	// 4. Restore back to apply/1 -> tree matches apply/1 again -> Origin is set.
 	if _, err := repo.Restore(ctx, "apply/1", nil); err != nil {
 		t.Fatal(err)
 	}

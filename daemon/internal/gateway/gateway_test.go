@@ -153,8 +153,6 @@ func TestGatewayFile(t *testing.T) {
 	}
 }
 
-// TestStopBeforeStart (DESIGN 5.2): Stop called before Run started the gateway process (a SIGTERM during the
-// startup of bearbotd): Run starts no process and returns, and Stop returns.
 func TestStopBeforeStart(t *testing.T) {
 	e := testenv.New(t)
 	e.RequireGateway(t)
@@ -224,7 +222,6 @@ func TestConnectRespectsDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Expired deadline fails immediately without dialing.
 	if _, err := g.connect(nil, time.Now().Add(-time.Millisecond)); err == nil {
 		t.Fatal("connect with expired deadline succeeded")
 	}
@@ -235,7 +232,6 @@ func TestConnectRespectsDeadline(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	// Short deadline bounds hello instead of waiting RequestTimeout (30s).
 	start := time.Now()
 	if _, err := g.connect(nil, time.Now().Add(150*time.Millisecond)); err == nil {
 		t.Fatal("connect without hello response succeeded")

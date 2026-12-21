@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,331 +10,174 @@ import (
 	"bearbot/daemon/internal/vault"
 )
 
-// vaultManager returns the credential manager of the enabled vault runtime.
-// Every vault endpoint fails with 凭据库未启用 when the vault is disabled or
-// its manager has not been initialized (VAULT_DESIGN 5.2, 5.3).
 func (s *Server) vaultManager() (*vault.Manager, error) {
-	if s.Vault == nil || !s.Vault.Enabled() {
-		return nil, errors.New("凭据库未启用")
+	if s.Vault != nil && s.Vault.Enabled() {
+		if m := s.Vault.Manager(); m != nil {
+			return m, nil
+		}
 	}
-	m := s.Vault.Manager()
-	if m == nil {
-		return nil, errors.New("凭据库未启用")
-	}
-	return m, nil
+	return nil, errors.New("凭据库未启用")
 }
 
-// writeVaultChange writes the committed snapshot version and whether the vault
-// process confirmed the new snapshot (VAULT_DESIGN 5.2).
-func writeVaultChange(out *stream, action, name string, res vault.ChangeResult) {
-	out.line(fmt.Sprintf("%s %q，快照版本 %d", action, name, res.Version))
-	switch {
-	case res.SyncErr != nil:
-		out.line(fmt.Sprintf("尚未同步到 vault：%s", res.SyncErr.Error()))
-	case res.Synced:
-		out.line(fmt.Sprintf("vault 已同步确认快照版本 %d", res.Version))
-	default:
-		out.line("尚未同步到 vault")
-	}
+type vaultName struct {
+	Name string `json:"name"`
 }
 
-// credentialConditions formats the matching conditions of a credential for
-// get and list output (VAULT_DESIGN 5.1, 5.3).
-func credentialConditions(c vault.Credential) (hosts, paths, placements, httpText string) {
-	hosts = "所有主机"
-	if len(c.Hosts) > 0 {
-		hosts = strings.Join(c.Hosts, "、")
-	}
-	paths = "所有路径"
-	if len(c.PathPrefixes) > 0 {
-		paths = strings.Join(c.PathPrefixes, "、")
-	}
-	placements = "全部位置"
-	if len(c.Placements) > 0 {
-		placements = strings.Join(c.Placements, "、")
-	}
-	httpText = "否"
-	if c.ApplyToHTTP {
-		httpText = "是"
-	}
-	return hosts, paths, placements, httpText
-}
+func (n vaultName) credName() string { return n.Name }
 
-// vaultUpdateBody is the request of POST /admin/v1/vault/update. Nil pointers
-// mean the field was omitted or null, keeping the current credential value;
-// arrays, including empty arrays, replace the list (VAULT_DESIGN 5.3).
 type vaultUpdateBody struct {
-	Name         string    `json:"name"`
+	vaultName
 	Hosts        *[]string `json:"hosts"`
 	PathPrefixes *[]string `json:"pathPrefixes"`
 	Placements   *[]string `json:"placements"`
 	ApplyToHTTP  *bool     `json:"applyToHttp"`
 }
 
-func (s *Server) adminVaultEnabled(_ *http.Request, _ *stream) error {
-	_, err := s.vaultManager()
-	return err
+func adminVault[T any](s *Server, h func(*vault.Manager, *stream, T) error) http.HandlerFunc {
+	return adminBody(s, func(out *stream, body T) error {
+		m, err := s.vaultManager()
+		if err != nil {
+			return err
+		}
+		return h(m, out, body)
+	})
 }
 
-func (s *Server) adminVaultAdd(r *http.Request, out *stream) error {
-	var body struct {
-		Name         string   `json:"name"`
+func vaultChange[T interface{ credName() string }](s *Server, action string, fn func(*vault.Manager, T) (vault.ChangeResult, error)) http.HandlerFunc {
+	return adminVault(s, func(m *vault.Manager, out *stream, b T) error {
+		name := b.credName()
+		if name == "" {
+			return badRequest("缺少凭据名称")
+		}
+		res, err := fn(m, b)
+		if err != nil {
+			return err
+		}
+		out.linef("%s %q，快照版本 %d", action, name, res.Version)
+		switch {
+		case res.SyncErr != nil:
+			out.line("尚未同步到 vault：" + res.SyncErr.Error())
+		case res.Synced:
+			out.linef("vault 已同步确认快照版本 %d", res.Version)
+		default:
+			out.line("尚未同步到 vault")
+		}
+		return nil
+	})
+}
+
+func joinOr(xs []string, fallback string) string {
+	if len(xs) == 0 {
+		return fallback
+	}
+	return strings.Join(xs, "、")
+}
+
+func credentialConditions(c vault.Credential) (hosts, paths, placements, httpText string) {
+	return joinOr(c.Hosts, "所有主机"), joinOr(c.PathPrefixes, "所有路径"), joinOr(c.Placements, "全部位置"), ifElse(c.ApplyToHTTP, "是", "否")
+}
+
+func (s *Server) registerVaultRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin/v1/vault/enabled", s.admin(func(_ *http.Request, _ *stream) error { _, err := s.vaultManager(); return err }))
+	mux.HandleFunc("POST /admin/v1/vault/add", vaultChange(s, "已添加凭据", func(m *vault.Manager, b struct {
+		vaultName
 		Secret       string   `json:"secret"`
 		Hosts        []string `json:"hosts"`
 		PathPrefixes []string `json:"pathPrefixes"`
 		Placements   []string `json:"placements"`
 		ApplyToHTTP  bool     `json:"applyToHttp"`
-	}
-	if err := decode(r.Body, &body); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if body.Name == "" {
-		return badRequest("缺少凭据名称")
-	}
-	res, err := m.Add(body.Name, body.Secret, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP)
-	if err != nil {
-		return err
-	}
-	writeVaultChange(out, "已添加凭据", body.Name, res)
-	return nil
-}
-
-func (s *Server) adminVaultUpdate(r *http.Request, out *stream) error {
-	var body vaultUpdateBody
-	if err := decode(r.Body, &body); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if body.Name == "" {
-		return badRequest("缺少凭据名称")
-	}
-	res, err := m.UpdateFields(body.Name, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP)
-	if err != nil {
-		return err
-	}
-	writeVaultChange(out, "已更新凭据", body.Name, res)
-	return nil
-}
-
-func (s *Server) adminVaultRotate(r *http.Request, out *stream) error {
-	var body struct {
-		Name   string `json:"name"`
+	}) (vault.ChangeResult, error) {
+		return m.Add(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+	}))
+	mux.HandleFunc("POST /admin/v1/vault/update", vaultChange(s, "已更新凭据", func(m *vault.Manager, b vaultUpdateBody) (vault.ChangeResult, error) {
+		return m.UpdateFields(b.Name, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+	}))
+	mux.HandleFunc("POST /admin/v1/vault/rotate", vaultChange(s, "已轮换凭据", func(m *vault.Manager, b struct {
+		vaultName
 		Secret string `json:"secret"`
-	}
-	if err := decode(r.Body, &body); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if body.Name == "" {
-		return badRequest("缺少凭据名称")
-	}
-	res, err := m.Rotate(body.Name, body.Secret)
-	if err != nil {
-		return err
-	}
-	writeVaultChange(out, "已轮换凭据", body.Name, res)
-	return nil
-}
-
-func (s *Server) adminVaultGet(r *http.Request, out *stream) error {
-	var body struct {
-		Name   string `json:"name"`
-		Reveal bool   `json:"reveal"`
-	}
-	if err := decode(r.Body, &body); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if body.Name == "" {
-		return badRequest("缺少凭据名称")
-	}
-	cred, err := m.Get(body.Name, body.Reveal)
-	if err != nil {
-		return err
-	}
-	hosts, paths, placements, httpText := credentialConditions(cred)
-	out.line("名称：" + cred.Name)
-	out.line("占位令牌：" + cred.Dummy)
-	out.line("主机后缀：" + hosts)
-	out.line("路径前缀：" + paths)
-	out.line("替换位置：" + placements)
-	out.line("允许明文 HTTP：" + httpText)
-	out.line("更新时间：" + localTime(cred.UpdatedAt))
-	if body.Reveal {
-		out.line("真实凭据：" + cred.Secret)
-	}
-	return nil
-}
-
-func (s *Server) adminVaultList(r *http.Request, out *stream) error {
-	if err := decode(r.Body, &struct{}{}); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	creds := m.List()
-	if len(creds) == 0 {
-		out.line("还没有凭据")
-		return nil
-	}
-	out.line(fmt.Sprintf("凭据（%d 个）：", len(creds)))
-	for _, cred := range creds {
+	}) (vault.ChangeResult, error) {
+		return m.Rotate(b.Name, b.Secret)
+	}))
+	mux.HandleFunc("POST /admin/v1/vault/remove", vaultChange(s, "已删除凭据", func(m *vault.Manager, b vaultName) (vault.ChangeResult, error) { return m.Remove(b.Name) }))
+	mux.HandleFunc("POST /admin/v1/vault/get", adminVault(s, func(m *vault.Manager, out *stream, b struct {
+		vaultName
+		Reveal bool `json:"reveal"`
+	}) error {
+		if b.Name == "" {
+			return badRequest("缺少凭据名称")
+		}
+		cred, err := m.Get(b.Name, b.Reveal)
+		if err != nil {
+			return err
+		}
 		hosts, paths, placements, httpText := credentialConditions(cred)
-		out.line(fmt.Sprintf("  %s：占位令牌 %s；主机后缀：%s；路径前缀：%s；替换位置：%s；允许明文 HTTP：%s；更新时间：%s",
-			cred.Name, cred.Dummy, hosts, paths, placements, httpText, localTime(cred.UpdatedAt)))
-	}
-	return nil
-}
-
-func (s *Server) adminVaultRemove(r *http.Request, out *stream) error {
-	var body struct {
-		Name string `json:"name"`
-	}
-	if err := decode(r.Body, &body); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if body.Name == "" {
-		return badRequest("缺少凭据名称")
-	}
-	res, err := m.Remove(body.Name)
-	if err != nil {
-		return err
-	}
-	writeVaultChange(out, "已删除凭据", body.Name, res)
-	return nil
-}
-
-func (s *Server) adminVaultHosts(r *http.Request, out *stream) error {
-	if err := decode(r.Body, &struct{}{}); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	hosts, err := m.Hosts()
-	if err != nil {
-		return err
-	}
-	if len(hosts) == 0 {
-		out.line("还没有主机记录")
+		out.lines("名称："+cred.Name, "占位令牌："+cred.Dummy, "主机后缀："+hosts, "路径前缀："+paths,
+			"替换位置："+placements, "允许明文 HTTP："+httpText, "更新时间："+localTime(cred.UpdatedAt))
+		if b.Reveal {
+			out.line("真实凭据：" + cred.Secret)
+		}
 		return nil
-	}
-	out.line(fmt.Sprintf("已审计主机（%d 个）：", len(hosts)))
-	for _, host := range hosts {
-		out.line("  " + host)
-	}
-	return nil
+	}))
+	mux.HandleFunc("POST /admin/v1/vault/list", adminVault(s, func(m *vault.Manager, out *stream, _ struct{}) error {
+		writeList(out, m.List(), "还没有凭据", "凭据（%d 个）：", func(c vault.Credential) string {
+			hosts, paths, placements, httpText := credentialConditions(c)
+			return fmt.Sprintf("%s：占位令牌 %s；主机后缀：%s；路径前缀：%s；替换位置：%s；允许明文 HTTP：%s；更新时间：%s",
+				c.Name, c.Dummy, hosts, paths, placements, httpText, localTime(c.UpdatedAt))
+		})
+		return nil
+	}))
+	mux.HandleFunc("GET /admin/v1/vault/status", adminVault(s, func(m *vault.Manager, out *stream, _ struct{}) error {
+		st := m.Status()
+		out.lines(vaultStatusLines(s.Vault.Info(), &st)...)
+		return nil
+	}))
+	mux.HandleFunc("GET /admin/v1/vault/hosts", adminVault(s, func(m *vault.Manager, out *stream, _ struct{}) error {
+		hosts, err := m.Hosts()
+		if err != nil {
+			return err
+		}
+		writeList(out, hosts, "还没有主机记录", "已审计主机（%d 个）：", func(h string) string { return h })
+		return nil
+	}))
+	mux.HandleFunc("POST /admin/v1/vault/hosts/clear", adminVault(s, func(m *vault.Manager, out *stream, _ struct{}) error {
+		err := m.ClearHosts()
+		if err == nil {
+			out.line("已清空主机审计记录，并通知 vault 清空上报状态")
+		}
+		return err
+	}))
 }
 
-func (s *Server) adminVaultClearHosts(r *http.Request, out *stream) error {
-	if err := decode(r.Body, &struct{}{}); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	if err := m.ClearHosts(); err != nil {
-		return err
-	}
-	out.line("已清空主机审计记录，并通知 vault 清空上报状态")
-	return nil
-}
-
-// vaultStatusLines formats the vault process state, snapshot sync state and
-// host audit state for `bearbotd status` and `bearbotd vault status`
-// (VAULT_DESIGN 5.2, 5.3, 6.6, 8.2). st is nil while the manager is not ready.
 func vaultStatusLines(info vault.RuntimeInfo, st *vault.Status) []string {
-	lines := []string{"凭据库：已启用"}
 	procText := "未运行"
 	if info.Running {
 		procText = "运行中"
 		if info.PID != nil {
-			procText += fmt.Sprintf("（PID %d", *info.PID)
+			started := ""
 			if info.StartedAt != nil {
-				procText += "，启动于 " + localTime(*info.StartedAt)
+				started = "，启动于 " + localTime(*info.StartedAt)
 			}
-			procText += "）"
+			procText += fmt.Sprintf("（PID %d%s）", *info.PID, started)
 		}
 	}
-	lines = append(lines, "  vault 进程："+procText)
-	exitText := "无"
-	if info.LastExit != "" {
-		exitText = info.LastExit
+	lines := []string{
+		"凭据库：已启用",
+		"  vault 进程：" + procText,
+		fmt.Sprintf("  启动次数：%d，重启次数：%d；最近退出：%s", info.Starts, info.Restarts, cmp.Or(info.LastExit, "无")),
+		fmt.Sprintf("  vault 就绪：%s，控制连接：%s", ifElse(info.Ready, "是", "否"), ifElse(info.Connected, "已连接", "未连接")),
 	}
-	lines = append(lines, fmt.Sprintf("  启动次数：%d，重启次数：%d；最近退出：%s", info.Starts, info.Restarts, exitText))
-	readyText, connText := "否", "未连接"
-	if info.Ready {
-		readyText = "是"
-	}
-	if info.Connected {
-		connText = "已连接"
-	}
-	lines = append(lines, fmt.Sprintf("  vault 就绪：%s，控制连接：%s", readyText, connText))
 	if st == nil {
-		lines = append(lines, "  凭据管理器尚未就绪")
-		return lines
+		return append(lines, "  凭据管理器尚未就绪")
 	}
-	syncText := "尚未同步"
-	if st.Synced {
-		syncText = "已同步"
-	}
-	lines = append(lines, fmt.Sprintf("  凭据版本：%d，vault 已确认版本：%d，%s", st.Version, st.VaultVersion, syncText))
+	lines = append(lines, fmt.Sprintf("  凭据版本：%d，vault 已确认版本：%d，%s", st.Version, st.VaultVersion, ifElse(st.Synced, "已同步", "尚未同步")))
 	if st.LastSyncError != "" {
 		lines = append(lines, "  最近同步错误："+st.LastSyncError)
 	}
-	auditText := "已暂停上报"
-	if st.Audit.Accepting {
-		auditText = "接受上报"
-	}
-	if st.Audit.RetryScheduled {
-		auditText += "，已安排重试"
-	}
-	if st.Audit.LastCleanupError != "" {
-		auditText += "；最近清理错误：" + st.Audit.LastCleanupError
-	}
-	lines = append(lines, "  主机审计："+auditText)
-	return lines
+	audit := ifElse(st.Audit.Accepting, "接受上报", "已暂停上报") + ifElse(st.Audit.RetryScheduled, "，已安排重试", "") +
+		ifElse(st.Audit.LastCleanupError != "", "；最近清理错误："+st.Audit.LastCleanupError, "")
+	return append(lines, "  主机审计："+audit)
 }
 
-func (s *Server) adminVaultStatus(r *http.Request, out *stream) error {
-	if err := decode(r.Body, &struct{}{}); err != nil {
-		return err
-	}
-	m, err := s.vaultManager()
-	if err != nil {
-		return err
-	}
-	info := s.Vault.Info()
-	st := m.Status()
-	for _, line := range vaultStatusLines(info, &st) {
-		out.line(line)
-	}
-	return nil
-}
-
-// writeVaultStatus appends the credential vault section to `bearbotd status`
-// without changing the existing lines (VAULT_DESIGN 5.3, 8.2).
 func (s *Server) writeVaultStatus(out *stream) {
 	if s.Vault == nil {
 		out.line("凭据库：不可用（运行时未初始化）")
@@ -349,7 +193,5 @@ func (s *Server) writeVaultStatus(out *stream) {
 		status := m.Status()
 		st = &status
 	}
-	for _, line := range vaultStatusLines(info, st) {
-		out.line(line)
-	}
+	out.lines(vaultStatusLines(info, st)...)
 }

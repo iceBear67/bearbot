@@ -1,10 +1,3 @@
-// Package pirpc is a client for pi's RPC mode (`pi --mode rpc`): JSON records separated by LF on stdin and stdout
-// (pi-rpc-cli.md sections 1-3).
-//
-// Requests get ids and their responses are matched by id, so responses may arrive in any order. Every other record
-// is delivered as an Event, in stdout order, from one dispatch goroutine; responses go through the same ordered
-// queue, so events written before a response are handled before the Call returns. Reading stdout never waits for the
-// handler. Dialog requests (select, confirm, input, editor) are answered with cancelled:true at once.
 package pirpc
 
 import (
@@ -15,15 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
 )
 
-// Command is one RPC command object, for example {"type": "get_state"}. Call adds "id" unless it is set.
 type Command map[string]any
 
-// Response is a {"type":"response"} record.
 type Response struct {
 	ID      string          `json:"id"`
 	Command string          `json:"command"`
@@ -32,7 +24,6 @@ type Response struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// Decode decodes the data field into v.
 func (r *Response) Decode(v any) error {
 	if len(r.Data) == 0 {
 		return fmt.Errorf("response to %s has no data", r.Command)
@@ -40,7 +31,6 @@ func (r *Response) Decode(v any) error {
 	return json.Unmarshal(r.Data, v)
 }
 
-// CommandError is a response with success:false.
 type CommandError struct {
 	Command string
 	Message string
@@ -48,41 +38,33 @@ type CommandError struct {
 
 func (e *CommandError) Error() string { return fmt.Sprintf("pi %s 失败：%s", e.Command, e.Message) }
 
-// Event is a record that is not the response to a pending call: an agent or session event, extension_error,
-// extension_ui_request, or a response nobody waits for (Type "response", for example after a call timed out).
 type Event struct {
-	Type string
-	// Raw is the complete record.
-	Raw json.RawMessage
-	// At is when the record was read.
-	At time.Time
-	// AutoCancelled is true for dialog requests that were answered with cancelled:true.
+	Type          string
+	Raw           json.RawMessage
+	At            time.Time
 	AutoCancelled bool
 }
 
-// Decode decodes the record into v.
 func (e Event) Decode(v any) error { return json.Unmarshal(e.Raw, v) }
 
-// ExtensionError is the payload of an extension_error record.
+func decodeEvent[T any](e Event, wantType string) (T, bool) {
+	var zero, v T
+	if e.Type != wantType || e.Decode(&v) != nil {
+		return zero, false
+	}
+	return v, true
+}
+
 type ExtensionError struct {
 	ExtensionPath string `json:"extensionPath"`
 	Event         string `json:"event"`
 	Error         string `json:"error"`
 }
 
-// ExtensionError returns the payload when e is an extension_error record.
 func (e Event) ExtensionError() (ExtensionError, bool) {
-	if e.Type != "extension_error" {
-		return ExtensionError{}, false
-	}
-	var x ExtensionError
-	if err := e.Decode(&x); err != nil {
-		return ExtensionError{}, false
-	}
-	return x, true
+	return decodeEvent[ExtensionError](e, "extension_error")
 }
 
-// UIRequest holds the common fields of an extension_ui_request record.
 type UIRequest struct {
 	ID         string   `json:"id"`
 	Method     string   `json:"method"`
@@ -94,57 +76,35 @@ type UIRequest struct {
 	StatusText string   `json:"statusText"`
 }
 
-// UIRequest returns the request when e is an extension_ui_request record.
 func (e Event) UIRequest() (UIRequest, bool) {
-	if e.Type != "extension_ui_request" {
-		return UIRequest{}, false
-	}
-	var x UIRequest
-	if err := e.Decode(&x); err != nil {
-		return UIRequest{}, false
-	}
-	return x, true
+	return decodeEvent[UIRequest](e, "extension_ui_request")
 }
 
-// AgentSettled returns the aborted flag when e is an agent_settled record.
 func (e Event) AgentSettled() (aborted bool, ok bool) {
-	if e.Type != "agent_settled" {
-		return false, false
-	}
-	var x struct {
+	v, ok := decodeEvent[struct {
 		Aborted bool `json:"aborted"`
-	}
-	if err := e.Decode(&x); err != nil {
-		return false, false
-	}
-	return x.Aborted, true
+	}](e, "agent_settled")
+	return v.Aborted, ok
 }
 
-// AssistantEnd is the outcome of an assistant message.
 type AssistantEnd struct {
 	StopReason   string `json:"stopReason"`
 	ErrorMessage string `json:"errorMessage"`
 }
 
-// AssistantMessageEnd returns the stop reason when e is a message_end record of an assistant message.
 func (e Event) AssistantMessageEnd() (AssistantEnd, bool) {
-	if e.Type != "message_end" {
-		return AssistantEnd{}, false
-	}
-	var x struct {
+	v, ok := decodeEvent[struct {
 		Message struct {
 			Role string `json:"role"`
 			AssistantEnd
 		} `json:"message"`
-	}
-	if err := e.Decode(&x); err != nil || x.Message.Role != "assistant" {
+	}](e, "message_end")
+	if !ok || v.Message.Role != "assistant" {
 		return AssistantEnd{}, false
 	}
-	return x.Message.AssistantEnd, true
+	return v.Message.AssistantEnd, true
 }
 
-// RPCLogged reports whether e belongs to logs/agent/rpc-events.jsonl (DESIGN 5.3): extension_error, agent_start,
-// agent_settled, and the message_end of an assistant message with stopReason "error".
 func (e Event) RPCLogged() bool {
 	switch e.Type {
 	case "extension_error", "agent_start", "agent_settled":
@@ -157,37 +117,25 @@ func (e Event) RPCLogged() bool {
 	}
 }
 
-// LogRecord returns the record with an added "at" field (the read time, RFC 3339 with milliseconds), the line format
-// of rpc-events.jsonl (contracts 8.2).
 func (e Event) LogRecord() []byte {
 	at, _ := json.Marshal(e.At.Format("2006-01-02T15:04:05.000Z07:00"))
-	rest := bytes.TrimLeft(e.Raw, " \t\r\n")
-	out := make([]byte, 0, len(rest)+len(at)+8)
-	out = append(out, `{"at":`...)
-	out = append(out, at...)
-	body := bytes.TrimSpace(rest[1:])
+	body := bytes.TrimSpace(bytes.TrimLeft(e.Raw, " \t\r\n")[1:])
+	sep := ""
 	if len(body) > 0 && body[0] != '}' {
-		out = append(out, ',')
+		sep = ","
 	}
-	return append(out, body...)
+	return fmt.Appendf(nil, `{"at":%s%s%s`, at, sep, body)
 }
 
-// DialogMethods are the extension_ui_request methods that wait for an answer; the client cancels them.
 var DialogMethods = map[string]bool{"select": true, "confirm": true, "input": true, "editor": true}
 
 var (
-	// ErrClosed is returned by calls after Close.
-	ErrClosed = errors.New("pi RPC client closed")
-	// ErrStreamEnded is returned by calls when pi's stdout ended; it wraps the reason (see Err).
+	ErrClosed      = errors.New("pi RPC client closed")
 	ErrStreamEnded = errors.New("pi stdout ended")
 )
 
-// Options configures a Client.
 type Options struct {
-	// OnEvent receives every event in stdout order, from a single goroutine. It must not call Call and wait for
-	// the result (that would wait for itself).
-	OnEvent func(Event)
-	// IDPrefix prefixes generated request ids (default "rpc-").
+	OnEvent  func(Event)
 	IDPrefix string
 }
 
@@ -202,31 +150,24 @@ type item struct {
 	end   bool
 }
 
-// Client talks to one pi process.
 type Client struct {
 	opts Options
 
 	wmu sync.Mutex
 	w   io.Writer
 
-	mu      sync.Mutex
-	pending map[string]chan result
-	nextID  uint64
-	closed  bool
-	ended   bool
-	endErr  error
-
-	qmu    sync.Mutex
-	queue  []item
-	qready chan struct{}
-
-	// abortedSettle is closed, and replaced under mu, when an agent_settled record with aborted:true was dispatched.
+	mu            sync.Mutex
+	pending       map[string]chan result
+	nextID        uint64
+	closed, ended bool
+	endErr        error
 	abortedSettle chan struct{}
 
-	done chan struct{}
+	qmu          sync.Mutex
+	queue        []item
+	qready, done chan struct{}
 }
 
-// New starts reading stdout. stdin receives the commands.
 func New(stdin io.Writer, stdout io.Reader, opts Options) *Client {
 	if opts.IDPrefix == "" {
 		opts.IDPrefix = "rpc-"
@@ -244,26 +185,28 @@ func New(stdin io.Writer, stdout io.Reader, opts Options) *Client {
 	return c
 }
 
-// Done is closed after stdout ended and every record read before was dispatched.
 func (c *Client) Done() <-chan struct{} { return c.done }
 
-// Err returns why stdout ended: io.EOF after a clean end, another error for a read error, a record cut by the end
-// of the stream, or a line that is not a JSON record. It is nil while stdout is open.
 func (c *Client) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.endErr
 }
 
-// Close makes pending and later calls fail with ErrClosed. Reading and event dispatch continue until stdout ends.
+func (c *Client) failPendingLocked(err error) {
+	for id, ch := range c.pending {
+		ch <- result{err: err}
+		delete(c.pending, id)
+	}
+}
+
+func (c *Client) streamErrLocked() error { return fmt.Errorf("%w: %w", ErrStreamEnded, c.endErr) }
+
 func (c *Client) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	for id, ch := range c.pending {
-		ch <- result{err: ErrClosed}
-		delete(c.pending, id)
-	}
+	c.failPendingLocked(ErrClosed)
 }
 
 func (c *Client) enqueue(it item) {
@@ -284,37 +227,26 @@ func (c *Client) read(stdout io.Reader) {
 	var buf []byte
 	for {
 		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxRecordBytes {
+			endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
+			break
+		}
 		if err == bufio.ErrBufferFull {
-			if len(buf)+len(frag) > maxRecordBytes {
-				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
-				break
-			}
 			buf = append(buf, frag...)
 			continue
 		}
-		var line []byte
+		line := frag
 		if len(buf) > 0 {
-			if len(buf)+len(frag) > maxRecordBytes {
-				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
-				break
-			}
-			line = append(buf, frag...)
-			buf = nil
-		} else {
-			if len(frag) > maxRecordBytes {
-				endErr = fmt.Errorf("pi RPC 记录超过上限 (%d 字节)", maxRecordBytes)
-				break
-			}
-			line = frag
+			line, buf = append(buf, frag...), nil
 		}
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			if perr := c.handleLine(line[:len(line)-1]); perr != nil {
-				endErr = perr
+		if len(line) > 0 {
+			if line[len(line)-1] != '\n' {
+				endErr = fmt.Errorf("pi stdout ended inside a record: %s", truncate(line))
 				break
 			}
-		} else if len(line) > 0 {
-			endErr = fmt.Errorf("pi stdout ended inside a record: %s", truncate(line))
-			break
+			if endErr = c.handleLine(line[:len(line)-1]); endErr != nil {
+				break
+			}
 		}
 		if err != nil {
 			endErr = err
@@ -347,17 +279,15 @@ func (c *Client) handleLine(line []byte) error {
 	if probe.Type == "" {
 		return fmt.Errorf("pi wrote a record without type: %s", truncate(line))
 	}
-	raw := json.RawMessage(bytes.Clone(line))
-	at := time.Now()
+	ev := Event{Type: probe.Type, Raw: json.RawMessage(bytes.Clone(line)), At: time.Now()}
 	if probe.Type == "response" && probe.ID != nil {
 		var resp Response
 		if err := json.Unmarshal(line, &resp); err != nil {
 			return fmt.Errorf("pi wrote an invalid response: %s: %w", truncate(line), err)
 		}
-		c.enqueue(item{resp: &resp, event: Event{Type: probe.Type, Raw: raw, At: at}})
+		c.enqueue(item{resp: &resp, event: ev})
 		return nil
 	}
-	ev := Event{Type: probe.Type, Raw: raw, At: at}
 	if probe.Type == "extension_ui_request" && DialogMethods[probe.Method] && probe.ID != nil {
 		if err := c.write(map[string]any{"type": "extension_ui_response", "id": *probe.ID, "cancelled": true}); err != nil {
 			return fmt.Errorf("cancel dialog request %s: %w", *probe.ID, err)
@@ -376,15 +306,17 @@ func (c *Client) dispatch() {
 		c.qmu.Unlock()
 		for _, it := range batch {
 			if it.end {
-				c.finish()
+				c.mu.Lock()
+				c.ended = true
+				c.failPendingLocked(c.streamErrLocked())
+				c.mu.Unlock()
+				close(c.done)
 				return
 			}
 			if it.resp != nil {
 				c.mu.Lock()
 				ch, ok := c.pending[it.resp.ID]
-				if ok {
-					delete(c.pending, it.resp.ID)
-				}
+				delete(c.pending, it.resp.ID)
 				c.mu.Unlock()
 				if ok {
 					ch <- result{resp: it.resp}
@@ -407,18 +339,6 @@ func (c *Client) dispatch() {
 	}
 }
 
-func (c *Client) finish() {
-	c.mu.Lock()
-	c.ended = true
-	err := fmt.Errorf("%w: %w", ErrStreamEnded, c.endErr)
-	for id, ch := range c.pending {
-		ch <- result{err: err}
-		delete(c.pending, id)
-	}
-	c.mu.Unlock()
-	close(c.done)
-}
-
 func (c *Client) write(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -431,28 +351,20 @@ func (c *Client) write(v any) error {
 	return err
 }
 
-// Call sends cmd and waits for its response or for ctx to end. A response with success:false returns the response
-// together with a *CommandError. Every call needs a deadline: pi may never answer (for example abort while a handler
-// hangs).
-func (c *Client) Call(ctx context.Context, cmd Command) (*Response, error) {
-	typ, _ := cmd["type"].(string)
-	if typ == "" {
-		return nil, errors.New("pirpc: command without type")
-	}
-	out := make(Command, len(cmd)+1)
-	for k, v := range cmd {
-		out[k] = v
-	}
-	ch := make(chan result, 1)
+func (c *Client) deletePending(id string) {
 	c.mu.Lock()
+	delete(c.pending, id)
+	c.mu.Unlock()
+}
+
+func (c *Client) acquirePending(out Command) (string, chan result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
-		return nil, ErrClosed
+		return "", nil, ErrClosed
 	}
 	if c.ended {
-		err := fmt.Errorf("%w: %w", ErrStreamEnded, c.endErr)
-		c.mu.Unlock()
-		return nil, err
+		return "", nil, c.streamErrLocked()
 	}
 	id, ok := out["id"].(string)
 	if !ok || id == "" {
@@ -461,32 +373,38 @@ func (c *Client) Call(ctx context.Context, cmd Command) (*Response, error) {
 		out["id"] = id
 	}
 	if _, dup := c.pending[id]; dup {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("pirpc: request id %q is already pending", id)
+		return "", nil, fmt.Errorf("pirpc: request id %q is already pending", id)
 	}
+	ch := make(chan result, 1)
 	c.pending[id] = ch
-	c.mu.Unlock()
+	return id, ch, nil
+}
 
+func (c *Client) Call(ctx context.Context, cmd Command) (*Response, error) {
+	typ, _ := cmd["type"].(string)
+	if typ == "" {
+		return nil, errors.New("pirpc: command without type")
+	}
+	out := maps.Clone(cmd)
+	id, ch, err := c.acquirePending(out)
+	if err != nil {
+		return nil, err
+	}
 	if err := c.write(out); err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
+		c.deletePending(id)
 		return nil, fmt.Errorf("向 pi 发送 %s 失败：%w", typ, err)
 	}
 	select {
 	case r := <-ch:
 		return r.unpack()
 	case <-ctx.Done():
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		// The response may have been delivered in the meantime.
+		c.deletePending(id)
 		select {
 		case r := <-ch:
 			return r.unpack()
 		default:
+			return nil, fmt.Errorf("pi 没有在期限内回应 %s：%w", typ, ctx.Err())
 		}
-		return nil, fmt.Errorf("pi 没有在期限内回应 %s：%w", typ, ctx.Err())
 	}
 }
 
@@ -500,7 +418,26 @@ func (r result) unpack() (*Response, error) {
 	return r.resp, nil
 }
 
-// State is the part of the get_state data the daemon uses.
+func callDecode[T any](c *Client, ctx context.Context, cmd Command) (*T, error) {
+	resp, err := c.Call(ctx, cmd)
+	if err != nil {
+		return nil, err
+	}
+	var v T
+	if err := resp.Decode(&v); err != nil {
+		return nil, fmt.Errorf("无法解析 %s 的响应：%w", cmd["type"], err)
+	}
+	return &v, nil
+}
+
+func optCmd(typ, key, val string) Command {
+	cmd := Command{"type": typ}
+	if val != "" {
+		cmd[key] = val
+	}
+	return cmd
+}
+
 type State struct {
 	SessionID           string `json:"sessionId"`
 	SessionFile         string `json:"sessionFile"`
@@ -515,42 +452,20 @@ type State struct {
 	} `json:"model"`
 }
 
-// GetState sends get_state. id may be empty for a generated id (DESIGN 5.3 uses "boot" for the first one).
 func (c *Client) GetState(ctx context.Context, id string) (*State, error) {
-	cmd := Command{"type": "get_state"}
-	if id != "" {
-		cmd["id"] = id
-	}
-	resp, err := c.Call(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
-	var st State
-	if err := resp.Decode(&st); err != nil {
-		return nil, fmt.Errorf("无法解析 get_state 的响应：%w", err)
-	}
-	return &st, nil
+	return callDecode[State](c, ctx, optCmd("get_state", "id", id))
 }
 
-// Prompt sends a prompt and returns the disposition ("started", "queued" or "handled").
 func (c *Client) Prompt(ctx context.Context, message string) (string, error) {
-	resp, err := c.Call(ctx, Command{"type": "prompt", "message": message})
+	d, err := callDecode[struct {
+		Disposition string `json:"disposition"`
+	}](c, ctx, Command{"type": "prompt", "message": message})
 	if err != nil {
 		return "", err
-	}
-	var d struct {
-		Disposition string `json:"disposition"`
-	}
-	if err := resp.Decode(&d); err != nil {
-		return "", fmt.Errorf("无法解析 prompt 的响应：%w", err)
 	}
 	return d.Disposition, nil
 }
 
-// Abort sends abort and returns when pi answered it or when an agent_settled record with aborted:true was dispatched
-// after Abort was called, whichever comes first. pi answers abort only once the session is idle; an extension may
-// start the next run from its agent_settled handler (bearbot-im dispatches a queued turn there), and then the answer
-// comes only after that run ended. The settled record already shows that the aborted run ended (contracts 4.2).
 func (c *Client) Abort(ctx context.Context) error {
 	c.mu.Lock()
 	settled := c.abortedSettle
@@ -570,7 +485,6 @@ func (c *Client) Abort(ctx context.Context) error {
 	}
 }
 
-// CompactionResult is the data of a successful compact.
 type CompactionResult struct {
 	Summary              string `json:"summary"`
 	FirstKeptEntryID     string `json:"firstKeptEntryId"`
@@ -578,19 +492,6 @@ type CompactionResult struct {
 	EstimatedTokensAfter *int   `json:"estimatedTokensAfter"`
 }
 
-// Compact sends compact with optional custom instructions.
 func (c *Client) Compact(ctx context.Context, instructions string) (*CompactionResult, error) {
-	cmd := Command{"type": "compact"}
-	if instructions != "" {
-		cmd["customInstructions"] = instructions
-	}
-	resp, err := c.Call(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
-	var res CompactionResult
-	if err := resp.Decode(&res); err != nil {
-		return nil, fmt.Errorf("无法解析 compact 的响应：%w", err)
-	}
-	return &res, nil
+	return callDecode[CompactionResult](c, ctx, optCmd("compact", "customInstructions", instructions))
 }

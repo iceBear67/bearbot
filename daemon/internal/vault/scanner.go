@@ -4,119 +4,42 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 )
 
-const (
-	hashBase         = uint64(0x100000001b3)
-	defaultChunkSize = 32 * 1024
-)
+const defaultChunkSize = 32 * 1024
 
 type scanPattern struct {
-	pattern     []byte
-	replacement []byte
-	credName    string
+	pattern, replacement []byte
+	credName             string
 }
 
-type hashGroup struct {
-	length int
-	pow    uint64
-	byHash map[uint64][]*scanPattern
-}
-
-// patternSet indexes patterns by their first byte and length. A rolling hash
-// selects candidate patterns and full byte comparison verifies them; at one
-// position the longest matching pattern wins.
 type patternSet struct {
-	maxLen  int
-	byFirst [256][]hashGroup
+	maxLen   int
+	patterns []*scanPattern
 }
 
 func newPatternSet(patterns []*scanPattern) (*patternSet, error) {
-	set := &patternSet{}
+	set := &patternSet{patterns: make([]*scanPattern, 0, len(patterns))}
 	seen := make(map[string]struct{}, len(patterns))
-	index := make(map[byte]map[int]*hashGroup)
 	for _, p := range patterns {
 		if p == nil || len(p.pattern) == 0 {
 			return nil, errors.New("替换模式不能为空")
 		}
-		key := string(p.pattern)
-		if _, ok := seen[key]; ok {
-			continue
+		if _, ok := seen[string(p.pattern)]; !ok {
+			seen[string(p.pattern)] = struct{}{}
+			set.maxLen = max(set.maxLen, len(p.pattern))
+			set.patterns = append(set.patterns, p)
 		}
-		seen[key] = struct{}{}
-		if len(p.pattern) > set.maxLen {
-			set.maxLen = len(p.pattern)
-		}
-		first := p.pattern[0]
-		if index[first] == nil {
-			index[first] = make(map[int]*hashGroup)
-		}
-		group := index[first][len(p.pattern)]
-		if group == nil {
-			group = &hashGroup{
-				length: len(p.pattern),
-				pow:    hashPow(hashBase, len(p.pattern)),
-				byHash: make(map[uint64][]*scanPattern),
-			}
-			index[first][len(p.pattern)] = group
-		}
-		h := hashBytes(p.pattern)
-		group.byHash[h] = append(group.byHash[h], p)
-	}
-	for first, groups := range index {
-		list := make([]hashGroup, 0, len(groups))
-		for _, group := range groups {
-			list = append(list, *group)
-		}
-		sort.SliceStable(list, func(i, j int) bool {
-			return list[i].length > list[j].length
-		})
-		set.byFirst[first] = list
 	}
 	return set, nil
 }
 
-func hashByteValue(b byte) uint64 { return uint64(b) + 1 }
-
-func hashBytes(p []byte) uint64 {
-	var h uint64
-	for _, b := range p {
-		h = h*hashBase + hashByteValue(b)
-	}
-	return h
-}
-
-func hashPow(base uint64, n int) uint64 {
-	result := uint64(1)
-	for n > 0 {
-		if n&1 == 1 {
-			result *= base
-		}
-		base *= base
-		n >>= 1
-	}
-	return result
-}
-
-func (set *patternSet) matchAt(buf []byte, pos int, hashes []uint64) *scanPattern {
-	if pos >= len(buf) {
-		return nil
-	}
-	for i := range set.byFirst[buf[pos]] {
-		group := &set.byFirst[buf[pos]][i]
-		if pos+group.length > len(buf) {
-			continue
-		}
-		h := hashes[pos+group.length] - hashes[pos]*group.pow
-		for _, p := range group.byHash[h] {
-			if bytes.Equal(buf[pos:pos+group.length], p.pattern) {
-				return p
-			}
-		}
-	}
-	return nil
+type flushWriter interface {
+	io.Writer
+	Flush() error
 }
 
 type streamScanner struct {
@@ -124,118 +47,96 @@ type streamScanner struct {
 	set        *patternSet
 	holdMaxLen int
 	buf        []byte
-	hashes     []uint64
 	base       int
 	rec        *ReplacedSet
-}
-
-func newStreamScanner(dst io.Writer, set *patternSet, rec *ReplacedSet) (*streamScanner, error) {
-	if dst == nil {
-		return nil, errors.New("流式扫描的输出不能为空")
-	}
-	return &streamScanner{
-		dst:    dst,
-		set:    set,
-		hashes: []uint64{0},
-		rec:    rec,
-	}, nil
 }
 
 func (s *streamScanner) writeOut(p []byte) error {
 	if len(p) == 0 {
 		return nil
 	}
-	n, err := s.dst.Write(p)
-	if err == nil && n != len(p) {
-		err = io.ErrShortWrite
+	if n, err := s.dst.Write(p); err != nil {
+		return err
+	} else if n != len(p) {
+		return io.ErrShortWrite
 	}
-	return err
-}
-
-func (s *streamScanner) appendBytes(p []byte) {
-	if len(p) == 0 {
-		return
-	}
-	h := s.hashes[len(s.hashes)-1]
-	for _, b := range p {
-		h = h*hashBase + hashByteValue(b)
-		s.hashes = append(s.hashes, h)
-	}
-	s.buf = append(s.buf, p...)
+	return nil
 }
 
 func (s *streamScanner) process(final bool) error {
 	if len(s.buf) == 0 {
 		return nil
 	}
-	pos := s.base
-	emitStart := pos
-	limit := len(s.buf)
+	pos, limit := s.base, len(s.buf)
 	if !final {
-		retainLen := s.set.maxLen
-		if s.holdMaxLen > retainLen {
-			retainLen = s.holdMaxLen
-		}
-		if retainLen > 0 {
-			limit = len(s.buf) - retainLen + 1
-			if limit <= pos {
+		if retain := max(s.set.maxLen, s.holdMaxLen); retain > 0 {
+			if limit = len(s.buf) - retain + 1; limit <= pos {
 				s.compact()
 				return nil
 			}
 		}
 	}
-	for pos < limit {
-		p := s.set.matchAt(s.buf, pos, s.hashes)
-		if p != nil {
-			if err := s.writeOut(s.buf[emitStart:pos]); err != nil {
+	if n := len(s.set.patterns); n > 0 {
+		// next[i]: 0 = unsearched, -1 = absent, >0 = match index + 1.
+		next := make([]int, n)
+		for pos < limit {
+			bestPos := limit
+			var best *scanPattern
+			for i, p := range s.set.patterns {
+				if next[i] == -1 {
+					continue
+				}
+				if next[i] <= pos {
+					end := min(len(s.buf), limit-1+len(p.pattern))
+					idx := -1
+					if end-pos >= len(p.pattern) {
+						idx = bytes.Index(s.buf[pos:end], p.pattern)
+					}
+					if idx < 0 {
+						next[i] = -1
+						continue
+					}
+					next[i] = pos + idx + 1
+				}
+				m := next[i] - 1
+				if m < bestPos || (m == bestPos && len(p.pattern) > len(best.pattern)) {
+					bestPos, best = m, p
+				}
+			}
+			if best == nil {
+				break
+			}
+			if err := s.writeOut(s.buf[pos:bestPos]); err != nil {
 				return err
 			}
-			if s.rec != nil && p.credName != "" {
-				s.rec.addName(p.credName)
+			if s.rec != nil && best.credName != "" {
+				s.rec.addName(best.credName)
 			}
-			if err := s.writeOut(p.replacement); err != nil {
+			if err := s.writeOut(best.replacement); err != nil {
 				return err
 			}
-			pos += len(p.pattern)
-			emitStart = pos
-			continue
+			pos = bestPos + len(best.pattern)
 		}
-		pos++
 	}
-	if err := s.writeOut(s.buf[emitStart:pos]); err != nil {
-		return err
+	if pos < limit {
+		if err := s.writeOut(s.buf[pos:limit]); err != nil {
+			return err
+		}
+		pos = limit
 	}
-	s.base = pos
 	if final {
-		s.buf = s.buf[:0]
-		s.hashes = s.hashes[:1]
-		s.hashes[0] = 0
-		s.base = 0
+		s.buf, s.base = s.buf[:0], 0
 		return nil
 	}
+	s.base = pos
 	s.compact()
 	return nil
 }
 
 func (s *streamScanner) compact() {
-	if s.base == 0 || s.base*2 < len(s.buf) {
-		return
+	if s.base > 0 && s.base*2 >= len(s.buf) {
+		s.buf, s.base = s.buf[:copy(s.buf, s.buf[s.base:])], 0
 	}
-	remaining := len(s.buf) - s.base
-	copy(s.buf, s.buf[s.base:])
-	s.buf = s.buf[:remaining]
-	if cap(s.hashes) < remaining+1 {
-		s.hashes = make([]uint64, remaining+1)
-	} else {
-		s.hashes = s.hashes[:remaining+1]
-	}
-	s.hashes[0] = 0
-	var h uint64
-	for i := 0; i < remaining; i++ {
-		h = h*hashBase + hashByteValue(s.buf[i])
-		s.hashes[i+1] = h
-	}
-	s.base = 0
 }
 
 func (s *streamScanner) Write(p []byte) (int, error) {
@@ -245,11 +146,8 @@ func (s *streamScanner) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
-	s.appendBytes(p)
-	if err := s.process(false); err != nil {
-		return len(p), err
-	}
-	return len(p), nil
+	s.buf = append(s.buf, p...)
+	return len(p), s.process(false)
 }
 
 func (s *streamScanner) Flush() error {
@@ -259,24 +157,37 @@ func (s *streamScanner) Flush() error {
 	return s.process(true)
 }
 
-// ReplacePair maps one placeholder token to the encoded replacement bytes for
-// one request location. Value is copied when a replacer is constructed.
+func runBuffer(src []byte, makeWriter func(io.Writer) (flushWriter, error)) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := makeWriter(&buf)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(src); err != nil {
+		return nil, err
+	}
+	if err := w.Flush(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func runStream(w flushWriter, src io.Reader, bufSize int) error {
+	if _, err := io.CopyBuffer(w, src, make([]byte, bufSize)); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
 type ReplacePair struct {
 	Dummy string
 	Value []byte
-
-	snap *Snapshot
+	snap  *Snapshot
 }
 
-// StreamReplacer replaces placeholder tokens in chunks written to it and
-// retains at most the longest token length minus one byte between writes. Call
-// Flush after the last Write to emit the retained tail.
-type StreamReplacer struct {
-	*streamScanner
-}
+// StreamReplacer retains at most the longest token length minus one byte between writes.
+type StreamReplacer struct{ *streamScanner }
 
-// Replaced returns the replacement record passed when the replacer was
-// created.
 func (r *StreamReplacer) Replaced() *ReplacedSet {
 	if r == nil || r.streamScanner == nil {
 		return nil
@@ -284,12 +195,22 @@ func (r *StreamReplacer) Replaced() *ReplacedSet {
 	return r.rec
 }
 
-// NewStreamReplacer creates a streaming replacer for pairs, recording replaced
-// credentials in replaced. Every Dummy must belong to the snapshot that created
-// replaced.
+func resolvePair(snap *Snapshot, pair ReplacePair) (*compiledCredential, error) {
+	if pair.snap != nil && pair.snap != snap {
+		return nil, errors.New("替换对来自其他凭据快照")
+	}
+	if cc := snap.byDummy[pair.Dummy]; cc != nil {
+		return cc, nil
+	}
+	return nil, errors.New("替换对包含未知占位令牌")
+}
+
 func NewStreamReplacer(dst io.Writer, pairs []ReplacePair, replaced *ReplacedSet) (*StreamReplacer, error) {
 	if replaced == nil || replaced.snap == nil {
 		return nil, errors.New("替换操作缺少替换记录集合")
+	}
+	if dst == nil {
+		return nil, errors.New("流式扫描的输出不能为空")
 	}
 	patterns := make([]*scanPattern, 0, len(pairs))
 	seen := make(map[string]struct{}, len(pairs))
@@ -297,37 +218,25 @@ func NewStreamReplacer(dst io.Writer, pairs []ReplacePair, replaced *ReplacedSet
 		if pair.Dummy == "" {
 			return nil, errors.New("替换对缺少占位令牌")
 		}
-		if pair.snap != nil && pair.snap != replaced.snap {
-			return nil, errors.New("替换对来自其他凭据快照")
-		}
-		cc := replaced.snap.byDummy[pair.Dummy]
-		if cc == nil {
-			return nil, errors.New("替换对包含未知占位令牌")
+		cc, err := resolvePair(replaced.snap, pair)
+		if err != nil {
+			return nil, err
 		}
 		if _, ok := seen[pair.Dummy]; ok {
 			return nil, errors.New("替换对包含重复的占位令牌")
 		}
 		seen[pair.Dummy] = struct{}{}
 		patterns = append(patterns, &scanPattern{
-			pattern:     []byte(pair.Dummy),
-			replacement: append([]byte(nil), pair.Value...),
-			credName:    cc.info.Name,
+			pattern: []byte(pair.Dummy), replacement: append([]byte(nil), pair.Value...), credName: cc.info.Name,
 		})
 	}
 	set, err := newPatternSet(patterns)
 	if err != nil {
 		return nil, err
 	}
-	scanner, err := newStreamScanner(dst, set, replaced)
-	if err != nil {
-		return nil, err
-	}
-	return &StreamReplacer{streamScanner: scanner}, nil
+	return &StreamReplacer{streamScanner: &streamScanner{dst: dst, set: set, rec: replaced}}, nil
 }
 
-// NewStreamReplacer creates a replacer restricted to the placeholder tokens of
-// this matcher's candidate credentials. Pairs containing a token of another
-// host or scheme are rejected.
 func (m *Matcher) NewStreamReplacer(dst io.Writer, pairs []ReplacePair, replaced *ReplacedSet) (*StreamReplacer, error) {
 	if replaced == nil || replaced.snap == nil || replaced.snap != m.snapshot {
 		return nil, errors.New("替换记录集合不属于当前凭据快照")
@@ -340,69 +249,24 @@ func (m *Matcher) NewStreamReplacer(dst io.Writer, pairs []ReplacePair, replaced
 	return NewStreamReplacer(dst, pairs, replaced)
 }
 
-// ReplaceBytes replaces pairs in src using this matcher's candidate tokens and
-// returns the resulting bytes.
 func (m *Matcher) ReplaceBytes(src []byte, pairs []ReplacePair, replaced *ReplacedSet) ([]byte, error) {
-	var buf bytes.Buffer
-	r, err := m.NewStreamReplacer(&buf, pairs, replaced)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := r.Write(src); err != nil {
-		return nil, err
-	}
-	if err := r.Flush(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return m.NewStreamReplacer(dst, pairs, replaced) })
 }
 
-// ReplaceBytes replaces pairs in src and returns the resulting bytes.
 func ReplaceBytes(src []byte, pairs []ReplacePair, replaced *ReplacedSet) ([]byte, error) {
-	var buf bytes.Buffer
-	r, err := NewStreamReplacer(&buf, pairs, replaced)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := r.Write(src); err != nil {
-		return nil, err
-	}
-	if err := r.Flush(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return NewStreamReplacer(dst, pairs, replaced) })
 }
 
-// ReplaceStream streams src through a replacer into dst.
 func ReplaceStream(dst io.Writer, src io.Reader, pairs []ReplacePair, replaced *ReplacedSet) error {
 	r, err := NewStreamReplacer(dst, pairs, replaced)
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, defaultChunkSize)
-	for {
-		n, readErr := src.Read(buf)
-		if n > 0 {
-			if _, err := r.Write(buf[:n]); err != nil {
-				return err
-			}
-		}
-		if readErr == io.EOF {
-			return r.Flush()
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
+	return runStream(r, src, defaultChunkSize)
 }
 
-type basicPattern struct {
-	sent  string
-	dummy string
-}
+type basicPattern struct{ sent, dummy string }
 
-// ReplacedSet records credentials whose placeholders were replaced in one
-// request and Authorization Basic payloads actually sent upstream.
 type ReplacedSet struct {
 	snap    *Snapshot
 	mu      sync.Mutex
@@ -411,15 +275,10 @@ type ReplacedSet struct {
 	version uint64
 }
 
-// NewReplacedSet returns an empty replacement record for this snapshot.
 func (s *Snapshot) NewReplacedSet() *ReplacedSet {
 	return &ReplacedSet{snap: s, names: make(map[string]struct{})}
 }
-
-// NewReplacedSet returns an empty replacement record for this matcher's snapshot.
-func (m *Matcher) NewReplacedSet() *ReplacedSet {
-	return m.snapshot.NewReplacedSet()
-}
+func (m *Matcher) NewReplacedSet() *ReplacedSet { return m.snapshot.NewReplacedSet() }
 
 func (r *ReplacedSet) addName(name string) {
 	r.mu.Lock()
@@ -440,8 +299,6 @@ func (r *ReplacedSet) addBasic(sent, dummy string) {
 	r.mu.Unlock()
 }
 
-// RecordPotentialPairs records credential names for pairs that may be replaced
-// later during streaming so response cleaning can prepare its buffer and branch.
 func (r *ReplacedSet) RecordPotentialPairs(pairs []ReplacePair) error {
 	if r == nil || r.snap == nil {
 		return errors.New("替换记录集合缺少快照")
@@ -450,20 +307,15 @@ func (r *ReplacedSet) RecordPotentialPairs(pairs []ReplacePair) error {
 		if pair.Dummy == "" {
 			continue
 		}
-		if pair.snap != nil && pair.snap != r.snap {
-			return errors.New("替换对来自其他凭据快照")
-		}
-		cc := r.snap.byDummy[pair.Dummy]
-		if cc == nil {
-			return errors.New("替换对包含未知占位令牌")
+		cc, err := resolvePair(r.snap, pair)
+		if err != nil {
+			return err
 		}
 		r.addName(cc.info.Name)
 	}
 	return nil
 }
 
-// MaxCleanLen returns the longest cleaning pattern byte length across all
-// recorded credentials and Basic payloads.
 func (r *ReplacedSet) MaxCleanLen() int {
 	if r == nil || r.snap == nil {
 		return 0
@@ -472,20 +324,14 @@ func (r *ReplacedSet) MaxCleanLen() int {
 	defer r.mu.Unlock()
 	maxLen := 0
 	for name := range r.names {
-		cc := r.snap.byName[name]
-		if cc == nil {
-			continue
-		}
-		for _, form := range cc.cleanForms {
-			if len(form) > maxLen {
-				maxLen = len(form)
+		if cc := r.snap.byName[name]; cc != nil {
+			for _, form := range cc.cleanForms {
+				maxLen = max(maxLen, len(form))
 			}
 		}
 	}
 	for _, basic := range r.basics {
-		if len(basic.sent) > maxLen {
-			maxLen = len(basic.sent)
-		}
+		maxLen = max(maxLen, len(basic.sent))
 	}
 	return maxLen
 }
@@ -495,12 +341,10 @@ func (r *ReplacedSet) snapshotVersion() uint64 {
 		return 0
 	}
 	r.mu.Lock()
-	v := r.version
-	r.mu.Unlock()
-	return v
+	defer r.mu.Unlock()
+	return r.version
 }
 
-// Empty reports whether no credential or Basic payload was recorded.
 func (r *ReplacedSet) Empty() bool {
 	if r == nil {
 		return true
@@ -510,18 +354,16 @@ func (r *ReplacedSet) Empty() bool {
 	return len(r.names) == 0 && len(r.basics) == 0
 }
 
-// Names returns the sorted names of credentials actually replaced.
 func (r *ReplacedSet) Names() []string {
 	if r == nil {
 		return []string{}
 	}
 	r.mu.Lock()
-	out := make([]string, 0, len(r.names))
-	for name := range r.names {
-		out = append(out, name)
-	}
+	out := slices.Sorted(maps.Keys(r.names))
 	r.mu.Unlock()
-	sort.Strings(out)
+	if out == nil {
+		return []string{}
+	}
 	return out
 }
 
@@ -533,56 +375,42 @@ func (r *ReplacedSet) absorb(other *ReplacedSet) error {
 		return errors.New("替换记录来自不同的快照")
 	}
 	other.mu.Lock()
-	names := make([]string, 0, len(other.names))
-	for name := range other.names {
-		names = append(names, name)
-	}
+	names := slices.Collect(maps.Keys(other.names))
 	basics := append([]basicPattern(nil), other.basics...)
 	other.mu.Unlock()
+	if len(names) == 0 && len(basics) == 0 {
+		return nil
+	}
 	r.mu.Lock()
 	for _, name := range names {
 		r.names[name] = struct{}{}
 	}
 	r.basics = append(r.basics, basics...)
-	if len(names) > 0 || len(basics) > 0 {
-		r.version++
-	}
+	r.version++
 	r.mu.Unlock()
 	return nil
 }
 
-func (r *ReplacedSet) cleanPatterns() ([]*scanPattern, error) {
-	patterns, _, err := r.cleanPatternsWithVersion()
-	return patterns, err
-}
-
-func (r *ReplacedSet) cleanPatternsWithVersion() ([]*scanPattern, uint64, error) {
+func (r *ReplacedSet) buildCleanPatternSet() (*patternSet, uint64, error) {
 	if r == nil || r.snap == nil {
-		return nil, 0, nil
+		set, err := newPatternSet(nil)
+		return set, 0, err
 	}
 	r.mu.Lock()
-	names := make([]string, 0, len(r.names))
-	for name := range r.names {
-		names = append(names, name)
-	}
-	basics := append([]basicPattern(nil), r.basics...)
-	version := r.version
+	names, basics, version := slices.Sorted(maps.Keys(r.names)), append([]basicPattern(nil), r.basics...), r.version
 	r.mu.Unlock()
-	sort.Strings(names)
+
 	var patterns []*scanPattern
 	for _, name := range names {
 		cc := r.snap.byName[name]
 		if cc == nil {
 			return nil, 0, errors.New("替换记录包含未知凭据")
 		}
+		dummy := []byte(cc.info.Dummy)
 		for _, form := range cc.cleanForms {
-			if len(form) == 0 {
-				continue
+			if len(form) > 0 {
+				patterns = append(patterns, &scanPattern{pattern: form, replacement: dummy})
 			}
-			patterns = append(patterns, &scanPattern{
-				pattern:     form,
-				replacement: []byte(cc.info.Dummy),
-			})
 		}
 	}
 	basicSeen := make(map[string]string, len(basics))
@@ -594,18 +422,12 @@ func (r *ReplacedSet) cleanPatternsWithVersion() ([]*scanPattern, uint64, error)
 			continue
 		}
 		basicSeen[basic.sent] = basic.dummy
-		patterns = append(patterns, &scanPattern{
-			pattern:     []byte(basic.sent),
-			replacement: []byte(basic.dummy),
-		})
+		patterns = append(patterns, &scanPattern{pattern: []byte(basic.sent), replacement: []byte(basic.dummy)})
 	}
-	return patterns, version, nil
+	set, err := newPatternSet(patterns)
+	return set, version, err
 }
 
-// Cleaner replaces encoded forms of replaced credentials in a response stream
-// back to their placeholder tokens. The buffer size is derived from the longest
-// pattern and is at least twice that length (VAULT_DESIGN 6.4). Call Flush
-// after the last Write.
 type Cleaner struct {
 	*streamScanner
 	bufferSize    int
@@ -613,67 +435,36 @@ type Cleaner struct {
 	syncedVersion uint64
 }
 
-// NewCleaner creates a response cleaner for replaced. A nil or empty replaced
-// set produces a cleaner that passes bytes through unchanged.
 func NewCleaner(dst io.Writer, replaced *ReplacedSet) (*Cleaner, error) {
 	return NewCleanerWithPotential(dst, replaced, nil)
 }
 
-// NewCleanerWithPotential creates a response cleaner that dynamically syncs new
-// entries added to replaced while retaining enough tail bytes for potential.
 func NewCleanerWithPotential(dst io.Writer, replaced, potential *ReplacedSet) (*Cleaner, error) {
 	if dst == nil {
 		return nil, errors.New("响应清洗的输出不能为空")
 	}
-	patterns, version, err := replaced.cleanPatternsWithVersion()
+	set, version, err := replaced.buildCleanPatternSet()
 	if err != nil {
 		return nil, err
 	}
-	set, err := newPatternSet(patterns)
-	if err != nil {
-		return nil, err
-	}
-	scanner, err := newStreamScanner(dst, set, nil)
-	if err != nil {
-		return nil, err
-	}
-	holdMaxLen := potential.MaxCleanLen()
-	if set.maxLen > holdMaxLen {
-		holdMaxLen = set.maxLen
-	}
-	scanner.holdMaxLen = holdMaxLen
-	bufferSize := defaultChunkSize
-	if doubled := 2 * holdMaxLen; doubled > bufferSize {
-		bufferSize = doubled
-	}
+	holdMaxLen := max(potential.MaxCleanLen(), set.maxLen)
 	return &Cleaner{
-		streamScanner: scanner,
-		bufferSize:    bufferSize,
+		streamScanner: &streamScanner{dst: dst, set: set, holdMaxLen: holdMaxLen},
+		bufferSize:    max(defaultChunkSize, 2*holdMaxLen),
 		replaced:      replaced,
 		syncedVersion: version,
 	}, nil
 }
 
 func (c *Cleaner) sync() error {
-	if c.replaced == nil {
+	if c.replaced == nil || c.replaced.snapshotVersion() == c.syncedVersion {
 		return nil
 	}
-	if c.replaced.snapshotVersion() == c.syncedVersion {
-		return nil
-	}
-	patterns, version, err := c.replaced.cleanPatternsWithVersion()
+	set, version, err := c.replaced.buildCleanPatternSet()
 	if err != nil {
 		return err
 	}
-	set, err := newPatternSet(patterns)
-	if err != nil {
-		return err
-	}
-	c.set = set
-	if set.maxLen > c.holdMaxLen {
-		c.holdMaxLen = set.maxLen
-	}
-	c.syncedVersion = version
+	c.set, c.holdMaxLen, c.syncedVersion = set, max(c.holdMaxLen, set.maxLen), version
 	return nil
 }
 
@@ -691,46 +482,16 @@ func (c *Cleaner) Flush() error {
 	return c.streamScanner.Flush()
 }
 
-// BufferSize returns a read buffer size that holds at least two copies of the
-// longest cleaning pattern.
 func (c *Cleaner) BufferSize() int { return c.bufferSize }
 
-// CleanBytes returns src with encoded forms of replaced credentials replaced by
-// their placeholder tokens.
 func CleanBytes(src []byte, replaced *ReplacedSet) ([]byte, error) {
-	var buf bytes.Buffer
-	c, err := NewCleaner(&buf, replaced)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := c.Write(src); err != nil {
-		return nil, err
-	}
-	if err := c.Flush(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return NewCleaner(dst, replaced) })
 }
 
-// CleanStream streams src through a response cleaner into dst.
 func CleanStream(dst io.Writer, src io.Reader, replaced *ReplacedSet) error {
 	c, err := NewCleaner(dst, replaced)
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, c.BufferSize())
-	for {
-		n, readErr := src.Read(buf)
-		if n > 0 {
-			if _, err := c.Write(buf[:n]); err != nil {
-				return err
-			}
-		}
-		if readErr == io.EOF {
-			return c.Flush()
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
+	return runStream(c, src, c.BufferSize())
 }

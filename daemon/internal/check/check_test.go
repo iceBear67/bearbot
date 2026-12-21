@@ -80,13 +80,11 @@ func (f *fixture) run(t *testing.T) *Report {
 	return rep
 }
 
-// requireSDK fails when the SDK of another component is missing: tsconfig.json lists it in "files".
 func (f *fixture) requireSDK(t *testing.T) {
 	t.Helper()
 	f.env.RequireRepoFile(t, "sdk/index.ts")
 }
 
-// requireBearbotIM fails when bearbot-im (another component) is missing: the trial loads it with -e.
 func (f *fixture) requireBearbotIM(t *testing.T) {
 	t.Helper()
 	f.requireSDK(t)
@@ -179,7 +177,6 @@ func TestTSConfig(t *testing.T) {
 	if aliases["@earendil-works/pi-coding-agent"] != filepath.Join(f.env.Paths.PiPackage, "dist/index.d.ts") {
 		t.Errorf("pi alias = %s", aliases["@earendil-works/pi-coding-agent"])
 	}
-	// The repository install hoists typebox next to the pi package (a global install nests it).
 	if aliases["typebox/value"] != filepath.Join(f.env.Repo, "node_modules/typebox/build/value/index.d.mts") {
 		t.Errorf("typebox/value = %s", aliases["typebox/value"])
 	}
@@ -247,7 +244,6 @@ func TestTypecheckPass(t *testing.T) {
 	f := newFixture(t)
 	f.requireSDK(t)
 	f.writeGood(t)
-	// A dependency inside the extension directory is not checked itself.
 	f.ext(t, "good/node_modules/broken/index.ts", "const x: number = 'no';\n")
 	dir := t.TempDir()
 	tc, err := f.checker.Typecheck(context.Background(), dir)
@@ -265,8 +261,6 @@ func TestTypecheckPass(t *testing.T) {
 	}
 }
 
-// TestInterpreterNotFromChildPATH: a `node` that bearbot put into the profile's bin directory (the first entry of the
-// child PATH) is not used for tsc and the trial; they run with the node the daemon found in its own PATH.
 func TestInterpreterNotFromChildPATH(t *testing.T) {
 	f := newFixture(t)
 	f.requireBearbotIM(t)
@@ -427,7 +421,6 @@ export default function (pi: ExtensionAPI) {
 }
 
 func TestTrialSyntaxError(t *testing.T) {
-	// A .js extension is not type checked; the trial start finds its syntax error.
 	f := newFixture(t)
 	f.requireBearbotIM(t)
 	f.ext(t, "broken.js", "export default function (pi) {\n  const x = { a: };\n}\n")
@@ -457,7 +450,6 @@ export default function (pi: ExtensionAPI) {
 }
 
 func TestTrialCrashInWindow(t *testing.T) {
-	// An exception in a timer ends pi after the get_state answer, inside the warning window.
 	f := newFixture(t)
 	f.requireBearbotIM(t)
 	f.ext(t, "timer.ts", `export default function (): void {

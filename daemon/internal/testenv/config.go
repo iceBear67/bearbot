@@ -11,8 +11,6 @@ import (
 	"text/template"
 )
 
-// Config holds the values of the bearbot.toml written for tests. Durations are strings in bearbot.toml syntax.
-// [platforms.wecom] is always disabled.
 type Config struct {
 	LogLevel      string
 	ShutdownGrace string
@@ -70,7 +68,6 @@ type Config struct {
 	HookTimeout string
 }
 
-// DefaultConfig returns the test defaults: shortened timeouts, no IM platforms, console enabled.
 func DefaultConfig() Config {
 	return Config{
 		LogLevel:           "debug",
@@ -114,7 +111,6 @@ func DefaultConfig() Config {
 	}
 }
 
-// tomlString quotes s as a TOML basic string.
 func tomlString(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
@@ -228,7 +224,6 @@ on_exit = {{list .OnExit}}
 hook_timeout = {{q .HookTimeout}}
 `))
 
-// RenderConfig renders cfg as bearbot.toml.
 func RenderConfig(cfg Config) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := configTemplate.Execute(&buf, cfg); err != nil {
@@ -237,7 +232,6 @@ func RenderConfig(cfg Config) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// WriteConfig writes cfg to ConfigPath (mode 0600).
 func (e *Env) WriteConfig(t testing.TB, cfg Config) {
 	t.Helper()
 	data, err := RenderConfig(cfg)
@@ -249,21 +243,16 @@ func (e *Env) WriteConfig(t testing.TB, cfg Config) {
 	}
 }
 
-// Model is an OpenAI compatible model service written into models.json; the tests use addresses that refuse
-// connections (DESIGN 16.1).
 type Model struct {
 	BaseURL string
 	APIKey  string
 	ID      string
 }
 
-// Provider is the provider name the tests use in models.json.
 const Provider = "testprovider"
 
-// Ref returns "testprovider/<model>", the default model and classifier model of the tests.
 func (m Model) Ref() string { return Provider + "/" + m.ID }
 
-// ModelsJSON returns the models.json content with the provider testprovider and the single model m.
 func ModelsJSON(m Model) []byte {
 	data, err := json.MarshalIndent(map[string]any{
 		"providers": map[string]any{
@@ -281,7 +270,6 @@ func ModelsJSON(m Model) []byte {
 	return append(data, '\n')
 }
 
-// SettingsJSON returns a profile settings.json that keeps the daemon's defaults and selects m as default model.
 func SettingsJSON(m Model) []byte {
 	data, err := json.MarshalIndent(map[string]any{
 		"quietStartup":        true,
@@ -295,8 +283,6 @@ func SettingsJSON(m Model) []byte {
 	return append(data, '\n')
 }
 
-// InstallModel writes models.json and settings.json for m into the agent profile and into the recovery override
-// directory (R/bearbot/config/recovery), so that the agent and recovery use the test model.
 func (e *Env) InstallModel(t testing.TB, m Model) {
 	t.Helper()
 	for _, dir := range []string{e.Paths.AgentDir, e.Paths.RecoveryOverrideDir} {

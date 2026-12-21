@@ -1,6 +1,3 @@
-// UserProfiles (DESIGN 6.8 `user`, `avatar`) against the real Telegram adapter of the gateway, whose Bot API base
-// URL points at a local HTTP server; QQ has no profile interface, so the fallback to message_log is checked, and the
-// qlogo URL is checked as a string (the avatar download itself uses the HTTPS-only attachment transport).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +10,6 @@ import { Platforms } from "../src/platforms.ts";
 import { qqAvatarUrl, UserProfiles } from "../src/profiles.ts";
 import type { InboundPayload } from "../src/types.ts";
 
-/** A 1x1 PNG. */
 const PNG = Buffer.from(
   "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082",
   "hex",
@@ -26,9 +22,7 @@ let platforms: Platforms;
 let profiles: UserProfiles;
 let server: Server;
 let apiBase = "";
-/** Requests of the fake Bot API, in order. */
 const calls: string[] = [];
-/** getChat answers by chat id; ids that are not listed are answered with the Bot API's 400. */
 const chats: Record<string, unknown> = {};
 
 beforeAll(async () => {
@@ -127,7 +121,6 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     res.end(PNG);
     return;
   }
-  // The library's own send/reply calls during ingestion are not made here; anything else is a test failure.
   res.writeHead(404, { "content-type": "application/json" });
   res.end(JSON.stringify({ ok: false, error_code: 404, description: "Not Found" }));
 }

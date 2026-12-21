@@ -42,7 +42,6 @@ function setup(options: { holdWarnAfterMs?: number; observeLimit?: number } = {}
   const queue = new TurnQueue(options.observeLimit ?? 30, ack);
   const subscribers = new Registry<Subscriber>();
   const middleware = new Registry<InboundMiddleware>();
-  // Not started: ctl.reply is not used here.
   const gateway = new GatewayClient(join(workspace, "gateway.sock"), () => ack.state());
   const pipeline = new InboundPipeline({
     subscribers,
@@ -69,7 +68,6 @@ function queuedTexts(queue: TurnQueue): string[] {
 
 type DebounceState = Map<string, { items: { msg: InboundMessage; next: Next }[]; timer: NodeJS.Timeout }>;
 
-/** The debounce middleware of DESIGN 8.4 with a 300 ms delay; bearbot.diagnostic() is Diagnostics.add here. */
 function debounce(pending: DebounceState, diagnostics: Diagnostics): InboundMiddleware {
   return (msg, next, ctl) => {
     if (!msg.trigger) return next(msg);
@@ -110,7 +108,6 @@ describe("AckTracker", () => {
     expect(ack.receive(8)).toBe(false);
     ack.complete([8]);
     expect(ack.acked).toBe(8);
-    // A completion that does not move the acked seq is reported as well; completing a seq twice is not.
     expect(states).toEqual([{ acked: null, done: [5] }, { acked: 5, done: [] }, { acked: 8, done: [] }]);
     expect(ack.incomplete()).toEqual([]);
   });
@@ -217,7 +214,6 @@ describe("inbound pipeline", () => {
     s.pipeline.receive(wire({ text: "alice" }));
     s.pipeline.receive(wire({ text: "bob", sender: { id: "telegram:456", name: "Bob", role: "member", isBot: false } }));
     await sleep(10);
-    // The first message stays held by the middleware; the throw skips the middleware for the second one only.
     expect(s.pipeline.held().map((item) => item.stage)).toEqual(["middleware:mixer"]);
     expect(queuedTexts(s.queue)).toEqual(["bob"]);
     expect(fileRecords(s.file).filter((record) => record.level === "error").map((record) => record.source)).toEqual(["middleware:mixer"]);
@@ -264,7 +260,6 @@ describe("inbound pipeline", () => {
     s.pipeline.receive(b);
     await sleep(50);
     expect(s.pipeline.held().map((item) => item.seq)).toEqual([...a.seq, ...b.seq]);
-    // What Bridge.onSessionShutdown does after a runtime replacement; the old runtime's timer keeps running.
     s.middleware.removeGeneration(1);
     expect(s.ack.acked).toBeNull();
     await sleep(400);
@@ -400,7 +395,6 @@ describe("dispatch queue batching", () => {
     expect(first.thread).toBe("t:a");
     expect(first.messages.map((message) => message.text)).toEqual(["a1", "a2"]);
     expect(first.observed.map((message) => message.text)).toEqual(["oa"]);
-    // Bob's message is shown to the first turn and stays queued for a turn of its own.
     expect(first.queued.map((message) => message.text)).toEqual(["bob-a"]);
     expect(ack.acked).toBeNull();
     const second = queue.takeNext();
@@ -425,7 +419,6 @@ describe("dispatch queue batching", () => {
     }
     const first = queue.takeNext();
     expect(first?.kind === "message" && first.messages.map((message) => message.text)).toEqual(["as-admin"]);
-    // The message is the same person's, so it is not shown as another sender's queued message.
     expect(first?.kind === "message" && first.queued).toEqual([]);
     const second = queue.takeNext();
     expect(second?.kind === "message" && second.messages.map((message) => `${message.text}:${message.sender.role}`)).toEqual(["as-member:member"]);
@@ -494,7 +487,6 @@ describe("steering into the current turn", () => {
     expect(canSteer(rootTurn, messageFromWire(wire({ sender: root })), queueBinding)).toBe(false);
     expect(canSteer(rootTurn, steer({}), queueBinding)).toBe(true);
     expect(canSteer(rootTurn, steer({}), undefined)).toBe(true);
-    // Another sender's turn, a member turn, another thread, a prompt() turn, a stale or not triggering message.
     expect(canSteer(turn({ role: "admin", senders: [{ ...alice, role: "admin" }] }), steer({}), queueBinding)).toBe(false);
     expect(canSteer(turn(), steer({}), queueBinding)).toBe(false);
     expect(canSteer({ ...rootTurn, origin: "telegram:-100123:7" }, steer({}), queueBinding)).toBe(false);
@@ -510,7 +502,6 @@ describe("outbound pipeline", () => {
     const diagnostics = new Diagnostics(diagnosticsFile(workspace));
     const registry = new Registry<OutboundMiddleware>();
     const pipeline = new OutboundPipeline(registry, diagnostics, 100);
-    // Not started; every reply in these tests is dropped by a middleware before it would be posted.
     const gateway = new GatewayClient(join(workspace, "gateway.sock"), () => ({ acked: null, done: [] }));
     const send = (reply: OutboundReply) => gateway.post({ target: reply.target, markdown: reply.markdown });
     return { diagnostics, registry, pipeline, send };
@@ -591,7 +582,6 @@ describe("outbound pipeline", () => {
     expect(progressedDone).toBe(true);
     expect(await run1.result).toEqual({ kind: "sent", ref: "ref-1", reply: reply("first") });
 
-    // Sequential each-style sending awaiting progressed.
     const chain = (async () => {
       const r1 = o.pipeline.run(reply("m1"), async () => {
         events.push("m1:send");
@@ -609,7 +599,6 @@ describe("outbound pipeline", () => {
     await chain;
     expect(events).toEqual(["start:first", "end:first", "m1:send", "m1:done", "m2:send"]);
 
-    // When send() rejects, result rejects and progressed still resolves.
     const runFail = o.pipeline.run(reply("fail"), async () => {
       throw new Error("gateway post failed");
     });
@@ -689,7 +678,6 @@ describe("dispatcher prompt() targets error handling", () => {
     expect(endResults).toEqual([]);
     expect(sentReplies.length).toBe(0);
 
-    // Subsequent prompt without origin still dispatches normally.
     await dispatcher.prompt({ text: "后续任务", role: "admin" }, "ext");
     expect(sentMessages.length).toBe(1);
   });
@@ -786,12 +774,10 @@ describe("audit fixes #48-#56", () => {
       queuedSummaryPrompt: "summary",
     });
 
-    // 1. Observe a message before turn starts.
     const obsMsg = messageFromWire(wire({ seq: [1], id: "m1", text: "旁观", trigger: false }));
     ack.receive(1);
     queue.route(obsMsg);
 
-    // 2. Dispatch main admin message.
     const mainMsg = messageFromWire(wire({ seq: [2], id: "m2", text: "主消息", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
     ack.receive(2);
     dispatcher.route(mainMsg);
@@ -799,7 +785,6 @@ describe("audit fixes #48-#56", () => {
     expect(dispatcher.turn?.phase).toBe("dispatched");
     expect(sentPayloads.length).toBe(1);
 
-    // 3. Message arriving during dispatched stays queued (not steered yet).
     const steerMsg = messageFromWire(wire({ seq: [3], id: "m3", text: "补充", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
     ack.receive(3);
     dispatcher.route(steerMsg);
@@ -807,26 +792,20 @@ describe("audit fixes #48-#56", () => {
     expect(ack.isComplete(3)).toBe(false);
     expect(queue.size).toBe(1);
 
-    // 4. Steer text cannot claim main run; only mainText can.
     const mainText = sentPayloads[0].content as string;
     expect(dispatcher.claimRun({ type: "before_agent_start", messageType: "user", prompt: mainText } as unknown as BeforeAgentStartEvent, ctx)).toBe(true);
 
-    // 5. agent_start transitions to running and reroutes queued steerMsg.
     dispatcher.onAgentStart();
     expect(dispatcher.turn?.phase).toBe("running");
     expect(sentPayloads.length).toBe(2);
     expect(sentPayloads[1].opts).toEqual({ deliverAs: "steer" });
-    // Ack and observed are NOT settled before message_start.
     expect(ack.isComplete(3)).toBe(false);
 
-    // 6. Reject steer during running: requeues steerMsg.
     expect(dispatcher.onDispatchRejected("busy")).toBe(true);
     expect(ack.isComplete(3)).toBe(false);
     expect(queue.size).toBe(1);
 
-    // 7. Re-steer and confirm via message_start.
     dispatcher.route(queue.takeNext()!.kind === "message" ? steerMsg : steerMsg);
-    // Actually steerMsg was requeued; let's steer another message directly through route:
     const steerMsg2 = messageFromWire(wire({ seq: [4], id: "m4", text: "补充2", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
     ack.receive(4);
     dispatcher.route(steerMsg2);
@@ -835,12 +814,10 @@ describe("audit fixes #48-#56", () => {
     dispatcher.onMessageStart({ type: "message_start", message: { role: "user", content: steerText2, timestamp: Date.now() } } as unknown as MessageStartEvent);
     expect(ack.isComplete(4)).toBe(true);
 
-    // 8. Settle turn (steerMsg seq 3 is still in queue, requeued).
     await dispatcher.onAgentSettled({ type: "agent_settled", aborted: false } as never);
     // seq 3 now dispatches as next turn; test #50: simulate abandoned record + current dispatched rejection.
     await sleep(20);
     expect(dispatcher.turn?.phase).toBe("dispatched");
-    // Simulate a prior abandoned record by pushing a turn that times out? Instead verify onDispatchRejected prioritizes current dispatched turn:
     expect(dispatcher.onDispatchRejected("no auth")).toBe(true);
     await sleep(20);
     expect(endResults.at(-1)?.error).toContain("pi 拒绝了这一轮：no auth");

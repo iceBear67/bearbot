@@ -1,6 +1,3 @@
-// Package testenv builds the rootless test environment of contracts section 10: a root prefix R under /tmp with
-// symlinks into the repository, the three mount point directories, a bearbot.toml written from a template, and
-// helpers to build, start and stop bearbotd and to call its HTTP APIs over the unix sockets.
 package testenv
 
 import (
@@ -13,7 +10,6 @@ import (
 	"bearbot/daemon/internal/layout"
 )
 
-// RepoRoot walks up from the working directory to the directory that contains DESIGN.md.
 func RepoRoot() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -33,18 +29,13 @@ func RepoRoot() (string, error) {
 	}
 }
 
-// Env is one test root prefix.
 type Env struct {
-	// Root is R, a directory created with os.MkdirTemp("/tmp", "bb").
-	Root string
-	// Repo is the repository root.
-	Repo  string
-	Paths layout.Paths
-	// ConfigPath is R/bearbot/config/bearbot.toml.
+	Root       string
+	Repo       string
+	Paths      layout.Paths
 	ConfigPath string
 }
 
-// symlinks of contracts 10: path under R -> target. Targets starting with "@" are relative to the repository.
 var symlinks = [][2]string{
 	{"/opt/bearbot/gateway", "@gateway"},
 	{"/opt/bearbot/extensions", "@extensions"},
@@ -59,8 +50,6 @@ var symlinks = [][2]string{
 	{"/usr/local/bin/uvx", "/usr/bin/uvx"},
 }
 
-// New creates the root prefix with the symlinks, the directories R/bearbot/{profile,workspace,config} and
-// R/home/bearbot, and writes DefaultConfig. R is removed when the test ends.
 func New(t testing.TB) *Env {
 	t.Helper()
 	repo, err := RepoRoot()
@@ -105,7 +94,6 @@ func New(t testing.TB) *Env {
 	return e
 }
 
-// Users returns the rootless users (every child runs as the test's own user).
 func (e *Env) Users(t testing.TB) *layout.Users {
 	t.Helper()
 	u, err := layout.LookupUsers(true)
@@ -115,7 +103,6 @@ func (e *Env) Users(t testing.TB) *layout.Users {
 	return u
 }
 
-// RequireGateway fails the test when the gateway was not built.
 func (e *Env) RequireGateway(t testing.TB) {
 	t.Helper()
 	if _, err := os.Stat(e.Paths.GatewayMain); err != nil {
@@ -123,7 +110,6 @@ func (e *Env) RequireGateway(t testing.TB) {
 	}
 }
 
-// RequireRepoFile fails the test when a file of another component (relative to the repository) is missing.
 func (e *Env) RequireRepoFile(t testing.TB, rel string) {
 	t.Helper()
 	if _, err := os.Stat(filepath.Join(e.Repo, rel)); err != nil {
@@ -131,8 +117,6 @@ func (e *Env) RequireRepoFile(t testing.TB, rel string) {
 	}
 }
 
-// WriteFile writes a file under R (rel is an absolute DESIGN.md path such as "/bearbot/workspace/x"), creating
-// parent directories.
 func (e *Env) WriteFile(t testing.TB, rel string, content string) string {
 	t.Helper()
 	path := filepath.Join(e.Root, rel)
@@ -145,5 +129,4 @@ func (e *Env) WriteFile(t testing.TB, rel string, content string) string {
 	return path
 }
 
-// String describes the environment for failure messages.
 func (e *Env) String() string { return fmt.Sprintf("testenv R=%s repo=%s", e.Root, e.Repo) }

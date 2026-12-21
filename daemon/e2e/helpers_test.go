@@ -1,5 +1,3 @@
-// Package e2e runs bearbotd end to end in a rootless test root (contracts 10): the real gateway, the real pi with
-// bearbot-im, real git, uv and node. Scenarios without a model service need no credentials.
 package e2e
 
 import (
@@ -25,14 +23,12 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testenv.RunWithDaemon(m)) }
 
-// bed is one daemon under test.
 type bed struct {
 	t   *testing.T
 	env *testenv.Env
 	d   *testenv.Daemon
 }
 
-// requireComponents fails when another component of the repository is missing.
 func requireComponents(t *testing.T, e *testenv.Env) {
 	t.Helper()
 	e.RequireGateway(t)
@@ -41,7 +37,6 @@ func requireComponents(t *testing.T, e *testenv.Env) {
 	}
 }
 
-// fastConfig is the test configuration: short timeouts and probation.
 func fastConfig() testenv.Config {
 	c := testenv.DefaultConfig()
 	c.TermGrace = "2s"
@@ -86,7 +81,6 @@ func (b *bed) start(extraEnv ...string) *testenv.Daemon {
 	return b.d
 }
 
-// dumpLogs writes the daemon log and the end of the other logs into the test output.
 func (b *bed) dumpLogs() {
 	p := b.env.Paths
 	for _, f := range []struct {
@@ -105,7 +99,6 @@ func (b *bed) dumpLogs() {
 	}
 }
 
-// state reads state.json.
 func (b *bed) state() *state.State {
 	b.t.Helper()
 	st, exists, err := state.Load(b.env.Paths.StateFile)
@@ -118,7 +111,6 @@ func (b *bed) state() *state.State {
 	return st
 }
 
-// statusInfo is the part of StatusInfo the tests look at.
 type statusInfo struct {
 	State           string  `json:"state"`
 	Reason          *string `json:"reason"`
@@ -147,7 +139,6 @@ type statusInfo struct {
 	Console bool `json:"console"`
 }
 
-// agentStatus calls GET /v1/status; ok is false when the state does not accept it.
 func (b *bed) agentStatus() (statusInfo, int) {
 	b.t.Helper()
 	var info statusInfo
@@ -155,7 +146,6 @@ func (b *bed) agentStatus() (statusInfo, int) {
 	return info, code
 }
 
-// call sends a request to agent.sock and decodes the answer into out (also for error answers).
 func (b *bed) call(method, path string, body, out any) int {
 	b.t.Helper()
 	var reader io.Reader
@@ -187,8 +177,6 @@ func (b *bed) call(method, path string, body, out any) int {
 	return resp.StatusCode
 }
 
-// waitState waits until GET /v1/status or the daemon log shows the state. States in which /v1/status is not
-// accepted are recognized from the 409 answer.
 func (b *bed) waitState(want string, timeout time.Duration) {
 	b.t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -216,7 +204,6 @@ func (b *bed) waitState(want string, timeout time.Duration) {
 	}
 }
 
-// waitFor polls cond until it returns true.
 func (b *bed) waitFor(what string, timeout time.Duration, cond func() bool) {
 	b.t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -228,7 +215,6 @@ func (b *bed) waitFor(what string, timeout time.Duration, cond func() bool) {
 	}
 }
 
-// cli runs a management subcommand of the built binary and returns stdout, stderr and the exit code.
 func (b *bed) cli(args ...string) (string, string, int) {
 	b.t.Helper()
 	out, errOut, code, err := runCLI(testenv.DaemonBinary(b.t), b.env.Root, args...)
@@ -238,14 +224,12 @@ func (b *bed) cli(args ...string) (string, string, int) {
 	return out, errOut, code
 }
 
-// cliResult is the outcome of a management subcommand run in a goroutine.
 type cliResult struct {
 	out, errOut string
 	code        int
 	err         error
 }
 
-// cliAsync runs a management subcommand in a goroutine (without the testing.T) and delivers its outcome.
 func (b *bed) cliAsync(args ...string) <-chan cliResult {
 	b.t.Helper()
 	bin := testenv.DaemonBinary(b.t)
@@ -257,7 +241,6 @@ func (b *bed) cliAsync(args ...string) <-chan cliResult {
 	return ch
 }
 
-// runCLI runs `bearbotd --root root --rootless <args>`; err is set only when the command could not run.
 func runCLI(bin, root string, args ...string) (string, string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -275,14 +258,12 @@ func runCLI(bin, root string, args ...string) (string, string, int, error) {
 	return stdout.String(), stderr.String(), 0, nil
 }
 
-// answer is the outcome of an agent.sock request sent from a goroutine.
 type answer struct {
 	code int
 	data []byte
 	err  error
 }
 
-// callAsync sends a request to agent.sock in a goroutine (without the testing.T) and delivers the answer.
 func (b *bed) callAsync(method, path string, body any) <-chan answer {
 	socket := b.env.Paths.AgentSock
 	ch := make(chan answer, 1)
@@ -315,7 +296,6 @@ func agentRequest(socket, method, path string, body any) (int, []byte, error) {
 	return resp.StatusCode, data, err
 }
 
-// errorText returns the error text of an answer with the given status; the test fails for any other answer.
 func (b *bed) errorText(what string, a answer, status int) string {
 	b.t.Helper()
 	if a.err != nil {
@@ -332,7 +312,6 @@ func (b *bed) errorText(what string, a answer, status int) string {
 	return msg
 }
 
-// checkDirs returns the names of the check directories.
 func (b *bed) checkDirs() map[string]bool {
 	b.t.Helper()
 	entries, err := os.ReadDir(b.env.Paths.ChecksDir)
@@ -346,8 +325,6 @@ func (b *bed) checkDirs() map[string]bool {
 	return names
 }
 
-// waitCheckRunning waits until a check directory that is not in before has its tsconfig.json: the check runs then
-// (Checker.Typecheck writes it under the change lock), and its trial keeps it running for at least 3 seconds.
 func (b *bed) waitCheckRunning(before map[string]bool) {
 	b.t.Helper()
 	b.waitFor("a check started", 30*time.Second, func() bool {
@@ -360,7 +337,6 @@ func (b *bed) waitCheckRunning(before map[string]bool) {
 	})
 }
 
-// countLines counts the lines of the log at path that contain s.
 func (b *bed) countLines(path, s string) int {
 	b.t.Helper()
 	n := 0
@@ -372,7 +348,6 @@ func (b *bed) countLines(path, s string) int {
 	return n
 }
 
-// lastLine returns the last line of the log at path that contains s; the test fails when there is none.
 func (b *bed) lastLine(path, s string) string {
 	b.t.Helper()
 	lines := b.logLines(path)
@@ -385,8 +360,6 @@ func (b *bed) lastLine(path, s string) string {
 	return ""
 }
 
-// waitRunningWith waits until GET /v1/status shows RUNNING with a process other than notPID and, when snapshot is
-// not empty, that runningSnapshot.
 func (b *bed) waitRunningWith(notPID int, snapshot string, timeout time.Duration) statusInfo {
 	b.t.Helper()
 	var info statusInfo
@@ -399,7 +372,6 @@ func (b *bed) waitRunningWith(notPID int, snapshot string, timeout time.Duration
 	return info
 }
 
-// apply posts /v1/apply and requires that it was accepted with the snapshot want.
 func (b *bed) apply(summary, want string) {
 	b.t.Helper()
 	var applied map[string]any
@@ -408,7 +380,6 @@ func (b *bed) apply(summary, want string) {
 	}
 }
 
-// procStat returns the session id (field 6) and tty_nr (field 7) of /proc/<pid>/stat.
 func procStat(t *testing.T, pid int) (session, tty int) {
 	t.Helper()
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
@@ -428,19 +399,16 @@ func procStat(t *testing.T, pid int) (session, tty int) {
 	return session, tty
 }
 
-// gone reports whether the process pid no longer exists or is a zombie.
 func gone(pid int) bool {
 	e, err := proc.ReadEntry(pid)
 	return err != nil || e.State == 'Z'
 }
 
-// ext writes a workspace extension.
 func (b *bed) ext(name, content string) string {
 	b.t.Helper()
 	return b.env.WriteFile(b.t, "/bearbot/workspace/.pi/extensions/"+name, content)
 }
 
-// console sends a console line and waits for an output line written after it that contains want.
 func (b *bed) console(line, want string, timeout time.Duration) string {
 	b.t.Helper()
 	skip := len(b.d.Output())
@@ -448,7 +416,6 @@ func (b *bed) console(line, want string, timeout time.Duration) string {
 	return b.outputAfter(skip, want, timeout)
 }
 
-// outputAfter waits for a line containing want that was written after the first `skip` lines.
 func (b *bed) outputAfter(skip int, want string, timeout time.Duration) string {
 	b.t.Helper()
 	n := 0
@@ -476,7 +443,6 @@ func (b *bed) logLines(path string) []string {
 	return lines
 }
 
-// gitTags lists the tags of the snapshot repository.
 func (b *bed) gitTags() []string {
 	b.t.Helper()
 	out, err := exec.Command("git", "--git-dir="+b.env.Paths.SnapshotsGit, "tag", "--list").Output()
@@ -486,7 +452,6 @@ func (b *bed) gitTags() []string {
 	return strings.Fields(string(out))
 }
 
-// gitFiles lists the files of a snapshot.
 func (b *bed) gitFiles(ref string) []string {
 	b.t.Helper()
 	out, err := exec.Command("git", "--git-dir="+b.env.Paths.SnapshotsGit, "ls-tree", "-r", "--name-only", ref).Output()

@@ -1,12 +1,8 @@
-// Package classifierturn keeps the CLASSIFIER.md turn record of DESIGN 7.10: at the start of a member turn the
-// daemon (root) records the type and the content of CLASSIFIER.md; at the end it compares and, when the file was a
-// regular file or missing at the start, restores the start state. A restore writes a temporary file in the workspace
-// and replaces the directory entry with rename(2), so a hard link or symlink put in place of CLASSIFIER.md never
-// leads to another file being written. Notifications and logging are left to the caller.
 package classifierturn
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,45 +22,39 @@ import (
 	"bearbot/daemon/internal/layout"
 )
 
-// FileType is the type of CLASSIFIER.md found by lstat.
 type FileType string
 
-// File types.
 const (
 	TypeMissing   FileType = "missing"
 	TypeRegular   FileType = "regular"
 	TypeSymlink   FileType = "symlink"
 	TypeDirectory FileType = "directory"
 	TypeOther     FileType = "other"
+	DiffLimit              = 4000
 )
 
-// FileState is what the daemon knows about CLASSIFIER.md at one moment.
+var ErrNoTurn = errors.New("没有未结束的 CLASSIFIER.md 回合记录")
+
 type FileState struct {
-	Type FileType `json:"type"`
-	// Size is the content length of a regular file, the target length of a symlink, otherwise the lstat size.
-	Size int64 `json:"size"`
-	// Nlink is the hard link count of a regular file.
-	Nlink uint64 `json:"nlink"`
-	// LinkTarget is the target of a symlink.
-	LinkTarget string `json:"linkTarget,omitempty"`
-	// Content is the content of a regular file (stored in current.content, not in current.json): all of it, or the
-	// first bytes when Truncated.
-	Content []byte `json:"-"`
-	// Truncated is true when a read with a byte limit stopped before the end of the file; Size is the real size then.
-	Truncated bool `json:"-"`
+	Type       FileType `json:"type"`
+	Size       int64    `json:"size"`
+	Nlink      uint64   `json:"nlink"`
+	LinkTarget string   `json:"linkTarget,omitempty"`
+	Content    []byte   `json:"-"`
+	Truncated  bool     `json:"-"`
 }
 
-// Summary describes the state in one line for logs and notifications.
 func (s FileState) Summary() string {
 	switch s.Type {
 	case TypeMissing:
 		return "不存在"
 	case TypeRegular:
-		sum := sha256.Sum256(s.Content)
+		h := sha256.Sum256(s.Content)
+		digest := hex.EncodeToString(h[:])[:12]
 		if s.Truncated {
-			return fmt.Sprintf("普通文件，%d 字节，只读取了前 %d 字节，这部分的 sha256 %s", s.Size, len(s.Content), hex.EncodeToString(sum[:])[:12])
+			return fmt.Sprintf("普通文件，%d 字节，只读取了前 %d 字节，这部分的 sha256 %s", s.Size, len(s.Content), digest)
 		}
-		return fmt.Sprintf("普通文件，%d 字节，sha256 %s", s.Size, hex.EncodeToString(sum[:])[:12])
+		return fmt.Sprintf("普通文件，%d 字节，sha256 %s", s.Size, digest)
 	case TypeSymlink:
 		return "符号链接，指向 " + s.LinkTarget
 	case TypeDirectory:
@@ -74,8 +64,6 @@ func (s FileState) Summary() string {
 	}
 }
 
-// Record is the start record of the open turn (daemon/classifier-turn/current.json + current.content).
-// Senders are the senders of the turn's trigger messages: one for a turn of chat messages, none for a prompt() turn.
 type Record struct {
 	TurnID    string    `json:"turnId"`
 	StartedAt time.Time `json:"startedAt"`
@@ -83,7 +71,6 @@ type Record struct {
 	File      FileState `json:"file"`
 }
 
-// StartResult is the response of POST /v1/classifier/turn {phase:"start"} (contracts 6).
 type StartResult struct {
 	Exists  bool    `json:"exists"`
 	Regular bool    `json:"regular"`
@@ -91,8 +78,6 @@ type StartResult struct {
 	Content *string `json:"content,omitempty"`
 }
 
-// RestoreRecord is the "restore" line of logs/agent/classifier.jsonl (contracts 8.2). Before is the state found at
-// the end of the turn, After the state after the daemon acted (equal to Before when nothing was restored).
 type RestoreRecord struct {
 	Type          string    `json:"type"`
 	Time          time.Time `json:"time"`
@@ -104,34 +89,18 @@ type RestoreRecord struct {
 	Senders       []string  `json:"senders"`
 }
 
-// EndResult is the outcome of the end comparison.
 type EndResult struct {
-	// Changed is true when CLASSIFIER.md differs from the start record.
-	Changed bool
-	// Restored is true when the start state was written back.
-	Restored bool
-	// Detail describes the change in Chinese with the unified diff of the reverted content (at most DiffLimit
-	// characters); empty when nothing changed.
-	Detail string
-	// Record is the classifier.jsonl restore line; nil when nothing changed.
-	Record *RestoreRecord
-	// Turn is the start record that was closed.
-	Turn *Record
+	Changed, Restored bool
+	Detail            string
+	Record            *RestoreRecord
+	Turn              *Record
 }
 
-// DiffLimit is the maximal length (in characters) of the diff in Detail (DESIGN 7.10).
-const DiffLimit = 4000
-
-// ErrNoTurn means there is no open turn record.
-var ErrNoTurn = errors.New("没有未结束的 CLASSIFIER.md 回合记录")
-
-// Recorder reads, compares and restores CLASSIFIER.md.
 type Recorder struct {
 	paths layout.Paths
 	users *layout.Users
 }
 
-// New returns a Recorder for paths.ClassifierMD with the record in paths.ClassifierTurnDir (which must exist).
 func New(paths layout.Paths, users *layout.Users) *Recorder {
 	return &Recorder{paths: paths, users: users}
 }
@@ -139,15 +108,10 @@ func New(paths layout.Paths, users *layout.Users) *Recorder {
 func (r *Recorder) recordPath() string {
 	return filepath.Join(r.paths.ClassifierTurnDir, "current.json")
 }
-
 func (r *Recorder) contentPath() string {
 	return filepath.Join(r.paths.ClassifierTurnDir, "current.content")
 }
 
-// Capture reads the state of CLASSIFIER.md: lstat, then a regular file is opened with O_NOFOLLOW|O_NONBLOCK and read;
-// the type comes from fstat of the opened file, so a file swapped in between is never read through a link and a FIFO
-// never blocks. A regular file is read completely when limit is negative, otherwise at most limit bytes (Truncated
-// tells whether the file is longer).
 func (r *Recorder) Capture(limit int64) (FileState, error) {
 	path := r.paths.ClassifierMD
 	for range 5 {
@@ -172,14 +136,9 @@ func (r *Recorder) Capture(limit int64) (FileState, error) {
 		case mode.IsDir():
 			return FileState{Type: TypeDirectory, Size: info.Size()}, nil
 		case mode.IsRegular():
-			st, retry, err := readRegular(path, limit)
-			if err != nil {
-				return FileState{}, err
+			if st, retry, err := readRegular(path, limit); err != nil || !retry {
+				return st, err
 			}
-			if retry {
-				continue
-			}
-			return st, nil
 		default:
 			return FileState{Type: TypeOther, Size: info.Size()}, nil
 		}
@@ -187,8 +146,6 @@ func (r *Recorder) Capture(limit int64) (FileState, error) {
 	return FileState{}, fmt.Errorf("%s 在读取期间不断变化", path)
 }
 
-// readRegular opens and reads a file that lstat reported as regular, completely when limit is negative, otherwise at
-// most limit bytes. retry is true when the entry changed between lstat and open.
 func readRegular(path string, limit int64) (FileState, bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -210,27 +167,21 @@ func readRegular(path string, limit int64) (FileState, bool, error) {
 	default:
 		return FileState{Type: TypeOther, Size: st.Size}, false, nil
 	}
-	if limit < 0 {
-		var buf bytes.Buffer
-		if _, err := buf.ReadFrom(f); err != nil {
-			return FileState{}, false, fmt.Errorf("读取 %s 失败：%w", path, err)
-		}
-		content := buf.Bytes()
-		return FileState{Type: TypeRegular, Size: int64(len(content)), Nlink: uint64(st.Nlink), Content: content}, false, nil
+	var src io.Reader = f
+	if limit >= 0 {
+		src = io.LimitReader(f, limit+1)
 	}
-	content, err := io.ReadAll(io.LimitReader(f, limit+1))
+	content, err := io.ReadAll(src)
 	if err != nil {
 		return FileState{}, false, fmt.Errorf("读取 %s 失败：%w", path, err)
 	}
 	fs := FileState{Type: TypeRegular, Size: int64(len(content)), Nlink: uint64(st.Nlink), Content: content}
-	if int64(len(content)) > limit {
-		// The file may have grown while it was read.
+	if limit >= 0 && int64(len(content)) > limit {
 		fs.Content, fs.Truncated, fs.Size = content[:limit], true, max(st.Size, limit+1)
 	}
 	return fs, false, nil
 }
 
-// Pending returns the open turn record, or nil when there is none.
 func (r *Recorder) Pending() (*Record, error) {
 	data, err := os.ReadFile(r.recordPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -256,10 +207,6 @@ func (r *Recorder) Pending() (*Record, error) {
 	return &rec, nil
 }
 
-// Start records the state of CLASSIFIER.md for the member turn turnID (DESIGN 7.10 "回合开始"); a regular file is
-// read completely, whatever its size. An open record is an error: the previous turn has to be ended first. The
-// answer has the content only when the file is not larger than rulesMaxBytes ([classifier] rules_max_bytes):
-// bearbot-im uses the content only then.
 func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (*StartResult, *Record, error) {
 	if turnID == "" {
 		return nil, nil, errors.New("turnId 不能为空")
@@ -275,7 +222,7 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 	}
 	rec := &Record{TurnID: turnID, StartedAt: time.Now(), Senders: append([]string{}, senders...), File: st}
 	if st.Type == TypeRegular {
-		if err := writeAtomic(r.contentPath(), st.Content); err != nil {
+		if err := writeAtomic(r.contentPath(), ".tmp-*", st.Content, 0, nil); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -283,7 +230,7 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := writeAtomic(r.recordPath(), data); err != nil {
+	if err := writeAtomic(r.recordPath(), ".tmp-*", data, 0, nil); err != nil {
 		return nil, nil, err
 	}
 	res := &StartResult{Exists: st.Type != TypeMissing, Regular: st.Type == TypeRegular, Size: st.Size}
@@ -294,31 +241,39 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 	return res, rec, nil
 }
 
-func writeAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+func writeAtomic(dst, pattern string, data []byte, mode os.FileMode, owner *layout.Users) (retErr error) {
+	f, err := os.CreateTemp(filepath.Dir(dst), pattern)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
+	defer func() {
+		if f != nil {
+			f.Close()
+		}
+		if retErr != nil {
+			os.Remove(tmp)
+		}
+	}()
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	if mode != 0 {
+		if err := f.Chmod(mode); err != nil {
+			return err
+		}
+	}
+	if owner != nil && !owner.Rootless {
+		if err := f.Chown(int(owner.Bearbot.UID), int(owner.Bearbot.GID)); err != nil {
+			return err
+		}
+	}
+	closed := f
+	f = nil
+	if err := cmp.Or(closed.Sync(), closed.Close()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return os.Rename(tmp, dst)
 }
 
 func changed(start, end FileState) bool {
@@ -335,11 +290,6 @@ func changed(start, end FileState) bool {
 	}
 }
 
-// End compares CLASSIFIER.md with the open record and restores the start state when it was a regular file or
-// missing (DESIGN 7.10 "回合结束"); then the record is removed. turnID must match the record; empty accepts any
-// record (the daemon's own comparison after an exit or at startup). Without a record it returns ErrNoTurn. The end
-// state is read up to the start size plus 4*DiffLimit bytes: enough to compare and to show the diff, and a file the
-// turn made huge (for example a sparse file) is never read into memory.
 func (r *Recorder) End(turnID string) (*EndResult, error) {
 	rec, err := r.Pending()
 	if err != nil {
@@ -374,14 +324,9 @@ func (r *Recorder) End(turnID string) (*EndResult, error) {
 		}
 		res.Detail = detail(rec, end, after, res.Restored)
 		res.Record = &RestoreRecord{
-			Type:          "restore",
-			Time:          time.Now(),
-			TurnID:        rec.TurnID,
-			BeforeType:    end.Type,
-			AfterType:     after.Type,
-			BeforeSummary: end.Summary(),
-			AfterSummary:  after.Summary(),
-			Senders:       rec.Senders,
+			Type: "restore", Time: time.Now(), TurnID: rec.TurnID,
+			BeforeType: end.Type, AfterType: after.Type,
+			BeforeSummary: end.Summary(), AfterSummary: after.Summary(), Senders: rec.Senders,
 		}
 	}
 	if err := os.Remove(r.recordPath()); err != nil {
@@ -395,56 +340,17 @@ func (r *Recorder) End(turnID string) (*EndResult, error) {
 
 func (r *Recorder) restore(start, end FileState) error {
 	path := r.paths.ClassifierMD
-	if end.Type == TypeDirectory {
+	if end.Type == TypeDirectory || start.Type == TypeMissing {
 		if err := os.RemoveAll(path); err != nil {
-			return fmt.Errorf("删除目录 %s 失败：%w", path, err)
+			return fmt.Errorf("删除 %s 失败：%w", path, err)
 		}
 	}
-	if start.Type == TypeMissing {
-		if end.Type != TypeDirectory {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("删除 %s 失败：%w", path, err)
-			}
-		}
-		return syncDir(r.paths.WorkspaceDir)
-	}
-	f, err := os.CreateTemp(r.paths.WorkspaceDir, ".CLASSIFIER.md.restore-*")
-	if err != nil {
-		return fmt.Errorf("在 %s 中创建临时文件失败：%w", r.paths.WorkspaceDir, err)
-	}
-	tmp := f.Name()
-	fail := func(err error) error {
-		f.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("恢复 %s 失败：%w", path, err)
-	}
-	if _, err := f.Write(start.Content); err != nil {
-		return fail(err)
-	}
-	if err := f.Chmod(0o664); err != nil {
-		return fail(err)
-	}
-	if !r.users.Rootless {
-		if err := f.Chown(int(r.users.Bearbot.UID), int(r.users.Bearbot.GID)); err != nil {
-			return fail(err)
+	if start.Type != TypeMissing {
+		if err := writeAtomic(path, ".CLASSIFIER.md.restore-*", start.Content, 0o664, r.users); err != nil {
+			return fmt.Errorf("恢复 %s 失败：%w", path, err)
 		}
 	}
-	if err := f.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("恢复 %s 失败：%w", path, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("恢复 %s 失败：%w", path, err)
-	}
-	return syncDir(r.paths.WorkspaceDir)
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.Open(r.paths.WorkspaceDir)
 	if err != nil {
 		return err
 	}
@@ -452,47 +358,38 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
-func textOf(s FileState) string {
-	if s.Type == TypeRegular {
-		return string(s.Content)
-	}
-	return ""
-}
-
-func truncateRunes(s string, limit int) string {
-	if utf8.RuneCountInString(s) <= limit {
-		return s
-	}
-	runes := []rune(s)
-	return string(runes[:limit]) + fmt.Sprintf("\n…（差异超过 %d 字符，后面的部分已截断）\n", limit)
-}
-
 func detail(rec *Record, end, after FileState, restored bool) string {
 	var b strings.Builder
+	msg := "CLASSIFIER.md 在 member 回合 %s 中有变化。回合开始时它不是普通文件，daemon 没有恢复，只报告这次变化。\n"
+	diffTitle := "内容差异：\n"
 	if restored {
-		fmt.Fprintf(&b, "CLASSIFIER.md 在 member 回合 %s 中被改动，daemon 已把它恢复为回合开始时的状态。\n", rec.TurnID)
-	} else {
-		fmt.Fprintf(&b, "CLASSIFIER.md 在 member 回合 %s 中有变化。回合开始时它不是普通文件，daemon 没有恢复，只报告这次变化。\n", rec.TurnID)
+		msg = "CLASSIFIER.md 在 member 回合 %s 中被改动，daemon 已把它恢复为回合开始时的状态。\n"
+		diffTitle = "被撤销的改动：\n"
 	}
+	fmt.Fprintf(&b, msg, rec.TurnID)
 	if len(rec.Senders) > 0 {
 		fmt.Fprintf(&b, "本轮的触发消息发送者：%s\n", strings.Join(rec.Senders, "、"))
 	}
-	fmt.Fprintf(&b, "回合开始时：%s\n", rec.File.Summary())
-	fmt.Fprintf(&b, "回合结束时：%s\n", end.Summary())
+	fmt.Fprintf(&b, "回合开始时：%s\n回合结束时：%s\n", rec.File.Summary(), end.Summary())
 	if end.Truncated {
 		fmt.Fprintf(&b, "回合结束时文件有 %d 字节，daemon 只读取了前 %d 字节用于比较和生成差异。\n", end.Size, len(end.Content))
 	}
 	if restored {
 		fmt.Fprintf(&b, "恢复之后：%s\n", after.Summary())
 	}
-	diff := udiff.Unified("回合开始时", "回合结束时", textOf(rec.File), textOf(end))
-	if diff != "" {
-		if restored {
-			b.WriteString("被撤销的改动：\n")
-		} else {
-			b.WriteString("内容差异：\n")
+	var startText, endText string
+	if rec.File.Type == TypeRegular {
+		startText = string(rec.File.Content)
+	}
+	if end.Type == TypeRegular {
+		endText = string(end.Content)
+	}
+	if diff := udiff.Unified("回合开始时", "回合结束时", startText, endText); diff != "" {
+		b.WriteString(diffTitle)
+		if utf8.RuneCountInString(diff) > DiffLimit {
+			diff = string([]rune(diff)[:DiffLimit]) + fmt.Sprintf("\n…（差异超过 %d 字符，后面的部分已截断）\n", DiffLimit)
 		}
-		b.WriteString(truncateRunes(diff, DiffLimit))
+		b.WriteString(diff)
 	} else if end.Type == TypeRegular && rec.File.Type == TypeRegular {
 		fmt.Fprintf(&b, "内容相同，硬链接数从 %d 变为 %d（文件被链接到了其他路径）。\n", rec.File.Nlink, end.Nlink)
 	}

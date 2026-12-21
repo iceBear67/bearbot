@@ -5,7 +5,6 @@ import { agentArgs, agentEnv, EXTENSION_DIR, type PiLayout, piLayout as layout, 
 
 afterAll(removeTempDirs);
 
-// Tests that start the real pi with bearbot-im: `pi --mode rpc --no-session -e <bearbot-im>` (contracts 2.2).
 
 const BEARBOT_TOOLS = ["im_send", "im_edit", "im_delete", "im_history", "im_user", "im_avatar", "im_targets", "bearbot_status", "bearbot_logs", "bearbot_check", "bearbot_apply", "bearbot_snapshot"];
 
@@ -128,11 +127,9 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     expect(commands).toContain("bbprobe");
     expect(commands).toContain("skill:bearbot-extension-dev");
     expect(commands).toContain("skill:bearbot-middleware");
-    // bearbot-recovery is only for the recovery process (DESIGN 9.1).
     expect(commands).not.toContain("skill:bearbot-recovery");
     const results = await probeResults(pi);
     for (const tool of BEARBOT_TOOLS) expect(results.tools).toContain(tool);
-    // DESIGN 16 内置工具: read, write, edit, bash, grep, find and ls are enabled in the agent process.
     for (const tool of ["read", "write", "edit", "bash", "grep", "find", "ls", ...BEARBOT_TOOLS]) expect(results.active).toContain(tool);
     expect(results.trusted).toBe(true);
   });
@@ -160,8 +157,6 @@ describe("bearbot-im in the real pi (trial mode)", () => {
 
   test("trial mode connects to neither the gateway nor agent.sock", async () => {
     const env = agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" });
-    // Both sockets are missing: any connection attempt would fail and be reported on stderr, as the normal mode
-    // test below shows for the gateway.
     expect(existsSync(env.BEARBOT_GATEWAY_SOCKET)).toBe(false);
     expect(existsSync(env.BEARBOT_AGENT_SOCKET)).toBe(false);
     const pi = startPi(trusted.workspace, env);

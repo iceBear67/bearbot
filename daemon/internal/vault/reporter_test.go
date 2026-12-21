@@ -29,11 +29,7 @@ func auditHostTimestamp(t *testing.T, audit *AuditLog, host string) (int64, bool
 func reporterQueueSlice(r *AuditReporter) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, 0, r.queue.Len())
-	for el := r.queue.Front(); el != nil; el = el.Next() {
-		out = append(out, el.Value.(string))
-	}
-	return out
+	return append([]string{}, r.queue...)
 }
 
 func reporterInflight(r *AuditReporter) bool {
@@ -47,7 +43,7 @@ func waitQueueDrained(t *testing.T, r *AuditReporter, timeout time.Duration) {
 	waitFor(t, timeout, "reporter queue drained", func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		return r.queue.Len() == 0 && r.inflight == nil
+		return len(r.queue) == 0 && r.inflight == nil
 	})
 }
 
@@ -132,13 +128,9 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer audit.Close()
-	// Write one row so the WAL contains frames; an open read transaction then
-	// makes the cleanup checkpoint fail and pauses audit writes.
 	if err := audit.Report([]string{"warm.example.com"}); err != nil {
 		t.Fatalf("warmup audit report: %v", err)
 	}
-	// Hold a real read transaction so rolling cleanup fails and audit writes
-	// are paused while the queue is filled.
 	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
 	if err != nil {
 		t.Fatal(err)
@@ -183,27 +175,23 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 	}
 	defer reporter.Close()
 
-	// Seed one failed batch; it is requeued and the reporter enters its long
-	// backoff while the background loop stays quiet.
 	reporter.Observe("seed.example.com")
 	waitFor(t, 5*time.Second, "seed requeued after paused report", func() bool {
 		reporter.mu.Lock()
-		q, inflight := reporter.queue.Len(), reporter.inflight != nil
+		q, inflight := len(reporter.queue), reporter.inflight != nil
 		reporter.mu.Unlock()
 		return reportCalls.Load() >= 1 && q == 1 && !inflight
 	})
 
-	// LRU capacity is 2048: 2048 new hosts evict the seed entry, while the
-	// bounded queue keeps every enqueued host.
 	for i := 1; i <= auditLRUCapacity; i++ {
 		reporter.Observe(fmt.Sprintf("h%04d.example.com", i))
 	}
 	reporter.mu.Lock()
-	if reporter.lruOrder.Len() != auditLRUCapacity {
+	if reporter.lru.Len() != auditLRUCapacity {
 		reporter.mu.Unlock()
-		t.Fatalf("LRU length = %d, want %d", reporter.lruOrder.Len(), auditLRUCapacity)
+		t.Fatalf("LRU length = %d, want %d", reporter.lru.Len(), auditLRUCapacity)
 	}
-	if _, ok := reporter.lru["seed.example.com"]; ok {
+	if reporter.lru.Contains("seed.example.com") {
 		reporter.mu.Unlock()
 		t.Fatal("seed still in LRU after capacity eviction")
 	}
@@ -213,19 +201,16 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		t.Fatalf("queue after LRU fill: len=%d first=%q last=%q", len(queue), queue[0], queue[len(queue)-1])
 	}
 
-	// An evicted host is treated as a first observation even within 60s and
-	// evicts the least recently observed remaining host.
 	reporter.Observe("seed.example.com")
 	reporter.mu.Lock()
-	_, seedInLRU := reporter.lru["seed.example.com"]
-	_, h1InLRU := reporter.lru["h0001.example.com"]
-	lruLen := reporter.lruOrder.Len()
+	seedInLRU := reporter.lru.Contains("seed.example.com")
+	h1InLRU := reporter.lru.Contains("h0001.example.com")
+	lruLen := reporter.lru.Len()
 	reporter.mu.Unlock()
 	if !seedInLRU || h1InLRU || lruLen != auditLRUCapacity {
 		t.Fatalf("LRU after re-observing evicted host: seed=%v h0001=%v len=%d", seedInLRU, h1InLRU, lruLen)
 	}
 
-	// Fill past the queue capacity; the oldest entries are discarded.
 	const extra = 2100
 	for i := 1; i <= extra; i++ {
 		reporter.Observe(fmt.Sprintf("q%04d.example.com", i))
@@ -238,15 +223,13 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		t.Fatalf("bounded queue ends: first=%q last=%q", queue[0], queue[len(queue)-1])
 	}
 
-	// Clear resets the generation, LRU and queue; the previously evicted host
-	// is reported again as a first observation.
 	reporter.mu.Lock()
 	genBefore := reporter.generation
 	reporter.mu.Unlock()
 	reporter.Clear()
 	reporter.mu.Lock()
-	if reporter.generation != genBefore+1 || reporter.lruOrder.Len() != 0 || reporter.queue.Len() != 0 || reporter.inflight != nil {
-		gen, lruLen, qLen, inflight := reporter.generation, reporter.lruOrder.Len(), reporter.queue.Len(), reporter.inflight != nil
+	if reporter.generation != genBefore+1 || reporter.lru.Len() != 0 || len(reporter.queue) != 0 || reporter.inflight != nil {
+		gen, lruLen, qLen, inflight := reporter.generation, reporter.lru.Len(), len(reporter.queue), reporter.inflight != nil
 		reporter.mu.Unlock()
 		t.Fatalf("state after Clear: gen=%d lru=%d queue=%d inflight=%v", gen, lruLen, qLen, inflight)
 	}
@@ -256,7 +239,7 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 	reporter.Observe("h0001.example.com")
 	waitFor(t, 5*time.Second, "cleared reporter reports host again", func() bool {
 		reporter.mu.Lock()
-		q, inflight := reporter.queue.Len(), reporter.inflight != nil
+		q, inflight := len(reporter.queue), reporter.inflight != nil
 		reporter.mu.Unlock()
 		return reportCalls.Load() > callsBefore && q == 1 && !inflight
 	})
@@ -335,7 +318,7 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	waitFor(t, 5*time.Second, "inflight state cleared", func() bool {
 		reporter.mu.Lock()
 		defer reporter.mu.Unlock()
-		return reporter.inflight == nil && reporter.queue.Len() == 0 && reporter.lruOrder.Len() == 0
+		return reporter.inflight == nil && len(reporter.queue) == 0 && reporter.lru.Len() == 0
 	})
 	reporter.mu.Lock()
 	genAfter := reporter.generation
@@ -343,7 +326,6 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	if genAfter != genBefore+1 {
 		t.Fatalf("generation = %d, want %d", genAfter, genBefore+1)
 	}
-	// The canceled old batch must not be re-enqueued after Clear.
 	time.Sleep(50 * time.Millisecond)
 	if q := reporterQueueSlice(reporter); len(q) != 0 {
 		t.Fatalf("old inflight batch requeued after Clear: %v", q)
@@ -389,8 +371,6 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer audit.Close()
-	// Write one row so the WAL contains frames; an open read transaction then
-	// makes the cleanup checkpoint fail and pauses audit writes.
 	if err := audit.Report([]string{"warm.example.com"}); err != nil {
 		t.Fatalf("warmup audit report: %v", err)
 	}
@@ -445,7 +425,7 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 	waitFor(t, 5*time.Second, "paused error seen and requeued", func() bool {
 		reporter.mu.Lock()
 		defer reporter.mu.Unlock()
-		return pausedSeen.Load() && reporter.queue.Len() == 1 && reporter.inflight == nil
+		return pausedSeen.Load() && len(reporter.queue) == 1 && reporter.inflight == nil
 	})
 	if hosts, err := audit.Hosts(); err != nil {
 		t.Fatal(err)
@@ -527,7 +507,6 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 
 	reporter.Observe("slow.example.com")
 	waitFor(t, 5*time.Second, "report in flight", func() bool { return reporterInflight(reporter) })
-	// Give the daemon handler time to reach the locked SQLite write.
 	time.Sleep(50 * time.Millisecond)
 	if !reporterInflight(reporter) {
 		t.Fatal("report was not blocked by the SQLite write lock")

@@ -1,6 +1,7 @@
 package layout
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,14 +10,12 @@ import (
 	"path/filepath"
 )
 
-// DefaultAgentSettings is written to <AgentDir>/settings.json on the first start (DESIGN 4.3).
 const DefaultAgentSettings = `{
   "quietStartup": true,
   "defaultProjectTrust": "never"
 }
 `
 
-// AgentsTemplate is written to the workspace when it is empty (DESIGN 4.4).
 const AgentsTemplate = `# 记忆
 
 ## 用途
@@ -34,7 +33,6 @@ const AgentsTemplate = `# 记忆
 <!-- 犯过的错误与修复方式 -->
 `
 
-// ClassifierTemplate is written to the workspace when it is empty (DESIGN 4.4).
 const ClassifierTemplate = `# classifier 补充规则
 
 <!-- 只有管理员发起的回合可以修改本文件。这里的规则在 member 回合中补充模型判断的标准，修改后下一轮生效。 -->
@@ -44,21 +42,15 @@ const ClassifierTemplate = `# classifier 补充规则
 ## 禁止成员进行的操作
 `
 
-// Owner tells who owns a directory or file that the daemon creates.
 type Owner int
 
 const (
-	// OwnerRoot is root:root.
 	OwnerRoot Owner = iota
-	// OwnerBearbot is bearbot:bearbot.
 	OwnerBearbot
-	// OwnerGateway is bearbot-gw:bearbot-gw.
 	OwnerGateway
-	// OwnerRootGatewayGroup is root:bearbot-gw (the socket directory, where the gateway creates its sockets).
 	OwnerRootGatewayGroup
 )
 
-// IDs returns the uid and gid of the owner.
 func (u *Users) IDs(o Owner) (uid, gid uint32) {
 	switch o {
 	case OwnerBearbot:
@@ -72,15 +64,12 @@ func (u *Users) IDs(o Owner) (uid, gid uint32) {
 	}
 }
 
-// DirSpec is a directory with the owner and mode the daemon enforces at startup.
 type DirSpec struct {
 	Path  string
 	Owner Owner
 	Mode  os.FileMode
 }
 
-// Dirs lists the directories of DESIGN 4.3-4.5 in creation order (parents first). The three mount points must
-// exist; the others are created when missing. The Python virtual environment is handled separately.
 func (p Paths) Dirs() []DirSpec {
 	return []DirSpec{
 		{p.ProfileDir, OwnerRoot, 0o755},
@@ -98,28 +87,18 @@ func (p Paths) Dirs() []DirSpec {
 		{p.ChecksDir, OwnerRoot, 0o755},
 		{p.WorkspaceDir, OwnerBearbot, os.ModeSetgid | 0o770},
 		{p.ConfigDir, OwnerRoot, 0o700},
-		// The gateway (group bearbot-gw) creates its sockets here; bearbot may only enter it. The sticky bit keeps
-		// the gateway from removing the daemon's sockets.
 		{p.RunDir, OwnerRootGatewayGroup, os.ModeSticky | 0o771},
 	}
 }
 
-// VenvDir is the DirSpec of the Python virtual environment directory.
 func (p Paths) VenvDir() DirSpec { return DirSpec{p.PythonVenv, OwnerBearbot, 0o775} }
 
-// InitResult tells what Init created.
 type InitResult struct {
-	CreatedDirs    []string
-	WroteSettings  bool
-	WroteTemplates bool
-	CreatedVenv    bool
-	// PythonVersion is sys.version of the virtual environment (equal to the image's interpreter).
-	PythonVersion string
+	CreatedDirs                                []string
+	WroteSettings, WroteTemplates, CreatedVenv bool
+	PythonVersion                              string
 }
 
-// Init runs DESIGN 5.2 step 2: check the mount points, create missing directories and correct owners and modes,
-// write the default agent/settings.json on the first start, write the AGENTS.md and CLASSIFIER.md templates into
-// an empty workspace, create the Python virtual environment on the first start, and check the Python version.
 func Init(ctx context.Context, p Paths, u *Users) (*InitResult, error) {
 	for _, mp := range []string{p.ProfileDir, p.WorkspaceDir, p.ConfigDir} {
 		info, err := os.Lstat(mp)
@@ -143,7 +122,6 @@ func Init(ctx context.Context, p Paths, u *Users) (*InitResult, error) {
 			res.CreatedDirs = append(res.CreatedDirs, d.Path)
 		}
 	}
-
 	if _, err := os.Lstat(p.AgentSettingsFile); errors.Is(err, os.ErrNotExist) {
 		if err := WriteNewFile(p.AgentSettingsFile, []byte(DefaultAgentSettings), 0o664, OwnerBearbot, u); err != nil {
 			return nil, err
@@ -152,36 +130,27 @@ func Init(ctx context.Context, p Paths, u *Users) (*InitResult, error) {
 	} else if err != nil {
 		return nil, fmt.Errorf("无法访问 %s：%w", p.AgentSettingsFile, err)
 	}
-
 	empty, err := dirEmpty(p.WorkspaceDir)
 	if err != nil {
 		return nil, err
 	}
 	if empty {
-		if err := WriteNewFile(p.AgentsMD, []byte(AgentsTemplate), 0o664, OwnerBearbot, u); err != nil {
-			return nil, err
-		}
-		if err := WriteNewFile(p.ClassifierMD, []byte(ClassifierTemplate), 0o664, OwnerBearbot, u); err != nil {
-			return nil, err
+		for _, t := range [][2]string{{p.AgentsMD, AgentsTemplate}, {p.ClassifierMD, ClassifierTemplate}} {
+			if err := WriteNewFile(t[0], []byte(t[1]), 0o664, OwnerBearbot, u); err != nil {
+				return nil, err
+			}
 		}
 		res.WroteTemplates = true
 	}
-
-	created, err := ensureVenv(ctx, p, u)
-	if err != nil {
+	if res.CreatedVenv, err = ensureVenv(ctx, p, u); err != nil {
 		return nil, err
 	}
-	res.CreatedVenv = created
-	version, err := CheckPython(ctx, p, u)
-	if err != nil {
+	if res.PythonVersion, err = CheckPython(ctx, p, u); err != nil {
 		return nil, err
 	}
-	res.PythonVersion = version
 	return res, nil
 }
 
-// EnsureDir creates d.Path when it is missing (its parent must exist), then sets owner and mode. An existing entry
-// that is not a directory (including a symlink) is an error. It reports whether the directory was created.
 func EnsureDir(d DirSpec, u *Users) (bool, error) {
 	created := false
 	info, err := os.Lstat(d.Path)
@@ -206,20 +175,16 @@ func EnsureDir(d DirSpec, u *Users) (bool, error) {
 	return created, nil
 }
 
-// WriteNewFile creates path (it must not exist; a final symlink is never followed), writes data, and sets mode and
-// owner through the open descriptor, so nothing touches the path after it was created (in a directory bearbot owns,
-// the entry may be replaced by a symlink meanwhile).
 func WriteNewFile(path string, data []byte, mode os.FileMode, owner Owner, u *Users) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("创建 %s 失败：%w", path, err)
 	}
+	uid, gid := u.IDs(owner)
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return fmt.Errorf("写入 %s 失败：%w", path, err)
 	}
-	// The owner first, then the mode: a chown by root clears set-id bits.
-	uid, gid := u.IDs(owner)
 	if err := u.FchownIDs(f, uid, gid); err != nil {
 		f.Close()
 		return err
@@ -228,11 +193,7 @@ func WriteNewFile(path string, data []byte, mode os.FileMode, owner Owner, u *Us
 		f.Close()
 		return fmt.Errorf("修改 %s 的权限失败：%w", path, err)
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	if err := f.Close(); err != nil {
+	if err := cmp.Or(f.Sync(), f.Close()); err != nil {
 		return fmt.Errorf("写入 %s 失败：%w", path, err)
 	}
 	return nil

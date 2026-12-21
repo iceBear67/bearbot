@@ -1,7 +1,3 @@
-// Telegram updates through the real Telegram adapter of the gateway, fed with processUpdate(update,
-// { deduplicate: false }), the call its polling loop makes for every update (chat-platforms.md 5.2), on a real Chat
-// with the gateway's Ingest, Commands, Repo and database. No network: the Bot API base URL points at a closed local
-// port, so getMe, polling and replies fail and are only logged.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { encodeCallbackData } from "@chat-adapter/shared";
@@ -67,7 +63,6 @@ beforeAll(async () => {
       platforms: { telegram: { botToken: "123456:offline-test-token" } },
     }),
   );
-  // The same objects main.ts builds; the sockets are not opened, so bearbotd counts as not connected.
   const logger = createLogger("silent");
   const chatLogger = toChatLogger(logger);
   db = openDb(cfg.database);
@@ -120,7 +115,6 @@ beforeEach(() => {
   repo.setClassifierEnabled(true, "test");
 });
 
-/** Feeds one message update and waits for the handlers. */
 async function feed(message: Omit<TelegramMessage, "message_id" | "date"> & { message_id?: number }): Promise<TelegramMessage> {
   const full: TelegramMessage = { message_id: messageId++, date: Math.floor(Date.now() / 1000), ...message };
   const tasks = (platforms.telegram as unknown as UpdateFeed).processUpdate({ update_id: updateId++, message: full }, { deduplicate: false });
@@ -128,7 +122,6 @@ async function feed(message: Omit<TelegramMessage, "message_id" | "date"> & { me
   return full;
 }
 
-/** A message that starts with a bot command entity, as Telegram sends it for "/bb ...". */
 function command(text: string): Pick<TelegramMessage, "text" | "entities"> {
   return { text, entities: [{ type: "bot_command", offset: 0, length: 3 }] };
 }
@@ -136,12 +129,10 @@ function command(text: string): Pick<TelegramMessage, "text" | "entities"> {
 const ALICE: TelegramUser = { id: 111, is_bot: false, first_name: "Alice" };
 const TOPIC_CREATOR: TelegramUser = { id: 999, is_bot: false, first_name: "Creator" };
 const BOB: TelegramUser = { id: 555, is_bot: false, first_name: "Bob" };
-// The fake senders Telegram puts into `from` for messages sent on behalf of a chat; the same in every chat.
 const GROUP_ANONYMOUS_BOT: TelegramUser = { id: 1087968824, is_bot: true, first_name: "Group", username: "GroupAnonymousBot" };
 const CHANNEL_BOT: TelegramUser = { id: 136817688, is_bot: true, first_name: "Channel", username: "Channel_Bot" };
 const FORUM = { id: -100777, type: "supergroup" as const, title: "forum", is_forum: true };
 
-/** Admin identities, sorted (admins added within the same millisecond have no fixed order). */
 function admins(): string[] {
   return repo.adminIdentities().sort();
 }
@@ -165,7 +156,6 @@ test("an admin can detach a group from a private chat or detach the current grou
 test("in a forum topic only an explicit reply selects the user for /bb admin add", async () => {
   repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   const root = { message_id: 7, date: 1, chat: FORUM, from: TOPIC_CREATOR, text: "topic" };
-  // Not a reply: Telegram still sets reply_to_message to the topic's first message.
   const inTopic = { chat: FORUM, from: ALICE, is_topic_message: true, message_thread_id: 7, reply_to_message: root };
   await feed({ ...inTopic, ...command("/bb admin add") });
   await feed({ ...inTopic, text: "/bb@bearbot admin add" });
@@ -214,14 +204,12 @@ test("!steer of an admin triggers without a mention and keeps entities as markdo
   });
   repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   await feed({ chat: group, from: ALICE, text: "!steer 换成表格" });
-  // The link entity covers "这个文档" (UTF-16 offset 8); the body has it as markdown, like the text of other messages.
   await feed({
     chat: group,
     from: ALICE,
     text: "!steer 按这个文档改",
     entities: [{ type: "text_link", offset: 8, length: 4, url: "https://example.com/doc" }],
   });
-  // "!steer" itself in bold: the body cannot be taken from the parsed text, the admin is told (the reply fails here).
   await feed({ chat: group, from: ALICE, text: "!steer 加粗的命令", entities: [{ type: "bold", offset: 0, length: 6 }] });
   await feed({ chat: group, from: ALICE, text: "!steer 编辑过", edit_date: Math.floor(Date.now() / 1000) });
   await feed({ chat: group, from: BOB, text: "!steer 我也要插入" });
@@ -243,26 +231,22 @@ test("a message sent on behalf of a chat has the chat as sender, not the shared 
   const legit = { id: -100111, type: "supergroup" as const, title: "legit" };
   const other = { id: -100222, type: "supergroup" as const, title: "attacker" };
 
-  // An admin of "legit" claims a token while posting anonymously.
   const { token } = tokens.create(600_000);
   await feed({ chat: legit, sender_chat: legit, from: GROUP_ANONYMOUS_BOT, text: token });
   expect(admins()).toEqual(["telegram:chat:-100111"]);
   expect(repo.adminRow("telegram:chat:-100111")).toMatchObject({ displayName: "legit", notifyThread: "telegram:-100111" });
 
-  // An anonymous admin of another group is not that admin: no /bb, as a slash command or as plain text.
   await feed({ chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, ...command("/bb classifier off") });
   await feed({ chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, text: "/bb@bearbot classifier off" });
   expect(repo.classifier().enabled).toBe(true);
   await feed({ chat: legit, sender_chat: legit, from: GROUP_ANONYMOUS_BOT, ...command("/bb classifier off") });
   expect(repo.classifier().enabled).toBe(false);
 
-  // Reply-based /bb admin add on an anonymous message adds that chat.
   repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   const anonymous = { message_id: 30, date: 1, chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, text: "我是匿名管理员" };
   await feed({ chat: other, from: ALICE, reply_to_message: anonymous, ...command("/bb admin add") });
   expect(admins()).toEqual(["telegram:111", "telegram:chat:-100111", "telegram:chat:-100222"]);
 
-  // In a bound channel: sender, role and replyTo come from sender_chat.
   repo.putBinding({
     channelId: "telegram:-100111",
     platform: "telegram",
@@ -316,7 +300,6 @@ test("Telegram callback_query emits a standalone action notification without wri
 
   const countBefore = log.inboundAfter(0, 1000).length;
 
-  // Bound group channel: delivered as standalone action notification.
   await feedCallback(group, BOB, 77, "approve", "42");
   const groupAction = await peer.waitNotification("action", (a) => a.actionId === "approve" && a.thread === "telegram:-100555");
   expect(groupAction).toMatchObject({
@@ -329,7 +312,6 @@ test("Telegram callback_query emits a standalone action notification without wri
     sender: { id: "telegram:555", name: "Bob", role: "member", isBot: false },
   });
 
-  // Unbound admin notify_thread: also delivered.
   await feedCallback(dm, ALICE, 88, "ack_alert");
   const dmAction = await peer.waitNotification("action", (a) => a.actionId === "ack_alert");
   expect(dmAction).toMatchObject({
@@ -342,7 +324,6 @@ test("Telegram callback_query emits a standalone action notification without wri
   });
   expect(dmAction.value).toBeUndefined();
 
-  // Unbound non-notify channel is ignored, and non-running agent state drops live actions.
   await feedCallback(unbound, BOB, 99, "ignored_unbound", "1");
   agentState.update("draining", null);
   await feedCallback(group, BOB, 100, "ignored_draining", "2");

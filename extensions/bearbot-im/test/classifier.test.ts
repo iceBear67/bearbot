@@ -20,7 +20,6 @@ import { piToolInfos, removeTempDirs, tempDir } from "./helpers.ts";
 
 afterAll(removeTempDirs);
 
-// A workspace extension that registers tools under the names of pi's own tools.
 const OVERRIDE = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -45,7 +44,6 @@ let outside: string;
 let piTools: ToolInfo[];
 let overriddenTools: ToolInfo[];
 
-/** The registered tool of that name in the real pi of the agent process (bearbot-im loaded). */
 function tool(name: string, list: ToolInfo[] = piTools): ToolInfo {
   const found = list.find((entry) => entry.name === name);
   if (!found) throw new Error(`pi 中没有注册工具 ${name}：${list.map((entry) => entry.name).join(", ")}`);
@@ -129,7 +127,6 @@ describe("built-in rules", () => {
     expect(builtinDecision("codemode", { code: "1" }, workspace, workspace, tool("codemode"))).toMatchObject({ kind: "allow" });
     expect(builtinDecision("im_delete", { ref: "console:main|1" }, workspace, workspace, tool("im_delete")).kind).toBe("model");
     expect(builtinDecision("bash", {}, workspace, workspace, tool("bash")).kind).toBe("model");
-    // Tools that are not registered (for example an MCP server that is not connected) have no ToolInfo.
     for (const name of ["mcp__srv__ping", "my_tool"]) {
       expect(builtinDecision(name, {}, workspace, workspace, undefined).kind).toBe("model");
     }
@@ -141,7 +138,6 @@ describe("built-in rules", () => {
       expect(registered.sourceInfo.path).not.toMatch(/^builtin:/);
       expect(builtinDecision(name, { path: "docs/a.md" }, workspace, workspace, registered)).toEqual({ kind: "model" });
     }
-    // The pi tools that the extension did not replace keep their built-in rule.
     expect(builtinDecision("ls", { path: "docs" }, workspace, workspace, tool("ls", overriddenTools))).toMatchObject({ kind: "allow" });
     expect(builtinDecision("ls", { path: "profile-link" }, workspace, workspace, tool("ls", overriddenTools))).toMatchObject({ kind: "deny" });
   });

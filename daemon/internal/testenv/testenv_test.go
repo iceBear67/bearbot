@@ -42,7 +42,6 @@ func TestNewLayout(t *testing.T) {
 			t.Errorf("%s: %v", d, err)
 		}
 	}
-	// An environment created in a subtest is removed when the subtest ends (its cleanups ran when t.Run returned).
 	var root string
 	t.Run("removed after test", func(t *testing.T) {
 		root = New(t).Root

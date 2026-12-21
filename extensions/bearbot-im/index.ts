@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CONNECT_EVENT, getBridge } from "./src/bridge.ts";
 import { registerTools } from "./src/tools.ts";
@@ -15,20 +16,21 @@ export default function bearbotIm(pi: ExtensionAPI): void {
   const generation = bridge.attach();
 
   pi.events.on(CONNECT_EVENT, (data) => bridge.connectExtension(generation, data));
-
   pi.on("project_trust", (event) => bridge.projectTrust(event.cwd));
   pi.on("resources_discover", () => ({ skillPaths: bridge.skillPaths }));
   pi.on("session_start", (_event, ctx) => bridge.onSessionStart(generation, pi, ctx));
   pi.on("session_shutdown", (event) => bridge.onSessionShutdown(generation, event));
-  pi.on("input", (event) => bridge.onInput(event));
+  pi.on("input", (event) => bridge.dispatcher.onInput(event));
   pi.on("before_agent_start", (event, ctx) => bridge.onBeforeAgentStart(event, ctx));
-  pi.on("agent_start", () => bridge.onAgentStart());
-  pi.on("message_start", (event) => bridge.onMessageStart(event));
-  pi.on("message_end", (event) => bridge.onMessageEnd(event));
+  pi.on("agent_start", () => bridge.dispatcher.onAgentStart());
+  pi.on("message_start", (event) => bridge.dispatcher.onMessageStart(event));
+  pi.on("message_end", (event) => {
+    if (event.message.role === "assistant") bridge.dispatcher.onAssistantMessage(event.message as AssistantMessage);
+  });
   pi.on("agent_settled", (event) => bridge.onAgentSettled(event));
   pi.on("session_compact", (event) => bridge.onSessionCompact(event));
-  pi.on("session_compact_failed", () => bridge.kick());
-  pi.on("tool_call", (event, ctx) => bridge.onToolCall(event, ctx));
+  pi.on("session_compact_failed", () => bridge.dispatcher.kick());
+  pi.on("tool_call", (event, ctx) => bridge.classifier.onToolCall(event, ctx));
 
-  registerTools(pi, bridge.toolsHost);
+  registerTools(pi, bridge);
 }

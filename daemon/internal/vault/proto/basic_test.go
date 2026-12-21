@@ -82,10 +82,9 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 		t.Fatalf("叶证书主机名校验失败：%v", err)
 	}
 
-	// Expired and near-expiry entries are reissued while valid entries stay cached.
 	ca.mu.Lock()
-	el := ca.entries["example.com"]
-	el.Value.(*leafEntry).expiresAt = time.Now().UTC().Add(-time.Minute)
+	entry, _ := ca.cache.Peek("example.com")
+	entry.expiresAt = time.Now().UTC().Add(-time.Minute)
 	ca.mu.Unlock()
 	renewedExpired, err := ca.LeafCertificate("example.com")
 	if err != nil {
@@ -99,8 +98,8 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 	}
 
 	ca.mu.Lock()
-	el = ca.entries["example.com"]
-	el.Value.(*leafEntry).expiresAt = time.Now().UTC().Add(leafRenewBefore / 2)
+	entry, _ = ca.cache.Peek("example.com")
+	entry.expiresAt = time.Now().UTC().Add(leafRenewBefore / 2)
 	ca.mu.Unlock()
 	renewedSoon, err := ca.LeafCertificate("example.com")
 	if err != nil {
@@ -117,7 +116,6 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 		t.Fatal("有效叶证书应继续复用缓存")
 	}
 
-	// Concurrent issuance and bounded cache eviction.
 	const workers = 64
 	const perWorker = 40
 	var wg sync.WaitGroup
@@ -223,8 +221,6 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 	jsonSecret := strings.Trim(string(jsonRaw), `"`)
 	basicSent := base64.StdEncoding.EncodeToString([]byte(secret + ":pass"))
 	reqBody := fmt.Sprintf(`{"secret":%q}`, dummy)
-	// The placeholder is substituted as a JSON string value by the vault
-	// JSON encoder.
 	reqBody = fmt.Sprintf(`{"secret":"%s"}`, dummy)
 	req := fmt.Sprintf("POST /api/v1/%s/item?first=1&q=%s&last=2 HTTP/1.1\r\n"+
 		"Host: plain.example.test\r\n"+

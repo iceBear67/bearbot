@@ -89,7 +89,6 @@ function toolExtension(tools: string[], commands: string[], reportTools: boolean
 	].join("\n");
 }
 
-// pi started like the agent process (built-in extensions enabled, explicit tool allowlist), without bearbot-im.
 function startPi(root: string, extensions: string[]): PiRpc {
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir);

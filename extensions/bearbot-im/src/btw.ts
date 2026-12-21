@@ -12,10 +12,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { escapeAttr, escapeText } from "./render.ts";
 
-// `!bb <问题>` (DESIGN 7.11): a separate pi session, started from the main session's context of this moment, answers
-// a question about the work in progress without interrupting the main session. It follows `/btw:ask` of the pi-btw
-// package: an in-memory child session seeded with the main session's messages, with pi's read-only tools only.
-
 /** Calls in the btw session do not pass the classifier, so it gets pi's read-only built-in tools only. */
 export const BTW_TOOLS = ["read", "grep", "find", "ls"];
 
@@ -25,7 +21,7 @@ export interface BtwRequest {
   sender: { identity: string; name: string };
 }
 
-function nonEmptyString(value: unknown, name: string): string {
+function nonEmpty(value: unknown, name: string): string {
   if (typeof value !== "string" || value === "") throw new Error(`btw 请求的 ${name} 必须是非空字符串`);
   return value;
 }
@@ -34,34 +30,23 @@ export function parseBtwRequest(params: unknown): BtwRequest {
   const p = (params ?? {}) as Record<string, unknown>;
   const sender = (p.sender ?? {}) as Record<string, unknown>;
   return {
-    question: nonEmptyString(p.question, "question"),
-    thread: nonEmptyString(p.thread, "thread"),
-    sender: { identity: nonEmptyString(sender.identity, "sender.identity"), name: nonEmptyString(sender.name, "sender.name") },
+    question: nonEmpty(p.question, "question"),
+    thread: nonEmpty(p.thread, "thread"),
+    sender: { identity: nonEmpty(sender.identity, "sender.identity"), name: nonEmpty(sender.name, "sender.name") },
   };
 }
 
-export function btwPromptText(request: BtwRequest): string {
-  const from = `${request.sender.name} (${request.sender.identity})`;
-  return `<bearbot-btw from="${escapeAttr(from)}">${escapeText(request.question)}</bearbot-btw>`;
-}
+export const btwPromptText = (request: BtwRequest): string =>
+  `<bearbot-btw from="${escapeAttr(`${request.sender.name} (${request.sender.identity})`)}">${escapeText(request.question)}</bearbot-btw>`;
 
-/**
- * The main session's messages up to now: what is finished of the current turn is already in the session. System
- * messages also declare the main session's tools; without these declarations the btw session declares only its own.
- */
-export function btwSeedMessages(ctx: ExtensionContext): Message[] {
-  const messages = buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages as Message[];
-  return messages.map((message) => {
-    if (message.role !== "system") return message;
-    const { toolsAdded: _added, toolsRemoved: _removed, ...rest } = message;
+/** The main session's messages up to now, stripping system-message tool declarations so btw keeps only its own tools. */
+export const btwSeedMessages = (ctx: ExtensionContext): Message[] =>
+  (buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages as Message[]).map((m) => {
+    if (m.role !== "system") return m;
+    const { toolsAdded: _a, toolsRemoved: _r, ...rest } = m;
     return rest;
   });
-}
 
-/**
- * The child session's model runtime reads auth.json and models.json like the agent's; a provider registered by an
- * extension (pi.registerProvider) and a runtime API key exist only in the agent's runtime, so they are carried over.
- */
 async function modelRuntimeOptions(ctx: ExtensionContext, provider: string): Promise<Pick<CreateAgentSessionOptions, "modelRuntime">> {
   const registry = ctx.modelRegistry;
   const nativeProvider = registry.getRegisteredNativeProvider(provider);
@@ -80,7 +65,6 @@ async function modelRuntimeOptions(ctx: ExtensionContext, provider: string): Pro
   return { modelRuntime };
 }
 
-/** No extensions, skills, prompt templates or AGENTS files; the main session's current prompt plus prompt/btw.md. */
 function resourceLoader(systemPrompt: string, instructions: string): ResourceLoader {
   const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
   return {
@@ -98,33 +82,17 @@ function resourceLoader(systemPrompt: string, instructions: string): ResourceLoa
   };
 }
 
-function answerText(message: AssistantMessage): string {
-  return message.content
-    .flatMap((block) => (block.type === "text" ? [block.text] : []))
-    .join("\n")
-    .trim();
-}
-
-type BtwPending = { aborted: boolean };
-
 export class Btw {
   private readonly running = new Set<AgentSession>();
-  private readonly pending = new Set<BtwPending>();
+  private readonly pending = new Set<{ aborted: boolean }>();
 
-  constructor(
-    private readonly deps: {
-      ctx: () => ExtensionContext | null;
-      /** prompt/btw.md with its placeholders filled. */
-      instructions: string;
-    },
-  ) {}
+  constructor(private readonly deps: { ctx: () => ExtensionContext | null; instructions: string }) {}
 
   async answer(request: BtwRequest): Promise<string> {
     const ctx = this.deps.ctx();
     if (!ctx) throw new Error("pi 的运行时当前不可用");
-    const model = ctx.model;
-    if (!model) throw new Error("agent 当前没有选择模型");
-    const reqState: BtwPending = { aborted: false };
+    if (!ctx.model) throw new Error("agent 当前没有选择模型");
+    const reqState = { aborted: false };
     this.pending.add(reqState);
     let session: AgentSession;
     try {
@@ -135,9 +103,9 @@ export class Btw {
       ({ session } = await createAgentSession({
         cwd: ctx.cwd,
         sessionManager,
-        model,
+        model: ctx.model,
         ...(ctx.thinkingLevel !== undefined ? { thinkingLevel: ctx.thinkingLevel } : {}),
-        ...(await modelRuntimeOptions(ctx, model.provider)),
+        ...(await modelRuntimeOptions(ctx, ctx.model.provider)),
         tools: [...BTW_TOOLS],
         resourceLoader: resourceLoader(ctx.getSystemPrompt(), this.deps.instructions),
       }));
@@ -157,7 +125,7 @@ export class Btw {
       const message = last as AssistantMessage;
       if (message.stopReason === "aborted") throw new Error("btw 会话被中止");
       if (message.stopReason === "error") throw new Error(message.errorMessage ?? "模型调用出错");
-      const text = answerText(message);
+      const text = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
       if (text === "") throw new Error("模型没有给出文字回答");
       return text;
     } finally {
@@ -166,7 +134,6 @@ export class Btw {
     }
   }
 
-  /** The gateway connection closed: the answers could not be delivered any more. */
   abortAll(): void {
     for (const req of this.pending) req.aborted = true;
     for (const session of this.running) void session.abort();

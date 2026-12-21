@@ -10,13 +10,11 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-// eventStream reads the NDJSON records of one GET /v1/bridge/events connection in a goroutine.
 type eventStream struct {
 	ch  chan map[string]any
 	err chan error
 }
 
-// bridgeEvents opens an events connection next to bearbot-im's; it is closed when the test ends.
 func (b *bed) bridgeEvents() *eventStream {
 	b.t.Helper()
 	req, err := http.NewRequest(http.MethodGet, "http://bearbotd/v1/bridge/events", nil)
@@ -47,7 +45,6 @@ func (b *bed) bridgeEvents() *eventStream {
 	return s
 }
 
-// waitFor returns the next record that matches; the test fails when the stream ends or timeout passes.
 func (s *eventStream) waitFor(t *testing.T, what string, timeout time.Duration, match func(map[string]any) bool) map[string]any {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -66,9 +63,6 @@ func (s *eventStream) waitFor(t *testing.T, what string, timeout time.Duration, 
 	}
 }
 
-// TestBridgeEventsStream (contracts 6 GET /v1/bridge/events): an events connection next to bearbot-im's gets the
-// current state first, the extension_error records of the agent process (including the <runtime>
-// send_user_message error of a console message that pi rejects without a model), and every state change.
 func TestBridgeEventsStream(t *testing.T) {
 	b := newBed(t, nil)
 	d := b.start()

@@ -288,13 +288,11 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	rt.ready = true
 	rt.mu.Unlock()
 
-	// 1. Add credential with host a.example.test (version 1, confirmed).
 	res, err := m.Add("cred1", "sec-1", []string{"a.example.test"}, nil, nil, false)
 	if err != nil || !res.Synced {
 		t.Fatalf("Add cred1 = %+v, %v", res, err)
 	}
 
-	// 2. Update to host b.example.test with sync failure -> confirmedSnap remains v1.
 	mu.Lock()
 	failUpdate = true
 	mu.Unlock()
@@ -306,7 +304,6 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 		t.Fatalf("expected Update sync failure, got %+v", res)
 	}
 
-	// 3. Remove immediately: confirmedSnap (v1) != version-1 (2), so must send empty hosts (closeAll).
 	if _, err := m.Remove("cred1"); err != nil {
 		t.Fatalf("Remove cred1: %v", err)
 	}
@@ -318,7 +315,6 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	failUpdate = false
 	mu.Unlock()
 
-	// 4. Test timeout case: Add cred2 (confirmed), Update to c.example.test with timeout, then Remove.
 	res, err = m.Add("cred2", "sec-2", []string{"a.example.test"}, nil, nil, false)
 	if err != nil || !res.Synced {
 		t.Fatalf("Add cred2 = %+v, %v", res, err)

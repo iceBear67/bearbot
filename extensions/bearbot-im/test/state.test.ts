@@ -114,7 +114,6 @@ describe("prompt templates", () => {
     const text = renderPromptTemplate(readFileSync(join(EXTENSION_DIR, "prompt", "bearbot.md"), "utf8"), vars, true);
     const sentence = text.split("\n").find((line) => line.startsWith("`/p/agent/` 中的"));
     expect(sentence).toBeDefined();
-    // The list of the daemon's location check (DESIGN 9.1, daemon/internal/check).
     for (const item of ["extensions/", "skills/", "prompts/", "mcp.json", "AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
       expect(sentence).toContain(`\`${item}\``);
     }

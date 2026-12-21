@@ -53,7 +53,6 @@ export const messageLog = sqliteTable(
     messageId: text("message_id").notNull(),
     payload: text("payload", { mode: "json" }).$type<InboundPayload | OutboundPayload>().notNull(),
     createdAt: integer("created_at").notNull(),
-    // QQ quote index (REFIDX_…) of the message; null on other platforms and when QQ gave none (DESIGN 6.2.2).
     quoteId: text("quote_id"),
   },
   (t) => [
@@ -108,7 +107,6 @@ export const maintenanceNotice = sqliteTable("maintenance_notice", {
   channelId: text("channel_id").primaryKey(),
 });
 
-// chat-sdk StateAdapter tables (DESIGN 6.3). Values are JSON text; expires_at null = no expiry.
 
 export const sdkKv = sqliteTable(
   "sdk_kv",

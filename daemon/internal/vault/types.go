@@ -1,6 +1,3 @@
-// Package vault implements the credential store, compiled credential snapshot,
-// request replacement and response cleaning, host audit storage and management
-// service from VAULT_DESIGN 5, 6.2, 6.4, 6.6 and 10.
 package vault
 
 import (
@@ -10,16 +7,14 @@ import (
 	"fmt"
 	"net"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	// DummyPrefix starts every placeholder token (VAULT_DESIGN 5.1).
 	DummyPrefix = "bbv1_"
-	// DummyLength is the fixed length of a placeholder token.
 	DummyLength = len(DummyPrefix) + 32
 
 	dummyAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
@@ -27,8 +22,6 @@ const (
 
 var dummyEncoding = base32.NewEncoding(dummyAlphabet).WithPadding(base32.NoPadding)
 
-// Credential is one stored credential. Secret is omitted from list and get
-// results unless the caller explicitly asks to reveal it.
 type Credential struct {
 	Name         string    `json:"name"`
 	Secret       string    `json:"secret,omitempty"`
@@ -47,8 +40,6 @@ func (c Credential) clone() Credential {
 	return c
 }
 
-// NewDummy returns a new placeholder token made of "bbv1_" and 32 lower case
-// base32 characters generated from crypto/rand (VAULT_DESIGN 5.1).
 func NewDummy() (string, error) {
 	var raw [20]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -57,84 +48,68 @@ func NewDummy() (string, error) {
 	return DummyPrefix + dummyEncoding.EncodeToString(raw[:]), nil
 }
 
-// ValidDummy reports whether s is a placeholder token in the format of
-// VAULT_DESIGN 5.1.
 func ValidDummy(s string) bool {
 	if len(s) != DummyLength || !strings.HasPrefix(s, DummyPrefix) {
 		return false
 	}
 	for i := len(DummyPrefix); i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7') {
-			continue
+		if c := s[i]; !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return false
 		}
-		return false
 	}
 	return true
+}
+
+func dedupeSorted(items []string, norm func(string) (string, error)) ([]string, error) {
+	if len(items) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		v, err := norm(item)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 func validHostName(name string) bool {
 	if name == "" || len(name) > 253 {
 		return false
 	}
-	for _, label := range strings.Split(name, ".") {
-		if len(label) == 0 || len(label) > 63 {
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			c := label[i]
-			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
-				continue
+		for i := range len(label) {
+			if c := label[i]; !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
 			}
-			return false
 		}
 	}
 	return true
 }
 
-func normalizeHostSuffix(s string) (string, error) {
-	if s == "" {
-		return "", errors.New("主机后缀不能为空")
-	}
-	v := strings.ToLower(s)
-	if strings.HasSuffix(v, ".") {
-		v = v[:len(v)-1]
-	}
-	if !validHostName(v) {
-		return "", fmt.Errorf("主机后缀 %q 不合法", s)
-	}
-	return v, nil
-}
-
-// NormalizeHosts returns the sorted unique lower case host suffix list with
-// trailing dots removed. Every entry must be a legal DNS name (VAULT_DESIGN 5.1).
 func NormalizeHosts(hosts []string) ([]string, error) {
-	if len(hosts) == 0 {
-		return []string{}, nil
-	}
-	seen := make(map[string]struct{}, len(hosts))
-	out := make([]string, 0, len(hosts))
-	for _, host := range hosts {
-		v, err := normalizeHostSuffix(host)
-		if err != nil {
-			return nil, err
+	return dedupeSorted(hosts, func(s string) (string, error) {
+		if s == "" {
+			return "", errors.New("主机后缀不能为空")
 		}
-		if _, ok := seen[v]; ok {
-			continue
+		v := strings.TrimSuffix(strings.ToLower(s), ".")
+		if !validHostName(v) {
+			return "", fmt.Errorf("主机后缀 %q 不合法", s)
 		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	sort.Strings(out)
-	return out, nil
+		return v, nil
+	})
 }
 
-// NormalizeHost normalizes a request host or authority value for matching and
-// audit: removes a numeric port, lower cases the name and removes one trailing
-// dot. IPv6 literals and syntactically invalid names are rejected.
 func NormalizeHost(host string) (string, error) {
 	if host == "" {
 		return "", errors.New("主机为空")
@@ -148,102 +123,55 @@ func NormalizeHost(host string) (string, error) {
 		if err != nil || port == "" {
 			return "", fmt.Errorf("主机 %q 不合法", host)
 		}
-		for i := 0; i < len(port); i++ {
-			if port[i] < '0' || port[i] > '9' {
-				return "", fmt.Errorf("主机 %q 的端口不合法", host)
-			}
-		}
-		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
+		if p, err := strconv.ParseUint(port, 10, 16); err != nil || p == 0 {
 			return "", fmt.Errorf("主机 %q 的端口不合法", host)
 		}
 		s = h
 	}
-	v := strings.ToLower(s)
-	if strings.HasSuffix(v, ".") {
-		v = v[:len(v)-1]
-	}
+	v := strings.TrimSuffix(strings.ToLower(s), ".")
 	if !validHostName(v) {
 		return "", fmt.Errorf("主机 %q 不合法", host)
 	}
 	return v, nil
 }
 
-// NormalizePathPrefixes validates and normalizes path prefix entries: every
-// entry starts with "/", contains no dot segment, query, fragment or control
-// byte, and is cleaned with path.Clean (VAULT_DESIGN 5.1).
 func NormalizePathPrefixes(prefixes []string) ([]string, error) {
-	if len(prefixes) == 0 {
-		return []string{}, nil
-	}
-	seen := make(map[string]struct{}, len(prefixes))
-	out := make([]string, 0, len(prefixes))
-	for _, prefix := range prefixes {
-		if prefix == "" {
-			return nil, errors.New("路径前缀不能为空")
+	return dedupeSorted(prefixes, func(prefix string) (string, error) {
+		switch {
+		case prefix == "":
+			return "", errors.New("路径前缀不能为空")
+		case !strings.HasPrefix(prefix, "/"):
+			return "", fmt.Errorf("路径前缀 %q 必须以 / 开头", prefix)
+		case !validNonControl(prefix):
+			return "", fmt.Errorf("路径前缀 %q 包含控制字符", prefix)
+		case strings.ContainsAny(prefix, "?#\\"):
+			return "", fmt.Errorf("路径前缀 %q 包含非法字符", prefix)
 		}
-		if !strings.HasPrefix(prefix, "/") {
-			return nil, fmt.Errorf("路径前缀 %q 必须以 / 开头", prefix)
-		}
-		for i := 0; i < len(prefix); i++ {
-			c := prefix[i]
-			if c < 0x20 || c == 0x7f {
-				return nil, fmt.Errorf("路径前缀 %q 包含控制字符", prefix)
-			}
-		}
-		if strings.ContainsAny(prefix, "?#\\") {
-			return nil, fmt.Errorf("路径前缀 %q 包含非法字符", prefix)
-		}
-		for _, seg := range strings.Split(prefix, "/") {
+		for seg := range strings.SplitSeq(prefix, "/") {
 			if seg == "." || seg == ".." {
-				return nil, fmt.Errorf("路径前缀 %q 包含 . 或 .. 路径段", prefix)
+				return "", fmt.Errorf("路径前缀 %q 包含 . 或 .. 路径段", prefix)
 			}
 		}
-		cleaned := path.Clean(prefix)
-		if cleaned == "." {
-			cleaned = "/"
+		if cleaned := path.Clean(prefix); cleaned != "." {
+			return cleaned, nil
 		}
-		if _, ok := seen[cleaned]; ok {
-			continue
-		}
-		seen[cleaned] = struct{}{}
-		out = append(out, cleaned)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-func normalizeRequestPath(p string) string {
-	if p == "" {
-		return "/"
-	}
-	if p[0] != '/' {
-		p = "/" + p
-	}
-	cleaned := path.Clean(p)
-	if cleaned == "." {
-		return "/"
-	}
-	return cleaned
-}
-
-func pathPrefixMatches(prefix, requestPath string) bool {
-	if prefix == "/" {
-		return true
-	}
-	if requestPath == prefix {
-		return true
-	}
-	return strings.HasPrefix(requestPath, prefix+"/")
+		return "/", nil
+	})
 }
 
 func pathAllowed(prefixes []string, requestPath string) bool {
 	if len(prefixes) == 0 {
 		return true
 	}
-	p := normalizeRequestPath(requestPath)
+	if !strings.HasPrefix(requestPath, "/") {
+		requestPath = "/" + requestPath
+	}
+	p := path.Clean(requestPath)
+	if p == "." {
+		p = "/"
+	}
 	for _, prefix := range prefixes {
-		if pathPrefixMatches(prefix, p) {
+		if prefix == "/" || p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
 	}
@@ -254,109 +182,66 @@ func validHeaderToken(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		switch c {
-		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func validQueryName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c < 0x20 || c == 0x7f {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
 			return false
 		}
 	}
 	return true
 }
 
-// NormalizePlacements validates and normalizes placement entries. Header names
-// are lower case because HTTP header names are case insensitive; query names
-// keep their case (VAULT_DESIGN 5.1).
-func NormalizePlacements(placements []string) ([]string, error) {
-	if len(placements) == 0 {
-		return []string{}, nil
+func validNonControl(s string) bool {
+	if s == "" {
+		return false
 	}
-	seen := make(map[string]struct{}, len(placements))
-	out := make([]string, 0, len(placements))
-	for _, raw := range placements {
-		if raw == "" {
-			return nil, errors.New("替换位置不能为空")
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
 		}
-		var norm string
+	}
+	return true
+}
+
+func NormalizePlacements(placements []string) ([]string, error) {
+	return dedupeSorted(placements, func(raw string) (string, error) {
 		switch {
-		case raw == "header:*":
-			norm = "header:*"
+		case raw == "":
+			return "", errors.New("替换位置不能为空")
+		case raw == "header:*", raw == "authorization:basic", raw == "query:*", raw == "path", raw == "body":
+			return raw, nil
 		case strings.HasPrefix(raw, "header:"):
 			name := raw[len("header:"):]
 			if name == "" {
-				return nil, fmt.Errorf("替换位置 %q 缺少请求头名称", raw)
-			}
-			if name == "*" {
-				norm = "header:*"
-				break
+				return "", fmt.Errorf("替换位置 %q 缺少请求头名称", raw)
 			}
 			if !validHeaderToken(name) {
-				return nil, fmt.Errorf("替换位置 %q 的请求头名称不合法", raw)
+				return "", fmt.Errorf("替换位置 %q 的请求头名称不合法", raw)
 			}
-			norm = "header:" + strings.ToLower(name)
-		case raw == "authorization:basic":
-			norm = raw
-		case raw == "query:*":
-			norm = raw
+			return "header:" + strings.ToLower(name), nil
 		case strings.HasPrefix(raw, "query:"):
 			name := raw[len("query:"):]
 			if name == "" {
-				return nil, fmt.Errorf("替换位置 %q 缺少查询参数名称", raw)
+				return "", fmt.Errorf("替换位置 %q 缺少查询参数名称", raw)
 			}
-			if !validQueryName(name) {
-				return nil, fmt.Errorf("替换位置 %q 的查询参数名称不合法", raw)
+			if !validNonControl(name) {
+				return "", fmt.Errorf("替换位置 %q 的查询参数名称不合法", raw)
 			}
-			norm = "query:" + name
-		case raw == "path":
-			norm = raw
-		case raw == "body":
-			norm = raw
+			return raw, nil
 		default:
-			return nil, fmt.Errorf("不支持的替换位置 %q", raw)
+			return "", fmt.Errorf("不支持的替换位置 %q", raw)
 		}
-		if _, ok := seen[norm]; ok {
-			continue
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	sort.Strings(out)
-	return out, nil
+	})
 }
 
 type placementFlags struct {
-	all       bool
-	headerAll bool
-	headers   map[string]struct{}
-	queryAll  bool
-	queries   map[string]struct{}
-	basic     bool
-	path      bool
-	body      bool
+	all, headerAll, queryAll, basic, path, body bool
+	headers, queries                            map[string]struct{}
 }
 
 func compilePlacements(normalized []string) (placementFlags, error) {
-	f := placementFlags{
-		headers: make(map[string]struct{}),
-		queries: make(map[string]struct{}),
-	}
+	f := placementFlags{headers: make(map[string]struct{}), queries: make(map[string]struct{})}
 	if len(normalized) == 0 {
 		f.all = true
 		return f, nil
@@ -384,48 +269,22 @@ func compilePlacements(normalized []string) (placementFlags, error) {
 	return f, nil
 }
 
-func (f placementFlags) allowsHeader() bool {
-	return f.all || f.headerAll || len(f.headers) > 0
-}
-
+func (f placementFlags) allowsHeader() bool { return f.all || f.headerAll || len(f.headers) > 0 }
 func (f placementFlags) allowsHeaderName(name string) bool {
-	if f.all || f.headerAll {
-		return true
-	}
 	_, ok := f.headers[strings.ToLower(name)]
-	return ok
+	return f.all || f.headerAll || ok
 }
-
 func (f placementFlags) allowsQueryName(name string) bool {
-	if f.all || f.queryAll {
-		return true
-	}
 	_, ok := f.queries[name]
-	return ok
+	return f.all || f.queryAll || ok
 }
-
 func (f placementFlags) allowsBasic() bool { return f.all || f.basic }
-
-func (f placementFlags) allowsPath() bool { return f.all || f.path }
-
-func (f placementFlags) allowsBody() bool { return f.all || f.body }
+func (f placementFlags) allowsPath() bool  { return f.all || f.path }
+func (f placementFlags) allowsBody() bool  { return f.all || f.body }
 
 func validateSecretForPlacements(secret string, f placementFlags) error {
 	if f.allowsHeader() && strings.ContainsAny(secret, "\r\n\x00") {
 		return errors.New("真实凭据包含回车、换行或 NUL，不能用于请求头位置")
 	}
 	return nil
-}
-
-func validCredentialName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c < 0x20 || c == 0x7f {
-			return false
-		}
-	}
-	return true
 }
