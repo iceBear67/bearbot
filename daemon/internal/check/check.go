@@ -378,7 +378,7 @@ func (c *Checker) Typecheck(ctx context.Context, dir string) (Typecheck, error) 
 	res, err := proc.Run(ctx, proc.RunSpec{
 		Path:       c.Node,
 		Args:       []string{c.Paths.Tsc, "-p", tsconfigPath, "--pretty", "false"},
-		Env:        c.Paths.ToolEnv(),
+		Env:        c.Paths.ToolEnv(c.Config),
 		Dir:        c.Paths.WorkspaceDir,
 		Credential: c.Users.Credential(c.Users.Bearbot),
 		Timeout:    timeout,

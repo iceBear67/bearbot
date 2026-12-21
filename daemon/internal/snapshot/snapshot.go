@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/state"
@@ -121,7 +122,9 @@ const (
 type Repo struct {
 	paths layout.Paths
 	users *layout.Users
-	git   string
+	// cfg is the daemon configuration passed to Open, used for the environment of npm; nil is allowed.
+	cfg *config.Config
+	git string
 	// self is the running executable, which provides HelperCommand.
 	self string
 	// node and npm run npm as `<node> <npm>`: the child PATH starts with directories bearbot can write, so the
@@ -133,9 +136,12 @@ type Repo struct {
 	mu sync.Mutex
 }
 
-// Open prepares access to the repository; it looks up git, node and npm in the daemon's PATH. Call Init before
-// anything else.
-func Open(paths layout.Paths, users *layout.Users) (*Repo, error) {
+// Open prepares access to the repository; it looks up git, node and npm in the daemon's PATH. The optional config
+// supplies the vault environment variables of npm (ToolEnv). Call Init before anything else.
+func Open(paths layout.Paths, users *layout.Users, cfg ...*config.Config) (*Repo, error) {
+	if len(cfg) > 1 {
+		return nil, errors.New("snapshot.Open 最多接受一个配置")
+	}
 	git, err := exec.LookPath("git")
 	if err != nil {
 		return nil, fmt.Errorf("找不到 git 命令：%w", err)
@@ -152,7 +158,11 @@ func Open(paths layout.Paths, users *layout.Users) (*Repo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("找不到 bearbotd 自身的可执行文件：%w", err)
 	}
-	return &Repo{paths: paths, users: users, git: git, self: self, node: node, npm: npm}, nil
+	r := &Repo{paths: paths, users: users, git: git, self: self, node: node, npm: npm}
+	if len(cfg) == 1 {
+		r.cfg = cfg[0]
+	}
+	return r, nil
 }
 
 // gitEnv is added to the environment of every git command of the snapshots.
@@ -1100,7 +1110,7 @@ func (r *Repo) installDeps(ctx context.Context, d npmDir) (string, error) {
 	_, err := proc.RunChecked(ctx, proc.RunSpec{
 		Path:       r.node,
 		Args:       []string{r.npm, d.sub},
-		Env:        r.paths.ToolEnv(),
+		Env:        r.paths.ToolEnv(r.cfg),
 		Dir:        filepath.Join(r.paths.SnapshotWorkTree, d.dir),
 		Credential: r.users.Credential(r.users.Bearbot),
 		Timeout:    NpmTimeout,

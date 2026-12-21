@@ -197,17 +197,19 @@ type AttachedSpec struct {
 // RunAttached runs an interactive command with the caller's stdin, stdout and stderr and without a new session, so
 // it keeps the caller's controlling terminal. Only `bearbotd login` uses it (contracts 2.5).
 func RunAttached(spec AttachedSpec) (ExitStatus, error) {
-	cmd := exec.Command(spec.Path, spec.Args...)
+	cmd, err := newCommand(spec.Path, spec.Args, spec.Credential, false)
+	if err != nil {
+		return ExitStatus{}, fmt.Errorf("启动 %s 失败：%w", spec.Path, err)
+	}
 	cmd.Env = append([]string{}, spec.Env...)
 	cmd.Dir = spec.Dir
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: spec.Credential}
 	if err := cmd.Start(); err != nil {
 		return ExitStatus{}, fmt.Errorf("启动 %s 失败：%w", spec.Path, err)
 	}
-	err := cmd.Wait()
+	err = cmd.Wait()
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
 		return ExitStatus{}, err

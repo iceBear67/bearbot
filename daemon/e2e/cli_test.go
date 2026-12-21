@@ -57,7 +57,7 @@ func TestPythonVersionChange(t *testing.T) {
 	if _, err := proc.RunChecked(ctx, proc.RunSpec{
 		Path:    b.env.Paths.Uv,
 		Args:    []string{"pip", "install", "six==1.17.0"},
-		Env:     append(b.env.Paths.ToolEnv(), "VIRTUAL_ENV="+b.env.Paths.PythonVenv, "UV_LINK_MODE=copy"),
+		Env:     append(b.env.Paths.ToolEnv(nil), "VIRTUAL_ENV="+b.env.Paths.PythonVenv, "UV_LINK_MODE=copy"),
 		Dir:     b.env.Paths.BearbotHome,
 		Timeout: 10 * time.Minute,
 	}); err != nil {
@@ -93,7 +93,7 @@ func TestPythonVersionChange(t *testing.T) {
 	}
 	b.start()
 	b.waitState("running", 90*time.Second)
-	res, err := proc.RunChecked(ctx, proc.RunSpec{Path: b.env.Paths.PythonBin, Args: []string{"-c", "import six, sys; print(six.__version__, sys.version_info[:2])"}, Env: b.env.Paths.ToolEnv(), Dir: "/", Timeout: time.Minute})
+	res, err := proc.RunChecked(ctx, proc.RunSpec{Path: b.env.Paths.PythonBin, Args: []string{"-c", "import six, sys; print(six.__version__, sys.version_info[:2])"}, Env: b.env.Paths.ToolEnv(nil), Dir: "/", Timeout: time.Minute})
 	if err != nil || !strings.HasPrefix(string(res.Stdout), "1.17.0") {
 		t.Fatalf("six in the new environment: %s %v", res.Stdout, err)
 	}

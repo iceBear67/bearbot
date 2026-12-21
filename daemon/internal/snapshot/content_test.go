@@ -666,7 +666,7 @@ func TestDaemonGitHasNoWorkTree(t *testing.T) {
 	}
 	for _, h := range []proc.RunSpec{repo.helperSpec(nil, "scan"), repo.helperSpec(nil, "restore", "--commit="+strings.Repeat("a", 40), "--", pi)} {
 		c := h.Credential
-		if c == nil || c.Uid != 4242 || c.Gid != 4343 || !slices.Equal(c.Groups, []uint32{4343, 5000}) {
+		if c == nil || c.Uid != 4242 || c.Gid != 4343 || c.Groups == nil || len(c.Groups) != 0 {
 			t.Fatalf("helper credential = %+v", c)
 		}
 		if h.Path != self || h.Args[0] != HelperCommand || h.Dir != f.env.Paths.SnapshotWorkTree {

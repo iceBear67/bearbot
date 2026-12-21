@@ -87,7 +87,7 @@ func CreateVenv(ctx context.Context, p Paths, u *Users) error {
 	if err != nil {
 		return fmt.Errorf("找不到镜像中的 Python 解释器 %s：%w", p.Python, err)
 	}
-	env := append(p.ToolEnv(), "UV_LINK_MODE=copy")
+	env := append(p.ToolEnv(nil), "UV_LINK_MODE=copy")
 	spec := p.asBearbot(u, p.Uv, []string{"venv", "--seed", "--python", interpreter, p.PythonVenv}, env, VenvTimeout)
 	if _, err := proc.RunChecked(ctx, spec); err != nil {
 		return fmt.Errorf("创建 Python 虚拟环境 %s 失败：%w", p.PythonVenv, err)
@@ -96,7 +96,7 @@ func CreateVenv(ctx context.Context, p Paths, u *Users) error {
 }
 
 func pythonVersion(ctx context.Context, p Paths, u *Users, python string) (string, error) {
-	spec := p.asBearbot(u, python, []string{"-c", "import sys; print(sys.version)"}, p.ToolEnv(), PythonVersionTimeout)
+	spec := p.asBearbot(u, python, []string{"-c", "import sys; print(sys.version)"}, p.ToolEnv(nil), PythonVersionTimeout)
 	res, err := proc.RunChecked(ctx, spec)
 	if err != nil {
 		return "", err
@@ -194,7 +194,7 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 	}
 	fmt.Fprintf(out, "旧虚拟环境：%s（Python %s）\n", p.PythonVenv, oldVersion)
 
-	spec := p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, sites[0]}, p.ToolEnv(), PythonVersionTimeout)
+	spec := p.asBearbot(u, p.Python, []string{"-c", listPackagesScript, sites[0]}, p.ToolEnv(nil), PythonVersionTimeout)
 	res, err := proc.RunChecked(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("列出旧虚拟环境中的包失败：%w", err)
@@ -237,7 +237,7 @@ func PythonRebuild(ctx context.Context, p Paths, u *Users, out io.Writer) error 
 		for _, pkg := range packages {
 			args = append(args, pkg.Name+"=="+pkg.Version)
 		}
-		env := append(p.ToolEnv(), "VIRTUAL_ENV="+p.PythonVenv, "UV_LINK_MODE=copy")
+		env := append(p.ToolEnv(nil), "VIRTUAL_ENV="+p.PythonVenv, "UV_LINK_MODE=copy")
 		res, err := proc.RunChecked(ctx, p.asBearbot(u, p.Uv, args, env, PipInstallTimeout))
 		if err != nil {
 			return fmt.Errorf("安装旧虚拟环境中的包失败：%w", err)

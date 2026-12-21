@@ -1,0 +1,682 @@
+package vault
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testClock) Set(t time.Time) {
+	c.mu.Lock()
+	c.t = t
+	c.mu.Unlock()
+}
+
+func auditPragmaInt(t *testing.T, store *AuditStore, pragma string) int {
+	t.Helper()
+	var value int
+	if err := store.db.QueryRow("PRAGMA " + pragma).Scan(&value); err != nil {
+		t.Fatalf("PRAGMA %s: %v", pragma, err)
+	}
+	return value
+}
+
+func auditPragmaString(t *testing.T, store *AuditStore, pragma string) string {
+	t.Helper()
+	var value string
+	if err := store.db.QueryRow("PRAGMA " + pragma).Scan(&value); err != nil {
+		t.Fatalf("PRAGMA %s: %v", pragma, err)
+	}
+	return value
+}
+
+func checkAuditFileModes(t *testing.T, path string) {
+	t.Helper()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s is not a regular file", p)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %o, want 0600", p, info.Mode().Perm())
+		}
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestAuditStoreOpenWALAndPermissions(t *testing.T) {
+	oldUmask := syscall.Umask(0o002)
+	defer syscall.Umask(oldUmask)
+
+	path := testDBPath(t, "vault-audit.db")
+	store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatalf("OpenAuditStore: %v", err)
+	}
+	if mode := auditPragmaString(t, store, "journal_mode"); mode != "wal" {
+		t.Fatalf("journal_mode = %q", mode)
+	}
+	if sync := auditPragmaInt(t, store, "synchronous"); sync != 1 {
+		t.Fatalf("synchronous = %d", sync)
+	}
+	if busy := auditPragmaInt(t, store, "busy_timeout"); busy != sqliteBusyTimeout {
+		t.Fatalf("busy_timeout = %d", busy)
+	}
+	checkAuditFileModes(t, path)
+
+	now := time.Unix(1700000000, 0)
+	if _, err := store.UpsertHosts([]string{"example.com"}, now); err != nil {
+		t.Fatal(err)
+	}
+	checkAuditFileModes(t, path)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkAuditFileModes(t, path)
+
+	store, err = OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	hosts, err := store.Hosts()
+	if err != nil || len(hosts) != 1 || hosts[0] != "example.com" {
+		t.Fatalf("hosts after reopen = %v, %v", hosts, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true}); err == nil {
+		t.Fatal("OpenAuditStore accepted mode 0644")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		if _, err := OpenAuditStore(path, AuditOptions{}); err == nil {
+			t.Fatal("default owner check accepted non-root audit database")
+		}
+		reopened, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatalf("SkipOwnerCheck rejected non-root audit database: %v", err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("non strict schema", func(t *testing.T) {
+		badPath := testDBPath(t, "bad-audit.db")
+		createRawDB(t, badPath,
+			`CREATE TABLE audit_hosts (host TEXT PRIMARY KEY, last_seen_at INTEGER NOT NULL)`,
+			createAuditIndexSQL)
+		if _, err := OpenAuditStore(badPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatal("OpenAuditStore accepted non-STRICT audit_hosts")
+		}
+	})
+	t.Run("missing index", func(t *testing.T) {
+		badPath := testDBPath(t, "bad-audit.db")
+		createRawDB(t, badPath, createAuditHostsSQL)
+		if _, err := OpenAuditStore(badPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatal("OpenAuditStore accepted missing audit index")
+		}
+	})
+	t.Run("symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.db")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "audit.db")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenAuditStore(link, AuditOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatal("OpenAuditStore followed symlink")
+		}
+	})
+}
+
+func TestAuditStoreUpsertHostsUniqueAndSorted(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now1 := time.Unix(1700000000, 0)
+	total, err := store.UpsertHosts([]string{"B.example.com.", "a.example.com", "b.example.com", "A.EXAMPLE.com:443"}, now1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 {
+		t.Fatalf("total = %d, want 2", total)
+	}
+	hosts, err := store.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a.example.com", "b.example.com"}
+	if fmt.Sprint(hosts) != fmt.Sprint(want) {
+		t.Fatalf("Hosts = %v, want %v", hosts, want)
+	}
+	var ts int64
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "a.example.com").Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if ts != now1.Unix() {
+		t.Fatalf("a timestamp = %d", ts)
+	}
+	now2 := time.Unix(1700000300, 0)
+	if total, err = store.UpsertHosts([]string{"b.example.com"}, now2); err != nil || total != 2 {
+		t.Fatalf("second upsert = %d, %v", total, err)
+	}
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "b.example.com").Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if ts != now2.Unix() {
+		t.Fatalf("b timestamp = %d", ts)
+	}
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "a.example.com").Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if ts != now1.Unix() {
+		t.Fatalf("a timestamp changed to %d", ts)
+	}
+	if _, err := store.UpsertHosts([]string{"good.example.com", "bad host"}, now2); err == nil {
+		t.Fatal("invalid host accepted")
+	}
+	if count, err := store.Count(); err != nil || count != 2 {
+		t.Fatalf("invalid batch partially wrote: count=%d, %v", count, err)
+	}
+}
+
+func TestAuditStoreRollingCleanup(t *testing.T) {
+	t.Run("24 hours", func(t *testing.T) {
+		path := testDBPath(t, "vault-audit.db")
+		store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		base := time.Unix(1700000000, 0)
+		if _, err := store.UpsertHosts([]string{"old.example.com"}, base.Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertHosts([]string{"edge.example.com"}, base); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertHosts([]string{"recent.example.com"}, base.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RollingCleanup(base.Add(24 * time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		hosts, err := store.Hosts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"edge.example.com", "recent.example.com"}
+		if fmt.Sprint(hosts) != fmt.Sprint(want) {
+			t.Fatalf("Hosts = %v, want %v", hosts, want)
+		}
+	})
+
+	t.Run("50000 rows", func(t *testing.T) {
+		path := testDBPath(t, "vault-audit.db")
+		store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		tOld := time.Unix(1700000000, 0)
+		tNew := tOld.Add(time.Hour)
+		oldHosts := make([]string, 10)
+		for i := range oldHosts {
+			oldHosts[i] = fmt.Sprintf("old-%02d.example.com", i)
+		}
+		if total, err := store.UpsertHosts(oldHosts, tOld); err != nil || total != 10 {
+			t.Fatalf("old upsert = %d, %v", total, err)
+		}
+		newHosts := make([]string, 50000)
+		for i := range newHosts {
+			newHosts[i] = fmt.Sprintf("new-%05d.example.com", i)
+		}
+		if total, err := store.UpsertHosts(newHosts, tNew); err != nil || total != 50010 {
+			t.Fatalf("new upsert = %d, %v", total, err)
+		}
+		cleanupNow := tNew.Add(time.Hour)
+		if err := store.RollingCleanup(cleanupNow); err != nil {
+			t.Fatalf("RollingCleanup: %v", err)
+		}
+		count, err := store.Count()
+		if err != nil || count != 50000 {
+			t.Fatalf("count after trim = %d, %v", count, err)
+		}
+		hosts, err := store.Hosts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hosts) != 50000 || !sort.StringsAreSorted(hosts) {
+			t.Fatalf("hosts len=%d sorted=%v", len(hosts), sort.StringsAreSorted(hosts))
+		}
+		if hosts[0] != "new-00000.example.com" || hosts[len(hosts)-1] != "new-49999.example.com" {
+			t.Fatalf("unexpected host range: first=%q last=%q", hosts[0], hosts[len(hosts)-1])
+		}
+		oldSet := make(map[string]struct{}, len(oldHosts))
+		for _, h := range oldHosts {
+			oldSet[h] = struct{}{}
+		}
+		for _, h := range hosts {
+			if _, ok := oldSet[h]; ok {
+				t.Fatalf("old host %q survived trim", h)
+			}
+		}
+	})
+}
+
+func TestAuditStoreForceCleanupAndVacuum(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	oldUmask := syscall.Umask(0o002)
+	defer syscall.Umask(oldUmask)
+	store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	tOld := time.Unix(1700000000, 0)
+	tNew := tOld.Add(time.Hour)
+	oldHosts := make([]string, 60000)
+	for i := range oldHosts {
+		oldHosts[i] = fmt.Sprintf("old-%05d.example.com", i)
+	}
+	if total, err := store.UpsertHosts(oldHosts, tOld); err != nil || total != 60000 {
+		t.Fatalf("old upsert = %d, %v", total, err)
+	}
+	newHosts := make([]string, 50000)
+	for i := range newHosts {
+		newHosts[i] = fmt.Sprintf("new-%05d.example.com", i)
+	}
+	if total, err := store.UpsertHosts(newHosts, tNew); err != nil || total != 110000 {
+		t.Fatalf("new upsert = %d, %v", total, err)
+	}
+	if err := store.ForceCleanup(); err != nil {
+		t.Fatalf("ForceCleanup: %v", err)
+	}
+	count, err := store.Count()
+	if err != nil || count != 50000 {
+		t.Fatalf("count after ForceCleanup = %d, %v", count, err)
+	}
+	hosts, err := store.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosts[0] != "new-00000.example.com" || hosts[len(hosts)-1] != "new-49999.example.com" {
+		t.Fatalf("unexpected retained hosts: first=%q last=%q", hosts[0], hosts[len(hosts)-1])
+	}
+	var freelist int
+	if err := store.db.QueryRow("PRAGMA freelist_count").Scan(&freelist); err != nil {
+		t.Fatal(err)
+	}
+	if freelist != 0 {
+		t.Fatalf("freelist_count after VACUUM = %d", freelist)
+	}
+	if mode := auditPragmaString(t, store, "journal_mode"); mode != "wal" {
+		t.Fatalf("journal_mode after VACUUM = %q", mode)
+	}
+	checkAuditFileModes(t, path)
+	info, err := os.Stat(path + "-wal")
+	if err == nil && info.Size() != 0 {
+		t.Fatalf("-wal size after checkpoint = %d", info.Size())
+	}
+}
+
+func TestAuditStoreClearHostsTruncatesWAL(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	oldUmask := syscall.Umask(0o002)
+	defer syscall.Umask(oldUmask)
+	store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	hosts := make([]string, 2000)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("h%05d.example.com", i)
+	}
+	if _, err := store.UpsertHosts(hosts, time.Unix(1700000000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatalf("stat wal before clear: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("expected non-empty WAL before clear")
+	}
+	if err := store.ClearHosts(); err != nil {
+		t.Fatalf("ClearHosts: %v", err)
+	}
+	got, err := store.Hosts()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("hosts after clear = %v, %v", got, err)
+	}
+	if count, err := store.Count(); err != nil || count != 0 {
+		t.Fatalf("count after clear = %d, %v", count, err)
+	}
+	info, err = os.Stat(path + "-wal")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err == nil && info.Size() != 0 {
+		t.Fatalf("-wal size after ClearHosts = %d", info.Size())
+	}
+	checkAuditFileModes(t, path)
+}
+
+func TestAuditLogThresholdForceCleanup(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	clock := &testClock{}
+	clock.Set(time.Unix(1700000000, 0))
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             clock.Now,
+		CleanupInterval: time.Hour,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	oldHosts := make([]string, 100000)
+	for i := range oldHosts {
+		oldHosts[i] = fmt.Sprintf("h%06d.example.com", i)
+	}
+	if err := log.Report(oldHosts); err != nil {
+		t.Fatalf("first Report: %v", err)
+	}
+	if !log.Accepting() {
+		t.Fatal("not accepting after 100000 rows")
+	}
+	clock.Set(time.Unix(1700003600, 0))
+	if err := log.Report([]string{"newest.example.com", "second.example.com"}); err != nil {
+		t.Fatalf("threshold Report: %v", err)
+	}
+	waitFor(t, 10*time.Second, "forced cleanup completion", func() bool {
+		count, err := log.store.Count()
+		return err == nil && log.Accepting() && count == 50000
+	})
+	status := log.Status()
+	if status.LastCleanupError != "" || status.RetryScheduled || !status.Accepting {
+		t.Fatalf("status after cleanup = %+v", status)
+	}
+	hosts, err := log.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(map[string]bool, 2)
+	for _, h := range hosts {
+		if h == "newest.example.com" || h == "second.example.com" {
+			found[h] = true
+		}
+	}
+	if len(hosts) != 50000 || !found["newest.example.com"] || !found["second.example.com"] {
+		t.Fatalf("retained hosts len=%d found=%v", len(hosts), found)
+	}
+	var freelist int
+	if err := log.store.db.QueryRow("PRAGMA freelist_count").Scan(&freelist); err != nil {
+		t.Fatal(err)
+	}
+	if freelist != 0 {
+		t.Fatalf("freelist_count after VACUUM = %d", freelist)
+	}
+	if err := log.Report([]string{"later.example.com"}); err != nil {
+		t.Fatalf("Report after resume: %v", err)
+	}
+	if count, err := log.store.Count(); err != nil || count != 50001 {
+		t.Fatalf("count after resume report = %d, %v", count, err)
+	}
+}
+
+func TestAuditLogStartupRecovery(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	store, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := make([]string, 100001)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("s%06d.example.com", i)
+	}
+	if total, err := store.UpsertHosts(hosts, time.Unix(1700000000, 0)); err != nil || total != 100001 {
+		t.Fatalf("seed = %d, %v", total, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             func() time.Time { return time.Unix(1700000000, 0) },
+		CleanupInterval: time.Hour,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if !log.Accepting() {
+		t.Fatalf("startup left writes paused: %+v", log.Status())
+	}
+	count, err := log.store.Count()
+	if err != nil || count != 50000 {
+		t.Fatalf("count after startup recovery = %d, %v", count, err)
+	}
+	if err := log.Report([]string{"afterstartup.example.com"}); err != nil {
+		t.Fatalf("Report after startup recovery: %v", err)
+	}
+}
+
+func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	clock := &testClock{}
+	clock.Set(time.Unix(1700000000, 0))
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             clock.Now,
+		CleanupInterval: time.Hour,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	hosts := make([]string, 100000)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("h%06d.example.com", i)
+	}
+	if err := log.Report(hosts); err != nil {
+		t.Fatalf("seed Report: %v", err)
+	}
+
+	// A second real connection holds an open read transaction, which blocks
+	// WAL checkpoint truncation during forced cleanup.
+	reader, err := sql.Open("sqlite", sqliteDSN(path, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.SetMaxOpenConns(1)
+	readTx, err := reader.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeded int64
+	if err := readTx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&seeded); err != nil {
+		t.Fatal(err)
+	}
+	if seeded != 100000 {
+		t.Fatalf("reader saw %d rows", seeded)
+	}
+	closeReader := func() {
+		if readTx != nil {
+			readTx.Rollback()
+			readTx = nil
+		}
+		if reader != nil {
+			reader.Close()
+			reader = nil
+		}
+	}
+	defer closeReader()
+
+	clock.Set(time.Unix(1700003600, 0))
+	if err := log.Report([]string{"trigger.example.com"}); err != nil {
+		t.Fatalf("threshold Report: %v", err)
+	}
+	waitFor(t, 10*time.Second, "cleanup failure state", func() bool {
+		st := log.Status()
+		return !st.Accepting && st.LastCleanupError != ""
+	})
+	status := log.Status()
+	if !status.RetryScheduled {
+		t.Fatalf("cleanup failure did not schedule a retry: %+v", status)
+	}
+	if err := log.Report([]string{"rejected.example.com"}); !errors.Is(err, ErrAuditPaused) {
+		t.Fatalf("Report while paused = %v, want ErrAuditPaused", err)
+	}
+	hostsBefore, err := log.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hostsBefore {
+		if h == "rejected.example.com" {
+			t.Fatal("paused Report was written")
+		}
+	}
+	closeReader()
+	waitFor(t, 10*time.Second, "cleanup retry success", func() bool {
+		if !log.Accepting() {
+			return false
+		}
+		count, err := log.store.Count()
+		return err == nil && count == 50000
+	})
+	status = log.Status()
+	if status.LastCleanupError != "" || status.RetryScheduled {
+		t.Fatalf("status after retry = %+v", status)
+	}
+	hostsAfter, err := log.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hostsAfter) != 50000 {
+		t.Fatalf("hosts after retry = %d", len(hostsAfter))
+	}
+	hasTrigger := false
+	hasRejected := false
+	for _, h := range hostsAfter {
+		switch h {
+		case "trigger.example.com":
+			hasTrigger = true
+		case "rejected.example.com":
+			hasRejected = true
+		}
+	}
+	if !hasTrigger || hasRejected {
+		t.Fatalf("trigger=%v rejected=%v", hasTrigger, hasRejected)
+	}
+	if err := log.Report([]string{"after.example.com"}); err != nil {
+		t.Fatalf("Report after recovery: %v", err)
+	}
+	checkAuditFileModes(t, path)
+}
+
+func TestAuditLogPeriodicRollingCleanupAndClearHosts(t *testing.T) {
+	path := testDBPath(t, "vault-audit.db")
+	clock := &testClock{}
+	clock.Set(time.Unix(1700000000, 0))
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             clock.Now,
+		CleanupInterval: 10 * time.Millisecond,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if err := log.Report([]string{"old.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := log.Hosts()
+	if err != nil || len(hosts) != 1 {
+		t.Fatalf("hosts = %v, %v", hosts, err)
+	}
+	clock.Set(time.Unix(1700100000, 0)) // more than 24 hours after the report
+	waitFor(t, 5*time.Second, "periodic rolling cleanup", func() bool {
+		hosts, err := log.Hosts()
+		return err == nil && len(hosts) == 0
+	})
+	data := []string{"a.example.com", "b.example.com"}
+	if err := log.Report(data); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err = log.Hosts()
+	if err != nil || len(hosts) != 2 {
+		t.Fatalf("hosts before clear = %v, %v", hosts, err)
+	}
+	if err := log.ClearHosts(); err != nil {
+		t.Fatalf("ClearHosts: %v", err)
+	}
+	hosts, err = log.Hosts()
+	if err != nil || len(hosts) != 0 {
+		t.Fatalf("hosts after clear = %v, %v", hosts, err)
+	}
+	if !log.Accepting() {
+		t.Fatal("not accepting after ClearHosts")
+	}
+	checkAuditFileModes(t, path)
+}

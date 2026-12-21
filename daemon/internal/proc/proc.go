@@ -12,6 +12,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
+	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -45,6 +48,111 @@ type Spec struct {
 type ExitStatus struct {
 	Code   *int    `json:"code"`
 	Signal *string `json:"signal"`
+}
+
+// HelperCommand is the hidden bearbotd subcommand that sets up a child started with a Credential as root:
+//
+//	bearbotd __spawn <uid> <gid> [groups...] -- <path> [args...]
+//
+// It removes the capabilities in dropCaps from the bounding set, sets the supplementary groups, switches to gid
+// and uid, clears the permitted, effective and ambient capability sets, and replaces itself with path, using path
+// as argv[0]. Start and RunAttached invoke it only when the daemon runs as root and Credential is not nil, so the
+// child keeps its pid, session, descriptors and working directory (VAULT_DESIGN 2, 9).
+const HelperCommand = "__spawn"
+
+// dropCaps are removed from the bounding set of every child started with a Credential (VAULT_DESIGN 2, 9).
+var dropCaps = []int{unix.CAP_NET_ADMIN, unix.CAP_NET_RAW, unix.CAP_SYS_ADMIN, unix.CAP_SYS_PTRACE, unix.CAP_SYS_RAWIO}
+
+// RunHelper runs HelperCommand with the arguments that follow it.
+func RunHelper(args []string) error {
+	sep := slices.Index(args, "--")
+	if sep < 0 {
+		return fmt.Errorf("%s：参数格式为 <uid> <gid> [groups...] -- <path> [args...]，缺少 --", HelperCommand)
+	}
+	if sep < 2 {
+		return fmt.Errorf("%s：缺少 uid 或 gid", HelperCommand)
+	}
+	uid, err := strconv.ParseUint(args[0], 10, 32)
+	if err != nil {
+		return fmt.Errorf("%s：无效的 uid %q：%w", HelperCommand, args[0], err)
+	}
+	gid, err := strconv.ParseUint(args[1], 10, 32)
+	if err != nil {
+		return fmt.Errorf("%s：无效的 gid %q：%w", HelperCommand, args[1], err)
+	}
+	groups := make([]int, 0, sep-2)
+	for _, a := range args[2:sep] {
+		g, err := strconv.ParseUint(a, 10, 32)
+		if err != nil {
+			return fmt.Errorf("%s：无效的附加组 %q：%w", HelperCommand, a, err)
+		}
+		groups = append(groups, int(g))
+	}
+	target := args[sep+1:]
+	if len(target) == 0 {
+		return fmt.Errorf("%s：缺少要执行的命令", HelperCommand)
+	}
+	path := target[0]
+	argv := append([]string{path}, target[1:]...)
+	// The bounding, permitted, effective and ambient capability sets are per-thread attributes, and exec runs on
+	// the calling thread. Keep the goroutine on one thread so those sets and the creds used by exec are the ones
+	// changed here; syscall.Setgroups, Setgid and Setuid update every thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for _, c := range dropCaps {
+		if err := unix.Prctl(unix.PR_CAPBSET_DROP, uintptr(c), 0, 0, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+			return fmt.Errorf("%s：从 Bounding 集合移除 capability %d 失败：%w", HelperCommand, c, err)
+		}
+	}
+	if err := syscall.Setgroups(groups); err != nil {
+		return fmt.Errorf("%s：设置附加组失败：%w", HelperCommand, err)
+	}
+	if err := syscall.Setgid(int(gid)); err != nil {
+		return fmt.Errorf("%s：设置 gid %d 失败：%w", HelperCommand, gid, err)
+	}
+	if err := syscall.Setuid(int(uid)); err != nil {
+		return fmt.Errorf("%s：设置 uid %d 失败：%w", HelperCommand, uid, err)
+	}
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	data := [2]unix.CapUserData{}
+	if err := unix.Capset(&header, &data[0]); err != nil {
+		return fmt.Errorf("%s：清空 Permitted/Effective 能力集合失败：%w", HelperCommand, err)
+	}
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
+		return fmt.Errorf("%s：清空 Ambient 能力集合失败：%w", HelperCommand, err)
+	}
+	if err := syscall.Exec(path, argv, os.Environ()); err != nil {
+		return fmt.Errorf("%s：执行 %s 失败：%w", HelperCommand, path, err)
+	}
+	return nil
+}
+
+// helperArgs returns the arguments of HelperCommand for cred, the target path and its arguments.
+func helperArgs(cred *syscall.Credential, path string, args []string) []string {
+	out := make([]string, 0, 5+len(cred.Groups)+len(args))
+	out = append(out, HelperCommand, strconv.FormatUint(uint64(cred.Uid), 10), strconv.FormatUint(uint64(cred.Gid), 10))
+	for _, g := range cred.Groups {
+		out = append(out, strconv.FormatUint(uint64(g), 10))
+	}
+	out = append(out, "--", path)
+	return append(out, args...)
+}
+
+// newCommand builds the command for path and args. As root with a credential, it runs HelperCommand, which applies
+// the credential, supplementary groups and capability restrictions and then execs path with the same pid.
+func newCommand(path string, args []string, cred *syscall.Credential, setsid bool) (*exec.Cmd, error) {
+	if os.Geteuid() == 0 && cred != nil {
+		self, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("找不到 bearbotd 自身的可执行文件：%w", err)
+		}
+		cmd := exec.Command(self, helperArgs(cred, path, args)...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: setsid}
+		return cmd, nil
+	}
+	cmd := exec.Command(path, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: setsid, Credential: cred}
+	return cmd, nil
 }
 
 // String describes the status in Chinese for messages shown to users.
@@ -113,11 +221,13 @@ func Start(spec Spec) (*Process, error) {
 	if spec.Path == "" {
 		return nil, errors.New("proc: empty Path")
 	}
-	cmd := exec.Command(spec.Path, spec.Args...)
+	cmd, err := newCommand(spec.Path, spec.Args, spec.Credential, true)
+	if err != nil {
+		return nil, fmt.Errorf("启动 %s 失败：%w", spec.Path, err)
+	}
 	cmd.Env = append([]string{}, spec.Env...)
 	cmd.Dir = spec.Dir
 	cmd.ExtraFiles = spec.ExtraFiles
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: spec.Credential}
 
 	p := &Process{cmd: cmd, done: make(chan struct{}), outputDone: make(chan struct{})}
 	var childEnds, parentEnds []*os.File

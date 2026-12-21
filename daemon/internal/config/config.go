@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type Config struct {
 	Classifier  Classifier
 	Recovery    Recovery
 	Maintenance Maintenance
+	Vault       Vault
 }
 
 // Daemon is the [daemon] section.
@@ -159,6 +161,19 @@ type Maintenance struct {
 	HookTimeout time.Duration
 }
 
+// VaultListenPort is the fixed TCP port of the credential vault proxy; intercept_tcp_ports must not contain it
+// (VAULT_DESIGN 3.2, 8.1).
+const VaultListenPort = 15001
+
+// Vault is the [vault] section (VAULT_DESIGN 8.1).
+type Vault struct {
+	Enabled bool
+	// InterceptTCPPorts are the destination TCP ports of bearbot sockets redirected to the vault.
+	InterceptTCPPorts []int
+	// BlockUDPPorts are the destination UDP ports rejected for bearbot sockets.
+	BlockUDPPorts []int
+}
+
 type rawConfig struct {
 	Daemon      rawDaemon      `toml:"daemon"`
 	Agent       rawAgent       `toml:"agent"`
@@ -168,6 +183,7 @@ type rawConfig struct {
 	Classifier  rawClassifier  `toml:"classifier"`
 	Recovery    rawRecovery    `toml:"recovery"`
 	Maintenance rawMaintenance `toml:"maintenance"`
+	Vault       rawVault       `toml:"vault"`
 }
 
 type rawDaemon struct {
@@ -268,6 +284,12 @@ type rawMaintenance struct {
 	HookTimeout string   `toml:"hook_timeout"`
 }
 
+type rawVault struct {
+	Enabled           bool  `toml:"enabled"`
+	InterceptTCPPorts []int `toml:"intercept_tcp_ports"`
+	BlockUDPPorts     []int `toml:"block_udp_ports"`
+}
+
 // defaults returns the values of DESIGN 12.
 func defaults() rawConfig {
 	return rawConfig{
@@ -307,6 +329,11 @@ func defaults() rawConfig {
 		},
 		Recovery:    rawRecovery{Timeout: "30m", Attempts: 2},
 		Maintenance: rawMaintenance{OnEnter: []string{}, OnExit: []string{}, HookTimeout: "30s"},
+		Vault: rawVault{
+			Enabled:           false,
+			InterceptTCPPorts: []int{80, 443},
+			BlockUDPPorts:     []int{443},
+		},
 	}
 }
 
@@ -688,6 +715,31 @@ func build(raw *rawConfig) (*Config, error) {
 		OnEnter:     append([]string{}, raw.Maintenance.OnEnter...),
 		OnExit:      append([]string{}, raw.Maintenance.OnExit...),
 		HookTimeout: dur("[maintenance] hook_timeout", raw.Maintenance.HookTimeout),
+	}
+
+	validatePorts := func(key string, ports []int) {
+		seen := make(map[int]int, len(ports))
+		for i, port := range ports {
+			if port < 1 || port > 65535 {
+				fail("[vault] %s[%d] = %d 无效：端口必须在 1～65535 之间", key, i, port)
+				continue
+			}
+			if prev, ok := seen[port]; ok {
+				fail("[vault] %s 中的端口 %d 重复（第 %d 项和第 %d 项）", key, port, prev, i)
+				continue
+			}
+			seen[port] = i
+		}
+	}
+	validatePorts("intercept_tcp_ports", raw.Vault.InterceptTCPPorts)
+	validatePorts("block_udp_ports", raw.Vault.BlockUDPPorts)
+	if slices.Contains(raw.Vault.InterceptTCPPorts, VaultListenPort) {
+		fail("[vault] intercept_tcp_ports 不能包含凭据代理的监听端口 %d", VaultListenPort)
+	}
+	cfg.Vault = Vault{
+		Enabled:           raw.Vault.Enabled,
+		InterceptTCPPorts: append([]int{}, raw.Vault.InterceptTCPPorts...),
+		BlockUDPPorts:     append([]int{}, raw.Vault.BlockUDPPorts...),
 	}
 
 	if firstErr != nil {

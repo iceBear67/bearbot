@@ -90,7 +90,18 @@ func main() {
 		},
 	}
 
-	root.AddCommand(run, login, python, helper)
+	// The root-side setup of children started with a Credential (proc.HelperCommand); not for users.
+	spawn := &cobra.Command{
+		Use:                proc.HelperCommand,
+		Hidden:             true,
+		DisableFlagParsing: true,
+		Args:               cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return proc.RunHelper(args)
+		},
+	}
+
+	root.AddCommand(run, login, python, helper, spawn)
 	root.AddCommand(cli.Commands(func() (*cli.Client, error) {
 		paths, err := g.paths()
 		if err != nil {
@@ -127,6 +138,13 @@ func runLogin(g *globals, configPath string) error {
 	users, err := layout.LookupUsers(g.rootless)
 	if err != nil {
 		return err
+	}
+	if cfg.Vault.Enabled {
+		for _, path := range []string{paths.VaultCABundle, paths.VaultRootCert} {
+			if _, err := os.Stat(path); err != nil {
+				return fmt.Errorf("凭据库已启用，但 %s 不可用：%w；请先启动 bearbotd daemon", path, err)
+			}
+		}
 	}
 	// pi shares the terminal: Ctrl-C and Ctrl-\ are meant for pi, so bearbotd waits for it instead of exiting, also
 	// for keys pressed while it returns. The signals are caught (not ignored), so pi keeps the default handling.

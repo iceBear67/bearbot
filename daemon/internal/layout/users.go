@@ -29,8 +29,14 @@ type Users struct {
 	Bearbot User
 	// Gateway (bearbot-gw) runs the gateway; it has the supplementary group bearbot.
 	Gateway User
+	// Vault (bearbot-vault) runs the credential vault. It is the zero User when the account does not exist.
+	Vault User
+	// VaultExists reports whether the bearbot-vault account exists (false in rootless mode).
+	VaultExists bool
 	// BearbotGroup is the gid of the group bearbot (gateway.json socketGroupGid).
 	BearbotGroup uint32
+	// VaultGroup is the gid of the group bearbot-vault when VaultExists is true.
+	VaultGroup uint32
 }
 
 // LookupUsers resolves the users. Without rootless the daemon must run as root.
@@ -72,12 +78,67 @@ func LookupUsers(rootless bool) (*Users, error) {
 	if !slices.Contains(gw.Groups, uint32(gid)) && gw.GID != uint32(gid) {
 		return nil, errors.New("用户 bearbot-gw 不在用户组 bearbot 中（需要附加组 bearbot）")
 	}
+	vault, vaultExists, err := lookupOptionalUser("bearbot-vault")
+	if err != nil {
+		return nil, err
+	}
+	var vaultGroup uint32
+	if vaultExists {
+		group, err := user.LookupGroup("bearbot-vault")
+		if err != nil {
+			return nil, fmt.Errorf("找不到用户组 bearbot-vault：%w", err)
+		}
+		vaultGID, err := strconv.ParseUint(group.Gid, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("用户组 bearbot-vault 的 gid %q 无效：%w", group.Gid, err)
+		}
+		vaultGroup = uint32(vaultGID)
+	}
 	return &Users{
 		Root:         User{Name: "root", UID: 0, GID: 0},
 		Bearbot:      bearbot,
 		Gateway:      gw,
+		Vault:        vault,
+		VaultExists:  vaultExists,
 		BearbotGroup: uint32(gid),
+		VaultGroup:   vaultGroup,
 	}, nil
+}
+
+// lookupOptionalUser resolves name, reporting exists false when the account does not exist. Other lookup errors
+// are returned.
+func lookupOptionalUser(name string) (User, bool, error) {
+	u, err := lookupUser(name)
+	if err == nil {
+		return u, true, nil
+	}
+	var unknown user.UnknownUserError
+	if errors.As(err, &unknown) {
+		return User{}, false, nil
+	}
+	return User{}, false, err
+}
+
+// ValidateVault checks the requirements of [vault] enabled = true (VAULT_DESIGN 8.1): the daemon runs as root, the
+// bearbot-vault account exists, and bearbot and bearbot-vault are in neither the other's primary group nor its
+// supplementary groups.
+func (u *Users) ValidateVault() error {
+	if u.Rootless {
+		return errors.New("凭据库（[vault] enabled = true）需要以 root 身份运行，--rootless 模式不支持")
+	}
+	if !u.VaultExists {
+		return errors.New("凭据库（[vault] enabled = true）需要 bearbot-vault 用户，但找不到该用户")
+	}
+	if u.VaultGroup == 0 {
+		return errors.New("凭据库（[vault] enabled = true）需要用户组 bearbot-vault")
+	}
+	if u.Vault.GID == u.BearbotGroup || slices.Contains(u.Vault.Groups, u.BearbotGroup) {
+		return fmt.Errorf("用户 bearbot-vault 不能属于用户组 bearbot（gid %d）：凭据库要求 bearbot-vault 与 bearbot 用户组互不包含", u.BearbotGroup)
+	}
+	if u.Bearbot.GID == u.VaultGroup || slices.Contains(u.Bearbot.Groups, u.VaultGroup) {
+		return fmt.Errorf("用户 bearbot 不能属于用户组 bearbot-vault（gid %d）：凭据库要求 bearbot-vault 与 bearbot 用户组互不包含", u.VaultGroup)
+	}
+	return nil
 }
 
 func lookupUser(name string) (User, error) {
@@ -108,12 +169,18 @@ func lookupUser(name string) (User, error) {
 	return out, nil
 }
 
-// Credential returns the credential a child of user runs with; nil in rootless mode.
+// Credential returns the credential a child of user runs with; nil in rootless mode. bearbot and bearbot-vault
+// get a non-nil empty Groups slice, so their children have no supplementary groups; the gateway keeps its
+// supplementary group bearbot (VAULT_DESIGN 2, 9).
 func (u *Users) Credential(who User) *syscall.Credential {
 	if u.Rootless {
 		return nil
 	}
-	return &syscall.Credential{Uid: who.UID, Gid: who.GID, Groups: append([]uint32{}, who.Groups...)}
+	groups := append([]uint32{}, who.Groups...)
+	if who.Name == u.Bearbot.Name || (u.VaultExists && who.Name == u.Vault.Name) {
+		groups = []uint32{}
+	}
+	return &syscall.Credential{Uid: who.UID, Gid: who.GID, Groups: groups}
 }
 
 // Chown sets the owner of path (without following a final symlink) to who's uid and primary gid. It does nothing in

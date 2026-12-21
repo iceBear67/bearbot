@@ -189,6 +189,16 @@ func (s *Server) AdminHandler() http.Handler {
 		out.text(t)
 		return nil
 	}))
+	mux.HandleFunc("GET /admin/v1/vault/enabled", s.admin(s.adminVaultEnabled))
+	mux.HandleFunc("POST /admin/v1/vault/add", s.admin(s.adminVaultAdd))
+	mux.HandleFunc("POST /admin/v1/vault/update", s.admin(s.adminVaultUpdate))
+	mux.HandleFunc("POST /admin/v1/vault/rotate", s.admin(s.adminVaultRotate))
+	mux.HandleFunc("POST /admin/v1/vault/get", s.admin(s.adminVaultGet))
+	mux.HandleFunc("POST /admin/v1/vault/list", s.admin(s.adminVaultList))
+	mux.HandleFunc("POST /admin/v1/vault/remove", s.admin(s.adminVaultRemove))
+	mux.HandleFunc("GET /admin/v1/vault/status", s.admin(s.adminVaultStatus))
+	mux.HandleFunc("GET /admin/v1/vault/hosts", s.admin(s.adminVaultHosts))
+	mux.HandleFunc("POST /admin/v1/vault/hosts/clear", s.admin(s.adminVaultClearHosts))
 	mux.HandleFunc("/", s.admin(func(r *http.Request, out *stream) error {
 		return fmt.Errorf("没有这个接口：%s %s", r.Method, r.URL.Path)
 	}))
@@ -251,6 +261,7 @@ func (s *Server) adminStatus(r *http.Request, out *stream) error {
 		return err
 	}
 	out.text(StatusText(info, time.Now()))
+	s.writeVaultStatus(out)
 	return nil
 }
 
@@ -341,6 +352,17 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		path, writer = s.Paths.GatewayLog, s.Gateway.Log()
 	case target == "agent":
 		path, writer = s.Paths.AgentStderrLog, s.Sup.StderrLog()
+	case target == "vault":
+		if s.Vault == nil || !s.Vault.Enabled() {
+			return badRequest("凭据库未启用")
+		}
+		path, writer = s.Paths.VaultLog, s.Vault.Log()
+		if path == "" {
+			return badRequest("凭据库日志路径未配置")
+		}
+		if follow && writer == nil {
+			return badRequest("凭据库日志写入器不可用，无法跟随新日志")
+		}
 	case strings.HasPrefix(target, "recovery:"):
 		id := strings.TrimPrefix(target, "recovery:")
 		if !incident.ValidID(id) {
@@ -348,7 +370,7 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		}
 		path, writer = s.Paths.RecoveryLog(id), s.Sup.RecoveryLog(id)
 	default:
-		return badRequest("日志必须是 daemon、gateway、agent 或 recovery:<故障id>，收到 %q", target)
+		return badRequest("日志必须是 daemon、gateway、agent、vault 或 recovery:<故障id>，收到 %q", target)
 	}
 	var sub *proc.Subscription
 	if follow && writer != nil {

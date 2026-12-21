@@ -18,6 +18,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	vaultcli "bearbot/daemon/internal/vault/cli"
 )
 
 // Client calls admin.sock.
@@ -115,8 +117,9 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 	var lines int
 	var follow bool
 	logs := &cobra.Command{
-		Use:   "logs <daemon|gateway|agent|recovery:<故障id>>",
+		Use:   "logs <daemon|gateway|agent|vault|recovery:<故障id>>",
 		Short: "查看日志",
+		Long:  "查看 daemon、gateway、agent、vault 或某次故障修复（recovery:<故障id>）的日志；凭据库未启用时不能查看 vault 日志。",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := client()
@@ -208,6 +211,14 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 		},
 	)
 
+	vault := vaultcli.Command(func() (vaultcli.Client, error) {
+		c, err := client()
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	})
+
 	return []*cobra.Command{
 		status,
 		logs,
@@ -228,5 +239,6 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 			}),
 		},
 		snapshot,
+		vault,
 	}
 }

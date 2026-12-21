@@ -25,6 +25,9 @@ services:
     # Expose HTTP port if gateway.http is enabled in bearbot.toml
     ports:
       - "8080:8080"
+    # [vault] enabled = true 时需要 NET_ADMIN（daemon 用 nftables 重定向 bearbot 的流量）
+    cap_add:
+      - NET_ADMIN
 
     # For local debugging with console
     # stdin_open: true

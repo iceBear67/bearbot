@@ -59,6 +59,15 @@ secret = "${WECOM_BOT_SECRET}"
 [platforms.console]
 enabled = true                  # 标准输入是终端或管道时启用控制台（DESIGN.md 第 5.13 节）
 
+[vault]
+# 凭据库默认关闭。开启要求容器以 root 运行、具备 NET_ADMIN capability（docker run --cap-add NET_ADMIN），
+# 并且镜像中存在 bearbot-vault 用户；--rootless 模式不支持。
+enabled = false
+# bearbot 用户发起的 TCP 连接中，目标端口属于这些端口的连接被重定向到凭据代理（代理监听端口 15001 不能出现在这里）
+intercept_tcp_ports = [80, 443]
+# bearbot 用户发起的目标端口属于这些端口的 UDP 数据包被拒绝（例如 QUIC 使用的 443）
+block_udp_ports = [443]
+
 [bridge]
 observe_limit = 30              # 每个会话串保留的旁观消息条数
 queued_summary_after = 10       # 同一会话串中其他人排队中的消息超过这个条数时，由模型压缩为摘要再交给本轮

@@ -38,8 +38,11 @@ type Paths struct {
 	GatewayCtlSock   string
 	AgentSock        string
 	AdminSock        string
+	VaultCtlSock     string
 	GatewayConfig    string
 	RecoveryAgentDir string
+	VaultDir         string
+	VaultCADir       string
 
 	InstallDir              string
 	GatewayMain             string
@@ -56,7 +59,13 @@ type Paths struct {
 	PiPackage   string
 	Python      string
 	Uv          string
+	VaultBin    string
 	BearbotHome string
+
+	// SystemCABundle is the system CA bundle that update-ca-certificates writes (VAULT_DESIGN 4).
+	SystemCABundle string
+	// VaultRootCert is the vault root certificate installed into the system trust store (VAULT_DESIGN 4).
+	VaultRootCert string
 
 	// Files and directories derived from the ones above.
 
@@ -88,6 +97,14 @@ type Paths struct {
 	ClassifierMD string
 	// PythonBin is the interpreter of the virtual environment.
 	PythonBin string
+	// VaultCABundle is the copy of the updated system CA bundle including the vault root certificate, readable by
+	// bearbot (VAULT_DESIGN 4).
+	VaultCABundle string
+	// VaultDB and VaultAuditDB are the credential and host audit databases (VAULT_DESIGN 5.1, 6.6).
+	VaultDB      string
+	VaultAuditDB string
+	// VaultLog is the log file of the bearbot-vault process (VAULT_DESIGN 8.2).
+	VaultLog string
 }
 
 // NewPaths resolves every path under root, which must be an absolute directory path ("/" in production).
@@ -120,8 +137,11 @@ func NewPaths(root string) (Paths, error) {
 		GatewayCtlSock:          j("/run/bearbot/gateway-ctl.sock"),
 		AgentSock:               j("/run/bearbot/agent.sock"),
 		AdminSock:               j("/run/bearbot/admin.sock"),
+		VaultCtlSock:            j("/run/bearbot/vault-ctl.sock"),
 		GatewayConfig:           j("/run/bearbot/gateway.json"),
 		RecoveryAgentDir:        j("/run/bearbot/recovery/agent"),
+		VaultDir:                j("/run/bearbot/vault"),
+		VaultCADir:              j("/run/bearbot/vault-ca"),
 		InstallDir:              j("/opt/bearbot"),
 		GatewayMain:             j("/opt/bearbot/gateway/dist/main.js"),
 		BearbotIMExt:            j("/opt/bearbot/extensions/bearbot-im"),
@@ -136,7 +156,10 @@ func NewPaths(root string) (Paths, error) {
 		PiPackage:               j("/usr/local/lib/node_modules/@earendil-works/pi-coding-agent"),
 		Python:                  j("/usr/local/bin/python3.14"),
 		Uv:                      j("/usr/local/bin/uv"),
+		VaultBin:                j("/usr/local/bin/bearbot-vault"),
 		BearbotHome:             j("/home/bearbot"),
+		SystemCABundle:          j("/etc/ssl/certs/ca-certificates.crt"),
+		VaultRootCert:           j("/usr/local/share/ca-certificates/bearbot-vault.crt"),
 		DefaultConfigFile:       j("/bearbot/config/bearbot.toml"),
 		HooksDir:                j("/bearbot/config/hooks"),
 	}
@@ -158,6 +181,10 @@ func NewPaths(root string) (Paths, error) {
 	p.AgentsMD = filepath.Join(p.WorkspaceDir, "AGENTS.md")
 	p.ClassifierMD = filepath.Join(p.WorkspaceDir, "CLASSIFIER.md")
 	p.PythonBin = filepath.Join(p.PythonVenv, "bin", "python")
+	p.VaultCABundle = filepath.Join(p.VaultCADir, "ca-bundle.pem")
+	p.VaultDB = filepath.Join(p.ConfigDir, "vault.db")
+	p.VaultAuditDB = filepath.Join(p.ConfigDir, "vault-audit.db")
+	p.VaultLog = filepath.Join(p.LogsDir, "vault.log")
 	return p, nil
 }
 

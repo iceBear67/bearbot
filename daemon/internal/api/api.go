@@ -21,12 +21,14 @@ import (
 	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
+	"bearbot/daemon/internal/vault"
 )
 
 // Server holds what the three APIs need.
 type Server struct {
 	Sup       *agent.Supervisor
 	Gateway   *gateway.Supervisor
+	Vault     *vault.Runtime
 	Paths     layout.Paths
 	Config    *config.Config
 	Log       *slog.Logger

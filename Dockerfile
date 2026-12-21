@@ -4,7 +4,8 @@ WORKDIR /src
 COPY daemon/go.mod daemon/go.sum ./
 RUN go mod download
 COPY daemon/ ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bearbotd ./cmd/bearbotd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bearbotd ./cmd/bearbotd \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bearbot-vault ./cmd/bearbot-vault
 
 # The root package.json "allowScripts" denies the install scripts of better-sqlite3 (prebuilt binary) and esbuild,
 # so npm ci runs no node-gyp and this stage needs no python3 or build-essential.
@@ -26,6 +27,7 @@ ARG PYTHON_VERSION=3.14.10
 ARG BEARBOT_UID=1000
 ARG BEARBOT_GID=1000
 ARG BEARBOT_GW_UID=1001
+ARG BEARBOT_VAULT_UID=1002
 
 # build-essential stays: agents compile native npm modules in their extension directories.
 # sudo is limited to apt and apt-get for temporary tools installed by the agent.
@@ -53,6 +55,7 @@ COPY sdk/ /opt/bearbot/sdk/
 COPY skills/ /opt/bearbot/skills/
 COPY recovery-profile/ /opt/bearbot/recovery-profile/
 COPY --from=daemon /out/bearbotd /usr/local/bin/bearbotd
+COPY --from=daemon /out/bearbot-vault /usr/local/bin/bearbot-vault
 COPY container/apt-wrapper /usr/local/bin/apt
 COPY container/apt-wrapper /usr/local/bin/apt-get
 
@@ -61,10 +64,11 @@ RUN userdel --remove node \
  && groupadd -g ${BEARBOT_GID} bearbot \
  && useradd -m -u ${BEARBOT_UID} -g bearbot -s /bin/bash bearbot \
  && useradd -M -u ${BEARBOT_GW_UID} -U -G bearbot -s /usr/sbin/nologin bearbot-gw \
+ && useradd -M -u ${BEARBOT_VAULT_UID} -U -s /usr/sbin/nologin bearbot-vault \
  && mkdir -p /bearbot/profile /bearbot/workspace /bearbot/config \
  && chmod 0700 /bearbot/config \
  && chown -R root:root /opt/bearbot && chmod -R go-w /opt/bearbot \
- && chmod 0755 /usr/local/bin/apt /usr/local/bin/apt-get \
+ && chmod 0755 /usr/local/bin/apt /usr/local/bin/apt-get /usr/local/bin/bearbot-vault \
  && mkdir -p /etc/sudoers.d \
  && printf '%s\n' 'bearbot ALL=(root) NOPASSWD: /usr/local/bin/apt, /usr/local/bin/apt-get' > /etc/sudoers.d/bearbot \
  && chmod 0440 /etc/sudoers.d/bearbot \

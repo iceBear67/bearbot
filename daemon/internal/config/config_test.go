@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,9 @@ func TestDefaults(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s = %v, want %v", c.name, c.got, c.want)
 		}
+	}
+	if cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{80, 443}) || !slices.Equal(cfg.Vault.BlockUDPPorts, []int{443}) {
+		t.Errorf("vault = %+v", cfg.Vault)
 	}
 	provider, model := cfg.Classifier.ModelParts()
 	if provider != "anthropic" || model != "claude-haiku-4-5-20251001" {
@@ -441,5 +445,70 @@ func TestMissingFile(t *testing.T) {
 	_, err := Load(filepath.Join(t.TempDir(), "nope.toml"))
 	if err == nil || !strings.Contains(err.Error(), "读取配置文件") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestVaultConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg := mustLoad(t, minimal)
+		if cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{80, 443}) || !slices.Equal(cfg.Vault.BlockUDPPorts, []int{443}) {
+			t.Fatalf("vault = %+v", cfg.Vault)
+		}
+	})
+	t.Run("enabled keeps default ports", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+"[vault]\nenabled = true\n")
+		if !cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{80, 443}) || !slices.Equal(cfg.Vault.BlockUDPPorts, []int{443}) {
+			t.Fatalf("vault = %+v", cfg.Vault)
+		}
+	})
+	t.Run("explicit", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+`
+[vault]
+enabled = true
+intercept_tcp_ports = [8080, 8443, 80]
+block_udp_ports = [53, 443]
+`)
+		if !cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{8080, 8443, 80}) ||
+			!slices.Equal(cfg.Vault.BlockUDPPorts, []int{53, 443}) {
+			t.Fatalf("vault = %+v", cfg.Vault)
+		}
+	})
+	t.Run("empty lists", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+`
+[vault]
+intercept_tcp_ports = []
+block_udp_ports = []
+`)
+		if cfg.Vault.Enabled || len(cfg.Vault.InterceptTCPPorts) != 0 || len(cfg.Vault.BlockUDPPorts) != 0 {
+			t.Fatalf("vault = %+v", cfg.Vault)
+		}
+	})
+}
+
+func TestVaultErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{"intercept port zero", minimal + "[vault]\nintercept_tcp_ports = [0, 443]\n", []string{"[vault] intercept_tcp_ports[0]", "1～65535"}},
+		{"intercept port too large", minimal + "[vault]\nintercept_tcp_ports = [80, 65536]\n", []string{"[vault] intercept_tcp_ports[1]", "1～65535"}},
+		{"block port negative", minimal + "[vault]\nblock_udp_ports = [-1]\n", []string{"[vault] block_udp_ports[0]", "1～65535"}},
+		{"block port too large", minimal + "[vault]\nenabled = true\nblock_udp_ports = [65536]\n", []string{"[vault] block_udp_ports[0]", "1～65535"}},
+		{"duplicate intercept", minimal + "[vault]\nintercept_tcp_ports = [443, 80, 443]\n", []string{"[vault] intercept_tcp_ports", "443", "重复"}},
+		{"duplicate block", minimal + "[vault]\nblock_udp_ports = [443, 443]\n", []string{"[vault] block_udp_ports", "443", "重复"}},
+		{"listen port", minimal + "[vault]\nintercept_tcp_ports = [80, 15001]\n", []string{"[vault] intercept_tcp_ports", "15001"}},
+		{"listen port while disabled", minimal + "[vault]\nenabled = false\nintercept_tcp_ports = [15001]\n", []string{"[vault] intercept_tcp_ports", "15001"}},
+		{"unknown field", minimal + "[vault]\nproxy_port = 15001\n", []string{"未知的配置项", "vault.proxy_port"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg := loadErr(t, c.content)
+			for _, w := range c.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("error %q does not contain %q", msg, w)
+				}
+			}
+		})
 	}
 }

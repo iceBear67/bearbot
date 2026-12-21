@@ -4,13 +4,14 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 
 一个容器运行一个 agent，使用一个工作区。需要多个互相独立的 bot 时，用不同的容器名与挂载目录运行多个容器。
 
-完整的设计与实现说明见 [DESIGN.md](DESIGN.md)。`DESIGN_MULTI_WORKSPACE.md` 与 `DESIGN_STALE.md` 是已放弃的方案，不描述现在的代码。
+完整的设计与实现说明见 [DESIGN.md](DESIGN.md)，凭据库的详细设计见 [VAULT_DESIGN.md](VAULT_DESIGN.md)。`DESIGN_MULTI_WORKSPACE.md` 与 `DESIGN_STALE.md` 是已放弃的方案，不描述现在的代码。
 
 ## 组成
 
 | 组件 | 目录 | 作用 |
 |---|---|---|
-| `bearbotd` | `daemon/` | Go 编写的容器入口。启动并监视其余进程；执行检查、应用与回滚；处理故障并调度 recovery；维护快照；提供 `docker exec` 使用的命令行 |
+| `bearbotd` | `daemon/` | Go 编写的容器入口。启动并监视其余进程；执行检查、应用与回滚；处理故障并调度 recovery；维护快照；管理凭据库的数据库、nftables 规则与 CA 信任文件；提供 `docker exec` 使用的命令行 |
+| `bearbot-vault` | `daemon/cmd/bearbot-vault/` | Go 编写的凭据代理进程。由 daemon 以 `bearbot-vault` 用户启动，把 `bearbot` 用户发往外部服务的请求中的占位令牌替换为真实凭据并清洗响应；启用 `[vault]` 时使用 |
 | gateway | `gateway/` | 运行 chat-sdk 的 Node 进程。连接各 IM 平台与控制台；处理管理员令牌与 `/bb` 命令；保存管理员、绑定、消息记录（SQLite） |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
@@ -25,7 +26,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 docker build -t bearbot .
 ```
 
-可以用 `--build-arg` 修改 `PI_VERSION`、`TYPESCRIPT_VERSION`、`PYTHON_VERSION`、`BEARBOT_UID`、`BEARBOT_GID`、`BEARBOT_GW_UID`，默认值写在 `Dockerfile` 中。
+可以用 `--build-arg` 修改 `PI_VERSION`、`TYPESCRIPT_VERSION`、`PYTHON_VERSION`、`BEARBOT_UID`、`BEARBOT_GID`、`BEARBOT_GW_UID`、`BEARBOT_VAULT_UID`，默认值写在 `Dockerfile` 中（`BEARBOT_VAULT_UID` 默认 1002，用于创建 `bearbot-vault` 用户与同名组）。镜像同时构建并安装 `bearbot-vault` 到 `/usr/local/bin/bearbot-vault`（0755），`bearbot-vault` 用户不加入 `bearbot` 组。
 
 推送 `v*` 标签（例如 `v1.2.3`）时，GitHub Actions（`.github/workflows/docker.yml`）用默认参数构建 `linux/amd64` 与 `linux/arm64` 镜像，发布为 `ghcr.io/<所有者>/<仓库名>`，标签为 `1.2.3`、`1.2` 与 `latest`（预发布版本不更新 `latest`）。
 
@@ -46,7 +47,7 @@ bearbot 支持三种运行与调试方式：
 |---|---|---|
 | `/bearbot/profile` | `./local-test/profile` 或 `/srv/bearbot/profile` | Agent 的 profile（凭据 `auth.json`、模型定义 `models.json`、会话记录 `sessions/`）、Python 虚拟环境、安装的二进制可执行文件 `bin/`、日志与 Git 快照仓库。 |
 | `/bearbot/workspace` | `./local-test/workspace` 或 `/srv/bearbot/workspace` | Agent 的工作区：记忆 [AGENTS.md](file:///home/icybear/GolandProjects/bearbot/local-test/workspace/AGENTS.md)、Classifier 规则 [CLASSIFIER.md](file:///home/icybear/GolandProjects/bearbot/local-test/workspace/CLASSIFIER.md)、自扩展代码与配置 `.pi/`（`extensions/`、`skills/`、`mcp.json`）、聊天收到的文件 `inbox/`。首次启动为空时 daemon 会自动初始化模板。 |
-| `/bearbot/config` | `./local-test/config` 或 `/srv/bearbot/config` | 核心配置文件 `bearbot.toml`、可选的 recovery profile 覆盖配置、维护脚本 hooks。 |
+| `/bearbot/config` | `./local-test/config` 或 `/srv/bearbot/config` | 核心配置文件 `bearbot.toml`、可选的 recovery profile 覆盖配置、维护脚本 hooks；启用凭据库时还有凭据数据库 `vault.db` 与主机审计数据库 `vault-audit.db`（均为 root 0600）。 |
 
 #### 初始化目录结构
 在仓库根目录下运行：
@@ -57,7 +58,7 @@ cp config/bearbot.example.toml local-test/config/bearbot.toml
 ```
 
 > [!NOTE]
-> 容器内进程分别以 `root`（daemon）、`bearbot`（Agent/Recovery，默认 UID 1000）和 `bearbot-gw`（Gateway，默认 UID 1001）运行。容器启动时，daemon 会自动检查并修正挂载点下各子目录的属主与权限。
+> 容器内进程分别以 `root`（daemon）、`bearbot`（Agent/Recovery，默认 UID 1000）、`bearbot-gw`（Gateway，默认 UID 1001）与 `bearbot-vault`（凭据代理，默认 UID 1002，仅在启用凭据库时运行）运行。容器启动时，daemon 会自动检查并修正挂载点下各子目录的属主与权限。
 
 ---
 
@@ -169,6 +170,8 @@ docker exec -it bearbot bearbotd login
 
 #### 方式一：使用 Docker Compose 启动（推荐）
 
+`docker-compose.yml` 已包含 `cap_add: NET_ADMIN` 示例（`[vault] enabled = true` 时需要），并在 `tmpfs` 中挂载 `/run/bearbot`；使用 `[vault]` 时只添加 `NET_ADMIN`，不要添加其他不必要的能力。
+
 ```sh
 # 构建镜像并后台启动
 docker compose up -d --build
@@ -197,6 +200,9 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 > [!IMPORTANT]
 > - `--tmpfs /run/bearbot` 是必需参数，所有跨进程 Unix Socket 通信均位于此内存文件系统中。
 > - `--stop-timeout` 必须设置且大于 `[daemon] shutdown_grace`（默认 90 秒），以确保优雅停止 agent 当前正在执行的回合。
+
+> [!NOTE]
+> 凭据库（`[vault]`）默认关闭。启用时在 `bearbot.toml` 中设置 `[vault] enabled = true`，并在启动容器时加 `--cap-add NET_ADMIN`；`docker-compose.yml` 已给出 `cap_add: [NET_ADMIN]` 示例。只授予 `NET_ADMIN`，不要同时给容器添加其他不必要的能力；容器内还要存在 `bearbot-vault` 用户（镜像已创建），`--rootless` 模式不支持启用。详见下文“凭据库”。
 
 ---
 
@@ -296,18 +302,80 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 
 | 命令 | 作用 |
 |---|---|
-| `status` | 全部进程、平台、会话、快照、故障与维护状态 |
-| `logs <daemon\|gateway\|agent\|recovery:<故障id>> [-n 行数] [-f]` | 查看日志 |
+| `status` | 全部进程、平台、会话、快照、故障与维护状态；末尾包含凭据库状态（未启用，或 vault 进程、凭据版本同步与主机审计状态） |
+| `logs <daemon\|gateway\|agent\|vault\|recovery:<故障id>> [-n 行数] [-f]` | 查看日志；`vault` 读取 `logs/vault.log`，凭据库未启用时返回错误 |
 | `admin token [--ttl 10m]` | 生成一次性管理员令牌 |
 | `admin list`、`admin revoke <身份>` | 管理员管理 |
-| `login` | 交互式登录模型服务，需要 `docker exec -it` |
+| `login` | 交互式登录模型服务，需要 `docker exec -it`；启用凭据库时先检查信任证书文件已生成 |
 | `restart` | 重启 agent 进程 |
 | `incident list`、`incident show <id>` | 故障记录 |
 | `repair [说明]`、`resume` | 维护状态下的处理 |
 | `repair --force [说明]` | agent 运行时停止它，建立故障并交给 recovery 修复 |
 | `rollback [快照]` | 管理员回滚 |
 | `snapshot list`、`snapshot diff <引用> [引用]` | 快照查看 |
+| `vault add\|update\|rotate\|get\|list\|remove\|status\|hosts\|hosts clear` | 凭据库管理，需要 `[vault] enabled = true`（见下文“凭据库”） |
 | `python rebuild` | 镜像更换 Python 版本后重建虚拟环境，在 daemon 没有运行时用 `docker run --rm <挂载参数> bearbot python rebuild` 执行 |
+
+凭据库管理示例：
+
+```sh
+docker exec -it bearbot bearbotd vault add github --host github.com --path / \
+  --placement header:Authorization --placement body
+docker exec bearbot bearbotd vault list
+docker exec bearbot bearbotd vault get github
+docker exec bearbot bearbotd vault get github --reveal
+docker exec bearbot bearbotd vault update github --host api.github.com \
+  --clear-paths --clear-placements --apply-to-http=false
+docker exec bearbot bearbotd vault rotate github
+docker exec bearbot bearbotd vault status
+docker exec bearbot bearbotd vault hosts
+docker exec bearbot bearbotd vault hosts clear
+docker exec bearbot bearbotd vault remove github
+docker exec bearbot bearbotd logs vault -n 100
+```
+
+`vault add` 与 `vault rotate` 的提示写到标准错误，在终端中用 `docker exec -it` 输入时无回显；也可以从标准输入读取（去掉末尾一个换行），例如 `printf '%s' "$SECRET" | docker exec -i bearbot bearbotd vault add github`。真实凭据不会出现在进程参数中。`vault update` 只修改给出的选项，`--clear-hosts`、`--clear-paths`、`--clear-placements` 清空对应列表，`--apply-to-http=true|false` 设置是否允许明文 HTTP；`vault get` 默认不输出真实凭据，只有加 `--reveal` 才输出。`[vault] enabled = false` 时所有 `vault` 命令与 `logs vault` 都返回“凭据库未启用”。
+
+## 凭据库
+
+凭据库让 agent 使用外部服务的真实凭据，同时让 agent 的配置、代码、环境变量和日志中只出现占位令牌（`bbv1_` 加 32 个小写字母与数字）。真实凭据只保存在 root 所有的数据库以及 daemon 与 `bearbot-vault` 的进程内存中，并由独立进程 `bearbot-vault` 在 `bearbot` 用户的 HTTP/HTTPS 请求经过时替换占位令牌、在响应中把真实凭据清洗回占位令牌。详细设计见 [VAULT_DESIGN.md](VAULT_DESIGN.md)，实现概述见 [DESIGN.md](DESIGN.md) 第 17 节。
+
+### 启用与配置
+
+- 默认关闭：`config/bearbot.example.toml` 中 `[vault] enabled = false`。启用时在 `/bearbot/config/bearbot.toml` 中设置：
+
+  ```toml
+  [vault]
+  enabled = true
+  intercept_tcp_ports = [80, 443]   # 拦截的 TCP 目标端口，不能包含代理监听端口 15001
+  block_udp_ports = [443]           # 拒绝的 UDP 目标端口（QUIC 使用的 443）
+  ```
+
+- 容器启动参数需要 `--cap-add NET_ADMIN`；`docker-compose.yml` 中已经给出 `cap_add: [NET_ADMIN]` 示例。只授予这一个能力，不要同时给容器其他不必要的能力；`--rootless` 本地调试模式不支持启用凭据库。所有端口必须在 1～65535 之间、列表内不重复，`intercept_tcp_ports` 不能包含 15001；`enabled = false` 时同样校验。daemon 启动时还会检查 root 身份、`CAP_NET_ADMIN`、`bearbot-vault` 用户以及数据库文件属主与权限，任一项不满足时直接退出，不启动 agent。
+- 启用的平台流量中，只有 `bearbot` 用户创建的套接字被 nftables 规则按用户匹配：目标端口属于 `intercept_tcp_ports` 的 TCP 连接被重定向到本地代理，目标端口属于 `block_udp_ports` 的 UDP 数据包被拒绝并返回端口不可达。DNS、其他端口、其他协议、回环地址、gateway 与 vault 自身的流量直接按普通路由转发。代理监听 `127.0.0.1:15001`（启用 IPv6 时同时监听 `[::1]:15001`）；agent 直接连接 15001 端口会被关闭。
+
+### 凭据管理与替换条件
+
+- `bearbotd vault add <名称>` 添加凭据；`vault update <名称>` 修改匹配条件；`vault rotate <名称>` 只替换真实凭据，占位令牌保持不变；`vault remove <名称>` 删除凭据，之后该占位令牌不再被替换；`vault get <名称>`（加 `--reveal` 显示真实凭据）、`vault list`、`vault status`、`vault hosts`、`vault hosts clear` 用于查看与管理。
+- 每个凭据可以限定：`--host <后缀>`（可重复；按域名标签匹配，例如 `example.com` 匹配 `example.com` 与 `a.example.com`，省略时匹配所有主机）、`--path <前缀>`（可重复；省略时匹配所有路径）、`--placement <位置>`（`header:<名称>`、`header:*`、`authorization:basic`、`query:<名称>`、`query:*`、`path`、`body`；省略时匹配全部位置）、`--apply-to-http`（默认关闭）。
+- 默认只在完成上游 TLS 证书校验的 HTTPS 连接中替换占位令牌；`apply_to_http` 打开后允许在明文 HTTP 请求中替换，明文 HTTP 无法验证上游身份，只应对可信的明文目标开启。请求中的真实凭据只按匹配的凭据、主机、路径与位置写入，响应中出现的真实凭据（包括经过编码与 Base64 形式）会被替换回占位令牌。`hosts` 等列表为空表示该凭据适用于所有对应范围，建议先用较窄的条件并通过 `vault hosts` 查看实际访问的主机再逐步放开。
+
+### 证书、文件与运行状态
+
+- daemon 每次启动都会生成新的临时根 CA（ECDSA P-256），根 CA 不持久化，daemon 重启后重新生成，旧的根 CA 随之失效；私钥只存在于 daemon 与 `bearbot-vault` 的进程内存中，不写入挂载卷；`bearbot-vault` 单独重启时继续使用同一个根 CA。根证书写入 `/usr/local/share/ca-certificates/bearbot-vault.crt`（root:root 0644）并运行 `update-ca-certificates`，合并后的系统证书包 `/run/bearbot/vault-ca/ca-bundle.pem`（root:root 0644）供 `bearbot` 用户与工具读取。daemon 自动为 agent、试运行、recovery、`bearbotd login`、MCP 服务器以及以 `bearbot` 身份运行的 npm、uv、tsc 等命令设置证书环境变量（`SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`、`GIT_SSL_CAINFO`、`PIP_CERT`、`NPM_CONFIG_CAFILE`、`NODE_EXTRA_CA_CERTS`、`UV_NATIVE_TLS`），不需要在扩展或 MCP 配置中手工配置证书。
+- 数据库与运行文件位置：`/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db`（均为 root 0600，审计数据库使用 WAL，`-wal`、`-shm` 同为 root 0600）；`/run/bearbot/vault`（root:bearbot-vault 0750）；`/run/bearbot/vault-ctl.sock`（root:bearbot-vault 0660）；`/run/bearbot/vault-ca/ca-bundle.pem`（root:root 0644）；`/run/bearbot/vault-ca`（root:root 0755）；日志 `/bearbot/profile/bearbot/logs/vault.log`（root 0600），用 `bearbotd logs vault` 查看。
+- `bearbot-vault` 意外退出或控制连接断开时，nftables 重定向规则保持不变，`bearbot` 用户发往拦截端口的请求会失败，其他流量照常转发；daemon 以 1 秒到 60 秒的退避重启它并重新发送同一个根 CA 与当前凭据快照，恢复后请求恢复正常。`bearbotd vault status` 或 `bearbotd status` 显示 vault 进程状态、凭据版本与 vault 已确认版本是否一致、最近同步错误与审计写入状态。daemon 正常退出或启动失败时会停止 vault、删除 nftables 表、删除信任文件并运行 `update-ca-certificates --fresh`；`[vault] enabled = false` 时启动也会清理上次异常退出残留的信任文件与规则。
+- 启用凭据库时，`bearbotd login` 启动前会检查信任证书文件已经生成；文件不存在说明 daemon 没有运行，直接报错并提示先启动 daemon。
+
+### 主机审计
+
+`bearbotd vault hosts` 列出经过代理的流量实际使用的规范化主机名（只记录主机名，不含路径、请求头、凭据名称或真实凭据）。主机名在首次出现时记录，之后同一主机最多每 60 秒刷新一次；daemon 保留最近 24 小时且最多 50,000 条记录，超过 100,000 条时暂停接收新的上报并执行强制清理（清理到 50,000 条并整理数据库），清理失败时自动重试，期间代理转发不受影响。`bearbotd vault hosts clear` 清空记录并重置 vault 的上报状态。管理员可以用审计记录发现凭据实际访问的主机，再收紧 `hosts` 条件。
+
+### 安全前提
+
+- 凭据库防护的是以 `bearbot` 身份运行的进程（包括 agent 编写的扩展、命令与 MCP 服务器）。agent 没有 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_SYS_ADMIN`、`CAP_SYS_PTRACE` 与 `CAP_SYS_RAWIO`，无法修改 nftables 规则、路由或系统证书；`bearbot` 与 `bearbot-vault` 的补充组为空，vault 进程关闭 core dump 并设置 `PR_SET_DUMPABLE=0`。
+- 镜像中的 `/usr/local/bin/apt`、`/usr/local/bin/apt-get` 包装脚本拒绝本地 `.deb`、路径分隔符、通配符与配置参数，`sudo` 只允许这两个包装脚本，这是凭据库的前提：如果 agent 能让 root 执行任意软件包维护脚本，就能读取凭据数据库与 vault 进程内存。不要放宽 sudoers、apt 包装脚本或给容器添加其他不必要的 capability。
+- 真实凭据一旦按允许的条件发往上游就无法撤回；响应清洗只对经过代理的响应生效。`apply_to_http` 默认关闭；`hosts`、路径与位置条件应尽量写窄；不要通过 `vault get --reveal` 或手工写入文件的方式把真实凭据放到 agent 可以读取的位置。凭据库管理接口位于只有 root 可以连接的 `admin.sock` 上，`bearbotd vault ...` 由管理员以 root 在容器内执行。
 
 ## 常见问题（FAQ）
 
@@ -321,7 +389,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 ./CLEAN.sh
 ```
 
-它在名为 `bearbot` 的容器中按 DESIGN.md 第 4.3、4.4 节的目录表恢复三个挂载点中全部文件的属主（不跟随符号链接），为工作区恢复 `bearbot` 组的读写权限与目录的 setgid 位，然后重启容器。`profile/` 中的文件权限保持不变，`auth.json` 等凭据文件仍然只有 `bearbot` 可以读取。重启后 `bearbotd logs daemon` 中出现 `gateway ready` 与 `agent ready` 即恢复正常。
+它在名为 `bearbot` 的容器中按 DESIGN.md 第 4.3、4.4 节的目录表恢复三个挂载点中全部文件的属主（不跟随符号链接），为工作区恢复 `bearbot` 组的读写权限与目录的 setgid 位，然后重启容器。`profile/` 中的文件权限保持不变，`auth.json` 等凭据文件仍然只有 `bearbot` 可以读取。启用凭据库时 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 的属主保持 root（权限 0600），`CLEAN.sh` 不会把它们交给其他用户。重启后 `bearbotd logs daemon` 中出现 `gateway ready` 与 `agent ready` 即恢复正常。
 
 ## 本地开发
 
@@ -332,9 +400,17 @@ npm ci
 npm run build -w gateway
 ```
 
+需要凭据代理时可另行构建 `bearbot-vault`：
+
+```sh
+cd daemon && go build -o bin/bearbot-vault ./cmd/bearbot-vault
+```
+
+完整镜像会把两个程序分别安装为 `/usr/local/bin/bearbotd` 与 `/usr/local/bin/bearbot-vault`（0755），并创建 `bearbot-vault` 用户与同名组（不加入 `bearbot` 组）。
+
 ### 不使用 Docker 运行
 
-`bearbotd` 有两个只用于本地测试的全局参数：`--root <目录>` 把所有路径放在这个目录之下，`--rootless` 让所有子进程以当前用户运行，不切换用户，不修改属主。目录的布局与需要建立的符号链接见 DESIGN.md 第 16.1 节，`daemon/internal/testenv` 按同样的方式为每个测试建立目录。
+`bearbotd` 有两个只用于本地测试的全局参数：`--root <目录>` 把所有路径放在这个目录之下，`--rootless` 让所有子进程以当前用户运行，不切换用户，不修改属主。目录的布局与需要建立的符号链接见 DESIGN.md 第 16.1 节，`daemon/internal/testenv` 按同样的方式为每个测试建立目录。`--rootless` 模式不查找 `bearbot-vault` 用户，也不支持 `[vault] enabled = true`（daemon 直接拒绝）；启用凭据库需要在 root 身份、`bearbot-vault` 用户与 `NET_ADMIN` 能力的容器环境中运行。
 
 ```sh
 cd daemon && go build -o bin/bearbotd ./cmd/bearbotd
@@ -355,7 +431,7 @@ bin/bearbotd --root /tmp/bbroot --rootless status     # 在另一个终端中执
 | `npm test -w gateway` | gateway 的测试 |
 | `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、SDK 与 recovery 扩展的类型检查 |
 | `node_modules/.bin/vitest run extensions` | `bearbot-im` 与 recovery 扩展的测试 |
-| `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` | Go 的单元测试与端到端测试；端到端测试约需 11 分钟，超过 `go test` 默认的 10 分钟上限，所以必须加 `-timeout` |
+| `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` | Go 的单元测试与端到端测试；端到端测试约需 11 分钟，超过 `go test` 默认的 10 分钟上限，所以必须加 `-timeout`。凭据库测试包含在内（`./internal/vault/...` 等）；需要 root 与 `CAP_NET_ADMIN` 的测试在普通用户环境自动跳过 |
 
 ## 尚未实现
 

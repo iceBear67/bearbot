@@ -85,6 +85,25 @@ func (p Paths) gitSafeDirectory() []string {
 // written by the agent would replace the code of bearbot-im, bearbot-recovery or the SDK.
 const NoJitiCache = "JITI_FS_CACHE=false"
 
+// vaultEnv returns the CA environment of processes that run as bearbot when [vault] enabled is true (VAULT_DESIGN
+// 4). The merged system CA bundle is readable by bearbot; the root certificate alone is not used as the only
+// bundle because programs that trust only SSL_CERT_FILE would reject every host that is not intercepted.
+func (p Paths) vaultEnv(cfg *config.Config) []string {
+	if cfg == nil || !cfg.Vault.Enabled {
+		return nil
+	}
+	return []string{
+		"SSL_CERT_FILE=" + p.VaultCABundle,
+		"CURL_CA_BUNDLE=" + p.VaultCABundle,
+		"REQUESTS_CA_BUNDLE=" + p.VaultCABundle,
+		"GIT_SSL_CAINFO=" + p.VaultCABundle,
+		"PIP_CERT=" + p.VaultCABundle,
+		"NPM_CONFIG_CAFILE=" + p.VaultCABundle,
+		"NODE_EXTRA_CA_CERTS=" + p.VaultRootCert,
+		"UV_NATIVE_TLS=true",
+	}
+}
+
 // AgentEnv returns the exact environment of the agent process (contracts 2.1). Login uses it too.
 func (p Paths) AgentEnv(cfg *config.Config) []string {
 	env := []string{
@@ -106,6 +125,7 @@ func (p Paths) AgentEnv(cfg *config.Config) []string {
 		"BEARBOT_HOLD_WARN_AFTER=" + ms(cfg.Bridge.HoldWarnAfter),
 		"BEARBOT_ERROR_NOTICE=" + cfg.Bridge.ErrorNotice,
 	}
+	env = append(env, p.vaultEnv(cfg)...)
 	env = append(env, p.gitSafeDirectory()...)
 	env = append(env, inherited()...)
 	return appendMap(env, cfg.Agent.Env)
@@ -129,6 +149,7 @@ func (p Paths) RecoveryEnv(cfg *config.Config, incidentID string) []string {
 		"BEARBOT_AGENT_SOCKET=" + p.AgentSock,
 		"BEARBOT_INCIDENT_ID=" + incidentID,
 	}
+	env = append(env, p.vaultEnv(cfg)...)
 	env = append(env, p.gitSafeDirectory()...)
 	env = append(env, inherited()...)
 	return appendMap(env, cfg.Recovery.Env)
@@ -142,9 +163,11 @@ func (p Paths) GatewayEnv(cfg *config.Config) []string {
 }
 
 // ToolEnv returns the environment of helper commands that run as bearbot on the agent's files (uv, python, npm,
-// tsc): HOME, PATH, TZ and LANG.
-func (p Paths) ToolEnv() []string {
+// tsc): HOME, PATH, TZ and LANG, plus the vault CA variables when [vault] enabled is true. cfg may be nil when the
+// command runs before the CA bundle exists (layout.Init and python rebuild).
+func (p Paths) ToolEnv(cfg *config.Config) []string {
 	env := []string{"HOME=" + p.BearbotHome, "PATH=" + p.ChildPATH()}
+	env = append(env, p.vaultEnv(cfg)...)
 	return append(env, inherited()...)
 }
 
