@@ -34,6 +34,7 @@ type Paths struct {
 	AgentSock               string `rel:"/run/bearbot/agent.sock"`
 	AdminSock               string `rel:"/run/bearbot/admin.sock"`
 	VaultCtlSock            string `rel:"/run/bearbot/vault-ctl.sock"`
+	UICtlSock               string `rel:"/run/bearbot/ui-ctl.sock"`
 	GatewayConfig           string `rel:"/run/bearbot/gateway.json"`
 	RecoveryAgentDir        string `rel:"/run/bearbot/recovery/agent"`
 	VaultDir                string `rel:"/run/bearbot/vault"`
@@ -41,6 +42,7 @@ type Paths struct {
 	InstallDir              string `rel:"/opt/bearbot"`
 	GatewayMain             string `rel:"/opt/bearbot/gateway/dist/main.js"`
 	BearbotIMExt            string `rel:"/opt/bearbot/extensions/bearbot-im"`
+	BearbotTelemetryExt     string `rel:"/opt/bearbot/extensions/bearbot-telemetry"`
 	RecoveryExt             string `rel:"/opt/bearbot/extensions/bearbot-recovery"`
 	SDKFile                 string `rel:"/opt/bearbot/sdk/index.ts"`
 	SkillsDir               string `rel:"/opt/bearbot/skills"`
@@ -53,18 +55,21 @@ type Paths struct {
 	Python                  string `rel:"/usr/local/bin/python3.14"`
 	Uv                      string `rel:"/usr/local/bin/uv"`
 	VaultBin                string `rel:"/usr/local/bin/bearbot-vault"`
+	UIBin                   string `rel:"/usr/local/bin/bearbot-ui"`
 	BearbotHome             string `rel:"/home/bearbot"`
 	SystemCABundle          string `rel:"/etc/ssl/certs/ca-certificates.crt"`
 	VaultRootCert           string `rel:"/usr/local/share/ca-certificates/bearbot-vault.crt"`
 	DefaultConfigFile       string `rel:"/bearbot/config/bearbot.toml"`
 	HooksDir                string `rel:"/bearbot/config/hooks"`
 	StateFile               string `rel:"/bearbot/profile/bearbot/daemon/state.json"`
+	TelemetryDB             string `rel:"/bearbot/profile/bearbot/daemon/telemetry.db"`
 	ClassifierTurnDir       string `rel:"/bearbot/profile/bearbot/daemon/classifier-turn"`
 	GatewayDB               string `rel:"/bearbot/profile/bearbot/gateway/gateway.db"`
 	ConsoleFilesDir         string `rel:"/bearbot/profile/bearbot/gateway/console-files"`
 	DaemonLog               string `rel:"/bearbot/profile/bearbot/logs/daemon.log"`
 	GatewayLog              string `rel:"/bearbot/profile/bearbot/logs/gateway.log"`
 	VaultLog                string `rel:"/bearbot/profile/bearbot/logs/vault.log"`
+	UILog                   string `rel:"/bearbot/profile/bearbot/logs/ui.log"`
 	AgentLogDir             string `rel:"/bearbot/profile/bearbot/logs/agent"`
 	AgentStderrLog          string `rel:"/bearbot/profile/bearbot/logs/agent/stderr.log"`
 	AgentRPCEventsLog       string `rel:"/bearbot/profile/bearbot/logs/agent/rpc-events.jsonl"`
@@ -79,6 +84,7 @@ type Paths struct {
 	VaultCABundle           string `rel:"/run/bearbot/vault-ca/ca-bundle.pem"`
 	VaultDB                 string `rel:"/bearbot/config/vault.db"`
 	VaultAuditDB            string `rel:"/bearbot/config/vault-audit.db"`
+	UIAuthDB                string `rel:"/bearbot/config/ui-auth.db"`
 }
 
 func NewPaths(root string) (Paths, error) {

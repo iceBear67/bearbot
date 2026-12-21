@@ -226,6 +226,13 @@ func (m *Manager) Hosts() ([]string, error) {
 	return m.opts.Audit.Hosts()
 }
 
+func (m *Manager) HostEntries() ([]HostEntry, error) {
+	if m.opts.Audit == nil {
+		return nil, ErrAuditNotConfigured
+	}
+	return m.opts.Audit.HostEntries()
+}
+
 func (m *Manager) ClearHosts() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

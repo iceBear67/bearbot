@@ -18,6 +18,9 @@ import (
 	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
+	"bearbot/daemon/internal/sysmon"
+	"bearbot/daemon/internal/telemetry"
+	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
 )
@@ -26,6 +29,13 @@ type Server struct {
 	Sup       *agent.Supervisor
 	Gateway   *gateway.Supervisor
 	Vault     *vault.Runtime
+	Telemetry *telemetry.Store
+	Live      *telemetry.LiveState
+	Sysmon    *sysmon.Monitor
+	UIHub     *ui.Hub
+	UIAuth    *ui.AuthManager
+	UIRuntime *ui.Runtime
+	Users     *layout.Users
 	Paths     layout.Paths
 	Config    *config.Config
 	Log       *slog.Logger

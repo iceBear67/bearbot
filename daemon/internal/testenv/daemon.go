@@ -61,6 +61,39 @@ func BuildDaemon(dir string) (string, error) {
 	return out, nil
 }
 
+func BuildUI(dir string) (string, error) {
+	repo, err := RepoRoot()
+	if err != nil {
+		return "", err
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		return "", fmt.Errorf("构建 bearbot-ui 需要 go 命令：%w", err)
+	}
+	out := filepath.Join(dir, "bearbot-ui")
+	if _, err := proc.RunChecked(context.Background(), proc.RunSpec{
+		Path:    goTool,
+		Args:    []string{"build", "-o", out, "./cmd/bearbot-ui"},
+		Env:     os.Environ(),
+		Dir:     filepath.Join(repo, "ui"),
+		Timeout: 10 * time.Minute,
+	}); err != nil {
+		return "", fmt.Errorf("构建 bearbot-ui 失败：%w", err)
+	}
+	return out, nil
+}
+
+func (e *Env) InstallUIBinary(t testing.TB, binPath string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(e.Paths.UIBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(e.Paths.UIBin)
+	if err := os.Symlink(binPath, e.Paths.UIBin); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func DaemonBinary(t testing.TB) string {
 	t.Helper()
 	if daemonBinary == "" {

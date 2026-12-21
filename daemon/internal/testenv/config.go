@@ -66,6 +66,15 @@ type Config struct {
 	OnEnter     []string
 	OnExit      []string
 	HookTimeout string
+
+	UIEnabled       bool
+	UIListen        string
+	UIBaseURL       string
+	UIPasskey       bool
+	UIRPID          string
+	UIRPName        string
+	UISessionTTL    string
+	UILoginTokenTTL string
 }
 
 func DefaultConfig() Config {
@@ -108,6 +117,14 @@ func DefaultConfig() Config {
 		OnEnter:            []string{},
 		OnExit:             []string{},
 		HookTimeout:        "10s",
+		UIEnabled:          false,
+		UIListen:           "127.0.0.1:18080",
+		UIBaseURL:          "http://localhost:18080",
+		UIPasskey:          true,
+		UIRPID:             "",
+		UIRPName:           "bearbot",
+		UISessionTTL:       "12h",
+		UILoginTokenTTL:    "5m",
 	}
 }
 
@@ -222,6 +239,16 @@ attempts = {{.RecoveryAttempts}}
 on_enter = {{list .OnEnter}}
 on_exit = {{list .OnExit}}
 hook_timeout = {{q .HookTimeout}}
+
+[ui]
+enabled = {{.UIEnabled}}
+listen = {{q .UIListen}}
+base_url = {{q .UIBaseURL}}
+passkey = {{.UIPasskey}}
+rp_id = {{q .UIRPID}}
+rp_name = {{q .UIRPName}}
+session_ttl = {{q .UISessionTTL}}
+login_token_ttl = {{q .UILoginTokenTTL}}
 `))
 
 func RenderConfig(cfg Config) ([]byte, error) {

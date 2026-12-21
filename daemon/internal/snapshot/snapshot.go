@@ -703,6 +703,28 @@ func (r *Repo) DiffStat(ctx context.Context, ref, ref2 string) (string, error) {
 	return fmt.Sprintf("%s → %s 的改动：\n%s\n", fromName, toName, stat), nil
 }
 
+func (r *Repo) DiffUnified(ctx context.Context, ref, ref2 string) (string, error) {
+	c1, err := r.Resolve(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	from, to := c1, ""
+	if ref2 == "" {
+		p, _, err := r.revParse(ctx, c1+"^")
+		if err != nil {
+			return "", err
+		}
+		from, to = cmp.Or(p, emptyTree), c1
+	} else if to, err = r.Resolve(ctx, ref2); err != nil {
+		return "", err
+	}
+	out, err := r.run(ctx, "diff", "--no-color", "--unified=3", "--end-of-options", from, to)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
 func (r *Repo) DiffStatPaths(ctx context.Context, from, to string, paths []string) (string, error) {
 	a, b, err := r.resolvePair(ctx, from, to)
 	if err != nil {

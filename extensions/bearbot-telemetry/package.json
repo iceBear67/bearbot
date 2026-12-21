@@ -1,0 +1,9 @@
+{
+  "name": "bearbot-telemetry",
+  "private": true,
+  "type": "module",
+  "description": "bearbot 预装遥测扩展：采集上下文占用、Token 用量、回合各阶段耗时与主会话实时状态",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

@@ -14,6 +14,7 @@ import (
 	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/rollback"
+	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/wire"
 )
 
@@ -146,6 +147,7 @@ func (s *Server) AdminHandler() http.Handler {
 		return s.Sup.SnapshotDiff(s.Ctx, b.Ref, b.Ref2)
 	}))
 	s.registerVaultRoutes(mux)
+	s.registerUIAdminRoutes(mux)
 	mux.HandleFunc("/", s.admin(func(r *http.Request, _ *stream) error {
 		return fmt.Errorf("没有这个接口：%s %s", r.Method, r.URL.Path)
 	}))
@@ -188,6 +190,7 @@ func (s *Server) adminStatus(_ *http.Request, out *stream) error {
 	}
 	out.text(StatusText(info, time.Now()))
 	s.writeVaultStatus(out)
+	s.writeUIStatus(out)
 	return nil
 }
 
@@ -256,6 +259,16 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		if follow && writer == nil {
 			return badRequest("凭据库日志写入器不可用，无法跟随新日志")
 		}
+	case target == "ui":
+		if s.UIRuntime == nil || !s.UIRuntime.Enabled() {
+			return badRequest("Web UI 未启用")
+		}
+		if path, writer = s.Paths.UILog, s.UIRuntime.Log(); path == "" {
+			return badRequest("Web UI 日志路径未配置")
+		}
+		if follow && writer == nil {
+			return badRequest("Web UI 日志写入器不可用，无法跟随新日志")
+		}
 	case strings.HasPrefix(target, "recovery:"):
 		id := strings.TrimPrefix(target, "recovery:")
 		if !incident.ValidID(id) {
@@ -263,7 +276,7 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		}
 		path, writer = s.Paths.RecoveryLog(id), s.Sup.RecoveryLog(id)
 	default:
-		return badRequest("日志必须是 daemon、gateway、agent、vault 或 recovery:<故障id>，收到 %q", target)
+		return badRequest("日志必须是 daemon、gateway、agent、vault、ui 或 recovery:<故障id>，收到 %q", target)
 	}
 	var lines []string
 	var sub *proc.Subscription
@@ -348,4 +361,85 @@ func (s *Server) adminRevoke(out *stream, body struct {
 	}
 	out.line("已撤销 " + body.Identity + " 的管理员身份")
 	return nil
+}
+
+func (s *Server) registerUIAdminRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /admin/v1/ui/approve", adminBody(s, func(out *stream, b struct {
+		Token string `json:"token"`
+	}) error {
+		if s.UIAuth == nil {
+			return errors.New("Web UI 未启用")
+		}
+		info, err := s.UIAuth.ApproveToken(b.Token)
+		if err != nil {
+			return err
+		}
+		if info.Purpose == ui.PurposePasskeyRegister {
+			out.linef("已批准新设备 Passkey 注册：%s（请在浏览器中点击「创建 Passkey」完成绑定）", info.DeviceName)
+		} else {
+			out.linef("已批准浏览器登录：%s", info.DeviceName)
+		}
+		return nil
+	}))
+	mux.HandleFunc("POST /admin/v1/ui/passkey/list", adminBody(s, func(out *stream, _ struct{}) error {
+		if s.UIAuth == nil {
+			return errors.New("Web UI 未启用")
+		}
+		list, err := s.UIAuth.ListPasskeys()
+		if err != nil {
+			return err
+		}
+		writeList(out, list, "还没有已注册的 Passkey 设备", "已注册 Passkey（%d 个）：", func(r ui.PasskeyRecord) string {
+			return fmt.Sprintf("%s  %s  创建于 %s  最近使用 %s",
+				r.KeyID, r.Name, localTime(time.UnixMilli(r.CreatedAt)), localTime(time.UnixMilli(r.LastUsedAt)))
+		})
+		return nil
+	}))
+	mux.HandleFunc("POST /admin/v1/ui/passkey/revoke", adminBody(s, func(out *stream, b struct {
+		ID string `json:"id"`
+	}) error {
+		if s.UIAuth == nil {
+			return errors.New("Web UI 未启用")
+		}
+		name, err := s.UIAuth.RevokePasskey(b.ID)
+		if err != nil {
+			return err
+		}
+		out.linef("已撤销 Passkey %s（%s），关联的活跃会话将立即失效", b.ID, name)
+		return nil
+	}))
+}
+
+func (s *Server) writeUIStatus(out *stream) {
+	if s.UIRuntime == nil || !s.UIRuntime.Enabled() {
+		out.line("Web UI：未启用")
+		return
+	}
+	info := s.UIRuntime.Info()
+	procText := "未运行"
+	if info.Running {
+		procText = "运行中"
+		if info.PID != nil {
+			started := ""
+			if info.StartedAt != nil {
+				started = "，启动于 " + localTime(*info.StartedAt)
+			}
+			procText += fmt.Sprintf("（PID %d%s）", *info.PID, started)
+		}
+	}
+	mode := "Passkey + CLI 注册审批"
+	if !info.Passkey {
+		mode = "仅 CLI 一次性令牌"
+	}
+	out.lines(
+		"Web UI：已启用",
+		"  进程："+procText,
+		fmt.Sprintf("  监听地址：%s，访问地址：%s/ui", info.Listen, info.BaseURL),
+		"  认证模式："+mode,
+	)
+	if s.UIAuth != nil {
+		if cfg, err := s.UIAuth.Config(); err == nil {
+			out.linef("  已注册 Passkey：%d 个", cfg.PasskeyCount)
+		}
+	}
 }

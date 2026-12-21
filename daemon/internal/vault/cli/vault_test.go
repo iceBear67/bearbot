@@ -122,7 +122,7 @@ func TestVaultCommandsDisabled(t *testing.T) {
 func TestVaultCommandUsageErrors(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.sock")
 	sock := startAdminCLIServer(t, &api.Server{})
-	if _, _, err := executeCLI(t, sock, "", "logs", "bogus"); err == nil || !strings.Contains(err.Error(), "daemon、gateway、agent、vault 或 recovery:<故障id>") {
+	if _, _, err := executeCLI(t, sock, "", "logs", "bogus"); err == nil || !strings.Contains(err.Error(), "daemon、gateway、agent、vault、ui 或 recovery:<故障id>") {
 		t.Fatalf("logs bogus err = %v", err)
 	}
 	cases := []struct {

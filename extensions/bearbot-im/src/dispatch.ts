@@ -27,10 +27,10 @@ export interface SystemTurnSpec {
   body: () => string[];
 }
 
-type PromptEntry = { kind: "prompt"; request: PromptRequest; extension: string; dispatched: () => void; reject: (error: Error) => void };
-type SystemEntry = { kind: "system"; spec: SystemTurnSpec };
-type QueueEntry = { kind: "message"; msg: InboundMessage } | PromptEntry | SystemEntry;
-type MessageBatch = { kind: "message"; thread: string; messages: InboundMessage[]; observed: InboundMessage[]; queued: InboundMessage[]; entries: QueueEntry[] };
+type PromptEntry = { kind: "prompt"; request: PromptRequest; extension: string; dispatched: () => void; reject: (error: Error) => void; enqueuedAt?: number };
+type SystemEntry = { kind: "system"; spec: SystemTurnSpec; enqueuedAt?: number };
+type QueueEntry = { kind: "message"; msg: InboundMessage; enqueuedAt?: number } | PromptEntry | SystemEntry;
+type MessageBatch = { kind: "message"; thread: string; messages: InboundMessage[]; observed: InboundMessage[]; queued: InboundMessage[]; entries: QueueEntry[]; enqueuedAt?: number };
 type Batch = MessageBatch | PromptEntry | SystemEntry;
 
 export class TurnQueue implements RouteTarget {
@@ -47,7 +47,7 @@ export class TurnQueue implements RouteTarget {
 
   route(msg: InboundMessage): void {
     if (!msg.trigger || msg.stale) this.observe(msg);
-    else this.entries.push({ kind: "message", msg });
+    else this.entries.push({ kind: "message", msg, enqueuedAt: Date.now() });
   }
 
   observe(msg: InboundMessage): void {
@@ -55,8 +55,8 @@ export class TurnQueue implements RouteTarget {
     this.ack.complete(msg.seq);
   }
 
-  push(entry: QueueEntry): void { this.entries.push(entry); }
-  requeueSteer(msg: InboundMessage): void { this.entries.unshift({ kind: "message", msg }); }
+  push(entry: QueueEntry): void { this.entries.push({ ...entry, enqueuedAt: entry.enqueuedAt ?? Date.now() }); }
+  requeueSteer(msg: InboundMessage): void { this.entries.unshift({ kind: "message", msg, enqueuedAt: Date.now() }); }
   peekObserved = (thread: string): InboundMessage[] => [...(this.observedByThread.get(thread) ?? [])];
   observedCount = (thread: string): number => this.observedByThread.get(thread)?.length ?? 0;
   get size(): number { return this.entries.length; }
@@ -99,7 +99,7 @@ export class TurnQueue implements RouteTarget {
       taken.push(e);
       return false;
     });
-    return { kind: "message", thread, messages: taken.map((e) => e.msg), observed: this.takeObserved(thread), queued, entries: taken };
+    return { kind: "message", thread, messages: taken.map((e) => e.msg), observed: this.takeObserved(thread), queued, entries: taken, enqueuedAt: first.enqueuedAt };
   }
 
   takeObserved(thread: string): InboundMessage[] {
@@ -137,6 +137,7 @@ export interface ActiveTurn {
   replyMode: "final" | "each"; lastAssistant: AssistantMessage | null; lastAssistantReplied: boolean;
   classifier: ClassifierTurn | null; eachChain: Promise<void>;
   typingTimer: NodeJS.Timeout | null; typingFailed: boolean; watchdog: NodeJS.Timeout | null; idleTicks: number;
+  channelId: string; queueWaitMs: number; sendMs: number;
 }
 
 export interface TurnResult { text: string; aborted: boolean; error?: string }
@@ -266,7 +267,12 @@ export class Dispatcher implements RouteTarget {
       replyMode: target === null ? "final" : (bindingFor(this.deps.bindings(), target)?.replyMode ?? "final"),
       lastAssistant: null, lastAssistantReplied: false, classifier: null, eachChain: Promise.resolve(),
       typingTimer: null, typingFailed: false, watchdog: null, idleTicks: 0,
+      channelId: target ?? "", queueWaitMs: batch.enqueuedAt ? Math.max(0, Date.now() - batch.enqueuedAt) : 0, sendMs: 0,
     };
+  }
+
+  private emitTelemetry(payload: Record<string, unknown>): void {
+    this.deps.pi()?.events.emit("bearbot:telemetry:phase", payload);
   }
 
   private async promptChannel(origin: string | null): Promise<
@@ -367,6 +373,13 @@ export class Dispatcher implements RouteTarget {
     const { text, images } = this.renderBatch(batch, turn, promptChannel, queuedSummary);
     turn.phase = "dispatched";
     turn.mainText = text;
+    this.emitTelemetry({
+      kind: "turn_context",
+      turnId: turn.id,
+      threadId: turn.origin ?? "",
+      channelId: turn.channelId,
+      queueWaitMs: turn.queueWaitMs,
+    });
     this.dispatchSend(pi, turn, text, images);
     this.deps.ack.complete(turn.seqs);
     this.startTyping(turn);
@@ -455,7 +468,7 @@ export class Dispatcher implements RouteTarget {
     if (!shouldSendReply(text)) return;
     if (turn.replyMode === "final") turn.lastAssistantReplied = true;
     const origin = turn.origin;
-    turn.eachChain = turn.eachChain.then(() => this.sendThroughOutbound({ target: origin, markdown: text.trim(), files: [], turn: this.turnInfo(turn) }));
+    turn.eachChain = turn.eachChain.then(() => this.sendThroughOutbound({ target: origin, markdown: text.trim(), files: [], turn: this.turnInfo(turn) }, turn));
   }
 
   async onAgentSettled(event: AgentSettledEvent): Promise<void> {
@@ -528,10 +541,14 @@ export class Dispatcher implements RouteTarget {
 
   renotify(): void { if (this.current && this.current.phase !== "preparing") this.notifyGateway(this.current); }
 
-  private async sendThroughOutbound(reply: OutboundReply): Promise<void> {
+  private async sendThroughOutbound(reply: OutboundReply, turn?: ActiveTurn): Promise<void> {
+    const started = Date.now();
     const run = this.deps.outbound.run(reply, this.deps.sendReply);
     run.result.then(undefined, (e: Error) => this.deps.diagnostics.err("outbound", `发送到 ${reply.target} 失败`, e.message));
     await run.progressed;
+    const dur = Math.max(0, Date.now() - started);
+    if (turn) turn.sendMs += dur;
+    this.emitTelemetry({ kind: "phase", phase: "send", turnId: turn?.id ?? "", durationMs: dur });
   }
 
   private async endClassifierTurn(turn: ActiveTurn): Promise<void> {
@@ -549,6 +566,8 @@ export class Dispatcher implements RouteTarget {
   }
 
   private async finish(turn: ActiveTurn, result: { aborted: boolean; error?: string }): Promise<void> {
+    const finishStarted = Date.now();
+    const sendMsBeforeFinish = turn.sendMs;
     turn.phase = "ending";
     this.stopTimers(turn);
     const text = turn.lastAssistant ? assistantText(turn.lastAssistant.content) : "";
@@ -559,11 +578,15 @@ export class Dispatcher implements RouteTarget {
       this.deps.diagnostics.err("turn", `回合出错（本轮角色 ${turn.role}，回复目标 ${turn.origin ?? "无"}）`, result.error);
       if (turn.origin !== null) {
         const notice = turn.role === "member" ? this.deps.errorNotice : `处理时出错：${result.error}`;
+        const sendStart = Date.now();
         try { await this.deps.gateway.post({ target: turn.origin, markdown: notice }); }
         catch (e) { this.deps.diagnostics.err("outbound", `向 ${turn.origin} 发送错误提示失败`, errorMessage(e)); }
+        const dur = Math.max(0, Date.now() - sendStart);
+        turn.sendMs += dur;
+        this.emitTelemetry({ kind: "phase", phase: "send", turnId: turn.id, durationMs: dur });
       }
     } else if (!result.aborted && turn.replyMode === "final" && turn.origin !== null && !turn.lastAssistantReplied && shouldSendReply(text)) {
-      await this.sendThroughOutbound({ target: turn.origin, markdown: text.trim(), files: [], turn: info });
+      await this.sendThroughOutbound({ target: turn.origin, markdown: text.trim(), files: [], turn: info }, turn);
     }
     await turn.eachChain;
 
@@ -594,6 +617,19 @@ export class Dispatcher implements RouteTarget {
     }
     for (const msg of requeued) this.deps.queue.requeueSteer(msg);
     if (requeued.length > 0) this.deps.diagnostics.warn("turn", `回合结束时有 ${requeued.length} 条插入消息尚未进入运行，已放回队列`);
+
+    const sendDuringFinish = Math.max(0, turn.sendMs - sendMsBeforeFinish);
+    const settleMs = Math.max(0, Date.now() - finishStarted - sendDuringFinish);
+    const status = result.aborted ? "aborted" : result.error !== undefined ? "error" : "completed";
+    this.emitTelemetry({
+      kind: "turn_settled",
+      turnId: turn.id,
+      threadId: turn.origin ?? "",
+      channelId: turn.channelId,
+      settleMs,
+      sendMs: turn.sendMs,
+      status,
+    });
 
     this.current = null;
     this.notifyGateway(null);

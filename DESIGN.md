@@ -36,6 +36,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | `bearbotd` | Go | 否 | 容器入口。启动并监视其余进程；执行检查、应用与回滚；处理故障并调度 recovery；维护快照；管理凭据库数据库、nftables 规则与 CA 信任文件；提供 `docker exec` 使用的命令行；把自己的标准输入输出交给 gateway 作为控制台 |
 | gateway | TypeScript | 否 | 唯一持有 chat-sdk `Chat` 对象的进程。连接各 IM 平台与控制台；处理管理员令牌与 `/bb` 命令；保存管理员、绑定、消息记录；把绑定频道的消息交给 agent 进程 |
 | `bearbot-vault` | Go | 否 | 凭据代理。由 daemon 以 `bearbot-vault` 用户启动，监听回环透明端口，对 `bearbot` 用户的 HTTP/HTTPS 请求替换占位令牌并清洗响应，上报观察到的主机名（第 17 节） |
+| `bearbot-ui` | Go | 否 | Web 控制台服务。由 daemon 以 `bearbot-ui` 用户启动，仅启用 `[ui]` 时存在；通过 `ui-ctl.sock` 读取 daemon 状态并代理认证、查询、控制与日志流，提供 `/ui` 页面与 WebSocket 实时事件（第 18 节、`UI_DESIGN.md`） |
 | agent 进程 | pi（`pi --mode rpc`） | 工作区 `.pi/` 中的扩展、技能、MCP 配置可以修改；`bearbot-im` 扩展不可修改 | `bearbot-im` 扩展连接 gateway，把消息交给 agent，把回复发回 IM，用 classifier 检查成员发起的回合中的工具调用，并通过 `pi.events` 向其他扩展提供 API |
 | recovery | pi | 否 | agent 进程无法启动或反复退出时，使用独立的 profile 启动，诊断并修复问题 |
 
@@ -206,6 +207,7 @@ Unix socket 位于 `/run/bearbot/`（容器内 tmpfs）。这个目录由 daemon
 | `agent.sock` | daemon | `bearbot-im`、recovery 扩展 | `root:bearbot 0660` | HTTP/JSON（第 5.10.1 节） |
 | `admin.sock` | daemon | `bearbotd` 命令行 | `root:root 0600` | HTTP，响应为 NDJSON（第 5.11 节） |
 | `vault-ctl.sock` | daemon | `bearbot-vault` | `root:bearbot-vault 0660` | 换行分隔的 JSON-RPC 2.0，同一条连接上两端都可以发起请求（第 17.7 节） |
+| `ui-ctl.sock` | daemon | `bearbot-ui` | `root:bearbot-ui 0660` | HTTP/JSON 与 NDJSON 事件流；通过 `SO_PEERCRED` 校验 UID 与当前 `bearbot-ui` 子进程 PID（第 18 节） |
 
 监听方在创建 socket 之前删除同一路径上遗留的 socket 文件；gateway 发现这个路径上是其他类型的文件时启动失败。gateway 创建 socket 期间临时收窄 umask，socket 文件从不以更宽的权限存在。`--rootless` 模式（第 5.11 节）下所有进程以同一个用户运行，只设置权限，不修改属主。
 
@@ -904,6 +906,8 @@ type StatusInfo = {
 | `snapshot list` | 最近 20 个快照引用（从新到旧），每个引用带提交时间、摘要、发起者；同时列出 `last-good`、`runningSnapshot` 指向的快照，以及 `rollback` 不指定快照时的默认目标（例如 `apply/12^`；还没有应用记录时写明需要指定快照） |
 | `snapshot diff <引用> [引用]` | 两个快照之间的 `git diff --stat`；只给一个引用时，与它的父提交比较 |
 | `vault add <名称> [--host <主机后缀>]... [--path <路径前缀>]... [--placement <替换位置>]... [--apply-to-http]`、`vault update <名称> [--host …\|--clear-hosts] [--path …\|--clear-paths] [--placement …\|--clear-placements] [--apply-to-http=true\|false]`、`vault rotate <名称>`、`vault get <名称> [--reveal]`、`vault list`、`vault remove <名称>`、`vault status`、`vault hosts`、`vault hosts clear` | 凭据库管理，经 `admin.sock` 的 `/admin/v1/vault/...` 接口交给 daemon（第 17.8 节）；`[vault] enabled = false` 时返回“凭据库未启用”。`add` 与 `rotate` 从终端无回显读取真实凭据（输入不是终端时从标准输入读取并去掉末尾一个换行），真实凭据不出现在进程参数、日志或普通输出中；`update` 省略的字段保留原值，`--clear-*` 发送空列表，同时给出对应的 `--host` 与 `--clear-hosts` 等返回错误，什么也没有给出时返回“没有指定要修改的项”；`get` 默认不输出真实凭据，`--reveal` 才在输出中列出。输出名称、占位令牌、主机后缀、路径前缀、替换位置、是否允许明文 HTTP、更新时间与快照同步状态；`status` 输出 vault 进程与同步状态，`hosts` 输出排序后的已审计主机名，`hosts clear` 清空审计记录并通知 vault 重置上报状态 |
+| `ui approve <令牌>`、`ui passkey list`、`ui passkey revoke <key-id>` | Web UI 认证与 Passkey 设备管理，经 `admin.sock` 的 `/admin/v1/ui/...` 接口交给 daemon（第 18 节）；`approve` 核销浏览器显示的 `bbui-` 一次性令牌，`revoke` 同时撤销该设备关联的会话与 WebSocket |
+| `logs ui` | 查看 `/bearbot/profile/bearbot/logs/ui.log`；`[ui] enabled = false` 时返回“Web UI 未启用” |
 | `python rebuild` | 重建 Python 虚拟环境（第 4.7 节）。不经过 `admin.sock`，在 daemon 没有运行时用 `docker run --rm` 执行 |
 
 ### 5.12 管理员回滚
@@ -2120,6 +2124,17 @@ secret = "${WECOM_BOT_SECRET}"
 [platforms.console]
 enabled = true                  # 标准输入是终端、管道或普通文件时启用控制台（第 5.13 节）
 
+[ui]
+# Web 控制台默认关闭。启用要求镜像中存在 bearbot-ui 用户与同名组；--rootless 使用当前用户。
+enabled = false
+listen = "127.0.0.1:18080"
+base_url = "http://localhost:18080"
+passkey = true                  # 关闭后只允许 CLI 一次性令牌登录
+rp_id = ""                      # 留空时使用 base_url 的主机名
+rp_name = "bearbot"
+session_ttl = "12h"             # 1m～30d
+login_token_ttl = "5m"          # 30s～30m
+
 [vault]
 # 凭据库默认关闭。开启要求容器以 root 运行、具备 NET_ADMIN capability（docker run --cap-add NET_ADMIN），
 # 并且镜像中存在 bearbot-vault 用户；--rootless 模式不支持。
@@ -2169,6 +2184,7 @@ hook_timeout = "30s"            # 每条命令的最长执行时间
 - `[classifier] model` 必须写成 `<provider>/<model id>`，两部分都不能为空（模型 id 中可以再有 `/`）。
 - `[vault] enabled` 默认为 `false`；省略 `intercept_tcp_ports` 时默认为 `[80, 443]`，省略 `block_udp_ports` 时默认为 `[443]`。`intercept_tcp_ports` 与 `block_udp_ports` 中的每一项必须是 1～65535 的整数，列表内不重复，`intercept_tcp_ports` 不能包含凭据代理的监听端口 15001；`upstream_proxy` 默认为空，非空时必须是 `http://[用户:密码@]主机[:端口]` 形式的 HTTP 代理地址，端口为 1～65535，不能包含路径、查询或片段，校验错误不回显其中的密码；这些校验在 `[vault] enabled = false` 时同样执行。
 - `[vault] enabled = true` 的启动前提（以 root 身份运行、具备 `CAP_NET_ADMIN`、存在 `bearbot-vault` 用户且与 `bearbot` 用户组互不包含、数据库及伴随文件的属主与权限符合要求）在 daemon 启动时检查，不满足时报错退出；`--rootless` 模式下拒绝启用（第 5.2、17 节）。
+- `[ui] enabled` 默认为 `false`；`listen` 非空时为合法的 `host:port` 且端口为 1～65535、不能为 15001，启用时不能与 `[gateway.http] listen` 冲突；`base_url` 非空时为 `http://` 或 `https://` 基准地址，不允许用户信息、路径、查询参数或片段，末尾 `/` 与默认端口（HTTP 80、HTTPS 443）会被归一化去掉；`rp_name` 不能为空，`rp_id` 非空时为合法域名且匹配 `base_url` 的主机名；`session_ttl` 在 1m～30d 之间，`login_token_ttl` 在 30s～30m 之间；`passkey = true` 且启用时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost`，生效的 `rp_id` 必须为合法域名；这些校验在 `[ui] enabled = false` 时同样执行。
 - `[platforms.wecom] enabled = true` 被拒绝：这个版本没有实现企业微信适配器。
 
 `bearbotd login` 同样读取配置文件（`--config`，默认与 `run` 相同），用 `[agent.env]` 生成 pi 的环境变量；`[vault] enabled = true` 时还检查信任证书文件存在（第 5.11 节）。
@@ -2464,7 +2480,7 @@ bearbot/
 - `<目录>` 用 `os.MkdirTemp("/tmp", "bb")` 创建（unix socket 的路径不能超过 108 字节，所以不用 `t.TempDir()`），测试结束时删除；
 - 符号链接：`opt/bearbot/gateway`、`extensions`、`sdk`、`skills`、`recovery-profile` 指向仓库中的同名目录，`opt/bearbot/toolchain` 指向仓库根目录（其中有 `node_modules/.bin/tsc` 与 `node_modules/@types`），`usr/local/lib/node_modules/@earendil-works/pi-coding-agent` 与 `usr/local/bin/pi` 指向仓库 `node_modules` 中的 pi，`usr/local/bin/python3.14`、`uv`、`uvx` 指向本机的 `/usr/bin/python3.14`、`/usr/bin/uv`、`/usr/bin/uvx`；
 - 建立 `bearbot/profile`、`bearbot/workspace`、`bearbot/config`、`home/bearbot`，按模板写入 `bearbot.toml`（测试会缩短时长，例如 `probation = "5s"`）；
-- 每个测试程序只构建一次 `bearbotd`（`TestMain` 中执行 `go build`），启动时以管道作为标准输入输出（控制台的行模式），也可以以 `/dev/null` 为标准输入，或者在伪终端（`creack/pty`）上启动以测试交互模式；提供经 unix socket 调用 `agent.sock`、`admin.sock` 的辅助函数，测试结束时终止 daemon 的进程组。`--rootless` 模式不查找 `bearbot-vault` 用户，daemon 拒绝 `[vault] enabled = true`；需要运行 `bearbot-vault` 进程的测试自行构建该二进制并直接使用回环地址。
+- 每个测试程序只构建一次 `bearbotd`（`TestMain` 中执行 `go build`），启动时以管道作为标准输入输出（控制台的行模式），也可以以 `/dev/null` 为标准输入，或者在伪终端（`creack/pty`）上启动以测试交互模式；提供经 unix socket 调用 `agent.sock`、`admin.sock` 的辅助函数，测试结束时终止 daemon 的进程组。`--rootless` 模式不查找 `bearbot-vault` 用户，daemon 拒绝 `[vault] enabled = true`；需要运行 `bearbot-vault` 进程的测试自行构建该二进制并直接使用回环地址。UI 测试构建 `bearbot-ui` 并安装到测试环境的 `usr/local/bin/bearbot-ui`，使用临时 root 下的 `ui-auth.db` 与 `telemetry.db`。
 
 `extensions/bearbot-im/test/daemon-env.ts` 是同一套环境的 TypeScript 版本，供 `bearbot-im` 的端到端测试使用（标准输入为 FIFO，标准输出为普通文件，因为 Node 以 `pipe` 方式提供的标准输入是 socket，daemon 不把它当作控制台）。两边的模板与符号链接要一起修改。测试编写的扩展从 `<目录>/opt/bearbot/sdk/index.ts` 导入 SDK。
 
@@ -2474,6 +2490,8 @@ bearbot/
 |---|---|
 | `npm run build -w gateway` | 编译 gateway；daemon 的端到端测试需要 `gateway/dist/main.js`，缺少时测试失败并提示执行这条命令 |
 | `npm run typecheck -w gateway` | gateway 与它的测试的类型检查 |
+| `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI 静态资源到 `ui/internal/server/dist`（CI 也执行） |
+| `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 模块的 vet 与单元测试；需要先构建前端资源以覆盖静态页面测试 |
 | `npm test -w gateway` | gateway 的 vitest 测试：真实的 gateway 进程、SQLite state 与 `@chat-adapter/state-memory` 的对比、控制台交互模式（需要 util-linux 的 `script` 与 `tmux`，缺少时测试失败）、Telegram 分段与入站解析、令牌 |
 | `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、SDK 与 recovery 扩展的类型检查 |
 | `node_modules/.bin/vitest run extensions` | `bearbot-im` 与 recovery 扩展的测试：真实的 pi 进程，以及真实的 bearbotd、gateway、pi 组成的端到端场景 |
@@ -2625,3 +2643,15 @@ bearbot/
 ### 17.10 测试
 
 凭据库测试使用真实 SQLite 数据库、真实回环 TCP/TLS 上游、真实 `bearbot-vault` 进程入口与 Go 协程；不替换模块，不使用 mock。覆盖范围与命令见第 16 节：`internal/vault` 测试存储、规范化、匹配器、流式替换、响应清洗、审计、reporter、Manager 与控制通道；`internal/vault/proto` 测试协议分发、TLS ClientHello、叶证书、HTTP/1.1、HTTP/2、压缩、SSE、Upgrade、请求拒绝、响应清洗、上游连接池、上游 HTTP 代理与并发；`internal/vault/netfilter` 测试配置校验、IPv6 检测、原始目标地址读取与本机地址判断；`internal/api`、`internal/vault/cli`、`internal/cli` 与 `cmd/bearbot-vault` 测试管理接口、命令与 vault 进程生命周期；`e2e` 的 `TestVaultCLIDisabled`、`TestVaultEnabledRejectedRootless` 与 `TestLoginVaultCertsMissing` 在 `--rootless` 下验证禁用模式的 CLI 与日志错误、拒绝启用凭据库以及 `login` 的证书文件检查。需要 root 与 `CAP_NET_ADMIN` 的测试在环境不满足时调用 `t.Skip`，CI 以普通用户运行时跳过它们；在授予 `NET_ADMIN` 的容器中验证 nftables 重定向、UDP 拒绝、IPv6 规则与 `update-ca-certificates` 路径时按 `VAULT_DESIGN.md` 第 11 节执行。
+
+## 18. Web UI
+
+Web UI 的详细设计在 `UI_DESIGN.md`，本节概括当前实现与集成约定。
+
+- 配置 `[ui]` 默认 `enabled = false`；字段为 `listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`（1m～30d）与 `login_token_ttl`（30s～30m）。配置校验在启用与否都检查格式、端口与时长；`base_url` 拒绝用户信息、路径、查询和片段，并去掉 HTTP 80 与 HTTPS 443 的默认端口；`passkey = true` 时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost` 且生效的 `rp_id` 为合法域名。启用时要求 `bearbot-ui` 用户与同名组（`--rootless` 使用当前用户），`listen` 不能与 `[gateway.http] listen` 冲突。`status` 与 `logs ui` 追加 UI 状态与日志目标。
+- `bearbot-ui` 由 daemon 在启动顺序中创建 `ui-ctl.sock` 后启动并监管，退出按 1 秒到 60 秒退避重启；它没有补充组，启动时关闭 core dump 并设置 `PR_SET_DUMPABLE=0`。进程入口在 `ui/cmd/bearbot-ui`；`ui` 是独立 Go 模块，`internal/server` 通过 `embed.FS` 托管 `ui/web` 的 Vite 构建产物（`ui/internal/server/dist`，构建前用 `.gitkeep` 占位），`/` 重定向到 `/ui`，`/ui/api/v1/*` 代理到 `ui-ctl.sock`。所有非 GET 请求校验 `X-Bearbot-UI: 1` 与 `Origin == base_url`，WebSocket 握手校验 `Origin` 与 `bbui_session` Cookie。
+- 认证由 `daemon/internal/ui/auth.go` 统一处理：`[ui] passkey = true` 时启用 WebAuthn Passkey 注册与登录，`passkey = false` 时只允许 CLI 一次性令牌登录。令牌形如 `bbui-` 加 26 位小写 base32 字符，daemon 只保存其 SHA-256 小写摘要；浏览器挑战与 ceremony 都绑定随机 HttpOnly Cookie，待处理挑战和 ceremony 均有数量上限。Passkey 凭据含用户句柄与凭据数据保存在 `/bearbot/config/ui-auth.db`（root 0600，SQLite WAL），`AuthManager` 在首次启动时生成 32 字节随机用户句柄。`bearbotd ui approve <令牌>` 通过 `admin.sock` 的 `/admin/v1/ui/approve` 批准挑战，`ui passkey list|revoke` 管理设备。
+- `ui-ctl.sock`（`root:bearbot-ui 0660`）只接受 UID 为 `bearbot-ui` 且 PID 等于当前 `bearbot-ui` 子进程的连接。接口包括 `/ctl/v1/auth/*`、`/ctl/v1/overview`、会话/讨论串/日志/故障/快照/诊断/凭据库查询与控制、`/ctl/v1/events` 的 NDJSON 实时事件流与 `/ctl/v1/logs/stream`（`tail=0` 只订阅新行，避免与初始加载重复；断线按退避重连）。Web UI 的服务端会话保存在 `ui/internal/auth` 内存表，撤销事件或事件流重连后的 Passkey 列表校验会删除失效会话并断开对应 WebSocket；WebSocket 在会话到期时关闭。
+- `bearbot-ui` 服务端把事件广播到浏览器 WebSocket，订阅主题包括 `overview`、`session`、`threads`、`thread:<id>`、`vault` 与 `logs:<target>`。`daemon` 在 `[ui] enabled = true` 时打开 `telemetry.db` 与 `ui-auth.db`，启动 `sysmon` 每 2 秒采样服务器与进程资源，并把 gateway 的 `ui.threadEvent`、遥测、状态、vault 变更与审计事件发布到事件总线。gateway 只有在 `gateway.json` 的 `uiThreadEvents = true`（来自 `[ui] enabled`）时才为消息写入注册 `ui.threadEvent` 通知；`bearbot-telemetry` 在主 agent 中预装，UI 未启用时通过 `BEARBOT_TELEMETRY_DISABLED=1` 关闭采集。
+- `telemetry` 使用 SQLite 保存 90 天的 `usage_events` 与 `turn_metrics`，提供今日/累计/14 天趋势、费用、Token 构成与最近 200 个回合的阶段耗时 p50/p90；`sysmon` 直接读取 `/proc`、cgroup v2 与 `statfs` 采集内存、磁盘、CPU 与进程信息。
+- 测试命令与既有 Go 测试一致：`cd ui && go vet ./... && go test -count=1 ./...`；`npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` 生成前端产物；`daemon/e2e` 在 `--rootless` 下验证真实 `bearbotd`、gateway、`bearbot-ui` 与 agent 的认证、遥测、讨论串、日志和故障接口。

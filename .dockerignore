@@ -4,6 +4,7 @@
 .git
 **/node_modules
 gateway/dist
+ui/internal/server/dist
 daemon/bin
 **/*.log
 local-test/

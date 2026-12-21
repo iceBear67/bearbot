@@ -140,6 +140,34 @@ func (s *AuditStore) UpsertHosts(hosts []string, now time.Time) (int64, error) {
 	return total, err
 }
 
+type HostEntry struct {
+	Host       string `json:"host"`
+	LastSeenAt int64  `json:"lastSeenAt"`
+}
+
+func (s *AuditStore) HostEntries() ([]HostEntry, error) {
+	var entries []HostEntry
+	err := s.withLocked("主机审计数据库", func() error {
+		var err error
+		entries, err = scanRows(s.db, `SELECT host, last_seen_at FROM audit_hosts ORDER BY last_seen_at DESC, host ASC`, func(r *sql.Rows) (HostEntry, bool, error) {
+			var e HostEntry
+			err := r.Scan(&e.Host, &e.LastSeenAt)
+			return e, true, err
+		})
+		if err != nil {
+			return fmt.Errorf("读取主机审计记录失败：%w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		return []HostEntry{}, nil
+	}
+	return entries, nil
+}
+
 func (s *AuditStore) Hosts() ([]string, error) {
 	var hosts []string
 	err := s.withLocked("主机审计数据库", func() error {
@@ -493,7 +521,8 @@ func (a *AuditLog) Report(hosts []string) error {
 	return a.submit(auditRequest{hosts: append([]string(nil), hosts...), reply: make(chan error, 1)})
 }
 
-func (a *AuditLog) Hosts() ([]string, error) { return a.store.Hosts() }
+func (a *AuditLog) Hosts() ([]string, error)          { return a.store.Hosts() }
+func (a *AuditLog) HostEntries() ([]HostEntry, error) { return a.store.HostEntries() }
 
 func (a *AuditLog) ClearHosts() error {
 	return a.submit(auditRequest{clear: true, reply: make(chan error, 1)})

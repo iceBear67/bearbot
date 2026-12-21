@@ -1,6 +1,8 @@
 .env
 node_modules/
 gateway/dist/
+ui/internal/server/dist/*
+!ui/internal/server/dist/.gitkeep
 daemon/bin/
 *.log
 local-test/

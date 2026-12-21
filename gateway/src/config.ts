@@ -22,6 +22,7 @@ const GatewayConfigSchema = z.object({
   imageMaxBytes: nonNegInt,
   maintenanceNotice: nonEmpty,
   classifierEnabledDefault: z.boolean(),
+  uiThreadEvents: z.boolean().default(false),
   http: z.object({ listen: z.string() }),
   platforms: z.strictObject({
     telegram: z.object({ botToken: nonEmpty }).optional(),

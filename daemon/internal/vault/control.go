@@ -193,9 +193,10 @@ func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, hos
 }
 
 type controlEndpoint struct {
-	audit   *AuditLog
-	log     *slog.Logger
-	onReady func(conn *jsonrpc2.Conn, params ReadyParams) error
+	audit         *AuditLog
+	log           *slog.Logger
+	onReady       func(conn *jsonrpc2.Conn, params ReadyParams) error
+	onAuditChange func()
 
 	pausedMu     sync.Mutex
 	pausedLogged bool
@@ -265,6 +266,9 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 		err := e.audit.Report(hosts)
 		if err == nil {
 			e.setAuditPaused(false)
+			if e.onAuditChange != nil {
+				e.onAuditChange()
+			}
 			return AckResult{OK: true}, nil
 		}
 		if errors.Is(err, ErrAuditPaused) {

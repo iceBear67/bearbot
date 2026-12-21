@@ -21,7 +21,10 @@ type Users struct {
 	Root, Bearbot, Gateway   User
 	Vault                    User
 	VaultExists              bool
+	UI                       User
+	UIExists                 bool
 	BearbotGroup, VaultGroup uint32
+	UIGroup                  uint32
 }
 
 func inGroup(u User, gid uint32) bool { return u.GID == gid || slices.Contains(u.Groups, gid) }
@@ -83,7 +86,7 @@ func LookupUsers(rootless bool) (*Users, error) {
 			groups[i] = uint32(g)
 		}
 		self := User{Name: cur.Username, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Groups: groups}
-		return &Users{Rootless: true, Root: self, Bearbot: self, Gateway: self, BearbotGroup: self.GID}, nil
+		return &Users{Rootless: true, Root: self, Bearbot: self, Gateway: self, UI: self, UIExists: true, BearbotGroup: self.GID, UIGroup: self.GID}, nil
 	}
 	if os.Geteuid() != 0 {
 		return nil, errors.New("bearbotd 必须以 root 身份运行；以普通用户在本地测试时使用 --rootless")
@@ -117,9 +120,24 @@ func LookupUsers(rootless bool) (*Users, error) {
 			return nil, err
 		}
 	}
+	uiUser, err := lookupUser("bearbot-ui")
+	uiExists := err == nil
+	if err != nil {
+		var unknown user.UnknownUserError
+		if !errors.As(err, &unknown) {
+			return nil, err
+		}
+	}
+	var uiGroup uint32
+	if uiExists {
+		if uiGroup, err = lookupGroupID("bearbot-ui"); err != nil {
+			return nil, err
+		}
+	}
 	return &Users{
 		Root: User{Name: "root"}, Bearbot: bearbot, Gateway: gw, Vault: vault,
-		VaultExists: vaultExists, BearbotGroup: bearbotGroup, VaultGroup: vaultGroup,
+		VaultExists: vaultExists, UI: uiUser, UIExists: uiExists,
+		BearbotGroup: bearbotGroup, VaultGroup: vaultGroup, UIGroup: uiGroup,
 	}, nil
 }
 
@@ -139,12 +157,29 @@ func (u *Users) ValidateVault() error {
 	return nil
 }
 
+func (u *Users) ValidateUI() error {
+	if u.Rootless {
+		return nil
+	}
+	switch {
+	case !u.UIExists:
+		return errors.New("Web UI（[ui] enabled = true）需要 bearbot-ui 用户，但找不到该用户")
+	case u.UIGroup == 0:
+		return errors.New("Web UI（[ui] enabled = true）需要用户组 bearbot-ui")
+	case inGroup(u.UI, u.BearbotGroup):
+		return fmt.Errorf("用户 bearbot-ui 不能属于用户组 bearbot（gid %d）", u.BearbotGroup)
+	case u.VaultExists && u.VaultGroup != 0 && inGroup(u.UI, u.VaultGroup):
+		return fmt.Errorf("用户 bearbot-ui 不能属于用户组 bearbot-vault（gid %d）", u.VaultGroup)
+	}
+	return nil
+}
+
 func (u *Users) Credential(who User) *syscall.Credential {
 	if u.Rootless {
 		return nil
 	}
 	groups := slices.Clone(who.Groups)
-	if who.Name == u.Bearbot.Name || (u.VaultExists && who.Name == u.Vault.Name) {
+	if who.Name == u.Bearbot.Name || (u.VaultExists && who.Name == u.Vault.Name) || (u.UIExists && who.Name == u.UI.Name) {
 		groups = []uint32{}
 	}
 	return &syscall.Credential{Uid: who.UID, Gid: who.GID, Groups: groups}

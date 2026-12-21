@@ -345,6 +345,32 @@ func checkProblems(rep *check.Report) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func List(p layout.Paths) ([]*Record, error) {
+	entries, err := os.ReadDir(p.IncidentsDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 失败：%w", p.IncidentsDir, err)
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() && ValidID(e.Name()) {
+			ids = append(ids, e.Name())
+		}
+	}
+	if len(ids) == 0 {
+		return []*Record{}, nil
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
+	out := make([]*Record, 0, len(ids))
+	for _, id := range ids {
+		rec, err := Load(p, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
 func ListText(p layout.Paths) (string, error) {
 	entries, err := os.ReadDir(p.IncidentsDir)
 	if err != nil {

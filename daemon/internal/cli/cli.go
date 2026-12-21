@@ -112,9 +112,9 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 	var lines int
 	var follow bool
 	logs := &cobra.Command{
-		Use:   "logs <daemon|gateway|agent|vault|recovery:<故障id>>",
+		Use:   "logs <daemon|gateway|agent|vault|ui|recovery:<故障id>>",
 		Short: "查看日志",
-		Long:  "查看 daemon、gateway、agent、vault 或某次故障修复（recovery:<故障id>）的日志；凭据库未启用时不能查看 vault 日志。",
+		Long:  "查看 daemon、gateway、agent、vault、ui 或某次故障修复（recovery:<故障id>）的日志；凭据库或 Web UI 未启用时不能查看对应日志。",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			followVal := "0"
@@ -181,5 +181,12 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 			}
 			return c, nil
 		}),
+		group("ui", "Web UI 认证与设备管理",
+			postArg("approve <令牌>", "批准浏览器生成的一次性登录或 Passkey 注册令牌（bbui-...）", "/admin/v1/ui/approve", "token"),
+			group("passkey", "Passkey 设备管理",
+				postEmpty("list", "列出已注册的 Passkey 设备", "/admin/v1/ui/passkey/list"),
+				postArg("revoke <key-id>", "撤销指定的 Passkey 设备并立即销毁其会话", "/admin/v1/ui/passkey/revoke", "id"),
+			),
+		),
 	}
 }

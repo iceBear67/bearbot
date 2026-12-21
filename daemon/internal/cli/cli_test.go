@@ -22,7 +22,7 @@ func TestCommandsIncludeManagementSubcommands(t *testing.T) {
 	for _, c := range root.Commands() {
 		names[c.Name()] = true
 	}
-	for _, want := range []string{"status", "logs", "admin", "restart", "incident", "repair", "resume", "rollback", "snapshot", "vault"} {
+	for _, want := range []string{"status", "logs", "admin", "restart", "incident", "repair", "resume", "rollback", "snapshot", "vault", "ui"} {
 		if !names[want] {
 			t.Fatalf("Commands is missing %q", want)
 		}
@@ -31,8 +31,8 @@ func TestCommandsIncludeManagementSubcommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logs.Use, "vault") || !strings.Contains(logs.Long, "vault") {
-		t.Fatalf("logs command must mention vault: Use=%q Long=%q", logs.Use, logs.Long)
+	if !strings.Contains(logs.Use, "vault") || !strings.Contains(logs.Long, "vault") || !strings.Contains(logs.Use, "ui") {
+		t.Fatalf("logs command must mention vault and ui: Use=%q Long=%q", logs.Use, logs.Long)
 	}
 	root.SetArgs([]string{"vault", "--help"})
 	if err := root.Execute(); err != nil {
@@ -41,6 +41,16 @@ func TestCommandsIncludeManagementSubcommands(t *testing.T) {
 	for _, sub := range []string{"add", "update", "rotate", "get", "list", "remove", "status", "hosts"} {
 		if !strings.Contains(stdout.String(), sub) {
 			t.Fatalf("vault --help is missing %q:\n%s", sub, stdout.String())
+		}
+	}
+	stdout.Reset()
+	root.SetArgs([]string{"ui", "--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("ui --help: %v", err)
+	}
+	for _, sub := range []string{"approve", "passkey"} {
+		if !strings.Contains(stdout.String(), sub) {
+			t.Fatalf("ui --help is missing %q:\n%s", sub, stdout.String())
 		}
 	}
 }

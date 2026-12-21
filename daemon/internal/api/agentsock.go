@@ -9,6 +9,7 @@ import (
 
 	"bearbot/daemon/internal/agent"
 	"bearbot/daemon/internal/state"
+	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/wire"
 )
 
@@ -139,6 +140,46 @@ func (s *Server) AgentHandler() http.Handler {
 	}))
 	mux.HandleFunc("POST /v1/recovery/report", gateJSON(s, repairOnly, func(_ int, rep wire.RecoveryReport) (any, error) {
 		return map[string]bool{"accepted": true}, s.Sup.RecoveryReport(rep)
+	}))
+	mux.HandleFunc("POST /v1/telemetry/usage", gateJSON(s, agentOnly, func(_ int, ev telemetry.UsageEvent) (any, error) {
+		if s.Telemetry != nil {
+			if err := s.Telemetry.RecordUsage(ev); err != nil {
+				return nil, err
+			}
+		}
+		if s.UIHub != nil {
+			s.UIHub.Publish("overview", map[string]any{"kind": "telemetry_updated"})
+		}
+		return map[string]bool{"ok": true}, nil
+	}))
+	mux.HandleFunc("POST /v1/telemetry/turn", gateJSON(s, agentOnly, func(_ int, m telemetry.TurnMetric) (any, error) {
+		if s.Telemetry != nil {
+			if err := s.Telemetry.RecordTurn(m); err != nil {
+				return nil, err
+			}
+		}
+		if s.UIHub != nil {
+			s.UIHub.Publish("overview", map[string]any{"kind": "turn_recorded", "threadId": m.ThreadID})
+		}
+		return map[string]bool{"ok": true}, nil
+	}))
+	mux.HandleFunc("POST /v1/telemetry/live", gateJSON(s, agentOnly, func(_ int, ev telemetry.LiveEvent) (any, error) {
+		if s.Live != nil {
+			ev = s.Live.Apply(ev)
+		}
+		if s.UIHub != nil {
+			s.UIHub.Publish("session", ev)
+			if ev.Kind == "state" || ev.Kind == "context" {
+				s.UIHub.Publish("overview", map[string]any{
+					"kind":          "session_meta",
+					"phase":         ev.Phase,
+					"provider":      ev.Provider,
+					"modelId":       ev.ModelID,
+					"thinkingLevel": ev.ThinkingLevel,
+				})
+			}
+		}
+		return map[string]bool{"ok": true}, nil
 	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("没有这个接口：%s %s", r.Method, r.URL.Path)})

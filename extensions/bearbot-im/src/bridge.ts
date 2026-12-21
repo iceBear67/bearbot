@@ -187,6 +187,9 @@ export class Bridge {
       agent: this.agent, diagnostics: this.diagnostics,
       systemPrompt: renderPromptTemplate(promptFile("classifier.md"), this.promptVars, true),
       model: config.classifierModel, timeoutMs: config.classifierTimeoutMs, workspaceReal: config.workspaceReal,
+      onPhase: (turnId, durationMs) => {
+        this.activePi?.events.emit("bearbot:telemetry:phase", { kind: "phase", phase: "classifier", turnId, durationMs });
+      },
     });
   }
 

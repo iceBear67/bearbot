@@ -86,6 +86,7 @@ type Runtime struct {
 	manager                                                           *Manager
 	confirmedSnap                                                     *Snapshot
 	endpoint                                                          *controlEndpoint
+	auditObserver                                                     func()
 	ctlLn                                                             *net.UnixListener
 	caCertPEM, caKeyPEM                                               []byte
 	ctx                                                               context.Context
@@ -120,6 +121,19 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 func (r *Runtime) Enabled() bool        { return r.cfg.Vault.Enabled }
 func (r *Runtime) Log() *proc.LogWriter { return r.vlog }
+func (r *Runtime) SetAuditObserver(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.auditObserver = fn
+}
+func (r *Runtime) notifyAuditChange() {
+	r.mu.Lock()
+	fn := r.auditObserver
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
 func (r *Runtime) Manager() *Manager {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -338,6 +352,7 @@ func (r *Runtime) Start(ctx context.Context) (retErr error) {
 		return err
 	}
 	r.endpoint = newControlEndpoint(audit, r.log, r.handleReady)
+	r.endpoint.onAuditChange = r.notifyAuditChange
 	ln := r.ctlLn
 	r.launch(&r.acceptDone, func() { r.acceptLoop(ln) })
 

@@ -131,6 +131,7 @@ func TestGatewayFile(t *testing.T) {
 		"imageMaxBytes":            float64(5242880),
 		"maintenanceNotice":        "bearbot 正在修复，暂时无法回复。",
 		"classifierEnabledDefault": true,
+		"uiThreadEvents":           false,
 		"http":                     map[string]any{"listen": ""},
 		"platforms": map[string]any{
 			"telegram": map[string]any{"botToken": "123:abc"},

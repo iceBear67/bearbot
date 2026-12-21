@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
@@ -26,8 +28,12 @@ import (
 	"bearbot/daemon/internal/recovery"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
+	"bearbot/daemon/internal/sysmon"
+	"bearbot/daemon/internal/telemetry"
+	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/vault/proto"
+	"bearbot/daemon/internal/wire"
 )
 
 type globals struct {
@@ -255,7 +261,131 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 	if err := sup.Prepare(baseCtx, created); err != nil {
 		return err
 	}
-	server := &api.Server{Sup: sup, Gateway: gw, Vault: vaultRt, Paths: paths, Config: cfg, Log: log.With("component", "api"), DaemonLog: daemonLog, Ctx: baseCtx}
+
+	var (
+		telStore    *telemetry.Store
+		liveState   *telemetry.LiveState
+		uiHub       *ui.Hub
+		uiAuthStore *ui.AuthStore
+		uiAuthMgr   *ui.AuthManager
+		uiRt        *ui.Runtime
+		mon         *sysmon.Monitor
+	)
+	daemonStartedAt := time.Now()
+	if cfg.UI.Enabled {
+		if err := users.ValidateUI(); err != nil {
+			return err
+		}
+		if telStore, err = telemetry.OpenStore(paths.TelemetryDB, users.Rootless); err != nil {
+			return err
+		}
+		defer func() {
+			if err := telStore.Close(); err != nil {
+				log.Error("close telemetry store", "err", err)
+			}
+		}()
+		liveState = telemetry.NewLiveState()
+		uiHub = ui.NewHub()
+		vaultRt.SetAuditObserver(func() {
+			uiHub.Publish("vault", map[string]any{"kind": "audit_hosts"})
+		})
+		if uiAuthStore, err = ui.OpenAuthStore(paths.UIAuthDB, users.Rootless); err != nil {
+			return err
+		}
+		defer func() {
+			if err := uiAuthStore.Close(); err != nil {
+				log.Error("close ui auth store", "err", err)
+			}
+		}()
+		if uiAuthMgr, err = ui.NewAuthManager(cfg.UI, uiAuthStore, uiHub, log.With("component", "ui-auth")); err != nil {
+			return err
+		}
+		if uiRt, err = ui.NewRuntime(ui.RuntimeOptions{
+			Paths: paths, Users: users, Config: cfg, Logger: log.With("component", "ui"),
+		}); err != nil {
+			return err
+		}
+
+		mon = sysmon.New(sysmon.Options{
+			Interval: sysmon.DefaultInterval,
+			Processes: func() []sysmon.ProcessRef {
+				dpid := os.Getpid()
+				gi := gw.Info()
+				gwStatus := "stopped"
+				if gi.Connected {
+					gwStatus = "connected"
+				} else if gi.PID != nil {
+					gwStatus = "starting"
+				}
+				apid, astarted, astate := sup.ProcessInfo()
+				vi := vaultRt.Info()
+				vStatus := "disabled"
+				if vi.Enabled {
+					vStatus = "stopped"
+					if vi.Ready {
+						vStatus = "ready"
+					} else if vi.Running {
+						vStatus = "starting"
+					}
+				}
+				uinfo := uiRt.Info()
+				uStatus := "stopped"
+				if uinfo.Running {
+					uStatus = "running"
+				}
+				return []sysmon.ProcessRef{
+					{Name: "bearbotd", Status: "running", PID: &dpid, StartedAt: &daemonStartedAt},
+					{Name: "gateway", Status: gwStatus, PID: gi.PID, StartedAt: gi.StartedAt},
+					{Name: "agent", Status: string(astate), PID: apid, StartedAt: astarted},
+					{Name: "bearbot-vault", Status: vStatus, PID: vi.PID, StartedAt: vi.StartedAt},
+					{Name: "bearbot-ui", Status: uStatus, PID: uinfo.PID, StartedAt: uinfo.StartedAt},
+				}
+			},
+			OnSample: func(sample sysmon.Sample) {
+				uiHub.Publish("overview", map[string]any{"kind": "sysmon", "sample": sample})
+			},
+		})
+		mon.Start()
+		defer mon.Stop()
+
+		sup.SetOnStateChange(func(st wire.AgentState, reason string) {
+			if st != wire.Running && st != wire.Draining {
+				liveState.Reset()
+			}
+			uiHub.Publish("overview", map[string]any{"kind": "agent_state", "state": st, "reason": reason})
+			uiHub.Publish("session", map[string]any{"kind": "state", "phase": liveState.Snapshot().Phase, "agentState": st, "reason": reason})
+		})
+		gw.SetNotificationHandler(func(method string, params json.RawMessage) {
+			if method != "ui.threadEvent" {
+				return
+			}
+			var payload struct {
+				Thread  json.RawMessage `json:"thread"`
+				Message struct {
+					ThreadID string `json:"threadId"`
+				} `json:"message"`
+				RawMessage json.RawMessage `json:"-"`
+			}
+			_ = json.Unmarshal(params, &payload)
+			if len(payload.Thread) > 0 {
+				uiHub.Publish("threads", map[string]any{"kind": "thread_updated", "thread": payload.Thread})
+			}
+			if payload.Message.ThreadID != "" {
+				var full map[string]json.RawMessage
+				if json.Unmarshal(params, &full) == nil {
+					uiHub.Publish("thread:"+payload.Message.ThreadID, map[string]any{"kind": "message", "message": full["message"]})
+				}
+			}
+		})
+	}
+
+	server := &api.Server{
+		Sup: sup, Gateway: gw, Vault: vaultRt,
+		Telemetry: telStore, Live: liveState, Sysmon: mon,
+		UIHub: uiHub, UIAuth: uiAuthMgr, UIRuntime: uiRt,
+		Users: users, Paths: paths, Config: cfg,
+		Log: log.With("component", "api"), DaemonLog: daemonLog, Ctx: baseCtx,
+	}
 	gw.SetHandler(server)
 	gw.SetStateSource(sup.WireState)
 
@@ -268,7 +398,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 		agentLn.Close()
 		return err
 	}
-	serveErr := make(chan error, 2)
+	serveErr := make(chan error, 3)
 	startHTTP := func(h http.Handler, l net.Listener) *http.Server {
 		srv := api.NewHTTPServer(h, log)
 		go func() {
@@ -283,6 +413,40 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 	agentSrv := startHTTP(server.AgentHandler(), agentLn)
 	adminSrv := startHTTP(server.AdminHandler(), adminLn)
 	defer func() { agentSrv.Close(); adminSrv.Close() }()
+
+	if cfg.UI.Enabled {
+		uiGID := users.UIGroup
+		if users.Rootless {
+			uiGID = users.Root.GID
+		}
+		uiRawLn, err := api.ListenUnix(paths.UICtlSock, 0o660, users.Root.UID, uiGID, users)
+		if err != nil {
+			return err
+		}
+		wantUID := users.UI.UID
+		if users.Rootless {
+			wantUID = users.Root.UID
+		}
+		uiLn := &api.PeerCredListener{
+			UnixListener: uiRawLn,
+			Log:          log.With("component", "ui-ctl"),
+			Check: func(ucred *unix.Ucred) bool {
+				wantPID := uiRt.CurrentPID()
+				return wantPID > 0 && ucred.Uid == wantUID && int(ucred.Pid) == wantPID
+			},
+		}
+		uiSrv := startHTTP(server.UIHandler(), uiLn)
+		defer uiSrv.Close()
+		defer func() {
+			if err := uiRt.Stop(); err != nil {
+				log.Error("stop ui runtime", "err", err)
+				retErr = errors.Join(retErr, err)
+			}
+		}()
+		if err := uiRt.Start(baseCtx); err != nil {
+			return err
+		}
+	}
 
 	if err := gateway.WriteFile(paths, users, gateway.BuildFile(paths, users, cfg, console)); err != nil {
 		return err

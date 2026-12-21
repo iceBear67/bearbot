@@ -77,6 +77,7 @@ beforeAll(async () => {
   const ctl = new CtlServer({
     cfg,
     repo,
+    log,
     tokens,
     outbound,
     platforms,

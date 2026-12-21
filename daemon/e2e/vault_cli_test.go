@@ -79,7 +79,7 @@ func TestVaultCLIDisabled(t *testing.T) {
 	}
 
 	out, stderr, code = b.cli("logs", "bogus")
-	if code != 1 || out != "" || !strings.Contains(stderr, "daemon、gateway、agent、vault 或 recovery:<故障id>") {
+	if code != 1 || out != "" || !strings.Contains(stderr, "daemon、gateway、agent、vault、ui 或 recovery:<故障id>") {
 		t.Fatalf("logs bogus: %d\n%s\n%s", code, out, stderr)
 	}
 

@@ -89,6 +89,7 @@ type Supervisor struct {
 	needLastGood     bool
 	pendingRollbacks map[*pendingRollback]struct{}
 	rollbacks        uint64
+	onStateChange    func(wire.AgentState, string)
 }
 
 func New(o Options) *Supervisor {
@@ -136,6 +137,29 @@ func (s *Supervisor) Close() error {
 
 func (s *Supervisor) StderrLog() *proc.LogWriter            { return s.stderrLog }
 func (s *Supervisor) RecoveryLog(id string) *proc.LogWriter { return s.incidents.RecoveryLog(id) }
+func (s *Supervisor) SetOnStateChange(fn func(wire.AgentState, string)) {
+	s.mu.Lock()
+	s.onStateChange = fn
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) ProcessInfo() (pid *int, startedAt *time.Time, st wire.AgentState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st = s.wire
+	if s.cur != nil && !s.cur.p.Exited() {
+		p := s.cur.p.PID()
+		t := s.cur.p.StartedAt
+		pid, startedAt = &p, &t
+	}
+	return pid, startedAt, st
+}
+
+func (s *Supervisor) CurrentSessionID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.SessionID
+}
 
 func nonEmptyPtr(r string) *string {
 	if r == "" {
@@ -182,10 +206,14 @@ func (s *Supervisor) setWire(st wire.AgentState, reason string) {
 		// Lock order: s.mu then hub.mu (matching Subscribe).
 		s.hub.publish(wire.BridgeEvent{Type: wire.EventState, State: st, Reason: nonEmptyPtr(reason)})
 	}
+	cb := s.onStateChange
 	s.mu.Unlock()
 	if changed {
 		s.log.Info("agent state", "from", prev, "to", st, "reason", reason)
 		s.gw.AgentStateChanged()
+		if cb != nil {
+			cb(st, reason)
+		}
 	}
 }
 

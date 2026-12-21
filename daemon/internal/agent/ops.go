@@ -2,9 +2,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -296,6 +300,24 @@ func (s *Supervisor) SnapshotList(ctx context.Context) (string, error) {
 	return l.Text(), nil
 }
 
+func (s *Supervisor) SnapshotListing(ctx context.Context) (*snapshot.Listing, error) {
+	return s.repo.List(ctx, s.stateCopy().RunningSnapshot)
+}
+
+func (s *Supervisor) SnapshotDiffUnified(ctx context.Context, ref, ref2 string) (string, error) {
+	if ref == "" {
+		return "", userErr("需要快照引用")
+	}
+	for _, r := range []string{ref, ref2} {
+		if r != "" {
+			if err := s.validateRef(ctx, r); err != nil {
+				return "", err
+			}
+		}
+	}
+	return s.repo.DiffUnified(ctx, ref, ref2)
+}
+
 func (s *Supervisor) validateRef(ctx context.Context, ref string) error {
 	if err := snapshot.ValidateRef(ref); err != nil {
 		return &UserError{err}
@@ -573,6 +595,84 @@ func (s *Supervisor) RecoveryReport(r wire.RecoveryReport) error {
 }
 
 func (s *Supervisor) IncidentList() (string, error) { return incident.ListText(s.paths) }
+
+func (s *Supervisor) Incidents() ([]*incident.Record, error) { return incident.List(s.paths) }
+
+func (s *Supervisor) Incident(id string) (*incident.Record, error) {
+	if !incident.ValidID(id) {
+		return nil, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
+	}
+	rec, err := incident.Load(s.paths, id)
+	if err != nil {
+		return nil, &UserError{err}
+	}
+	return rec, nil
+}
+
+func (s *Supervisor) SessionEvents(sessionID string, limit int) ([]json.RawMessage, error) {
+	if sessionID == "" {
+		sessionID = s.CurrentSessionID()
+	}
+	return readSessionJSONL(s.paths.AgentSessionsDir, sessionID, limit)
+}
+
+func (s *Supervisor) RecoverySessionEvents(incidentID string, limit int) ([]json.RawMessage, error) {
+	if !incident.ValidID(incidentID) {
+		return nil, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", incidentID)
+	}
+	return readSessionJSONL(s.paths.RecoverySessionsDir, incidentID, limit)
+}
+
+func readSessionJSONL(dir, sessionID string, limit int) ([]json.RawMessage, error) {
+	if sessionID == "" || strings.ContainsAny(sessionID, "/\\\x00") || strings.Contains(sessionID, "..") {
+		return []json.RawMessage{}, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []json.RawMessage{}, nil
+		}
+		return nil, err
+	}
+	var matches []string
+	suffix := "_" + sessionID + ".jsonl"
+	exact := sessionID + ".jsonl"
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == exact || strings.HasSuffix(name, suffix) {
+			matches = append(matches, filepath.Join(dir, name))
+		}
+	}
+	if len(matches) == 0 {
+		return []json.RawMessage{}, nil
+	}
+	sort.Strings(matches)
+	target := matches[len(matches)-1]
+	lines, err := proc.TailFile(target, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]json.RawMessage, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if json.Valid([]byte(trimmed)) {
+			out = append(out, json.RawMessage(trimmed))
+		}
+	}
+	return out, nil
+}
 
 func (s *Supervisor) IncidentShow(id string) (string, error) {
 	if !incident.ValidID(id) {

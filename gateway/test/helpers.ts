@@ -64,6 +64,7 @@ export function makeEnv(overrides: Record<string, unknown> = {}): Env {
     imageMaxBytes: 5242880,
     maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
     classifierEnabledDefault: true,
+    uiThreadEvents: false,
     http: { listen: "" },
     platforms: {},
     console: { inputFd: 3, outputFd: 4 },

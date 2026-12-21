@@ -116,6 +116,16 @@ attempts = 2
 on_enter = []
 on_exit = []
 hook_timeout = "10s"
+
+[ui]
+enabled = false
+listen = "127.0.0.1:18080"
+base_url = "http://localhost:18080"
+passkey = true
+rp_id = ""
+rp_name = "bearbot"
+session_ttl = "12h"
+login_token_ttl = "5m"
 `;
 }
 

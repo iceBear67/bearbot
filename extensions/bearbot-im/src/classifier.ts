@@ -193,6 +193,7 @@ export interface ClassifierDeps {
   settings: () => ClassifierSettings; turn: () => ClassifierTurn | null; toolInfo: (name: string) => ToolInfo | undefined;
   agent: AgentClient; diagnostics: Diagnostics; systemPrompt: string;
   model: { provider: string; modelId: string }; timeoutMs: number; workspaceReal: string;
+  onPhase?: (turnId: string, durationMs: number) => void;
 }
 
 export class Classifier {
@@ -209,11 +210,13 @@ export class Classifier {
     const started = Date.now();
     const input = event.input as Record<string, unknown>;
     const record = (decision: "allow" | "deny", reason: string, basis: ClassifierDecision["basis"]) => {
+      const durationMs = Date.now() - started;
+      this.deps.onPhase?.(turn.id, durationMs);
       const argsJson = JSON.stringify(input);
       this.deps.agent.classifierDecision({
         time: localIso(new Date()), turnId: turn.id, tool: event.toolName,
         argsSummary: argsJson.length > ARGS_SUMMARY_LIMIT ? `${argsJson.slice(0, ARGS_SUMMARY_LIMIT)}…` : argsJson,
-        decision, reason, basis, durationMs: Date.now() - started,
+        decision, reason, basis, durationMs,
       }).then(undefined, (e: Error) => this.deps.diagnostics.warn("classifier-record", "classifier 判断记录没有交给 daemon", e.message));
       return decision === "allow" ? undefined : { block: true, reason: denyReason(turn.role, reason) };
     };

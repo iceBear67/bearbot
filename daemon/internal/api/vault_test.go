@@ -238,7 +238,7 @@ func TestAdminLogsVaultDisabled(t *testing.T) {
 	sock, _ := startAdminTestServer(t, &Server{Paths: layout.Paths{VaultLog: logPath}})
 	client := unixHTTPClient(sock)
 	res := callAdminTest(t, client, http.MethodGet, "/admin/v1/logs?target=bogus&n=10&follow=0", "")
-	if res.ok || !strings.Contains(res.err, "daemon、gateway、agent、vault 或 recovery:<故障id>") {
+	if res.ok || !strings.Contains(res.err, "daemon、gateway、agent、vault、ui 或 recovery:<故障id>") {
 		t.Fatalf("logs bogus = ok %v err %q", res.ok, res.err)
 	}
 }

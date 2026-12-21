@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"reflect"
@@ -27,6 +29,7 @@ type Config struct {
 	Recovery    Recovery    `toml:"recovery"`
 	Maintenance Maintenance `toml:"maintenance"`
 	Vault       Vault       `toml:"vault"`
+	UI          UI          `toml:"ui"`
 }
 
 type Daemon struct {
@@ -135,6 +138,31 @@ type Vault struct {
 	UpstreamProxy     string `toml:"upstream_proxy"`
 }
 
+type UI struct {
+	Enabled       bool          `toml:"enabled"`
+	Listen        string        `toml:"listen"`
+	BaseURL       string        `toml:"base_url"`
+	Passkey       bool          `toml:"passkey"`
+	RPID          string        `toml:"rp_id"`
+	RPName        string        `toml:"rp_name" nonempty:"1"`
+	SessionTTL    time.Duration `toml:"session_ttl"`
+	LoginTokenTTL time.Duration `toml:"login_token_ttl"`
+}
+
+func (u UI) EffectiveRPID() string {
+	if u.RPID != "" {
+		return u.RPID
+	}
+	if parsed, err := url.Parse(u.BaseURL); err == nil {
+		return strings.ToLower(parsed.Hostname())
+	}
+	return ""
+}
+
+func (u UI) SecureCookie() bool {
+	return strings.HasPrefix(strings.ToLower(u.BaseURL), "https://")
+}
+
 var (
 	durationType   = reflect.TypeFor[time.Duration]()
 	rawConfigType  = makeRawType(reflect.TypeFor[Config]())
@@ -169,6 +197,16 @@ func defaults() Config {
 		Recovery:    Recovery{Timeout: 30 * time.Minute, Attempts: 2, Env: map[string]string{}},
 		Maintenance: Maintenance{OnEnter: []string{}, OnExit: []string{}, HookTimeout: 30 * time.Second},
 		Vault:       Vault{InterceptTCPPorts: []int{80, 443}, BlockUDPPorts: []int{443}},
+		UI: UI{
+			Enabled:       false,
+			Listen:        "127.0.0.1:18080",
+			BaseURL:       "http://localhost:18080",
+			Passkey:       true,
+			RPID:          "",
+			RPName:        "bearbot",
+			SessionTTL:    12 * time.Hour,
+			LoginTokenTTL: 5 * time.Minute,
+		},
 	}
 }
 
@@ -443,5 +481,156 @@ func validate(cfg *Config) error {
 			}
 		}
 	}
+	if err := validateUI(cfg); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateUI(cfg *Config) error {
+	ui := &cfg.UI
+	var uiHost string
+	var uiPort int
+	if ui.Listen != "" {
+		host, portStr, err := net.SplitHostPort(ui.Listen)
+		if err != nil {
+			return fmt.Errorf("[ui] listen = %q 无效：应当写成 host:port 形式", ui.Listen)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("[ui] listen = %q 无效：端口必须在 1～65535 之间", ui.Listen)
+		}
+		if port == VaultListenPort {
+			return fmt.Errorf("[ui] listen 不能使用凭据代理的监听端口 %d", VaultListenPort)
+		}
+		uiHost, uiPort = host, port
+	}
+	var baseScheme, baseHost string
+	if ui.BaseURL != "" {
+		u, err := url.Parse(ui.BaseURL)
+		if err != nil || u.Opaque != "" || u.User != nil ||
+			(!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) ||
+			u.Hostname() == "" || (u.Path != "" && u.Path != "/") ||
+			u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return fmt.Errorf("[ui] base_url = %q 无效：必须是 http:// 或 https:// 基准地址，不含用户信息、路径、查询参数或片段", ui.BaseURL)
+		}
+		if portStr := u.Port(); portStr != "" {
+			if n, perr := strconv.Atoi(portStr); perr != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("[ui] base_url = %q 的端口必须为 1～65535", ui.BaseURL)
+			}
+		}
+		baseScheme = strings.ToLower(u.Scheme)
+		baseHost = strings.ToLower(u.Hostname())
+		normalizedHost := strings.ToLower(u.Host)
+		if portStr := u.Port(); portStr != "" {
+			port, _ := strconv.Atoi(portStr)
+			switch {
+			case (baseScheme == "http" && port == 80) || (baseScheme == "https" && port == 443):
+				normalizedHost = baseHost
+				if strings.Contains(normalizedHost, ":") {
+					normalizedHost = "[" + normalizedHost + "]"
+				}
+			default:
+				normalizedHost = net.JoinHostPort(baseHost, strconv.Itoa(port))
+			}
+		}
+		normalized := baseScheme + "://" + normalizedHost
+		ui.BaseURL = normalized
+	}
+	if ui.RPID != "" {
+		rpID := strings.ToLower(ui.RPID)
+		if !isValidDomain(rpID) {
+			return fmt.Errorf("[ui] rp_id = %q 无效：必须是合法域名，不能为 IP 地址或包含协议、端口、路径", ui.RPID)
+		}
+		ui.RPID = rpID
+		if baseHost != "" && baseHost != rpID && !strings.HasSuffix(baseHost, "."+rpID) {
+			return fmt.Errorf("[ui] base_url 的主机名 %q 与 rp_id %q 不匹配", baseHost, rpID)
+		}
+	}
+	if ui.SessionTTL < time.Minute || ui.SessionTTL > 30*24*time.Hour {
+		return fmt.Errorf("[ui] session_ttl = %s 超出范围（必须在 1m～30d 之间）", ui.SessionTTL)
+	}
+	if ui.LoginTokenTTL < 30*time.Second || ui.LoginTokenTTL > 30*time.Minute {
+		return fmt.Errorf("[ui] login_token_ttl = %s 超出范围（必须在 30s～30m 之间）", ui.LoginTokenTTL)
+	}
+	if !ui.Enabled {
+		return nil
+	}
+	if ui.Listen == "" {
+		return errors.New("[ui] enabled = true 时 listen 不能为空")
+	}
+	if gwListen := cfg.Gateway.HTTP.Listen; gwListen != "" {
+		if listenAddressesConflict(uiHost, uiPort, gwListen) {
+			return fmt.Errorf("[ui] listen = %q 与 [gateway.http] listen = %q 冲突", ui.Listen, gwListen)
+		}
+	}
+	if ui.BaseURL == "" {
+		return errors.New("[ui] enabled = true 时 base_url 不能为空")
+	}
+	if ui.Passkey {
+		secureContext := baseScheme == "https" || baseHost == "localhost" || strings.HasSuffix(baseHost, ".localhost")
+		if !secureContext {
+			return fmt.Errorf("[ui] passkey = true 时 base_url = %q 必须使用 https:// 或 localhost 域名", ui.BaseURL)
+		}
+		effectiveRPID := ui.EffectiveRPID()
+		if !isValidDomain(effectiveRPID) {
+			return fmt.Errorf("[ui] passkey = true 时生效的 rp_id = %q 不能为 IP 地址或非法域名", effectiveRPID)
+		}
+	}
+	return nil
+}
+
+func isValidDomain(host string) bool {
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, "/:@\\ \t\r\n") {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func listenAddressesConflict(uiHost string, uiPort int, gwListen string) bool {
+	gwHost, gwPortStr, err := net.SplitHostPort(gwListen)
+	if err != nil {
+		gwPort, perr := strconv.Atoi(gwListen)
+		if perr != nil {
+			return false
+		}
+		return gwPort == uiPort
+	}
+	gwPort, err := strconv.Atoi(gwPortStr)
+	if err != nil || gwPort != uiPort {
+		return false
+	}
+	norm := func(h string) string {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
+			return ""
+		}
+		if addr, err := netip.ParseAddr(h); err == nil {
+			return addr.Unmap().String()
+		}
+		return h
+	}
+	nh1, nh2 := norm(uiHost), norm(gwHost)
+	return nh1 == "" || nh2 == "" || nh1 == nh2
 }

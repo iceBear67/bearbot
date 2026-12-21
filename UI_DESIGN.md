@@ -2,34 +2,44 @@
 
 ## 第一部分：现有代码的必要修改与原因
 
-为了将 Web UI 作为独立受控进程 `bearbot-ui` 接入 bearbot 的多进程架构，实现机器人管理员一次性令牌登录、预装遥测扩展采集、按讨论串联合查看对话、实时查看 pi 主会话状态与服务器资源图表，需要对现有代码进行以下最小范围的修改：
+为了将 Web UI 作为独立受控进程 `bearbot-ui` 接入 bearbot 的多进程架构，实现基于 Passkey 与命令行一次性令牌的认证、`/ui` 控制台路由、预装遥测扩展采集、按讨论串联合查看对话、实时查看 pi 主会话状态与服务器资源图表，需要对现有代码进行以下最小范围的修改：
 
-### 1. 配置、路径与预装扩展加载（`daemon/internal/config/config.go`、`daemon/internal/layout/paths.go`、`layout/users.go`、`layout/env.go`）
-- **修改必要性**：`bearbot.toml` 解析器默认拒绝未知字段，必须新增 `[ui]` 配置段（`enabled`、`listen`、`session_ttl`、`login_token_ttl`、`secure_cookie`）及校验规则；`layout.Paths` 必须新增 `UICtlSock`（`/run/bearbot/ui-ctl.sock`）、`UIBin`（`/usr/local/bin/bearbot-ui`）、`UILog`（`/bearbot/profile/bearbot/logs/ui.log`）、`TelemetryDB`（`/bearbot/profile/bearbot/daemon/telemetry.db`）与 `BearbotTelemetryExt`（`/opt/bearbot/extensions/bearbot-telemetry`）；`layout.Users` 必须支持可选解析并校验独立用户 `bearbot-ui`；`layout/env.go` 的 `AgentArgs` 需追加 `-e p.BearbotTelemetryExt` 以预装遥测插件。
-
-### 2. 守护进程生命周期、事件总线与系统资源采样（`daemon/cmd/bearbotd/run.go`、`daemon/internal/api/adminsock.go`）
-- **修改必要性**：`bearbotd` 监管全部子进程。启用 `[ui] enabled = true` 时，需要在 `run.go` 中初始化遥测存储（`telemetry.db`）、启动服务器资源定时采样器、监听 `/run/bearbot/ui-ctl.sock` 并以 `bearbot-ui` 用户（`--rootless` 模式下以当前用户）启动与退避重启 `bearbot-ui`，关闭时按顺序停止。同时在 `adminsock.go` 中支持 `logs ui` 并在 `status` 中输出 UI 进程状态。
-
-### 3. 守护进程内部接口扩展（`daemon/internal/api/api.go`、`api/agentsock.go`、`api/ctl.go`、新增 `api/uisock.go`）
+### 1. 配置、路径与预装扩展加载（`config/config.go`、`layout/paths.go`、`layout/users.go`、`layout/env.go`、`daemon/go.mod`）
 - **修改必要性**：
-  - `agent.sock`（`api/agentsock.go`）需要新增遥测上报接口（`POST /v1/telemetry/usage`、`POST /v1/telemetry/turn`、`POST /v1/telemetry/live`），接收预装插件 `bearbot-telemetry` 上报的 Token 用量、阶段耗时与 pi 主会话实时状态。
-  - `gateway-ctl.sock`（`api/ctl.go`）需要注册 `ui.approveLogin`（核销一次性登录令牌）与 `ui.threadEvent`（接收 gateway 推送的新消息事件并广播至实时事件总线）。
-  - 新增 `/run/bearbot/ui-ctl.sock`（`root:bearbot-ui 0660`，通过 `SO_PEERCRED` 校验对端 UID 与当前 `bearbot-ui` 子进程 PID）提供结构化 JSON 查询、控制操作与实时事件流（NDJSON），供 `bearbot-ui` 通过 WebSocket 向浏览器推送。
+  - `config/config.go` 使用反射驱动结构体标签（`toml`、`dur`、`min`、`nonempty`）解析 `bearbot.toml` 并拒绝未知字段，需要在 `Config` 中新增 `UI` 配置段（`enabled`、`listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`、`login_token_ttl`）、在 `defaults()` 中设置默认值、在 `validate()` 中校验监听地址、端口冲突、`base_url` 与 WebAuthn 安全上下文条件、`rp_id` 域名合法性以及时长上下界。
+  - `layout/paths.go` 使用 `rel` 结构体标签统一管理运行时路径，需要新增 `UICtlSock`（`/run/bearbot/ui-ctl.sock`）、`UIBin`（`/usr/local/bin/bearbot-ui`）、`UILog`（`/bearbot/profile/bearbot/logs/ui.log`）、`UIAuthDB`（`/bearbot/config/ui-auth.db`）、`TelemetryDB`（`/bearbot/profile/bearbot/daemon/telemetry.db`）与 `BearbotTelemetryExt`（`/opt/bearbot/extensions/bearbot-telemetry`）。
+  - `layout/users.go` 需要参考 `Vault` / `VaultExists` / `VaultGroup` 的模式，支持可选解析并校验独立用户 `bearbot-ui`（不归属于 `bearbot` 与 `bearbot-vault` 用户组，且 `Credential` 返回空附加组 `[]uint32{}`）。
+  - `layout/env.go` 的 `AgentArgs` 需要追加 `-e p.BearbotTelemetryExt` 以预装遥测插件（同步更新 `layout_test.go` 中的路径表与 `AgentArgs` 断言）。
+  - `daemon/go.mod` 引入成熟的 WebAuthn 协议库 `github.com/go-webauthn/webauthn`，由 `bearbotd` 统一完成 Passkey 注册与验证。
 
-### 4. Vault 审计查询与只读数据暴露（`daemon/internal/vault/audit.go`、`vault/manager.go`、`daemon/internal/agent/ops.go`）
-- **修改必要性**：`AuditStore.Hosts()` 目前仅返回主机名列表，不包含 `last_seen_at`。需要在 `AuditStore` 与 `Manager` 上新增只读方法 `HostEntries()` 返回带时间戳的滚动主机审计记录（保持原有 `Hosts()` 行为不变，不影响命令行输出）。在 `agent.Supervisor` 上补充只读结构化方法，返回快照列表、故障列表、当前会话文件读取与进程运行指标。
-
-### 5. Gateway 令牌拦截、讨论串查询与实时消息推送（`gateway/src/ingest.ts`、`gateway/src/ctl-server.ts`、`gateway/src/repo.ts`、`gateway/src/outbound.ts`）
+### 2. 守护进程生命周期、CLI 子命令与管理输出（`cmd/bearbotd/main.go`、`api/adminsock.go`、`cli/cli.go`）
 - **修改必要性**：
-  - 在 `ingest.ts` 消息入口（紧随 `bearbot-` 管理员令牌检测之后）拦截 `^bbui-\S+$` 一次性登录令牌，禁止写入 `message_log` 与转发给 agent，校验管理员身份后调用 `bearbotd` 的 `ui.approveLogin` 并回复确认结果。
-  - 在 `repo.ts` 新增只读查询方法，在 `ctl-server.ts` 新增 `threads.list`（按讨论串汇总频道名称、平台、绑定配置、用户/机器人消息计数、最近活跃时间）与 `threads.messages`（分页查询指定讨论串的 `message_log` 历史记录）。
-  - 在 `ingest.ts` 与 `outbound.ts` 写入 `message_log` 后，异步向 `bearbotd` 发送非阻塞通知 `ui.threadEvent`，使 Web UI 讨论串页面通过 WebSocket 实时刷新。
+  - `bearbotd` 启动与停止流程位于 `cmd/bearbotd/main.go` 的 `serve` 函数中。启用 `[ui] enabled = true` 时，需要在 `serve` 中打开认证数据库 `ui-auth.db`（`root 0600`）与遥测数据库 `telemetry.db`（`root 0600`）、启动服务器资源定时采样器、监听 `/run/bearbot/ui-ctl.sock`、以 `bearbot-ui` 用户（`--rootless` 模式下以当前用户）启动并退避监管 `bearbot-ui`，在关闭阶段按顺序停止 `bearbot-ui` 与采样器。
+  - 一次性令牌的提交批准仅允许通过命令行工具执行，因此在 `cli/cli.go` 新增 `bearbotd ui approve <token>`、`bearbotd ui passkey list` 与 `bearbotd ui passkey revoke <id>` 子命令，并在 `api/adminsock.go` 注册对应的 `/admin/v1/ui/...` 管理接口；同时在 `adminLogs` 中增加 `ui` 日志目标，在 `adminStatus` 中补充 UI 进程、访问地址与认证状态输出。
 
-### 6. `bearbot-im` 阶段耗时打点事件（`extensions/bearbot-im/src/dispatch.ts`、`src/classifier.ts`、`src/bridge.ts`）
-- **修改必要性**：排队等待、准入判断（classifier）、收尾处理与发送消息这四个阶段位于 `bearbot-im` 内部。在关键节点通过 `pi.events.emit("bearbot:telemetry:phase", ...)` 发出轻量内存事件，由预装插件 `bearbot-telemetry` 订阅并汇总，不改变 `bearbot-im` 任何既有调度与消息语义。
+### 3. 守护进程内部接口与通知分发（`api/api.go`、`api/agentsock.go`、`gateway/gateway.go`、新增 `api/uisock.go`）
+- **修改必要性**：
+  - `agent.sock`（`api/agentsock.go`）通过 `gateJSON(s, agentOnly, ...)` 新增遥测上报接口（`POST /v1/telemetry/usage`、`POST /v1/telemetry/turn`、`POST /v1/telemetry/live`），接收预装插件 `bearbot-telemetry` 上报的 Token 用量、阶段耗时与 pi 主会话实时状态。
+  - `gateway/gateway.go` 的 `rpcHandler.Handle` 当前直接忽略 JSON-RPC 通知（`req.Notif`），且对每个普通请求均写入 `Info` 日志；为避免高频讨论串消息产生无效往返与日志刷屏，需要在 `gateway.go` 中增加通知分发回调，接收 gateway 发出的单向通知 `ui.threadEvent` 并直接广播到实时事件总线。
+  - 新增 `/run/bearbot/ui-ctl.sock`（`root:bearbot-ui 0660`，通过 `SO_PEERCRED` 校验对端 UID 与当前 `bearbot-ui` 子进程 PID），提供认证挑战与 WebAuthn 协议处理、结构化 JSON 查询、控制操作与实时事件流（NDJSON）。其中凭据部分更新直接调用 `vault.Manager.UpdateFields`，实时日志订阅直接调用 `proc.LogWriter.SubscribeTail(n)` 以保持并发更新安全与日志无漏行无重复。
 
-### 7. 容器镜像与测试环境同步（`Dockerfile`、`daemon/internal/testenv/`、`extensions/bearbot-im/test/daemon-env.ts`）
-- **修改必要性**：`Dockerfile` 需新增前端构建阶段、`bearbot-ui` 二进制编译步骤、`bearbot-ui` 用户（UID 1003，无附加组），并将 `extensions/bearbot-telemetry` 复制至 `/opt/bearbot/extensions/`；测试环境同步链接 `bearbot-telemetry` 与 `UIBin`。
+### 4. 只读结构化查询暴露（`vault/audit.go`、`vault/manager.go`、`incident/record.go`、`agent/ops.go`）
+- **修改必要性**：
+  - `vault.AuditStore.Hosts()` 目前只返回主机名切片，不包含 `last_seen_at`。需要在 `AuditStore` 与 `Manager` 上新增只读方法 `HostEntries()` 返回带时间戳的滚动主机审计记录（保持原有 `Hosts()` 行为不变）。
+  - `incident/record.go` 目前只暴露格式化文本列表 `ListText`，需要新增只读方法 `List(p layout.Paths) ([]*Record, error)` 返回结构化故障记录列表（保持 `ListText` 行为不变）。
+  - `snapshot.Repo.List(ctx, runningSnapshot)` 已返回结构化 `*snapshot.Listing`，在 `agent.Supervisor` 上补充只读转发方法暴露快照列表、故障列表、当前会话文件读取与进程运行指标。
+
+### 5. Gateway 讨论串查询与实时消息推送（`gateway/src/main.ts`、`ctl-server.ts`、`message-log.ts`、`repo.ts`）
+- **修改必要性**：
+  - 在 `gateway/src/main.ts` 中将 `log`（`MessageLog`）注入 `CtlServer`，并在 `MessageLog` 写入成功后挂载回调，由 `CtlServer.notify("ui.threadEvent", ...)` 异步推送新消息通知，统一覆盖入站与出站全部写入路径。
+  - 在 `message-log.ts` / `repo.ts` 新增讨论串只读聚合与分页查询，并在 `ctl-server.ts` 中遵循现有的 `zod` 校验模式（`rpc(z.object(...), ...)`）注册 `threads.list` 与 `threads.messages`。
+  - Gateway 与聊天入口不修改 `ingest.ts`，任何 IM 平台与终端控制台均不接收或核销 Web UI 令牌。
+
+### 6. `bearbot-im` 阶段耗时打点事件（`extensions/bearbot-im/src/dispatch.ts`、`classifier.ts`、`bridge.ts`）
+- **修改必要性**：排队等待、准入判断（classifier）、收尾处理与发送消息这四个阶段位于 `bearbot-im` 内部。在关键节点通过 `pi.events.emit("bearbot:telemetry:phase", ...)` 发出轻量内存事件，由预装插件 `bearbot-telemetry` 订阅并汇总，不改变 `bearbot-im` 既有调度与消息语义。
+
+### 7. 容器镜像与测试环境同步（`Dockerfile`、`daemon/internal/testenv/config.go`、`extensions/bearbot-im/test/daemon-env.ts`）
+- **修改必要性**：`Dockerfile` 需要新增前端构建阶段、`bearbot-ui` 二进制编译步骤、`bearbot-ui` 系统用户（UID 1003，无登录终端，无附加用户组），并将 `extensions/bearbot-telemetry` 随 `extensions/` 一并打入 `/opt/bearbot/extensions/`。测试环境已将 `/opt/bearbot/extensions` 软链接至仓库 `extensions/` 目录，只需在配置模板中补充 `[ui]` 配置项并支持构建与链接 `bearbot-ui` 二进制。
 
 ---
 
@@ -39,8 +49,9 @@
 
 ```mermaid
 flowchart LR
-    Browser["浏览器（React + WebSocket）"] <-->|"HTTP / WS (/api/v1/ws)"| UI["bearbot-ui (UID 1003)"]
-    UI <-->|"ui-ctl.sock (JSON + 事件流)"| Daemon["bearbotd (root)"]
+    Browser["浏览器（React + WebSocket）"] <-->|"HTTP / WS (/ui, /ui/api/v1/ws)"| UI["bearbot-ui (UID 1003)"]
+    CLI["bearbotd ui approve|passkey (root CLI)"] -->|"admin.sock (root 0600)"| Daemon["bearbotd (root)"]
+    UI <-->|"ui-ctl.sock (JSON + 事件流)"| Daemon
     GW["gateway (bearbot-gw)"] <-->|"gateway-ctl.sock (JSON-RPC)"| Daemon
     Agent["pi + bearbot-im + bearbot-telemetry (bearbot)"] -->|"agent.sock (遥测 + 控制)"| Daemon
     Vault["bearbot-vault (bearbot-vault)"] <-->|"vault-ctl.sock (JSON-RPC)"| Daemon
@@ -49,39 +60,82 @@ flowchart LR
 权限与隔离规则：
 - `bearbotd` 在 root 模式下通过 `bearbotd __spawn` 启动 `bearbot-ui`，清除全部 Linux capabilities，设置 `setsid`，不附加 `bearbot` 或 `bearbot-vault` 用户组。
 - `bearbot-ui` 启动时执行 `RLIMIT_CORE = 0` 与 `PR_SET_DUMPABLE = 0`，禁止内存转储。
-- `bearbot-ui` 不直接读取 `/bearbot/config/`、`/bearbot/workspace/`、`/bearbot/profile/`，全部数据与控制均通过 `/run/bearbot/ui-ctl.sock` 完成，`bearbotd` 使用 `SO_PEERCRED` 校验对端 UID 与当前子进程 PID。
+- `bearbot-ui` 不直接读取 `/bearbot/config/`（包括 `ui-auth.db` 与 `vault.db`）、`/bearbot/workspace/`、`/bearbot/profile/`，全部认证校验、数据查询与控制操作均通过 `/run/bearbot/ui-ctl.sock` 完成（`/run/bearbot` 权限 `0771` 允许 `bearbot-ui` 遍历路径连接已知套接字），`bearbotd` 使用 `SO_PEERCRED` 校验对端 UID 与当前子进程 PID。
 - `bearbot-ui` 异常退出时，`bearbotd` 按 1 秒至 60 秒指数退避重启，不影响 `gateway`、`agent` 与 `bearbot-vault`。
 
 ### 2. 配置项（`bearbot.toml`）
 
 ```toml
 [ui]
-enabled = false             # 默认关闭
-listen = "127.0.0.1:18080"  # HTTP 与 WebSocket 监听地址
-session_ttl = "12h"         # 浏览器会话有效期（1m..30d）
-login_token_ttl = "5m"      # 一次性登录令牌有效期（30s..30m）
-secure_cookie = false       # 置于 HTTPS 反向代理后时设为 true
+enabled = false                      # 默认关闭
+listen = "127.0.0.1:18080"           # HTTP 与 WebSocket 监听地址
+base_url = "http://localhost:18080"  # 浏览器访问的对外基准地址（协议+主机名+可选端口，不含路径）
+passkey = true                       # 是否启用 Passkey（WebAuthn）认证；关闭后每次登录均需通过 CLI 发送令牌
+rp_id = ""                           # 可选，WebAuthn Relying Party ID；留空时默认取 base_url 的主机名
+rp_name = "bearbot"                  # WebAuthn 站点显示名称
+session_ttl = "12h"                  # 浏览器会话有效期（1m..30d）
+login_token_ttl = "5m"               # 一次性令牌（新设备注册 / 非 Passkey 登录）有效期（30s..30m）
 ```
 
-校验规则：无论 `enabled` 是否为 `true`，均校验 `listen`（合法 `host:port`，端口 1..65535 且不为 15001）、`session_ttl` 与 `login_token_ttl`；`enabled = true` 时 `listen` 不能为空且不能与 `[gateway.http] listen` 冲突。`--rootless` 模式允许启用 `[ui]`。
+校验规则：
+- 无论 `enabled` 是否为 `true`，均校验：
+  - `listen` 非空时为合法 `host:port`，端口在 `1..65535` 之间且不为 `15001`；
+  - `base_url` 非空时为合法 `http://` 或 `https://` 基准地址（必须包含主机名，端口若存在为 `1..65535`，禁止包含用户信息、路径、查询参数或片段；末尾单独 `/` 与 HTTP 80/HTTPS 443 默认端口归一化移除）；
+  - `rp_name` 非空；
+  - `rp_id` 非空时必须是合法域名（不能为 IP 地址、不含协议/端口/路径），且当 `base_url` 非空时，`base_url` 的主机名必须等于 `rp_id` 或以 `.` + `rp_id` 结尾；
+  - `session_ttl` 在 `1m..30d` 之间，`login_token_ttl` 在 `30s..30m` 之间。
+- 当 `enabled = true` 时：
+  - `listen` 不能为空且不能与 `[gateway.http] listen` 冲突；
+  - `base_url` 不能为空；
+  - 当 `passkey = true` 时，`base_url` 必须满足 WebAuthn 安全上下文要求（`https://` 协议，或者主机名为 `localhost` / `*.localhost`），且生效的 `rp_id` 不能为 IP 地址（防止使用 `http://127.0.0.1:...` 或明文 HTTP 域名导致浏览器拒绝创建 Passkey）。
+- Cookie 的 `Secure` 属性根据 `base_url` 的协议自动设定（`https` 为 `true`，`http` 为 `false`）；CSRF 与 WebSocket 的 `Origin` 校验以及 WebAuthn 的 `RPOrigins` 严格匹配归一化后的 `base_url`。`--rootless` 模式允许启用 `[ui]`。
 
-### 3. 一次性令牌鉴权方案
+### 3. 控制台路由、Passkey 与 CLI 令牌认证方案
 
-- **令牌格式**：`bbui-<26 位小写 base32 字符>`（128 位 `crypto/rand` 随机熵），内存中仅保存 `SHA-256(strings.ToLower(token))`。
-- **完整流程**：
-  1. 浏览器请求 `POST /api/v1/auth/challenges`，`bearbot-ui` 向 `bearbotd` 申请挑战并下发绑定该浏览器的 `HttpOnly` Cookie `bbui_challenge`（256 位随机密钥），页面展示 `bbui-...` 令牌、复制按钮与倒计时。
-  2. 浏览器发起长轮询 `GET /api/v1/auth/challenges/{id}/wait`。
-  3. Bot 管理员在任意聊天平台（Telegram、QQ、Slack、控制台）向机器人发送该 `bbui-...` 令牌。
-  4. `gateway` 拦截 `^bbui-\S+$`，不写入 `message_log`、不发往 agent；校验发送者为已登记管理员后调用 `bearbotd` 的 `ui.approveLogin`，核销成功回复 `"Web UI 登录已确认（<identity>）"`，失败回复 `"登录令牌无效、已使用或已过期"`；非管理员发送静默忽略并记录警告日志。
-  5. `bearbotd` 原子标记挑战为已批准并唤醒等待中的 `bearbot-ui`；`bearbot-ui` 校验 `bbui_challenge` Cookie 后消费该挑战，签发 256 位随机 `sessionId` 并设置 `bbui_session`（`HttpOnly`、`SameSite=Lax`，配置开启时附加 `Secure`）。
-- **持续安全校验**：
-  - 所有非幂等 HTTP 请求校验 `X-Bearbot-UI: 1` 请求头与 `Origin` 同源；WebSocket 握手校验 `bbui_session` Cookie 与 `Origin` 同源。
-  - 所有写操作与凭据明文查看前，经 `bearbotd` 核验会话 `identity` 仍位于当前管理员列表；管理员被撤销后立即拒绝并销毁会话。
-  - 查看真实凭据使用 `POST /api/v1/vault/credentials/{name}/reveal`，设置 `Cache-Control: no-store`，并在 `daemon.log` 记录操作者与凭据名称。
+#### 3.1 路径挂载与重定向
+- 控制台统一挂载在 `/ui` 下：
+  - `GET /` 与 `HEAD /` 返回 `307 Temporary Redirect`，`Location: /ui`。
+  - `GET /ui`、`GET /ui/` 以及 `/ui/*` 下的前端页面路由均返回构建后的单页应用入口 `index.html`（Vite `base` 设为 `/ui/`，静态资源位于 `/ui/assets/*`）。
+  - 所有 REST 接口位于 `/ui/api/v1/*`，WebSocket 接口位于 `/ui/api/v1/ws`。
+  - 浏览器认证 Cookie（`bbui_session`、`bbui_challenge`、`bbui_ceremony`）均设置 `Path=/ui`、`HttpOnly`、`SameSite=Lax`（`https` 时附加 `Secure`）。
+  - 其他未匹配的根路径请求返回 `404 Not Found`。
+
+#### 3.2 一次性令牌格式与 CLI 唯一审批渠道
+- **令牌格式**：`bbui-<26 位小写 base32 字符>`（128 位 `crypto/rand` 随机熵），内存中仅保存 `SHA-256(strings.ToLower(token))`，有效期由 `[ui] login_token_ttl` 控制，待处理挑战上限 64 条。
+- **唯一审批方式**：仅允许通过宿主机或容器内命令行运行 `bearbotd ui approve <token>`（经 `/run/bearbot/admin.sock`，权限 `root:root 0600`）向 `bearbotd` 提交核销。聊天平台（Telegram、QQ、Slack、终端控制台）与 Gateway 不提供任何 Web UI 令牌拦截或审批入口。
+- **浏览器绑定**：前端发起令牌挑战时，`bearbot-ui` 下发 `HttpOnly` Cookie `bbui_challenge`（256 位随机密钥）绑定当前浏览器，后续轮询与消费必须携带匹配的 Cookie。
+
+#### 3.3 启用 Passkey 模式（`passkey = true`，默认）
+Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 0600`，包含 `ui_meta` 表保存随机 32 字节 WebAuthn 用户标识 `user_handle`，以及 `passkeys` 表保存短标识 `key_id` 如 `pk-a1b2c3d4`、原始 `credential_id`、设备名称、完整 `webauthn.Credential` 序列化数据、创建时间与最近使用时间）。全部 WebAuthn 挑战生成与签名验证由 `bearbotd` 调用 `github.com/go-webauthn/webauthn` 完成，前端使用 `@simplewebauthn/browser`。
+
+1. **已注册设备登录（无需产生或发送令牌）**：
+   - 登录页点击「使用 Passkey 登录」，前端请求 `POST /ui/api/v1/auth/passkey/login/begin`。
+   - `bearbotd` 构造包含全部已注册凭据的 WebAuthn 断言挑战（有效期 2 分钟），`bearbot-ui` 下发 `bbui_ceremony` Cookie 并返回挑战参数。
+   - 浏览器调用 `startAuthentication` 完成本地生物识别或安全密钥签名，将断言提交至 `POST /ui/api/v1/auth/passkey/login/finish`。
+   - `bearbotd` 校验签名、Origin、RP ID 与签名计数器（`sign_count`）并更新 `last_used_at`；校验通过后 `bearbot-ui` 签发绑定该 `key_id` 的 256 位随机 `bbui_session` Cookie 并进入 `/ui`。
+2. **新设备注册 Passkey（仅此时产生注册令牌）**：
+   - 登录页切换至「注册新设备」，输入设备名称后请求 `POST /ui/api/v1/auth/passkey/register/challenge`。
+   - `bearbotd` 生成用途为 `passkey_register` 的一次性令牌 `bbui-...`；页面展示令牌、可直接复制的 `bearbotd ui approve bbui-...` 命令与倒计时，并发起长轮询 `GET /ui/api/v1/auth/challenges/{id}/wait`。
+   - 运维人员在终端执行 `bearbotd ui approve bbui-...`（容器环境为 `docker exec bearbot bearbotd ui approve bbui-...`）；`bearbotd` 原子标记该挑战为已批准并唤醒等待中的浏览器，终端输出已批准的设备名称。
+   - 浏览器收到批准状态后展示「创建 Passkey」按钮（确保在 Safari、Chrome 与 Firefox 上均处于用户点击手势上下文中）；点击后前端请求 `POST /ui/api/v1/auth/passkey/register/begin` 获取 `PublicKeyCredentialCreationOptions`（通过 `ExcludeCredentials` 排除已注册凭据），调用 `startRegistration` 生成凭据并提交至 `POST /ui/api/v1/auth/passkey/register/finish`。
+   - `bearbotd` 验证注册响应并将新 Passkey 写入 `ui-auth.db`，原子消费该注册挑战；`bearbot-ui` 随即签发 `bbui_session` Cookie 并直接进入 `/ui`。
+   - 在 `passkey = true` 时，`bearbotd` 拒绝创建纯令牌登录挑战。
+3. **Passkey 管理与撤销**：
+   - 可通过命令行 `bearbotd ui passkey list` / `bearbotd ui passkey revoke <key-id>`，或在已登录的 Web UI 诊断与安全页面查看、撤销已注册设备。
+   - 撤销任意 Passkey 时，`bearbotd` 删除对应记录并经事件总线广播 `auth_revoked`，`bearbot-ui` 立即销毁该 `key_id` 关联的全部活跃会话并断开对应 WebSocket 连接。
+
+#### 3.4 关闭 Passkey 模式（`passkey = false`）
+- 后端禁用全部 Passkey 注册与登录接口（返回 `403 Forbidden`），登录页仅展示 CLI 一次性令牌登录流程。
+- 每次登录时，浏览器请求 `POST /ui/api/v1/auth/token/challenge` 生成用途为 `token_login` 的一次性令牌 `bbui-...` 并长轮询 `GET /ui/api/v1/auth/challenges/{id}/wait`。
+- 运维人员通过命令行执行 `bearbotd ui approve bbui-...` 批准后，`bearbot-ui` 校验 `bbui_challenge` Cookie 并消费该挑战，签发 `bbui_session` Cookie 进入 `/ui`。会话过期或主动登出后需再次通过 CLI 审批新令牌。
+
+#### 3.5 持续安全校验
+- 所有非只读 HTTP 请求校验 `X-Bearbot-UI: 1` 请求头与 `Origin == base_url`；WebSocket 握手校验 `bbui_session` Cookie 与 `Origin == base_url`。
+- 查看真实凭据使用 `POST /ui/api/v1/vault/credentials/{name}/reveal`，设置 `Cache-Control: no-store`；Passkey 注册、Passkey 登录、Passkey 撤销、CLI 令牌审批与凭据明文查看均写入 `daemon.log` 审计记录。
 
 ### 4. 预装 Pi 遥测插件（`extensions/bearbot-telemetry/`）
 
-通过 `AgentArgs` 的 `-e /opt/bearbot/extensions/bearbot-telemetry` 自动预装到主 agent 进程中（不加载于 `trial` 与 `recovery`）。
+通过 `AgentArgs` 的 `-e /opt/bearbot/extensions/bearbot-telemetry` 自动预装到主 agent 进程中（不加载于 `trial` 与 `recovery`）；`[ui] enabled = false` 时 `AgentEnv` 设置 `BEARBOT_TELEMETRY_DISABLED=1`，扩展停止采集与上报。
 
 #### 4.1 采集维度
 1. **模型与上下文使用**：
@@ -104,7 +158,7 @@ secure_cookie = false       # 置于 HTTPS 反向代理后时设为 true
    - 状态变化时异步推送至 `POST /v1/telemetry/live`，上报失败时记录告警且绝不阻塞或影响 agent 正常回合执行。
 
 #### 4.2 守护进程侧持久化与聚合（`daemon/internal/telemetry/`）
-- 使用已引入的 `modernc.org/sqlite` 在 `/bearbot/profile/bearbot/daemon/telemetry.db`（WAL 模式）保存两张表：
+- 使用已引入的 `modernc.org/sqlite` 在 `/bearbot/profile/bearbot/daemon/telemetry.db`（WAL 模式，root 0600）保存两张表：
   - `usage_events`：`id`、`ts`（Unix 毫秒）、`date_local`（`YYYY-MM-DD`）、`provider`、`model`、`thinking_level`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost_usd`、`thread_id`。
   - `turn_metrics`：`id`、`ts`、`thread_id`、`channel_id`、`total_ms`、`model_ms`、`tool_ms`、`queue_wait_ms`、`classifier_ms`、`settle_ms`、`send_ms`、`tool_calls`、`status`。
 - 聚合查询接口直接提供：
@@ -112,7 +166,7 @@ secure_cookie = false       # 置于 HTTPS 反向代理后时设为 true
   - 近 14 天按日堆叠统计（`input`、`output`、`cacheRead`、`cacheWrite`、`costUsd`、`messages`）；
   - 今日 Token 构成占比；
   - 最近 200 个回合各阶段耗时的 `p50` 与 `p90` 分位值。
-- 定时清理：保留最近 90 天的明细记录（每日汇总统计按天查询，磁盘占用可控）。
+- 定时清理：保留最近 90 天的明细记录。
 
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
 
@@ -125,9 +179,9 @@ secure_cookie = false       # 置于 HTTPS 反向代理后时设为 true
 - **bearbot 各进程资源**：
   - 读取 `bearbotd`、`gateway`、`agent`、`bearbot-vault`、`bearbot-ui` 的 PID、运行状态、启动时间、内存 RSS（`/proc/<pid>/statm`）与进程运行时长。
 
-### 6. WebSocket 实时协议（`/api/v1/ws`）
+### 6. WebSocket 实时协议（`/ui/api/v1/ws`）
 
-`bearbot-ui` 使用成熟的 `github.com/coder/websocket` 库提供单一多路复用 WebSocket 连接 `/api/v1/ws`：
+`bearbot-ui` 使用 `github.com/coder/websocket` 提供单一多路复用 WebSocket 连接 `/ui/api/v1/ws`：
 
 - **客户端消息**：
   - `{ "type": "subscribe", "topics": ["overview", "session", "threads", "thread:<threadId>", "logs:vault"] }`
@@ -157,41 +211,42 @@ daemon/internal/
 ├── sysmon/
 │   └── sysmon.go                 # Linux /proc + cgroup + Statfs 服务器与多进程资源采样
 └── ui/
-    ├── hub.go                    # 守护进程侧多主题实时事件总线
-    ├── auth.go                   # 一次性登录挑战管理（生成、核销、长轮询唤醒）
+    ├── hub.go                    # 守护进程侧多主题实时事件总线（含 auth_revoked 广播）
+    ├── store.go                  # ui-auth.db SQLite 持久化（user_handle 与 Passkey 凭据表）
+    ├── auth.go                   # Passkey WebAuthn 协议校验与 CLI 一次性令牌挑战管理
     └── runtime.go                # bearbot-ui 子进程启动与退避监管
 
 ui/
 ├── go.mod                        # 独立 Go 模块 bearbot/ui（依赖 github.com/coder/websocket）
 ├── cmd/bearbot-ui/main.go        # 进程入口
 ├── internal/
-│   ├── auth/session.go           # 内存会话表与 challengeSecret 绑定
+│   ├── auth/session.go           # 内存会话表（关联 Passkey key_id）与 challenge/ceremony Cookie 绑定
 │   ├── ctlclient/client.go       # /run/bearbot/ui-ctl.sock HTTP 与流式事件客户端
 │   └── server/
-│       ├── server.go             # 路由、鉴权、CSRF、安全响应头
-│       ├── handlers_auth.go      # 登录挑战与登出
+│       ├── server.go             # / 重定向至 /ui、路由、鉴权、CSRF、安全响应头
+│       ├── handlers_auth.go      # Passkey 登录/注册、CLI 令牌登录、Passkey 管理与登出
 │       ├── handlers_proxy.go     # REST API 代理
-│       ├── ws.go                 # 多路复用 WebSocket Hub 与主题订阅管理
-│       ├── static.go             # //go:embed dist/* 托管前端静态资源
-│       └── dist/                 # 前端构建产物
-└── web/                          # React 19 + TypeScript + Vite + Tailwind CSS v4 + Recharts + Lucide
+│       ├── ws.go                 # 多路复用 WebSocket Hub、主题订阅与会话撤销断连
+│       ├── static.go             # //go:embed dist/* 托管 /ui 前端静态资源
+│       └── dist/                 # 前端构建产物（Vite base: "/ui/"）
+└── web/                          # React 19 + TypeScript + Vite + Tailwind CSS v4 + Recharts + Lucide + @simplewebauthn/browser
     └── src/
-        ├── api/                  # REST 客户端 + WebSocket 实时订阅 Hook
+        ├── api/                  # REST 客户端（/ui/api/v1）+ WebSocket 实时订阅 Hook（/ui/api/v1/ws）
         ├── components/           # 侧边栏、图表组件、状态徽章、日志查看器、差异对比视图、确认弹窗
         └── pages/
-            ├── LoginPage.tsx         # 一次性令牌登录页
+            ├── LoginPage.tsx         # Passkey 登录、新设备 CLI 审批注册、非 Passkey 令牌登录页
             ├── OverviewPage.tsx      # 运行总览（Token 趋势图、构成图、耗时分布、服务器资源仪表盘与进程表）
             ├── ThreadsPage.tsx       # 联合 Gateway 的讨论串列表与实时对话视图
             ├── SessionPage.tsx       # Pi 主会话实时监控（思考状态、工具调用时间线、上下文窗口与会话控制）
             ├── SecretsPage.tsx       # Vault 凭据管理
             ├── AuditLogsPage.tsx     # Vault 滚动主机审计与全组件实时日志流
             ├── IncidentsPage.tsx     # 故障列表、Recovery Session 回放与修复/恢复/回滚控制
-            └── DiagnosticsPage.tsx   # 快照与差异、分类器决策、进程退出、检查报告、管理员管理
+            └── DiagnosticsPage.tsx   # 快照与差异、分类器决策、进程退出、检查报告、管理员与 Passkey 设备管理
 ```
 
 ### 8. 前端页面与视觉设计
 
-- **前端框架与工具**：React 19、TypeScript、Vite、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons。
+- **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
 - **视觉与交互风格**：现代高密度运维控制台风格，默认提供干净的浅色与深色双主题（支持一键切换并记住偏好），清晰的信息层级、圆角卡片、柔和边框与等宽数字/代码字体；顶部状态栏实时显示 WebSocket 连接状态与当前 Agent 状态。
 - **七大核心页面**：
   1. **运行总览（Overview）**：
@@ -212,7 +267,7 @@ ui/
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
   6. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 对话与工具调用回放、实时恢复日志。
-  7. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、管理员列表与注册令牌生成/撤销。
+  7. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
 
 ### 9. 构建与测试方案
 
@@ -222,6 +277,6 @@ ui/
   3. `extensions/`：`node_modules/.bin/tsc -p extensions/tsconfig.json` 覆盖 `bearbot-telemetry` 类型检查。
   4. `Dockerfile` 同步集成上述步骤与 `bearbot-ui` 用户。
 - **测试（全部使用真实组件）**：
-  1. Go 单元测试：`daemon/internal/telemetry`、`daemon/internal/sysmon`、`daemon/internal/ui`、`daemon/internal/config`、`daemon/internal/vault`、`ui/internal/auth`、`ui/internal/server`。
-  2. Gateway 测试：`gateway/test/` 覆盖 `bbui-` 令牌拦截与鉴权、`threads.list` / `threads.messages` 查询与 `ui.threadEvent` 推送。
-  3. 端到端集成测试：`daemon/e2e/` 在 `--rootless` 模式下启动真实 `bearbotd` + `gateway` + `bearbot-ui` + `agent`，覆盖一次性令牌聊天登录、WebSocket 订阅实时事件、遥测数据上报与图表聚合查询、讨论串查询、日志流、故障与诊断接口全流程。
+  1. Go 单元测试：`daemon/internal/telemetry`、`daemon/internal/sysmon`、`daemon/internal/ui`（含真实 ECDSA P-256 WebAuthn 认证器流程：CLI 注册令牌审批 -> Passkey 注册 -> Passkey 登录 -> 撤销 Passkey 后会话失效，以及 `passkey = false` 纯令牌登录）、`daemon/internal/config`、`daemon/internal/vault`、`daemon/internal/cli`、`ui/internal/auth`、`ui/internal/server`（含 `GET /` 返回 `307 /ui`）。
+  2. Gateway 测试：`gateway/test/` 覆盖 `threads.list` / `threads.messages` 查询与 `ui.threadEvent` 推送，并确认聊天入口不拦截或处理 `bbui-` 令牌。
+  3. 端到端集成测试：`daemon/e2e/` 在 `--rootless` 模式下启动真实 `bearbotd` + `gateway` + `bearbot-ui` + `agent`，覆盖 `GET /` 临时重定向至 `/ui`、通过 `bearbotd ui approve` 完成新设备 Passkey 注册与免令牌二次登录、`bearbotd ui passkey list|revoke` 撤销会话、`passkey = false` 模式下每次 CLI 审批登录、WebSocket 订阅实时事件、遥测数据上报与图表聚合查询、讨论串查询、日志流、故障与诊断接口全流程。

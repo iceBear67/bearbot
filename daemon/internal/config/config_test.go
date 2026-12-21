@@ -567,3 +567,94 @@ func TestVaultErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestUIConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg := mustLoad(t, minimal)
+		if cfg.UI.Enabled || cfg.UI.Listen != "127.0.0.1:18080" || cfg.UI.BaseURL != "http://localhost:18080" ||
+			!cfg.UI.Passkey || cfg.UI.RPID != "" || cfg.UI.RPName != "bearbot" ||
+			cfg.UI.SessionTTL != 12*time.Hour || cfg.UI.LoginTokenTTL != 5*time.Minute {
+			t.Fatalf("ui defaults = %+v", cfg.UI)
+		}
+		if cfg.UI.EffectiveRPID() != "localhost" || cfg.UI.SecureCookie() {
+			t.Fatalf("effectiveRPID=%q secure=%v", cfg.UI.EffectiveRPID(), cfg.UI.SecureCookie())
+		}
+	})
+	t.Run("https enabled with rp_id and trailing slash normalized", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+`
+[ui]
+enabled = true
+listen = "127.0.0.1:18080"
+base_url = "HTTPS://UI.Example.com:8443/"
+passkey = true
+rp_id = "Example.com"
+rp_name = "Bearbot Console"
+session_ttl = "7d"
+login_token_ttl = "10m"
+`)
+		if cfg.UI.BaseURL != "https://ui.example.com:8443" || cfg.UI.RPID != "example.com" ||
+			cfg.UI.EffectiveRPID() != "example.com" || !cfg.UI.SecureCookie() {
+			t.Fatalf("ui = %+v", cfg.UI)
+		}
+	})
+	t.Run("passkey disabled allows http ip", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+`
+[ui]
+enabled = true
+listen = "127.0.0.1:18080"
+base_url = "http://127.0.0.1:18080"
+passkey = false
+`)
+		if !cfg.UI.Enabled || cfg.UI.Passkey || cfg.UI.BaseURL != "http://127.0.0.1:18080" {
+			t.Fatalf("ui = %+v", cfg.UI)
+		}
+	})
+	t.Run("default ports are stripped", func(t *testing.T) {
+		cfg := mustLoad(t, minimal+`
+[ui]
+enabled = true
+listen = "127.0.0.1:18080"
+base_url = "https://UI.Example.com:443/"
+passkey = true
+`)
+		if cfg.UI.BaseURL != "https://ui.example.com" {
+			t.Fatalf("ui base_url = %q", cfg.UI.BaseURL)
+		}
+	})
+}
+
+func TestUIErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{"listen bad format", minimal + "[ui]\nlisten = \"18080\"\n", []string{"[ui] listen"}},
+		{"listen vault port", minimal + "[ui]\nlisten = \"127.0.0.1:15001\"\n", []string{"[ui] listen", "15001"}},
+		{"listen conflict gateway", minimal + "[gateway.http]\nlisten = \"0.0.0.0:18080\"\n[ui]\nenabled = true\nlisten = \"127.0.0.1:18080\"\n", []string{"[ui] listen", "冲突"}},
+		{"base_url with path", minimal + "[ui]\nbase_url = \"https://ui.example.com/ui\"\n", []string{"[ui] base_url"}},
+		{"base_url with query", minimal + "[ui]\nbase_url = \"https://ui.example.com?a=1\"\n", []string{"[ui] base_url"}},
+		{"rp_id ip", minimal + "[ui]\nrp_id = \"127.0.0.1\"\n", []string{"[ui] rp_id"}},
+		{"rp_id mismatch", minimal + "[ui]\nbase_url = \"https://a.example.com\"\nrp_id = \"other.com\"\n", []string{"不匹配"}},
+		{"session_ttl too small", minimal + "[ui]\nsession_ttl = \"30s\"\n", []string{"[ui] session_ttl"}},
+		{"session_ttl too large", minimal + "[ui]\nsession_ttl = \"31d\"\n", []string{"[ui] session_ttl"}},
+		{"login_token_ttl too small", minimal + "[ui]\nlogin_token_ttl = \"10s\"\n", []string{"[ui] login_token_ttl"}},
+		{"login_token_ttl too large", minimal + "[ui]\nlogin_token_ttl = \"31m\"\n", []string{"[ui] login_token_ttl"}},
+		{"passkey insecure http domain", minimal + "[ui]\nenabled = true\nbase_url = \"http://ui.example.com:18080\"\npasskey = true\n", []string{"[ui] passkey"}},
+		{"passkey http ip", minimal + "[ui]\nenabled = true\nbase_url = \"http://127.0.0.1:18080\"\npasskey = true\n", []string{"[ui] passkey"}},
+		{"passkey https ip", minimal + "[ui]\nenabled = true\nbase_url = \"https://127.0.0.1:18080\"\npasskey = true\n", []string{"rp_id"}},
+		{"empty rp_name", minimal + "[ui]\nrp_name = \"\"\n", []string{"[ui] rp_name", "不能为空"}},
+		{"enabled empty listen", minimal + "[ui]\nenabled = true\nlisten = \"\"\n", []string{"[ui] enabled = true 时 listen 不能为空"}},
+		{"enabled empty base_url", minimal + "[ui]\nenabled = true\nbase_url = \"\"\n", []string{"[ui] enabled = true 时 base_url 不能为空"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg := loadErr(t, c.content)
+			for _, w := range c.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("error %q does not contain %q", msg, w)
+				}
+			}
+		})
+	}
+}

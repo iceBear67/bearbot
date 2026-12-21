@@ -18,7 +18,7 @@ const (
 )
 
 func (p Paths) AgentArgs(sessionID string) []string {
-	return []string{"--mode", "rpc", "--session-id", sessionID, "--session-dir", p.AgentSessionsDir, "--tools", ToolsFlag, "-e", p.BearbotIMExt}
+	return []string{"--mode", "rpc", "--session-id", sessionID, "--session-dir", p.AgentSessionsDir, "--tools", ToolsFlag, "-e", p.BearbotIMExt, "-e", p.BearbotTelemetryExt}
 }
 func (p Paths) TrialArgs() []string {
 	return []string{"--mode", "rpc", "--no-session", "--tools", ToolsFlag, "-e", p.BearbotIMExt}
@@ -75,7 +75,7 @@ func (p Paths) piEnv(cfg *config.Config, middle []string, extra map[string]strin
 }
 
 func (p Paths) AgentEnv(cfg *config.Config) []string {
-	return p.piEnv(cfg, []string{
+	env := p.piEnv(cfg, []string{
 		"PI_CODING_AGENT_DIR=" + p.AgentDir, "PI_SKIP_VERSION_CHECK=1", NoJitiCache,
 		"BEARBOT_WORKSPACE_DIR=" + p.WorkspaceDir, "BEARBOT_GATEWAY_SOCKET=" + p.GatewaySock, "BEARBOT_AGENT_SOCKET=" + p.AgentSock,
 		"BEARBOT_CLASSIFIER_MODEL=" + cfg.Classifier.Model,
@@ -86,6 +86,10 @@ func (p Paths) AgentEnv(cfg *config.Config) []string {
 		"BEARBOT_HOLD_WARN_AFTER=" + ms(cfg.Bridge.HoldWarnAfter),
 		"BEARBOT_ERROR_NOTICE=" + cfg.Bridge.ErrorNotice,
 	}, cfg.Agent.Env)
+	if !cfg.UI.Enabled {
+		env = append(env, "BEARBOT_TELEMETRY_DISABLED=1")
+	}
+	return env
 }
 
 func (p Paths) TrialEnv(cfg *config.Config) []string {

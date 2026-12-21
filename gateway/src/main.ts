@@ -74,6 +74,7 @@ async function main(): Promise<void> {
   const ctl = new CtlServer({
     cfg,
     repo,
+    log,
     tokens,
     outbound,
     platforms,
@@ -82,6 +83,7 @@ async function main(): Promise<void> {
     drain: () => platforms.stopReceiving(),
     logger,
   });
+  if (cfg.uiThreadEvents) log.onInsert((row) => ctl.notifyThreadEvent(row));
   const commands = new Commands({ cfg, repo, outbound, platforms, agentState, daemon: ctl, notifier: bridge, logger });
   const btw = new Btw({ repo, outbound, agentState, asker: bridge, logger });
   const ingest = new Ingest({ cfg, repo, log, tokens, commands, btw, outbound, agentState, delivery: bridge, logger });

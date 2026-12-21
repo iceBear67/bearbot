@@ -107,3 +107,13 @@ ANTHROPIC_API_KEY = "${BEARBOT_RECOVERY_API_KEY}"   # 不设置时需要 /bearbo
 on_enter = []                   # 进入维护状态与 gateway_crash 时执行的命令，例如 ["/bearbot/config/hooks/notify.sh"]
 on_exit = []                    # 退出维护状态时执行的命令
 hook_timeout = "30s"            # 每条命令的最长执行时间
+
+[ui]
+enabled = false                      # 默认关闭
+listen = "127.0.0.1:18080"           # HTTP 与 WebSocket 监听地址
+base_url = "http://localhost:18080"  # 浏览器访问的对外基准地址（协议+主机名+可选端口，不含路径）
+passkey = true                       # 是否启用 Passkey（WebAuthn）认证；关闭后每次登录均需通过 CLI 发送令牌
+rp_id = ""                           # 可选，WebAuthn Relying Party ID；留空时默认取 base_url 的主机名
+rp_name = "bearbot"                  # WebAuthn 站点显示名称
+session_ttl = "12h"                  # 浏览器会话有效期（1m..30d）
+login_token_ttl = "5m"               # 一次性令牌（新设备注册 / 非 Passkey 登录）有效期（30s..30m）

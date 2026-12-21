@@ -80,6 +80,7 @@ type Supervisor struct {
 	log     *slog.Logger
 	glog    *proc.LogWriter
 	handler Handler
+	onNotif func(method string, params json.RawMessage)
 	stateFn func() (wire.AgentState, *string)
 	baseCtx context.Context
 
@@ -132,7 +133,10 @@ func waitChan[T any](ch <-chan T, done <-chan struct{}) bool {
 	}
 }
 
-func (g *Supervisor) SetHandler(h Handler)                                { g.handler = h }
+func (g *Supervisor) SetHandler(h Handler) { g.handler = h }
+func (g *Supervisor) SetNotificationHandler(fn func(method string, params json.RawMessage)) {
+	g.onNotif = fn
+}
 func (g *Supervisor) SetStateSource(fn func() (wire.AgentState, *string)) { g.stateFn = fn }
 func (g *Supervisor) Log() *proc.LogWriter                                { return g.glog }
 
@@ -525,13 +529,17 @@ type rpcHandler Supervisor
 
 func (h *rpcHandler) Handle(_ context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
 	g := (*Supervisor)(h)
-	if req.Notif {
-		g.log.Warn("notification on gateway-ctl.sock ignored", "method", req.Method)
-		return
-	}
 	var params json.RawMessage
 	if req.Params != nil {
 		params = *req.Params
+	}
+	if req.Notif {
+		if g.onNotif != nil {
+			g.onNotif(req.Method, params)
+			return
+		}
+		g.log.Warn("notification on gateway-ctl.sock ignored", "method", req.Method)
+		return
 	}
 	g.log.Info("gateway request", "method", req.Method, "id", req.ID.String())
 	result, err := g.handler.HandleCtl(g.baseCtx, req.Method, params)

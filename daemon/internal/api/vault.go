@@ -62,6 +62,7 @@ func vaultChange[T interface{ credName() string }](s *Server, action string, fn 
 		default:
 			out.line("尚未同步到 vault")
 		}
+		s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
 		return nil
 	})
 }
@@ -143,6 +144,7 @@ func (s *Server) registerVaultRoutes(mux *http.ServeMux) {
 		err := m.ClearHosts()
 		if err == nil {
 			out.line("已清空主机审计记录，并通知 vault 清空上报状态")
+			s.publishVaultEvent("audit_hosts", map[string]any{"cleared": true})
 		}
 		return err
 	}))

@@ -47,6 +47,7 @@ func TestProductionPaths(t *testing.T) {
 		"AgentSock":               "/run/bearbot/agent.sock",
 		"AdminSock":               "/run/bearbot/admin.sock",
 		"VaultCtlSock":            "/run/bearbot/vault-ctl.sock",
+		"UICtlSock":               "/run/bearbot/ui-ctl.sock",
 		"GatewayConfig":           "/run/bearbot/gateway.json",
 		"RecoveryAgentDir":        "/run/bearbot/recovery/agent",
 		"VaultDir":                "/run/bearbot/vault",
@@ -54,6 +55,7 @@ func TestProductionPaths(t *testing.T) {
 		"InstallDir":              "/opt/bearbot",
 		"GatewayMain":             "/opt/bearbot/gateway/dist/main.js",
 		"BearbotIMExt":            "/opt/bearbot/extensions/bearbot-im",
+		"BearbotTelemetryExt":     "/opt/bearbot/extensions/bearbot-telemetry",
 		"RecoveryExt":             "/opt/bearbot/extensions/bearbot-recovery",
 		"SDKFile":                 "/opt/bearbot/sdk/index.ts",
 		"SkillsDir":               "/opt/bearbot/skills",
@@ -66,11 +68,13 @@ func TestProductionPaths(t *testing.T) {
 		"Python":                  "/usr/local/bin/python3.14",
 		"Uv":                      "/usr/local/bin/uv",
 		"VaultBin":                "/usr/local/bin/bearbot-vault",
+		"UIBin":                   "/usr/local/bin/bearbot-ui",
 		"BearbotHome":             "/home/bearbot",
 		"SystemCABundle":          "/etc/ssl/certs/ca-certificates.crt",
 		"VaultRootCert":           "/usr/local/share/ca-certificates/bearbot-vault.crt",
 		"DefaultConfigFile":       "/bearbot/config/bearbot.toml",
 		"StateFile":               "/bearbot/profile/bearbot/daemon/state.json",
+		"TelemetryDB":             "/bearbot/profile/bearbot/daemon/telemetry.db",
 		"ClassifierTurnDir":       "/bearbot/profile/bearbot/daemon/classifier-turn",
 		"GatewayDB":               "/bearbot/profile/bearbot/gateway/gateway.db",
 		"ConsoleFilesDir":         "/bearbot/profile/bearbot/gateway/console-files",
@@ -89,7 +93,9 @@ func TestProductionPaths(t *testing.T) {
 		"VaultCABundle":           "/run/bearbot/vault-ca/ca-bundle.pem",
 		"VaultDB":                 "/bearbot/config/vault.db",
 		"VaultAuditDB":            "/bearbot/config/vault-audit.db",
+		"UIAuthDB":                "/bearbot/config/ui-auth.db",
 		"VaultLog":                "/bearbot/profile/bearbot/logs/vault.log",
+		"UILog":                   "/bearbot/profile/bearbot/logs/ui.log",
 	}
 	got := map[string]string{
 		"Root": p.Root, "ProfileDir": p.ProfileDir, "AgentDir": p.AgentDir, "AgentSessionsDir": p.AgentSessionsDir,
@@ -99,21 +105,21 @@ func TestProductionPaths(t *testing.T) {
 		"SnapshotWorkTree": p.SnapshotWorkTree, "WorkspaceDir": p.WorkspaceDir, "ConfigDir": p.ConfigDir,
 		"RecoveryOverrideDir": p.RecoveryOverrideDir, "RunDir": p.RunDir, "GatewaySock": p.GatewaySock,
 		"GatewayCtlSock": p.GatewayCtlSock, "AgentSock": p.AgentSock, "AdminSock": p.AdminSock,
-		"VaultCtlSock": p.VaultCtlSock, "GatewayConfig": p.GatewayConfig, "RecoveryAgentDir": p.RecoveryAgentDir,
+		"VaultCtlSock": p.VaultCtlSock, "UICtlSock": p.UICtlSock, "GatewayConfig": p.GatewayConfig, "RecoveryAgentDir": p.RecoveryAgentDir,
 		"VaultDir": p.VaultDir, "VaultCADir": p.VaultCADir, "InstallDir": p.InstallDir,
-		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "RecoveryExt": p.RecoveryExt,
+		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "RecoveryExt": p.RecoveryExt,
 		"SDKFile": p.SDKFile, "SkillsDir": p.SkillsDir, "RecoverySkill": p.RecoverySkill,
 		"RecoveryProfileTemplate": p.RecoveryProfileTemplate, "Tsc": p.Tsc, "ToolchainTypes": p.ToolchainTypes,
-		"PiBin": p.PiBin, "PiPackage": p.PiPackage, "Python": p.Python, "Uv": p.Uv, "VaultBin": p.VaultBin,
+		"PiBin": p.PiBin, "PiPackage": p.PiPackage, "Python": p.Python, "Uv": p.Uv, "VaultBin": p.VaultBin, "UIBin": p.UIBin,
 		"BearbotHome": p.BearbotHome, "SystemCABundle": p.SystemCABundle, "VaultRootCert": p.VaultRootCert,
-		"DefaultConfigFile": p.DefaultConfigFile, "StateFile": p.StateFile, "ClassifierTurnDir": p.ClassifierTurnDir,
+		"DefaultConfigFile": p.DefaultConfigFile, "StateFile": p.StateFile, "TelemetryDB": p.TelemetryDB, "ClassifierTurnDir": p.ClassifierTurnDir,
 		"GatewayDB": p.GatewayDB, "ConsoleFilesDir": p.ConsoleFilesDir, "DaemonLog": p.DaemonLog,
 		"GatewayLog": p.GatewayLog, "AgentStderrLog": p.AgentStderrLog, "AgentRPCEventsLog": p.AgentRPCEventsLog,
 		"AgentClassifierLog": p.AgentClassifierLog, "AgentExitsLog": p.AgentExitsLog,
 		"RecoveryLogDir": p.RecoveryLogDir, "AgentSettingsFile": p.AgentSettingsFile,
 		"AgentModelsFile": p.AgentModelsFile, "AgentsMD": p.AgentsMD, "ClassifierMD": p.ClassifierMD,
 		"PythonBin": p.PythonBin, "VaultCABundle": p.VaultCABundle, "VaultDB": p.VaultDB,
-		"VaultAuditDB": p.VaultAuditDB, "VaultLog": p.VaultLog,
+		"VaultAuditDB": p.VaultAuditDB, "UIAuthDB": p.UIAuthDB, "VaultLog": p.VaultLog, "UILog": p.UILog,
 	}
 	for k, w := range want {
 		if got[k] != w {
@@ -201,6 +207,7 @@ func TestAgentEnvAndArgs(t *testing.T) {
 		"LANG=zh_CN.UTF-8",
 		"ANTHROPIC_API_KEY=sk-1",
 		"ZED=z",
+		"BEARBOT_TELEMETRY_DISABLED=1",
 	}
 	if got := p.AgentEnv(cfg); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("AgentEnv =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -231,7 +238,7 @@ func TestAgentEnvAndArgs(t *testing.T) {
 	if got := strings.Join(p.GatewayEnv(cfg), " "); got != "PATH=/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin HOME=/bearbot/profile/bearbot/gateway NODE_ENV=production TZ=Asia/Shanghai LANG=zh_CN.UTF-8 GW_A=a GW_B=b" {
 		t.Errorf("GatewayEnv = %q", got)
 	}
-	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im" {
+	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-telemetry" {
 		t.Errorf("AgentArgs = %q", got)
 	}
 	if got := strings.Join(p.TrialArgs(), " "); got != "--mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im" {
@@ -637,6 +644,49 @@ func TestVaultUsers(t *testing.T) {
 		c.mod(&clone)
 		if err := clone.ValidateVault(); err == nil {
 			t.Errorf("%s: ValidateVault succeeded", c.name)
+		}
+	}
+}
+
+func TestUIUsers(t *testing.T) {
+	rootless, err := layout.LookupUsers(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rootless.ValidateUI(); err != nil {
+		t.Fatalf("rootless ValidateUI: %v", err)
+	}
+	u := &layout.Users{
+		Root:         layout.User{Name: "root"},
+		Bearbot:      layout.User{Name: "bearbot", UID: 1000, GID: 1000},
+		Gateway:      layout.User{Name: "bearbot-gw", UID: 1001, GID: 1001, Groups: []uint32{1000}},
+		Vault:        layout.User{Name: "bearbot-vault", UID: 1002, GID: 1002},
+		VaultExists:  true,
+		UI:           layout.User{Name: "bearbot-ui", UID: 1003, GID: 1003},
+		UIExists:     true,
+		BearbotGroup: 1000,
+		VaultGroup:   1002,
+		UIGroup:      1003,
+	}
+	if err := u.ValidateUI(); err != nil {
+		t.Fatalf("ValidateUI: %v", err)
+	}
+	cred := u.Credential(u.UI)
+	if cred == nil || cred.Uid != 1003 || cred.Gid != 1003 || cred.Groups == nil || len(cred.Groups) != 0 {
+		t.Fatalf("ui credential = %+v", cred)
+	}
+	for _, tc := range []struct {
+		name string
+		mod  func(*layout.Users)
+	}{
+		{"missing ui user", func(x *layout.Users) { x.UIExists = false }},
+		{"ui in bearbot group", func(x *layout.Users) { x.UI.Groups = []uint32{1000} }},
+		{"ui in vault group", func(x *layout.Users) { x.UI.Groups = []uint32{1002} }},
+	} {
+		clone := *u
+		tc.mod(&clone)
+		if err := clone.ValidateUI(); err == nil {
+			t.Errorf("%s: ValidateUI succeeded", tc.name)
 		}
 	}
 }
