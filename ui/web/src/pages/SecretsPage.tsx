@@ -8,6 +8,7 @@ import { ConfirmModal } from "../components/ConfirmModal";
 
 const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
   { value: "header:*", label: "全部请求头（header:*）" },
+  { value: "authorization:bearer", label: "Bearer 认证（authorization:bearer）" },
   { value: "authorization:basic", label: "Basic 认证（authorization:basic）" },
   { value: "query:*", label: "全部查询参数（query:*）" },
   { value: "path", label: "URL 路径（path）" },

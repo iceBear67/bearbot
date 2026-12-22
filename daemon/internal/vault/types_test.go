@@ -112,17 +112,17 @@ func TestPathPrefixesAndMatching(t *testing.T) {
 
 func TestPlacementsNormalizationAndFlags(t *testing.T) {
 	got, err := NormalizePlacements([]string{
-		"header:Authorization", "header:*", "header:Authorization", "authorization:basic",
+		"header:Authorization", "header:*", "header:Authorization", "authorization:basic", "authorization:bearer",
 		"query:Token", "query:*", "path", "body", "query:token",
 	})
 	if err != nil {
 		t.Fatalf("NormalizePlacements: %v", err)
 	}
-	want := []string{"authorization:basic", "body", "header:*", "header:authorization", "path", "query:*", "query:Token", "query:token"}
+	want := []string{"authorization:basic", "authorization:bearer", "body", "header:*", "header:authorization", "path", "query:*", "query:Token", "query:token"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("NormalizePlacements = %v, want %v", got, want)
 	}
-	for _, bad := range []string{"", "header", "header:", "header:bad name", "query:", "query:a\nb", "cookie", "authorization:bearer", "path:x", "body "} {
+	for _, bad := range []string{"", "header", "header:", "header:bad name", "query:", "query:a\nb", "cookie", "authorization:digest", "path:x", "body "} {
 		if _, err := NormalizePlacements([]string{bad}); err == nil {
 			t.Fatalf("NormalizePlacements accepted %q", bad)
 		}
@@ -136,7 +136,7 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !flags.allowsHeaderName("X-Anything") || !flags.allowsQueryName("anything") || !flags.allowsBasic() || !flags.allowsPath() || !flags.allowsBody() {
+	if !flags.allowsHeaderName("X-Anything") || !flags.allowsQueryName("anything") || !flags.allowsBasic() || !flags.allowsBearer() || !flags.allowsPath() || !flags.allowsBody() {
 		t.Fatal("empty placements must allow every supported location")
 	}
 
@@ -144,11 +144,19 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !headerWildcard.allowsHeaderName("Authorization") || headerWildcard.allowsBasic() || headerWildcard.allowsQueryName("x") || headerWildcard.allowsPath() || headerWildcard.allowsBody() {
+	if !headerWildcard.allowsHeaderName("Authorization") || headerWildcard.allowsBasic() || headerWildcard.allowsBearer() || headerWildcard.allowsQueryName("x") || headerWildcard.allowsPath() || headerWildcard.allowsBody() {
 		t.Fatal("header:* flags are wrong")
 	}
 	if !headerWildcard.allowsHeader() {
 		t.Fatal("header:* must allow header placement")
+	}
+
+	bearerOnly, err := compilePlacements([]string{"authorization:bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bearerOnly.allowsBearer() || bearerOnly.allowsHeader() || bearerOnly.allowsHeaderName("authorization") || bearerOnly.allowsBasic() || bearerOnly.allowsQueryName("x") || bearerOnly.allowsPath() || bearerOnly.allowsBody() {
+		t.Fatal("authorization:bearer flags are wrong")
 	}
 
 	namedList, err := NormalizePlacements([]string{"header:Authorization", "query:Token"})
@@ -165,13 +173,13 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 	if !named.allowsQueryName("Token") || named.allowsQueryName("token") {
 		t.Fatal("query name matching must be case sensitive")
 	}
-	if named.allowsBasic() || named.allowsPath() || named.allowsBody() {
+	if named.allowsBasic() || named.allowsBearer() || named.allowsPath() || named.allowsBody() {
 		t.Fatal("unexpected placement allowed")
 	}
 }
 
 func TestSecretHeaderValidation(t *testing.T) {
-	for _, placements := range [][]string{nil, {"header:X-Test"}, {"header:*"}, {"body", "header:Authorization"}} {
+	for _, placements := range [][]string{nil, {"header:X-Test"}, {"header:*"}, {"authorization:bearer"}, {"body", "header:Authorization"}} {
 		flags, err := compilePlacements(placements)
 		if err != nil {
 			t.Fatal(err)

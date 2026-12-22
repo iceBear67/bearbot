@@ -143,7 +143,7 @@ func Command(client func() (Client, error)) *cobra.Command {
 	}
 	add.Flags().StringArrayVar(&addHosts, "host", []string{}, "允许使用凭据的主机域名后缀，可重复；省略时适用于所有主机")
 	add.Flags().StringArrayVar(&addPaths, "path", []string{}, "允许替换的路径前缀，可重复；省略时适用于所有路径")
-	add.Flags().StringArrayVar(&addPlacements, "placement", []string{}, "允许替换的请求位置（header:*、header:<名称>、authorization:basic、query:*、query:<名称>、path、body），可重复；省略时适用于全部位置")
+	add.Flags().StringArrayVar(&addPlacements, "placement", []string{}, "允许替换的请求位置（header:*、header:<名称>、authorization:basic、authorization:bearer、query:*、query:<名称>、path、body），可重复；省略时适用于全部位置")
 	add.Flags().BoolVar(&addApplyToHTTP, "apply-to-http", false, "允许在明文 HTTP 请求中替换")
 	add.Flags().BoolVar(&addCleanResponse, "clean-response", false, "清洗 HTTP 响应中回显的真实凭据")
 

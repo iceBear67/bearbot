@@ -210,7 +210,7 @@ func NormalizePlacements(placements []string) ([]string, error) {
 		switch {
 		case raw == "":
 			return "", errors.New("替换位置不能为空")
-		case raw == "header:*", raw == "authorization:basic", raw == "query:*", raw == "path", raw == "body":
+		case raw == "header:*", raw == "authorization:basic", raw == "authorization:bearer", raw == "query:*", raw == "path", raw == "body":
 			return raw, nil
 		case strings.HasPrefix(raw, "header:"):
 			name := raw[len("header:"):]
@@ -237,8 +237,8 @@ func NormalizePlacements(placements []string) ([]string, error) {
 }
 
 type placementFlags struct {
-	all, headerAll, queryAll, basic, path, body bool
-	headers, queries                            map[string]struct{}
+	all, headerAll, queryAll, basic, bearer, path, body bool
+	headers, queries                                    map[string]struct{}
 }
 
 func compilePlacements(normalized []string) (placementFlags, error) {
@@ -255,6 +255,8 @@ func compilePlacements(normalized []string) (placementFlags, error) {
 			f.headers[p[len("header:"):]] = struct{}{}
 		case p == "authorization:basic":
 			f.basic = true
+		case p == "authorization:bearer":
+			f.bearer = true
 		case p == "query:*":
 			f.queryAll = true
 		case strings.HasPrefix(p, "query:"):
@@ -279,12 +281,13 @@ func (f placementFlags) allowsQueryName(name string) bool {
 	_, ok := f.queries[name]
 	return f.all || f.queryAll || ok
 }
-func (f placementFlags) allowsBasic() bool { return f.all || f.basic }
-func (f placementFlags) allowsPath() bool  { return f.all || f.path }
-func (f placementFlags) allowsBody() bool  { return f.all || f.body }
+func (f placementFlags) allowsBasic() bool  { return f.all || f.basic }
+func (f placementFlags) allowsBearer() bool { return f.all || f.bearer }
+func (f placementFlags) allowsPath() bool   { return f.all || f.path }
+func (f placementFlags) allowsBody() bool   { return f.all || f.body }
 
 func validateSecretForPlacements(secret string, f placementFlags) error {
-	if f.allowsHeader() && strings.ContainsAny(secret, "\r\n\x00") {
+	if (f.allowsHeader() || f.allowsBearer()) && strings.ContainsAny(secret, "\r\n\x00") {
 		return errors.New("真实凭据包含回车、换行或 NUL，不能用于请求头位置")
 	}
 	return nil

@@ -381,7 +381,7 @@ login_token_ttl = "5m"               # 一次性令牌有效期（30s～30m）
 ### 凭据管理与替换条件
 
 - `bearbotd vault add <名称>` 添加凭据；`vault update <名称>` 修改匹配条件；`vault rotate <名称>` 只替换真实凭据，占位令牌保持不变；`vault remove <名称>` 删除凭据，之后该占位令牌不再被替换；`vault get <名称>`（加 `--reveal` 显示真实凭据）、`vault list`、`vault status`、`vault hosts`、`vault hosts clear` 用于查看与管理。
-- 每个凭据可以限定：`--host <后缀>`（可重复；按域名标签匹配，例如 `example.com` 匹配 `example.com` 与 `a.example.com`，省略时匹配所有主机）、`--path <前缀>`（可重复；省略时匹配所有路径）、`--placement <位置>`（`header:<名称>`、`header:*`、`authorization:basic`、`query:<名称>`、`query:*`、`path`、`body`；省略时匹配全部位置）、`--apply-to-http`（默认关闭）。
+- 每个凭据可以限定：`--host <后缀>`（可重复；按域名标签匹配，例如 `example.com` 匹配 `example.com` 与 `a.example.com`，省略时匹配所有主机）、`--path <前缀>`（可重复；省略时匹配所有路径）、`--placement <位置>`（`header:<名称>`、`header:*`、`authorization:basic`、`authorization:bearer`、`query:<名称>`、`query:*`、`path`、`body`；省略时匹配全部位置）、`--apply-to-http`（默认关闭）。
 - 默认只在完成上游 TLS 证书校验的 HTTPS 连接中替换占位令牌；`apply_to_http` 打开后允许在明文 HTTP 请求中替换，明文 HTTP 无法验证上游身份，只应对可信的明文目标开启。请求中的真实凭据只按匹配的凭据、主机、路径与位置写入，响应中出现的真实凭据（包括经过编码与 Base64 形式）会被替换回占位令牌。`hosts` 等列表为空表示该凭据适用于所有对应范围，建议先用较窄的条件并通过 `vault hosts` 查看实际访问的主机再逐步放开。
 
 ### 证书、文件与运行状态

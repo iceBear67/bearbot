@@ -21,12 +21,12 @@ func testCredential(t *testing.T, name, secret string, hosts, paths, placements 
 		t.Fatal(err)
 	}
 	return Credential{
-		Name:         name,
-		Secret:       secret,
-		Dummy:        dummy,
-		Hosts:        hosts,
-		PathPrefixes: paths,
-		Placements:   placements,
+		Name:          name,
+		Secret:        secret,
+		Dummy:         dummy,
+		Hosts:         hosts,
+		PathPrefixes:  paths,
+		Placements:    placements,
 		ApplyToHTTP:   applyHTTP,
 		CleanResponse: true,
 		UpdatedAt:     time.Unix(1700000000, 0).UTC(),
@@ -204,7 +204,7 @@ func TestMatcherHostSuffixSchemeAndCache(t *testing.T) {
 
 func TestMatcherPathAndPlacements(t *testing.T) {
 	all := testCredential(t, "all", "s-all", nil, nil, nil, false)
-	api := testCredential(t, "api", "s-api", nil, []string{"/api"}, []string{"header:Authorization", "query:Token", "authorization:basic", "path", "body"}, false)
+	api := testCredential(t, "api", "s-api", nil, []string{"/api"}, []string{"header:Authorization", "query:Token", "authorization:basic", "authorization:bearer", "path", "body"}, false)
 	v1 := testCredential(t, "v1", "s-v1", nil, []string{"/v1/"}, []string{"header:*"}, false)
 	queryAll := testCredential(t, "queryall", "s-q", nil, nil, []string{"query:*"}, false)
 	snap := mustSnapshot(t, 2, all, api, v1, queryAll)
@@ -242,19 +242,19 @@ func TestMatcherPathAndPlacements(t *testing.T) {
 	if !apiCand.AllowsQuery("Token") || apiCand.AllowsQuery("token") || apiCand.AllowsQuery("other") {
 		t.Fatal("api AllowsQuery is wrong")
 	}
-	if !apiCand.AllowsBasicAuth() || !apiCand.AllowsPathPlacement() || !apiCand.AllowsBody() {
+	if !apiCand.AllowsBasicAuth() || !apiCand.AllowsBearerAuth() || !apiCand.AllowsPathPlacement() || !apiCand.AllowsBody() {
 		t.Fatal("api placements should all be allowed")
 	}
 	v1Cand := candidateByName(t, mustMatcher(t, snap, "service.example", SchemeHTTPS).Candidates("/v1"), "v1")
-	if !v1Cand.AllowsHeader("any") || v1Cand.AllowsBasicAuth() || v1Cand.AllowsQuery("x") || v1Cand.AllowsPathPlacement() || v1Cand.AllowsBody() {
+	if !v1Cand.AllowsHeader("any") || v1Cand.AllowsBasicAuth() || v1Cand.AllowsBearerAuth() || v1Cand.AllowsQuery("x") || v1Cand.AllowsPathPlacement() || v1Cand.AllowsBody() {
 		t.Fatal("v1 header:* placements are wrong")
 	}
 	allCand := candidateByName(t, cands, "all")
-	if !allCand.AllowsHeader("x") || !allCand.AllowsQuery("x") || !allCand.AllowsBasicAuth() || !allCand.AllowsPathPlacement() || !allCand.AllowsBody() {
+	if !allCand.AllowsHeader("x") || !allCand.AllowsQuery("x") || !allCand.AllowsBasicAuth() || !allCand.AllowsBearerAuth() || !allCand.AllowsPathPlacement() || !allCand.AllowsBody() {
 		t.Fatal("empty placements must allow every location")
 	}
 	qCand := candidateByName(t, cands, "queryall")
-	if !qCand.AllowsQuery("anything") || qCand.AllowsHeader("x") || qCand.AllowsBasicAuth() || qCand.AllowsPathPlacement() || qCand.AllowsBody() {
+	if !qCand.AllowsQuery("anything") || qCand.AllowsHeader("x") || qCand.AllowsBasicAuth() || qCand.AllowsBearerAuth() || qCand.AllowsPathPlacement() || qCand.AllowsBody() {
 		t.Fatal("query:* placements are wrong")
 	}
 }

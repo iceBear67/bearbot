@@ -152,8 +152,9 @@ CREATE TABLE credential_hosts (
 
 | 取值 | 处理方式 |
 |---|---|
-| `header:<名称>`、`header:*` | 在指定请求头或全部请求头中替换（包括 chunked 请求的 trailer），名称不区分大小写，与 `authorization:basic` 互相独立，不做 Base64 解码；写入或修改配置时若凭据包含回车、换行或 NUL 且允许用于请求头位置（包含 `header:*`、指定请求头或空 `placements`），拒绝该配置 |
+| `header:<名称>`、`header:*` | 在指定请求头或全部请求头中替换（包括 chunked 请求的 trailer），名称不区分大小写，与 `authorization:basic`、`authorization:bearer` 互相独立，不做 Base64 解码；写入或修改配置时若凭据包含回车、换行或 NUL 且允许用于请求头位置（包含 `header:*`、指定请求头、`authorization:bearer` 或空 `placements`），拒绝该配置 |
 | `authorization:basic` | 解析 `Authorization: Basic`，在用户名和密码部分替换占位令牌，再重新 Base64 编码 |
+| `authorization:bearer` | 解析 `Authorization: Bearer`（方案名不区分大小写），在令牌部分替换占位令牌 |
 | `query:<名称>`、`query:*` | 按原始 `RawQuery` 分段解析并只替换匹配参数的取值部分，使用 `url.QueryEscape` 编码，保留其余参数顺序与原始编码 |
 | `path` | 对真实凭据使用 `url.PathEscape` 编码后替换 |
 | `body` | 按 `Content-Type` 媒体类型（忽略 `charset` 等参数）选择流式编码器：`application/json` 与 `*+json` 使用 JSON 字符串转义，`application/x-www-form-urlencoded` 使用表单编码，`text/*`、`application/xml`、`*+xml`、`application/graphql` 按原始字节替换，二进制媒体类型跳过 |
@@ -388,7 +389,7 @@ vault 进程意外退出时，nftables 重定向规则保持存在，`bearbot` �
 
 ## 11. 测试
 
-不依赖 root 的测试覆盖凭据库代理本身的协议处理：在回环地址上启动真实的 TCP/TLS 上游服务，让测试连接经过代理的协议处理入口并传入目标地址，或者使用独立网络命名空间中的重定向规则，验证 HTTP/1.1、HTTP/2、TLS 证书生成、大尺寸分片 TLS ClientHello（兼容后量子混合密钥交换）、占位令牌跨数据块识别、压缩正文、分块传输、大正文流式转发与无需扫描正文时的原始透传、`apply_to_http` 默认拒绝明文 HTTP 与开启后允许替换、主机后缀、路径与替换位置条件拒绝（含编码路径穿越拒绝）、多 `Host` 与 `:authority` 不一致拒绝、响应清洗（含预生成 Base64、`authorization:basic` Base64、删除 `Content-Length` 改分块传输不截断响应）、未识别协议的原始字节转发、`SO_ORIGINAL_DST` 失败或目标非法关闭连接、有界缓存防内存无限增长以及代理关闭后的连接失败。测试使用真实的 `bearbot-vault` 进程或 Go 包入口，不使用 mock 模块替代协议实现。上游代理测试使用回环地址上的真实 HTTP CONNECT 代理服务，验证 MITM、明文 HTTP 与原始 TLS 透传的上游连接经代理的目标地址与 `Proxy-Authorization`、代理拒绝或错误状态时不直连回退、以及代理 URL 校验错误不泄露密码。
+不依赖 root 的测试覆盖凭据库代理本身的协议处理：在回环地址上启动真实的 TCP/TLS 上游服务，让测试连接经过代理的协议处理入口并传入目标地址，或者使用独立网络命名空间中的重定向规则，验证 HTTP/1.1、HTTP/2、TLS 证书生成、大尺寸分片 TLS ClientHello（兼容后量子混合密钥交换）、占位令牌跨数据块识别、压缩正文、分块传输、大正文流式转发与无需扫描正文时的原始透传、`apply_to_http` 默认拒绝明文 HTTP 与开启后允许替换、主机后缀、路径与替换位置条件拒绝（含编码路径穿越拒绝）、多 `Host` 与 `:authority` 不一致拒绝、响应清洗（含预生成 Base64、`authorization:basic` Base64、`authorization:bearer` 令牌替换、删除 `Content-Length` 改分块传输不截断响应）、未识别协议的原始字节转发、`SO_ORIGINAL_DST` 失败或目标非法关闭连接、有界缓存防内存无限增长以及代理关闭后的连接失败。测试使用真实的 `bearbot-vault` 进程或 Go 包入口，不使用 mock 模块替代协议实现。上游代理测试使用回环地址上的真实 HTTP CONNECT 代理服务，验证 MITM、明文 HTTP 与原始 TLS 透传的上游连接经代理的目标地址与 `Proxy-Authorization`、代理拒绝或错误状态时不直连回退、以及代理 URL 校验错误不泄露密码。
 
 凭据存储、匹配和缓存测试使用真实的 SQLite 数据库、`bearbotd` 与 `bearbot-vault` 进程，验证域名后缀按标签分隔匹配（包括主域名、多级子域名和仅在字符串结尾相同的其他域名）、空 `hosts`/`path_prefixes`/`placements` 生效且 `apply_to_http` 默认为关闭、省略的列表在重启后保持为空、`vault update` 与 `vault get --reveal` 行为、管理操作提交后快照版本递增且同步确认 daemon 与 vault 版本一致、vault 重启或推送失败重试后取得当前快照、已经开始处理的请求继续使用旧快照、数据库及 `-wal`/`-shm` 权限在 `umask(0002)` 下仍保持 `0600`。审计日志测试验证数据库启用 WAL 模式、`vault hosts` 输出只有规范化主机名且主机名唯一、超过 24 小时和超过 50,000 条的记录被删除、记录超过 100,000 条时暂停接受上报并在删除到 50,000 条和完成 `VACUUM` 后恢复、清理失败时持续拒绝写入且代理仍可转发，以及清空命令删除全部数据库记录并重置上报状态。
 

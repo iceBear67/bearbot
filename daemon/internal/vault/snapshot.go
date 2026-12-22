@@ -217,6 +217,7 @@ func (c Candidate) AllowsPath(requestPath string) bool {
 func (c Candidate) AllowsHeader(name string) bool { return c.cc.flags.allowsHeaderName(name) }
 func (c Candidate) AllowsQuery(name string) bool  { return c.cc.flags.allowsQueryName(name) }
 func (c Candidate) AllowsBasicAuth() bool         { return c.cc.flags.allowsBasic() }
+func (c Candidate) AllowsBearerAuth() bool        { return c.cc.flags.allowsBearer() }
 func (c Candidate) AllowsPathPlacement() bool     { return c.cc.flags.allowsPath() }
 func (c Candidate) AllowsBody() bool              { return c.cc.flags.allowsBody() }
 func (c Candidate) CleanResponse() bool           { return c.cc.info.CleanResponse }

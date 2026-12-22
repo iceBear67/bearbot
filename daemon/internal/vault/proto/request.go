@@ -116,6 +116,29 @@ func headerPairs(candidates []vault.Candidate, headerName string) []vault.Replac
 	return pairs
 }
 
+func replaceAuthorizationValues(values []string, candidates []vault.Candidate, matcher *vault.Matcher, replaced *vault.ReplacedSet) ([]string, error) {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		scheme, rest, ok := strings.Cut(v, " ")
+		bearer := ok && strings.EqualFold(scheme, "Bearer") && strings.TrimSpace(rest) != ""
+		var pairs []vault.ReplacePair
+		for _, c := range candidates {
+			if c.AllowsHeader("authorization") || (bearer && c.AllowsBearerAuth()) {
+				pairs = append(pairs, c.HeaderPair())
+			}
+		}
+		if len(pairs) > 0 {
+			nv, err := matcher.ReplaceBytes([]byte(v), pairs, replaced)
+			if err != nil {
+				return nil, err
+			}
+			v = string(nv)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
 func replaceValues(values []string, pairs []vault.ReplacePair, matcher *vault.Matcher, replaced *vault.ReplacedSet) ([]string, error) {
 	out := make([]string, 0, len(values))
 	for _, v := range values {
@@ -219,11 +242,19 @@ func (r *eofHookReadCloser) Close() error { return r.rc.Close() }
 func rewriteTrailerValues(inTrailer http.Header, matcher *vault.Matcher, candidates []vault.Candidate, unsafe bool, replaced *vault.ReplacedSet) (http.Header, error) {
 	vals := make(http.Header, len(inTrailer))
 	for k, vv := range inTrailer {
-		var pairs []vault.ReplacePair
-		if !unsafe && len(candidates) > 0 {
-			pairs = headerPairs(candidates, strings.ToLower(k))
+		var (
+			outVals []string
+			err     error
+		)
+		if !unsafe && len(candidates) > 0 && strings.EqualFold(k, "authorization") {
+			outVals, err = replaceAuthorizationValues(vv, candidates, matcher, replaced)
+		} else {
+			var pairs []vault.ReplacePair
+			if !unsafe && len(candidates) > 0 {
+				pairs = headerPairs(candidates, strings.ToLower(k))
+			}
+			outVals, err = replaceValues(vv, pairs, matcher, replaced)
 		}
-		outVals, err := replaceValues(vv, pairs, matcher, replaced)
 		if err != nil {
 			return nil, err
 		}
@@ -329,7 +360,15 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 		} else if _, skip := hop[name]; skip {
 			continue
 		}
-		outVals, rerr := replaceValues(values, headerPairs(candidates, name), matcher, replaced)
+		var (
+			outVals []string
+			rerr    error
+		)
+		if name == "authorization" {
+			outVals, rerr = replaceAuthorizationValues(values, candidates, matcher, replaced)
+		} else {
+			outVals, rerr = replaceValues(values, headerPairs(candidates, name), matcher, replaced)
+		}
 		if rerr != nil {
 			return nil, fmt.Errorf("替换请求头 %s 失败：%w", name, rerr)
 		}
