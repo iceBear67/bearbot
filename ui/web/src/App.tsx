@@ -10,9 +10,10 @@ import { LoginPage } from "./pages/LoginPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { SessionPage } from "./pages/SessionPage";
+import { SubagentsPage } from "./pages/SubagentsPage";
 import { ThreadsPage } from "./pages/ThreadsPage";
 
-const VALID_PAGES: PageId[] = ["overview", "threads", "session", "secrets", "logs", "incidents", "diagnostics"];
+const VALID_PAGES: PageId[] = ["overview", "threads", "session", "subagents", "secrets", "logs", "incidents", "diagnostics"];
 
 function pageFromLocation(): PageId {
   const path = window.location.pathname.replace(/^\/ui\/?/, "").split("/")[0] as PageId;
@@ -160,6 +161,7 @@ export const App: React.FC = () => {
       {page === "overview" && <OverviewPage onAgentState={setAgentState} />}
       {page === "threads" && <ThreadsPage />}
       {page === "session" && <SessionPage />}
+      {page === "subagents" && <SubagentsPage />}
       {page === "secrets" && <SecretsPage />}
       {page === "logs" && <AuditLogsPage />}
       {page === "incidents" && <IncidentsPage />}

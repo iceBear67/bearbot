@@ -15,6 +15,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | gateway | `gateway/` | 运行 chat-sdk 的 Node 进程。连接各 IM 平台与控制台；处理管理员令牌与 `/bb` 命令；保存管理员、绑定、消息记录（SQLite） |
 | `bearbot-ui` | `ui/` | Go 编写的 Web 控制台进程。通过 `/run/bearbot/ui-ctl.sock` 读取 daemon 状态、凭据库、讨论串与日志，提供 `/ui` 页面、Passkey 与 CLI 一次性令牌认证以及 WebSocket 实时事件 |
 | `bearbot-telemetry` | `extensions/bearbot-telemetry/` | 预装到 agent 进程的遥测扩展（UI 未启用时不采集）。上报模型用量、回合阶段耗时与主会话实时状态 |
+| `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话（同进程 pi 或外部命令启动的 ACP agent），完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
 | `bearbot-task-monitor` | `extensions/bearbot-task-monitor/` | 预装到 agent 进程的后台任务监控扩展。提供 `task_run`、`task_list`、`task_output`、`task_kill` 工具，命令结束或超时后以 `member` 角色唤醒 agent |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
@@ -299,6 +300,60 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 | `!bb <问题>` | 在不打断 agent 的情况下询问它正在做什么：一个单独的会话根据当前会话的内容回答，主会话看不到这次问答 |
 | `!steer <文本>` | 把这条消息插入自己正在进行的回合，不受绑定的 `interrupt` 设置限制；不能插入时按普通消息排队 |
 
+### 后台子代理
+
+主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。`subagent` 参数为 `agent`、`task`、`async`（只能为 `true` 或省略）、`timeoutMs` 与 `extraTools`：`extraTools` 是字符串数组（工具名、`*` 通配模式或 `mcp:<服务器>` 选择器），仅本次生效，在定义允许的工具基础上追加，但仍受定义 `denyTools` 与禁用工具约束，且每次都在同一进程内按父会话工具注册表解析。
+
+定义文件为 `<workspace>/.pi/agents/*.md`（同名覆盖 `<agentDir>/agents/*.md` 的全局定义），格式为 YAML frontmatter + 系统提示正文：
+
+```markdown
+---
+name: worker
+description: 处理代码或资料任务的后台子代理
+tools: read, grep, find, ls, bash, edit, write, mcp:chrome
+denyTools: subagent, subagent_list, codemode, tool_search
+inheritTools: false
+agentsMd: true
+timeoutMs: 18000000
+---
+你是代码子代理，按任务说明直接完成并给出结果。
+```
+
+- `description` 必填；`name` 可选，默认文件名，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`；`timeoutMs` 可选，单次运行超时（毫秒，正整数）；
+- `tools`、`denyTools` 为逗号分隔字符串或数组，支持精确工具名、`*` 通配与旧 pi-subagents 的 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 前缀别名；`mcp:<服务器>` 按父会话工具注册表展开为实际的 `mcp__<服务器>__*` 工具（含 deferred MCP 工具），未匹配的精确工具名、通配模式与 `mcp:` 选择器都会报错并提示可用形式；
+- `inheritTools: true` 继承主会话当前工具（可用 `tools` 白名单与 `denyTools` 黑名单进一步限制）；`false` 时使用 `tools` 指定列表，未指定则默认只读 `read`、`grep`、`find`、`ls`；
+- 旧 pi-subagents 定义字段（以下仅 `transport: pi` 后端生效，`transport: acp` 会忽略这些字段，只使用 `systemPrompt`/`systemPromptMode`/`timeoutMs`）按原意兼容：`skills`（也接受单数 `skill`，逗号分隔字符串或数组）在加载后把指定技能的 `SKILL.md` 目录注入子代理提示（找不到时告警继续），同时保证有 `read` 可加载技能文件；`thinking`（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）覆盖主会话思考等级；`systemPromptMode` 为 `append`（默认，正文追加在默认系统提示后）或 `replace`（定义正文替换默认系统提示）；`inheritProjectContext` 显式决定是否继承标准项目上下文文件（`true` 继承，`false` 不注入），未声明时沿用 `agentsMd`（默认开启，注入工作区 `AGENTS.md`）；`inheritSkills`（默认 `false`）为 `true` 时继承主会话可用技能，否则只注入定义 `skills`；`defaultContext` 只支持 `fresh`（每次独立空上下文），`fork` 会被明确拒绝。未知 frontmatter 字段忽略；
+- 默认单次运行超时为 5 小时（`18000000` ms），优先级为 `subagent` 工具参数 `timeoutMs` > 定义 `timeoutMs` > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）> 默认 `18000000`；超时记为 `timed_out`，保留会话与改动并通知主会话，可恢复继续；
+- 完成通知的目标 `origin` 来自派发回合或运行记录；没有来源时只在 `[agent.env]` 显式配置 `BEARBOT_SUBAGENT_NOTIFY_ORIGIN` 才发往该目标，未配置时不发往任何个人私聊，结果保留在产物与 Web UI；
+- 无论配置如何，子代理都不能拿到 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`（内建工具由子会话创建，父会话可调用的扩展与 MCP 工具按允许列表继承；`extraTools` 也无法绕过该限制）；子代理会话不加载 `bearbot-im` 等扩展（`noExtensions: true`），使用 pi 默认 compaction 提示，不套用聊天状态快照提示；
+- **恢复与停止**：失败、超时、停止（`subagent_stop`、会话关闭或进程重启遗留的运行）都会保留持久化会话文件与运行元数据（`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`；ACP 运行保留只含 session 头的占位 `.jsonl`）。主会话用 `subagent_resume` 传入 `runId`（也支持 `subagent-<runId>` 或保留的 `.jsonl` 路径）即可基于已有上下文与工作目录继续执行，保留已完成改动、不重复已完成步骤（继续提示会重述原任务，但不重新发送 `<subagent-task>` 任务块）；可用 `instruction` 追加要求、`timeoutMs` 覆盖本次超时。已完成的运行不能恢复；恢复与停止只能由主会话工具发起（经过 classifier 检查）。
+- **产物与通知**：每次结束会把完整结果/错误与元数据写入工作区的 `subagent-out/<runId>.md`（通知与 UI 中给出路径）；子代理完成、失败或超时时通过 `bearbot.prompt()` 发起普通 `member` 通知回合并按来源合并，不使用 `pi.sendMessage(..., {triggerTurn: true})`，因此不会触发 `bearbot-im` 的 `claimRun` 中止诊断；旧 `subagent-bridge`/pi-subagents 的功能已吸收，不需要同时加载。
+- 子代理运行记录、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、恢复次数、会话与产物路径、流式步骤显示在 Web UI 的「子代理」页面，也可通过 `GET /ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{runId}` 读取。
+
+#### 外部 ACP Agent 子代理
+
+定义里写 `transport: acp` 时，派发会通过外部命令启动一个 ACP agent（例如远程服务器上的开发代理），远程 agent 自己带文件与 shell 工具，宿主不再把 pi 内建工具塞过去：
+
+```markdown
+---
+name: remote-dev
+description: 远程服务器上的 ACP 开发代理
+transport: acp
+command: ssh
+args: ["dev@example.com", "env", "ACP_AGENT_MODE=edit", "/usr/local/bin/acp-agent", "--stdio"]
+cwd: /srv/app
+tools: deepseek_search, mcp:gitea
+timeoutMs: 7200000
+---
+你在远程服务器 /srv/app 上完成开发交付。
+```
+
+- `transport` 省略或为 `pi` 时保持原来的同进程 pi AgentSession 后端；为 `acp` 时必填非空 `command`（外部命令路径/名称，按 argv 传给 `spawn`，**不经过 shell**），`args` 必须是字符串数组，`cwd` 是 ACP 会话工作目录（相对路径按派发目录解析，子进程本地存在该目录时也作为进程 cwd），`env` 是字符串键值映射。子进程只继承 `PATH`、`HOME`、locale、`TMPDIR`、`XDG_*`、证书路径等安全基线变量，再叠加定义里的 `env`（`command` 是 `ssh`/`ssh.exe` 时额外保留 `SSH_AUTH_SOCK` 供本机 ssh 客户端使用）；不传递主进程其他环境变量，也不打印 `env` 值或 `args`（`subagent_list` 只显示命令、参数个数和环境变量名）。`env` 只作用于本地启动的命令，OpenSSH 不会把本地 `env` 自动转发给远端命令，远端环境变量需写在 ssh 远程命令（如 `env ACP_AGENT_MODE=edit ...`）或远端配置里；ssh 免密认证可用 ssh config、`-i` 或 ssh-agent。不要把密钥写进 `command`/`args`（日志无法把它们与普通参数区分），应放在定义 `env`（仅本地命令）或外部命令自己的配置里；定义 `env` 中长度至少 4 个字符的值（更短的值不全局替换，避免误伤普通文本）以及本次宿主 bridge 的随机 token 会在 stderr、JSON-RPC 错误、stopReason、正常思考/正文/工具事件、最终摘要、运行记录/产物/完成通知与 `contact_supervisor` 消息里自动脱敏。`inheritTools: true` 在 ACP 模式下报错拒绝。
+- **工具暴露**：ACP 模式把定义 `tools` 中明确声明的宿主侧工具（支持精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>` 选择器）以及 `subagent` 按次传入的 `extraTools` 追加的宿主侧工具暴露给远程 agent，并始终附带 `contact_supervisor`（非阻塞地向父会话发消息）。内建工具 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit`/`powershell` 即使写在 `tools` 或 `extraTools` 里也不会暴露（远程 agent 自带），`subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search` 强制剔除，`denyTools` 照常生效。未声明 `tools` 且未传 `extraTools` 时只暴露 `contact_supervisor`。
+- **ACP 协议**：宿主实现 ACP v1 over stdio（换行分隔 JSON-RPC 2.0）：`initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`、`session/update`（`agent_thought_chunk`/`agent_message_chunk`/`tool_call`/`tool_call_update` 映射为现有进度事件）、`session/request_permission`（无人值守自动选择 `allow_once`，其次 `allow_always`，否则 cancelled）。事件流、统计、产物仍走 `POST /v1/subagents/event` 与 `subagent-out/<runId>.md`。agent 声明 `sessionCapabilities.systemPrompt` 时定义正文作为系统提示发送，否则在 prompt 前附带。宿主工具只通过 ACP v1 原生 `mcpServers` 暴露：agent 声明 `mcpCapabilities.http: true` 时在 `session/new`/`session/load`/`session/resume` 里声明 `{type:"http", name:"bearbot-host", url:"http://127.0.0.1:<端口>/mcp", headers:[Authorization Bearer 本次随机 token]}`，由宿主回环 HTTP 服务提供标准 MCP Streamable HTTP；否则按规范回退到 stdio MCP（所有 ACP agent 必须支持）。本地命令使用 `process.execPath` 运行 `acp-mcp-bridge.mjs`；`command` 是 `ssh`/`ssh.exe` 时自动追加 `-R 127.0.0.1:<远端端口>:127.0.0.1:<宿主端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（远程需在 `PATH` 中有 `node`（18+，使用 `node:http`）），通过 SSH 反向转发访问宿主回环 HTTP 服务；反向转发失败会以明确的 SSH 错误结束而不是静默缺少工具。Claude Code ACP 与 Gemini CLI ACP 都支持 ACP 原生 `mcpServers`（stdio/http）；不支持动态 `mcpServers` 的旧 agent 需在 agent 自身配置中预置 MCP 服务器。
+- **超时/停止/恢复/通知**：超时或 `subagent_stop` 会发送 `session/cancel` 并关闭子进程，状态记为 `timed_out`/`stopped`，保留运行元数据（含 `acpSessionId`）与产物；成功/失败/超时通知、来源合并与非阻塞唤醒与 pi 后端一致，`contact_supervisor` 则通过普通 `bearbot.prompt()` 回合通知父会话。`subagent_resume` 在 ACP agent 支持 `session/resume` 时优先使用，失败且未中止时若支持 `loadSession` 继续尝试 `session/load`（两者重放的历史更新都不重复计入统计/事件）；都不支持、原会话未建立或恢复请求均失败时回退新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，工作区改动保留）。ACP 稳定协议不提供累计 token 数，`totalTokens` 保持 0；需要交互式认证的 agent 需在外部命令/环境中预认证。
+- 开发 → review/verify → 反馈修复的完整 codemode 编排示例与协议限制见 [`docs/subagent-acp-workflow.md`](docs/subagent-acp-workflow.md)。
+
 ## 命令行
 
 在运行中的容器里执行 `docker exec bearbot bearbotd <命令>`：
@@ -357,7 +412,13 @@ session_ttl = "12h"                  # 浏览器会话有效期（1m～30d）
 login_token_ttl = "5m"               # 一次性令牌有效期（30s～30m）
 ```
 
-`base_url` 为 `http://` 时 `passkey = true` 只允许 `localhost` 或 `*.localhost`；对外网访问应使用 `https://` 并在反向代理终止 TLS。默认监听回环地址，浏览器访问 `/ui`。Passkey 关闭后每次登录都需要在浏览器生成 `bbui-...` 令牌，再由管理员执行 `bearbotd ui approve <令牌>`（容器内通过 `docker exec bearbot bearbotd ui approve <令牌>`）。`bearbotd ui passkey list|revoke <key-id>` 管理已注册设备；撤销后该设备的会话与 WebSocket 立即失效。控制台的认证、凭据库管理与实时数据都经 `/run/bearbot/ui-ctl.sock` 由 daemon 处理，`bearbot-ui` 只以 `bearbot-ui` 用户运行，不能读取 `/bearbot/config`。`status` 与 `logs ui` 可用于查看控制台状态和日志。
+`base_url` 为 `http://` 时 `passkey = true` 只允许 `localhost` 或 `*.localhost`；对外网访问应使用 `https://` 并在反向代理终止 TLS。默认监听回环地址，浏览器访问 `/ui`。Passkey 关闭后每次登录都需要在浏览器生成 `bbui-...` 令牌，再由管理员执行 `bearbotd ui approve <令牌>`（容器内通过 `docker exec bearbot bearbotd ui approve <令牌>`）。`bearbotd ui passkey list|revoke <key-id>` 管理已注册设备；撤销后该设备的会话与 WebSocket 立即失效。控制台的认证、凭据库管理、子代理实时进度与数据都经 `/run/bearbot/ui-ctl.sock` 由 daemon 处理，`bearbot-ui` 只以 `bearbot-ui` 用户运行，不能读取 `/bearbot/config`。`status` 与 `logs ui` 可用于查看控制台状态和日志。
+
+「子代理」页面的列表与详情（演示数据，不含真实凭据或隐私）：
+
+![子代理列表](docs/screenshots/subagents-list.png)
+
+![子代理详情](docs/screenshots/subagents-detail.png)
 
 ## 凭据库
 
@@ -469,8 +530,8 @@ bin/bearbotd --root /tmp/bbroot --rootless status     # 在另一个终端中执
 | `npm test -w gateway` | gateway 的测试 |
 | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI 静态资源；`ui` 模块测试与 daemon 的 UI 端到端测试需要它 |
 | `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 的单元测试 |
-| `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、SDK 与 recovery 扩展的类型检查 |
-| `node_modules/.bin/vitest run extensions` | `bearbot-im` 与 recovery 扩展的测试 |
+| `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、`bearbot-subagent`、SDK 与 recovery 扩展的类型检查 |
+| `node_modules/.bin/vitest run extensions` | `bearbot-im`、`bearbot-subagent` 与 recovery 扩展的测试 |
 | `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` | Go 的单元测试与端到端测试；端到端测试约需 11 分钟，超过 `go test` 默认的 10 分钟上限，所以必须加 `-timeout`。凭据库测试包含在内（`./internal/vault/...` 等）；需要 root 与 `CAP_NET_ADMIN` 的测试在普通用户环境自动跳过 |
 
 ## 尚未实现

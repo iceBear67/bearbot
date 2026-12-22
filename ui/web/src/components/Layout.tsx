@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   AlertTriangle,
+  Bot,
   Cpu,
   KeyRound,
   LayoutDashboard,
@@ -17,12 +18,13 @@ import {
 import { StatusBadge } from "./Badges";
 import type { WSStatus } from "../api/ws";
 
-export type PageId = "overview" | "threads" | "session" | "secrets" | "logs" | "incidents" | "diagnostics";
+export type PageId = "overview" | "threads" | "session" | "subagents" | "secrets" | "logs" | "incidents" | "diagnostics";
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "overview", label: "运行总览", icon: LayoutDashboard },
   { id: "threads", label: "讨论串对话", icon: MessageSquare },
   { id: "session", label: "Pi 主会话", icon: Cpu },
+  { id: "subagents", label: "子代理", icon: Bot },
   { id: "secrets", label: "凭据库", icon: KeyRound },
   { id: "logs", label: "日志", icon: ScrollText },
   { id: "incidents", label: "故障与恢复", icon: AlertTriangle },

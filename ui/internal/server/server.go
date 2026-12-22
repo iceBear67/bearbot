@@ -139,6 +139,9 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("POST /ui/api/v1/session/action", protected(s.proxySimple("/ctl/v1/session/action", false)))
 	apiMux.HandleFunc("POST /ui/api/v1/agent/restart", protected(s.proxySimple("/ctl/v1/agent/restart", false)))
 
+	apiMux.HandleFunc("GET /ui/api/v1/subagents", protected(s.proxySimple("/ctl/v1/subagents", true)))
+	apiMux.HandleFunc("GET /ui/api/v1/subagents/{id}", protected(s.proxyWithParam("id", "/ctl/v1/subagents/", "", true)))
+
 	apiMux.HandleFunc("GET /ui/api/v1/threads", protected(s.proxySimple("/ctl/v1/threads", false)))
 	apiMux.HandleFunc("GET /ui/api/v1/threads/{id}/messages", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/messages", false)))
 	apiMux.HandleFunc("PUT /ui/api/v1/threads/{id}/name", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/name", false)))

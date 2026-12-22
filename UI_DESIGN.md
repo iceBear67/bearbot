@@ -53,7 +53,7 @@ flowchart LR
     CLI["bearbotd ui approve|passkey (root CLI)"] -->|"admin.sock (root 0600)"| Daemon["bearbotd (root)"]
     UI <-->|"ui-ctl.sock (JSON + 事件流)"| Daemon
     GW["gateway (bearbot-gw)"] <-->|"gateway-ctl.sock (JSON-RPC)"| Daemon
-    Agent["pi + bearbot-im + bearbot-telemetry (bearbot)"] -->|"agent.sock (遥测 + 控制)"| Daemon
+    Agent["pi + bearbot-im + bearbot-telemetry + bearbot-subagent (bearbot)"] -->|"agent.sock (遥测 + 控制 + 子代理事件)"| Daemon
     Vault["bearbot-vault (bearbot-vault)"] <-->|"vault-ctl.sock (JSON-RPC)"| Daemon
 ```
 
@@ -168,6 +168,12 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - 最近 200 个回合各阶段耗时的 `p50` 与 `p90` 分位值。
 - 定时清理：保留最近 90 天的明细记录。
 
+#### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `daemon/internal/subagent/`）
+- `bearbot-subagent` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），工具派发/恢复/停止立即返回；后台会话把 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 连同轮次/工具调用/Token、会话文件、产物路径、恢复次数与超时上报到 `POST /v1/subagents/event`（只允许 agent 状态的 `agent.sock` 请求）。
+- daemon 的 `internal/subagent.Store` 在内存中保留运行摘要、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、当前工具、轮次、工具调用数、Token 统计、会话文件/产物路径、恢复次数与最多 500 条事件（最多 50 次运行）；思考/文本事件存储为当前助手消息的累积正文，相邻同类事件替换合并，详情页一次读取即可还原完整步骤。`resumed` 事件把状态改回运行中并清空旧错误/结果，`timed_out`/`stopped` 标记为可恢复。
+- 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
+- 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表与详情展示“可恢复”标记、恢复次数、超时、会话 id 与产物路径，详情页在失败/超时/停止时提示主会话用 `subagent_resume` 继续，页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
+
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
 
 由 `bearbotd` 直接读取 Linux `/proc` 与系统调用（不派生外部命令），每 2 秒采样一次并保留最近 60 个采样点（2 分钟实时曲线）同时广播到实时事件总线：
@@ -184,7 +190,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 `bearbot-ui` 使用 `github.com/coder/websocket` 提供单一多路复用 WebSocket 连接 `/ui/api/v1/ws`：
 
 - **客户端消息**：
-  - `{ "type": "subscribe", "topics": ["overview", "session", "threads", "thread:<threadId>", "logs:vault"] }`
+  - `{ "type": "subscribe", "topics": ["overview", "session", "subagents", "subagent:<runId>", "threads", "thread:<threadId>", "logs:vault"] }`
   - `{ "type": "unsubscribe", "topics": ["logs:vault"] }`
   - `{ "type": "ping" }`
 - **服务端推送消息**：
@@ -194,20 +200,28 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - `{ "type": "event", "topic": "thread:<threadId>", "ts": ..., "data": { "kind": "message", "message": { ... } } }`
   - `{ "type": "event", "topic": "logs:<target>", "ts": ..., "data": { "line": "..." } }`
   - `{ "type": "event", "topic": "vault", "ts": ..., "data": { "kind": "sync"|"audit_hosts", ... } }`
+  - `{ "type": "event", "topic": "subagents", "ts": ..., "data": { "kind": "update", "run": { ...SubagentSummary } } }`
+  - `{ "type": "event", "topic": "subagent:<runId>", "ts": ..., "data": { "kind": "event", "event": { ...SubagentEvent } } }`
 - **断线重连**：前端封装统一的 WebSocket 管理器，连接断开后按 1 秒至 15 秒退避重连，重连成功后自动重新订阅当前页面所需主题并触发一次全量状态同步刷新。
 
 ### 7. 目录结构
 
 ```text
 extensions/
-└── bearbot-telemetry/
+├── bearbot-telemetry/
+│   ├── package.json
+│   └── index.ts                  # Pi 预装遥测插件：上下文用量、阶段耗时与主会话实时状态采集
+└── bearbot-subagent/
     ├── package.json
-    └── index.ts                  # Pi 预装遥测插件：上下文用量、阶段耗时与主会话实时状态采集
+    ├── index.ts                  # Pi 预装子代理扩展：subagent / subagent_list / subagent_resume / subagent_stop 工具
+    └── src/                      # definitions.ts 定义解析、runner.ts 隔离会话与产物/超时、resume.ts 持久化与恢复、report.ts daemon 上报
 
 daemon/internal/
 ├── telemetry/
 │   ├── store.go                  # telemetry.db SQLite 读写与 14 天趋势 / p50-p90 聚合
 │   └── live.go                   # Pi 主会话实时状态与事件环形缓存
+├── subagent/
+│   └── store.go                  # 子代理运行摘要与事件流内存存储（最多 50 次 / 500 事件）
 ├── sysmon/
 │   └── sysmon.go                 # Linux /proc + cgroup + Statfs 服务器与多进程资源采样
 └── ui/
@@ -238,6 +252,7 @@ ui/
             ├── OverviewPage.tsx      # 运行总览（Token 趋势图、构成图、耗时分布、服务器资源仪表盘与进程表）
             ├── ThreadsPage.tsx       # 联合 Gateway 的讨论串列表与实时对话视图
             ├── SessionPage.tsx       # Pi 主会话实时监控（思考状态、工具调用时间线、上下文窗口与会话控制）
+            ├── SubagentsPage.tsx     # 后台子代理列表与详情（状态、当前工具、流式步骤，复用会话组件）
             ├── SecretsPage.tsx       # Vault 凭据管理
             ├── AuditLogsPage.tsx     # Vault 滚动主机审计与全组件实时日志流
             ├── IncidentsPage.tsx     # 故障列表、Recovery Session 回放与修复/恢复/回滚控制
@@ -248,7 +263,7 @@ ui/
 
 - **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
 - **视觉与交互风格**：现代高密度运维控制台风格，默认提供干净的浅色与深色双主题（支持一键切换并记住偏好），清晰的信息层级、圆角卡片、柔和边框与等宽数字/代码字体；顶部状态栏实时显示 WebSocket 连接状态与当前 Agent 状态。
-- **七大核心页面**：
+- **八大核心页面**：
   1. **运行总览（Overview）**：
      - 顶部四联 KPI 卡片：今日 Token 用量与费用、累计 Token 用量与消息数、当前模型/提供方/思考等级、活跃讨论串与收发统计；
      - 近 14 天用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，悬停查看当日明细）；
@@ -262,12 +277,13 @@ ui/
      - 顶部会话仪表条：当前 Session ID、模型与思考等级、上下文窗口使用率进度条（已用 Token / 窗口上限），以及快捷操作（新建会话、中止当前回合、压缩会话、重启 Agent）；
      - 实时活动面板：展示当前 pi 是否处于「思考中」「生成回复」「执行工具」或「空闲」，实时展示正在调用的工具名称、参数摘要、耗时计时器与思考内容流预览；
      - 下方为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）。
-  4. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看。
-  5. **日志与审计（Audit & Logs）**：
+  4. **子代理（Subagents）**：卡片列表展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、可恢复与恢复次数标记、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径与会话 id，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` 主题实时刷新。
+  5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看。
+  6. **日志与审计（Audit & Logs）**：
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
-  6. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 对话与工具调用回放、实时恢复日志。
-  7. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
+  7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 对话与工具调用回放、实时恢复日志。
+  8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
 
 ### 9. 构建与测试方案
 

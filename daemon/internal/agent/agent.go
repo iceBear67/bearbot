@@ -143,6 +143,13 @@ func (s *Supervisor) SetOnStateChange(fn func(wire.AgentState, string)) {
 	s.mu.Unlock()
 }
 
+// SetStateForTest 直接设置监督器当前状态，供跨包接口测试构造指定状态；不触发状态事件与回调。
+func (s *Supervisor) SetStateForTest(st wire.AgentState, reason string) {
+	s.mu.Lock()
+	s.wire, s.reason = st, reason
+	s.mu.Unlock()
+}
+
 func (s *Supervisor) ProcessInfo() (pid *int, startedAt *time.Time, st wire.AgentState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

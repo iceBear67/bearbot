@@ -377,3 +377,63 @@ export interface AdminInfo {
   addedAt: string | null;
   builtin: boolean;
 }
+
+export interface SubagentSummary {
+  id: string;
+  agent: string;
+  task: string;
+  origin: string;
+  status: "running" | "completed" | "failed" | "timed_out" | "stopped";
+  provider: string;
+  model: string;
+  thinkingLevel: string;
+  startedAt: number;
+  endedAt?: number;
+  lastEventAt: number;
+  turns: number;
+  toolCalls: number;
+  totalTokens: number;
+  currentTool?: string;
+  summary?: string;
+  error?: string;
+  sessionFile?: string;
+  artifactPath?: string;
+  resumeCount?: number;
+  resumable?: boolean;
+  timeoutMs?: number;
+  eventCount: number;
+}
+
+export interface SubagentEvent {
+  runId: string;
+  ts: number;
+  kind: "started" | "resumed" | "thinking" | "text" | "tool_start" | "tool_end" | "completed" | "failed" | "timed_out" | "stopped";
+  agent?: string;
+  task?: string;
+  origin?: string;
+  provider?: string;
+  model?: string;
+  thinkingLevel?: string;
+  text?: string;
+  toolCallId?: string;
+  toolName?: string;
+  argsSummary?: string;
+  resultPreview?: string;
+  durationMs?: number;
+  isError?: boolean;
+  turns?: number;
+  toolCalls?: number;
+  totalTokens?: number;
+  summary?: string;
+  error?: string;
+  sessionFile?: string;
+  artifactPath?: string;
+  resumeCount?: number;
+  resumable?: boolean;
+  timeoutMs?: number;
+  seq?: number;
+}
+
+export interface SubagentRun extends SubagentSummary {
+  events: SubagentEvent[];
+}

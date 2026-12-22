@@ -1,0 +1,9 @@
+{
+  "name": "bearbot-subagent",
+  "private": true,
+  "type": "module",
+  "description": "bearbot 原生子代理扩展：异步派发、隔离会话与结果回传",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

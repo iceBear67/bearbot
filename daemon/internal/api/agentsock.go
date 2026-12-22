@@ -9,6 +9,7 @@ import (
 
 	"bearbot/daemon/internal/agent"
 	"bearbot/daemon/internal/state"
+	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/wire"
 )
@@ -178,6 +179,24 @@ func (s *Server) AgentHandler() http.Handler {
 					"thinkingLevel": ev.ThinkingLevel,
 				})
 			}
+		}
+		return map[string]bool{"ok": true}, nil
+	}))
+	mux.HandleFunc("POST /v1/subagents/event", gateJSON(s, agentOnly, func(_ int, ev subagent.Event) (any, error) {
+		if !subagent.ValidID(ev.RunID) {
+			return nil, badRequest("runId 不合法")
+		}
+		summary, ok := s.Subagents.Apply(ev)
+		if !ok {
+			return nil, badRequest("无法应用子代理事件：%s %s", ev.RunID, ev.Kind)
+		}
+		// Apply 按值接收事件，内部分配的 Seq 只保存在 Store 里；发布 WS 前取回带 seq 的事件。
+		if run, found := s.Subagents.Get(ev.RunID); found && len(run.Events) > 0 {
+			ev = run.Events[len(run.Events)-1]
+		}
+		if s.UIHub != nil {
+			s.UIHub.Publish("subagents", map[string]any{"kind": "update", "run": summary})
+			s.UIHub.Publish("subagent:"+ev.RunID, map[string]any{"kind": "event", "event": ev})
 		}
 		return map[string]bool{"ok": true}, nil
 	}))

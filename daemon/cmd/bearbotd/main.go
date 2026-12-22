@@ -28,6 +28,7 @@ import (
 	"bearbot/daemon/internal/recovery"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
+	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/sysmon"
 	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/ui"
@@ -265,6 +266,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 	var (
 		telStore    *telemetry.Store
 		liveState   *telemetry.LiveState
+		subagents   = subagent.NewStore()
 		uiHub       *ui.Hub
 		uiAuthStore *ui.AuthStore
 		uiAuthMgr   *ui.AuthManager
@@ -381,7 +383,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 
 	server := &api.Server{
 		Sup: sup, Gateway: gw, Vault: vaultRt,
-		Telemetry: telStore, Live: liveState, Sysmon: mon,
+		Telemetry: telStore, Live: liveState, Subagents: subagents, Sysmon: mon,
 		UIHub: uiHub, UIAuth: uiAuthMgr, UIRuntime: uiRt,
 		Users: users, Paths: paths, Config: cfg,
 		Log: log.With("component", "api"), DaemonLog: daemonLog, Ctx: baseCtx,
