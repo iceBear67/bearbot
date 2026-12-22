@@ -5,12 +5,23 @@ import type { ThreadMessage, ThreadSummary, TurnMetric, UsageEvent } from "../ap
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { PlatformBadge } from "../components/Badges";
 
+const THREAD_LIST_INITIAL_LIMIT = 40;
+const THREAD_LIST_STEP = 40;
+const MESSAGE_INITIAL_LIMIT = 20;
+const MESSAGE_INCREMENTAL_LIMIT = 40;
+const SEARCH_DEBOUNCE_MS = 250;
+
 export const ThreadsPage: React.FC = () => {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [threadLimit, setThreadLimit] = useState(THREAD_LIST_INITIAL_LIMIT);
+  const [hasMoreThreads, setHasMoreThreads] = useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [unread, setUnread] = useState<Record<string, boolean>>({});
   const [threadSearch, setThreadSearch] = useState("");
+  const [debouncedThreadSearch, setDebouncedThreadSearch] = useState("");
   const [msgSearch, setMsgSearch] = useState("");
+  const [debouncedMsgSearch, setDebouncedMsgSearch] = useState("");
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
   const [turns, setTurns] = useState<TurnMetric[]>([]);
   const [usages, setUsages] = useState<UsageEvent[]>([]);
@@ -28,23 +39,58 @@ export const ThreadsPage: React.FC = () => {
   const pendingScrollRef = useRef<"bottom" | "preserve" | null>("bottom");
   const scrollAnchorRef = useRef({ scrollHeight: 0, scrollTop: 0 });
   const loadReqIdRef = useRef(0);
+  const threadsReqIdRef = useRef(0);
   const lastSeqRef = useRef<Record<string, number>>({});
 
-  const loadThreads = useCallback(async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedThreadSearch(threadSearch);
+      setThreadLimit(THREAD_LIST_INITIAL_LIMIT);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [threadSearch]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedMsgSearch(msgSearch);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [msgSearch]);
+
+  const loadThreads = useCallback(async (limit = threadLimit) => {
+    const reqId = ++threadsReqIdRef.current;
     try {
-      const q = threadSearch.trim() ? `&search=${encodeURIComponent(threadSearch.trim())}` : "";
-      const res = await apiRequest<{ threads: ThreadSummary[] }>(`/threads?limit=200${q}`);
+      const q = debouncedThreadSearch.trim() ? `&search=${encodeURIComponent(debouncedThreadSearch.trim())}` : "";
+      const res = await apiRequest<{ totalThreads?: number; threads: ThreadSummary[] }>(`/threads?limit=${limit}${q}`);
+      if (reqId !== threadsReqIdRef.current) return;
       const list = res.threads ?? [];
       const seqMap: Record<string, number> = { ...lastSeqRef.current };
       for (const t of list) seqMap[t.threadId] = t.lastSeq;
       lastSeqRef.current = seqMap;
       setThreads(list);
+      const total = res.totalThreads;
+      setHasMoreThreads(
+        debouncedThreadSearch.trim()
+          ? list.length >= limit && limit < 500
+          : list.length >= limit && (total === undefined || list.length < total) && limit < 500,
+      );
       setSelectedId((prev) => prev ?? list[0]?.threadId ?? null);
       setError(null);
     } catch (e) {
+      if (reqId !== threadsReqIdRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (reqId === threadsReqIdRef.current) {
+        setLoadingMoreThreads(false);
+      }
     }
-  }, [threadSearch]);
+  }, [debouncedThreadSearch, threadLimit]);
+
+  const handleLoadMoreThreads = () => {
+    if (loadingMoreThreads || !hasMoreThreads) return;
+    setLoadingMoreThreads(true);
+    setThreadLimit((prev) => Math.min(500, prev + THREAD_LIST_STEP));
+  };
 
   const loadMessages = useCallback(async (threadId: string, search = "", before?: number) => {
     const reqId = ++loadReqIdRef.current;
@@ -55,7 +101,8 @@ export const ThreadsPage: React.FC = () => {
       autoFollowRef.current = false;
     }
     try {
-      const params = new URLSearchParams({ limit: "50" });
+      const limit = before === undefined ? MESSAGE_INITIAL_LIMIT : MESSAGE_INCREMENTAL_LIMIT;
+      const params = new URLSearchParams({ limit: String(limit) });
       if (before !== undefined) params.set("before", String(before));
       if (search.trim()) params.set("search", search.trim());
       const res = await apiRequest<{
@@ -93,21 +140,21 @@ export const ThreadsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void loadThreads();
-  }, [loadThreads]);
+    void loadThreads(threadLimit);
+  }, [loadThreads, threadLimit]);
 
   useEffect(() => {
     setEditingName(false);
     if (!selectedId) return;
     setUnread((prev) => ({ ...prev, [selectedId]: false }));
-    void loadMessages(selectedId, msgSearch);
-  }, [selectedId, msgSearch, loadMessages]);
+    void loadMessages(selectedId, debouncedMsgSearch);
+  }, [selectedId, debouncedMsgSearch, loadMessages]);
 
   useWSReconnect(
     useCallback(() => {
-      void loadThreads();
-      if (selectedId) void loadMessages(selectedId, msgSearch);
-    }, [loadThreads, loadMessages, selectedId, msgSearch]),
+      void loadThreads(threadLimit);
+      if (selectedId) void loadMessages(selectedId, debouncedMsgSearch);
+    }, [loadThreads, loadMessages, selectedId, debouncedMsgSearch, threadLimit]),
   );
 
   const onThreadsEvent = useCallback(
@@ -205,7 +252,7 @@ export const ThreadsPage: React.FC = () => {
     if (!selectedId || messages.length === 0 || loadingMore) return;
     setLoadingMore(true);
     try {
-      await loadMessages(selectedId, msgSearch, messages[0].seq);
+      await loadMessages(selectedId, debouncedMsgSearch, messages[0].seq);
     } finally {
       setLoadingMore(false);
     }
@@ -292,6 +339,18 @@ export const ThreadsPage: React.FC = () => {
                 </button>
               );
             })
+          )}
+          {hasMoreThreads && (
+            <div className="p-2.5 text-center">
+              <button
+                type="button"
+                disabled={loadingMoreThreads}
+                onClick={() => void handleLoadMoreThreads()}
+                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                {loadingMoreThreads ? "加载中..." : "加载更多讨论串"}
+              </button>
+            </div>
           )}
         </div>
       </div>

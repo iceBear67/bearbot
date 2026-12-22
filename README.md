@@ -16,6 +16,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | `bearbot-ui` | `ui/` | Go 编写的 Web 控制台进程。通过 `/run/bearbot/ui-ctl.sock` 读取 daemon 状态、凭据库、讨论串与日志，提供 `/ui` 页面、Passkey 与 CLI 一次性令牌认证以及 WebSocket 实时事件 |
 | `bearbot-telemetry` | `extensions/bearbot-telemetry/` | 预装到 agent 进程的遥测扩展（UI 未启用时不采集）。上报模型用量、回合阶段耗时与主会话实时状态 |
 | `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话（同进程 pi 或外部命令启动的 ACP agent），完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
+| `bearbot-task-monitor` | `extensions/bearbot-task-monitor/` | 预装到 agent 进程的后台任务监控扩展。提供 `task_run`、`task_list`、`task_output`、`task_kill` 工具，命令结束或超时后以 `member` 角色唤醒 agent |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
 | recovery 扩展 | `extensions/bearbot-recovery/` | recovery agent 使用的工具：读取故障信息、提交修复报告 |

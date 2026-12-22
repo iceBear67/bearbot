@@ -18,7 +18,7 @@ const (
 )
 
 func (p Paths) AgentArgs(sessionID string) []string {
-	return []string{"--mode", "rpc", "--session-id", sessionID, "--session-dir", p.AgentSessionsDir, "--tools", ToolsFlag, "-e", p.BearbotIMExt, "-e", p.BearbotTelemetryExt, "-e", p.BearbotSubagentExt}
+	return []string{"--mode", "rpc", "--session-id", sessionID, "--session-dir", p.AgentSessionsDir, "--tools", ToolsFlag, "-e", p.BearbotIMExt, "-e", p.BearbotTelemetryExt, "-e", p.BearbotSubagentExt, "-e", p.BearbotTaskMonitorExt}
 }
 func (p Paths) TrialArgs() []string {
 	return []string{"--mode", "rpc", "--no-session", "--tools", ToolsFlag, "-e", p.BearbotIMExt, "-e", p.BearbotSubagentExt}

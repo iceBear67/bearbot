@@ -86,8 +86,9 @@ async function resolveMissingChannelNames(
   platforms: Platforms,
   log: MessageLog,
   notifier: ChangeNotifier,
-): Promise<void> {
+): Promise<Map<string, string | null>> {
   let bindingsUpdated = false;
+  const cachedNames = new Map<string, string | null>();
   const tasks = new Map<string, Promise<void>>();
 
   for (const agg of aggs) {
@@ -103,7 +104,11 @@ async function resolveMissingChannelNames(
     if (b?.channelName) continue;
     if (lastPayloadName) continue;
 
-    const cached = cachedPlatformChannelName(platform, agg.channelId, platforms, log);
+    let cached = cachedNames.get(agg.channelId);
+    if (cached === undefined) {
+      cached = cachedPlatformChannelName(platform, agg.channelId, platforms, log);
+      cachedNames.set(agg.channelId, cached);
+    }
     if (cached !== null) {
       if (repo.setBindingChannelNameIfNull(agg.channelId, cached)) bindingsUpdated = true;
       continue;
@@ -117,8 +122,11 @@ async function resolveMissingChannelNames(
     tasks.set(
       channelId,
       adapter.refreshChannelName(channelId).then((resolved) => {
-        if (resolved !== null && repo.setBindingChannelNameIfNull(channelId, resolved)) {
-          bindingsUpdated = true;
+        if (resolved !== null) {
+          cachedNames.set(channelId, resolved);
+          if (repo.setBindingChannelNameIfNull(channelId, resolved)) {
+            bindingsUpdated = true;
+          }
         }
       }),
     );
@@ -136,9 +144,16 @@ async function resolveMissingChannelNames(
   }
 
   if (bindingsUpdated) notifier.bindingsChanged();
+  return cachedNames;
 }
 
-function formatThreadSummary(agg: ThreadAggregate, repo: Repo, platforms: Platforms, log: MessageLog) {
+function formatThreadSummary(
+  agg: ThreadAggregate,
+  repo: Repo,
+  platforms: Platforms,
+  log: MessageLog,
+  cachedNames?: ReadonlyMap<string, string | null>,
+) {
   const b = repo.binding(agg.channelId);
   const lastRow = agg.lastRow;
   let platform = b?.platform ?? platformOf(agg.channelId);
@@ -165,7 +180,13 @@ function formatThreadSummary(agg: ThreadAggregate, repo: Repo, platforms: Platfo
       lastSenderName = "bearbot";
     }
   }
-  channelName ??= cachedPlatformChannelName(platform, agg.channelId, platforms, log);
+  if (channelName === null) {
+    if (cachedNames?.has(agg.channelId)) {
+      channelName = cachedNames.get(agg.channelId) ?? null;
+    } else {
+      channelName = cachedPlatformChannelName(platform, agg.channelId, platforms, log);
+    }
+  }
   return {
     threadId: agg.threadId,
     channelId: agg.channelId,
@@ -306,8 +327,8 @@ export class CtlServer implements DaemonClient {
         const q = search?.trim().toLowerCase() ?? "";
         const fetchLimit = q ? 500 : (limit ?? 100);
         const aggs = log.listThreads(fetchLimit);
-        await resolveMissingChannelNames(aggs, repo, platforms, log, notifier);
-        let threads = aggs.map((agg) => formatThreadSummary(agg, repo, platforms, log));
+        const cachedNames = await resolveMissingChannelNames(aggs, repo, platforms, log, notifier);
+        let threads = aggs.map((agg) => formatThreadSummary(agg, repo, platforms, log, cachedNames));
         if (q) {
           threads = threads
             .filter(
@@ -331,10 +352,10 @@ export class CtlServer implements DaemonClient {
         }),
         async ({ threadId, limit, before, search }) => {
           const agg = log.threadSummary(threadId);
-          if (agg) await resolveMissingChannelNames([agg], repo, platforms, log, notifier);
+          const cachedNames = agg ? await resolveMissingChannelNames([agg], repo, platforms, log, notifier) : undefined;
           const { rows, hasMore } = log.threadMessages(threadId, limit ?? 50, before, search);
           return {
-            thread: agg ? formatThreadSummary(agg, repo, platforms, log) : null,
+            thread: agg ? formatThreadSummary(agg, repo, platforms, log, cachedNames) : null,
             messages: rows.map(formatThreadMessage),
             hasMore,
           };
@@ -358,11 +379,9 @@ export class CtlServer implements DaemonClient {
             platforms.qq?.clearChannelNameFailure(channelId);
           }
           notifier.bindingsChanged();
-          if (agg && nextName === null) {
-            await resolveMissingChannelNames([agg], repo, platforms, log, notifier);
-          }
+          const cachedNames = agg && nextName === null ? await resolveMissingChannelNames([agg], repo, platforms, log, notifier) : undefined;
           return {
-            thread: agg ? formatThreadSummary(agg, repo, platforms, log) : null,
+            thread: agg ? formatThreadSummary(agg, repo, platforms, log, cachedNames) : null,
           };
         },
       ),
