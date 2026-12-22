@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Fingerprint, GitCompare, KeyRound, Play, RefreshCw, RotateCcw, Shield, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Fingerprint, GitCompare, KeyRound, Play, RefreshCw, RotateCcw, Shield, Trash2, X } from "lucide-react";
 import { apiRequest, formatTime } from "../api/client";
 import type { AdminInfo, CheckReport, PasskeyRecord, SnapshotListing } from "../api/types";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DiffViewer } from "../components/DiffViewer";
 
-type SubTab = "snapshots" | "classifier" | "exits" | "checks" | "admins" | "passkeys";
+type SubTab = "snapshots" | "classifier" | "checks" | "admins" | "passkeys";
 
 export const DiagnosticsPage: React.FC = () => {
   const [subTab, setSubTab] = useState<SubTab>("snapshots");
@@ -18,15 +18,15 @@ export const DiagnosticsPage: React.FC = () => {
   const [diffRef, setDiffRef] = useState("");
   const [diffRef2, setDiffRef2] = useState("");
   const [diffData, setDiffData] = useState<{ stat: string; unified: string } | null>(null);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
   const [rollbackRef, setRollbackRef] = useState<string | null>(null);
 
   // Classifier
   const [decisions, setDecisions] = useState<Array<Record<string, unknown>>>([]);
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny">("all");
   const [decisionSearch, setDecisionSearch] = useState("");
-
-  // Exits
-  const [exits, setExits] = useState<Array<Record<string, unknown>>>([]);
 
   // Checks
   const [checks, setChecks] = useState<CheckReport[]>([]);
@@ -51,11 +51,8 @@ export const DiagnosticsPage: React.FC = () => {
         setSnapshots(res);
         if (!diffRef && res.Entries?.length) setDiffRef(res.Entries[0].Ref);
       } else if (subTab === "classifier") {
-        const res = await apiRequest<{ decisions: Array<Record<string, unknown>> }>("/diagnostics/classifier?n=200");
+        const res = await apiRequest<{ decisions: Array<Record<string, unknown>> }>("/diagnostics/classifier?n=30");
         setDecisions(res.decisions ?? []);
-      } else if (subTab === "exits") {
-        const res = await apiRequest<{ exits: Array<Record<string, unknown>> }>("/diagnostics/exits?n=100");
-        setExits(res.exits ?? []);
       } else if (subTab === "checks") {
         const res = await apiRequest<{ checks: CheckReport[] }>("/diagnostics/checks");
         setChecks(res.checks ?? []);
@@ -78,16 +75,30 @@ export const DiagnosticsPage: React.FC = () => {
 
   const loadDiff = async (r1: string, r2: string) => {
     if (!r1) return;
-    setError(null);
+    setDiffModalOpen(true);
+    setDiffLoading(true);
+    setDiffError(null);
+    setDiffData(null);
     try {
       const q = new URLSearchParams({ ref: r1 });
       if (r2) q.set("ref2", r2);
       const res = await apiRequest<{ stat: string; unified: string }>(`/snapshots/diff?${q.toString()}`);
       setDiffData(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setDiffError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiffLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!diffModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDiffModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [diffModalOpen]);
 
   const handleRunCheck = async () => {
     setRunningCheck(true);
@@ -159,7 +170,6 @@ export const DiagnosticsPage: React.FC = () => {
   const tabs: Array<[SubTab, string]> = [
     ["snapshots", "快照与差异"],
     ["classifier", "分类器决策"],
-    ["exits", "进程退出记录"],
     ["checks", "检查报告"],
     ["admins", "IM 管理员"],
     ["passkeys", "Passkey 设备"],
@@ -224,18 +234,18 @@ export const DiagnosticsPage: React.FC = () => {
                   <th className="px-4 py-2.5 font-medium">时间</th>
                   <th className="px-4 py-2.5 font-medium">摘要</th>
                   <th className="px-4 py-2.5 font-medium">发起者</th>
-                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                  <th className="whitespace-nowrap px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {(snapshots?.Entries ?? []).map((e) => (
                   <tr key={e.Ref}>
-                    <td className="px-4 py-2.5 font-mono font-semibold">{e.Ref}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(e.Time)}</td>
+                    <td className="whitespace-nowrap px-4 py-2.5 font-mono font-semibold">{e.Ref}</td>
+                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{formatTime(e.Time)}</td>
                     <td className="px-4 py-2.5">{e.Summary}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">{e.Requester || "—"}</td>
-                    <td className="px-4 py-2.5 text-right">
-                      <div className="inline-flex gap-1.5">
+                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{e.Requester || "—"}</td>
+                    <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                      <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => {
@@ -243,16 +253,16 @@ export const DiagnosticsPage: React.FC = () => {
                             setDiffRef2("");
                             void loadDiff(e.Ref, "");
                           }}
-                          className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-slate-200 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                         >
-                          <GitCompare className="h-3 w-3" /> 差异
+                          <GitCompare className="h-3 w-3 shrink-0" /> 差异
                         </button>
                         <button
                           type="button"
                           onClick={() => setRollbackRef(e.Ref)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-200 px-2 py-1 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/40"
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-rose-200 px-2.5 py-1 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/40"
                         >
-                          <RotateCcw className="h-3 w-3" /> 回滚
+                          <RotateCcw className="h-3 w-3 shrink-0" /> 回滚
                         </button>
                       </div>
                     </td>
@@ -260,32 +270,6 @@ export const DiagnosticsPage: React.FC = () => {
                 ))}
               </tbody>
             </table>
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
-              <input
-                value={diffRef}
-                onChange={(e) => setDiffRef(e.target.value)}
-                placeholder="基准快照 ref"
-                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-950"
-              />
-              <span className="text-slate-400">→</span>
-              <input
-                value={diffRef2}
-                onChange={(e) => setDiffRef2(e.target.value)}
-                placeholder="对比快照 ref2（留空与父提交比较）"
-                className="w-60 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-slate-950"
-              />
-              <button
-                type="button"
-                onClick={() => loadDiff(diffRef, diffRef2)}
-                className="rounded-lg bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-700"
-              >
-                查看统一差异
-              </button>
-            </div>
-            {diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
           </div>
         </div>
       )}
@@ -316,65 +300,34 @@ export const DiagnosticsPage: React.FC = () => {
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                  <th className="px-4 py-2.5">时间</th>
-                  <th className="px-4 py-2.5">工具</th>
-                  <th className="px-4 py-2.5">决策</th>
-                  <th className="px-4 py-2.5">依据</th>
+                  <th className="whitespace-nowrap px-4 py-2.5">时间</th>
+                  <th className="whitespace-nowrap px-4 py-2.5">工具</th>
+                  <th className="whitespace-nowrap px-4 py-2.5">决策</th>
+                  <th className="whitespace-nowrap px-4 py-2.5">依据</th>
                   <th className="px-4 py-2.5">理由</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {[...decisions]
                   .reverse()
+                  .slice(0, 30)
                   .filter((d) => decisionFilter === "all" || d.decision === decisionFilter)
                   .filter((d) => !decisionSearch.trim() || JSON.stringify(d).toLowerCase().includes(decisionSearch.trim().toLowerCase()))
                   .map((d, i) => (
                     <tr key={i}>
-                      <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(String(d.time ?? ""))}</td>
-                      <td className="px-4 py-2.5 font-mono font-semibold">{String(d.tool ?? "—")}</td>
-                      <td className="px-4 py-2.5">
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{formatTime(String(d.time ?? ""))}</td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono font-semibold">{String(d.tool ?? "—")}</td>
+                      <td className="whitespace-nowrap px-4 py-2.5">
                         <StatusBadge value={String(d.decision ?? "")} />
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-500">{String(d.basis ?? "—")}</td>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{String(d.basis ?? "—")}</td>
                       <td className="px-4 py-2.5">{String(d.reason ?? "")}</td>
                     </tr>
                   ))}
               </tbody>
             </table>
           </div>
-        </div>
-      )}
-
-      {subTab === "exits" && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                <th className="px-4 py-2.5">时间</th>
-                <th className="px-4 py-2.5">退出码 / 信号</th>
-                <th className="px-4 py-2.5">摘要</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {exits.length === 0 ? (
-                <tr>
-                  <td colSpan={3} className="px-4 py-8 text-center text-slate-400">
-                    暂无 Agent 退出记录
-                  </td>
-                </tr>
-              ) : (
-                [...exits].reverse().map((ex, i) => (
-                  <tr key={i}>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(String(ex.at ?? ""))}</td>
-                    <td className="px-4 py-2.5 font-mono">
-                      code={String(ex.code ?? "—")} signal={String(ex.signal ?? "—")}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px]">{JSON.stringify(ex).slice(0, 240)}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+          <div className="text-right text-[11px] text-slate-400">仅展示最近 30 条决策记录</div>
         </div>
       )}
 
@@ -414,32 +367,136 @@ export const DiagnosticsPage: React.FC = () => {
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2 dark:border-slate-800 dark:bg-slate-900">
               {selectedCheck ? (
-                <div className="space-y-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-sm font-bold">{selectedCheck.id}</span>
+                <div className="space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                    <div>
+                      <div className="font-mono text-sm font-bold">{selectedCheck.id}</div>
+                      {selectedCheck.reportPath && (
+                        <div className="mt-0.5 break-all font-mono text-[11px] text-slate-400">{selectedCheck.reportPath}</div>
+                      )}
+                    </div>
                     <StatusBadge value={selectedCheck.passed ? "completed" : "error"} label={selectedCheck.passed ? "通过" : "未通过"} />
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
-                      <div className="text-slate-500">位置检查</div>
-                      <div className="mt-1 font-semibold">{selectedCheck.location.passed ? "通过" : "失败"}</div>
+
+                  {/* Location check section */}
+                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">位置检查</span>
+                      <StatusBadge
+                        value={selectedCheck.location.passed ? "completed" : "error"}
+                        label={selectedCheck.location.passed ? "通过" : "失败"}
+                      />
                     </div>
-                    <div className="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
-                      <div className="text-slate-500">类型检查</div>
-                      <div className="mt-1 font-semibold">
-                        {!selectedCheck.typecheck.ran ? "未运行" : selectedCheck.typecheck.passed ? "通过" : "失败"}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
-                      <div className="text-slate-500">试运行</div>
-                      <div className="mt-1 font-semibold">
-                        {!selectedCheck.trial.ran ? "未运行" : selectedCheck.trial.passed ? "通过" : "失败"}
-                      </div>
-                    </div>
+                    {selectedCheck.location.message && (
+                      <p className="mt-2 text-slate-600 dark:text-slate-300">{selectedCheck.location.message}</p>
+                    )}
+                    {(selectedCheck.location.violations?.length ?? 0) > 0 && (
+                      <ul className="mt-2 space-y-1 rounded-md bg-rose-50 p-2.5 font-mono text-[11px] text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+                        {selectedCheck.location.violations.map((v, i) => (
+                          <li key={i} className="break-words">{v}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
-                  <pre className="max-h-96 overflow-auto rounded-lg bg-slate-50 p-3 font-mono text-[11px] dark:bg-slate-950">
-                    {JSON.stringify(selectedCheck, null, 2)}
-                  </pre>
+
+                  {/* Typecheck section */}
+                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">类型检查</span>
+                      <StatusBadge
+                        value={!selectedCheck.typecheck.ran ? "idle" : selectedCheck.typecheck.passed ? "completed" : "error"}
+                        label={!selectedCheck.typecheck.ran ? "未运行" : selectedCheck.typecheck.passed ? "通过" : "失败"}
+                      />
+                    </div>
+                    {selectedCheck.typecheck.ran && (selectedCheck.typecheck.errors?.length ?? 0) === 0 && selectedCheck.typecheck.passed && (
+                      <p className="mt-2 text-slate-500 dark:text-slate-400">未发现类型错误。</p>
+                    )}
+                    {(selectedCheck.typecheck.errors?.length ?? 0) > 0 && (
+                      <div className="mt-2 space-y-2">
+                        {selectedCheck.typecheck.errors.map((err, i) => (
+                          <div key={i} className="rounded-md border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                              {err.file && (
+                                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                  {err.file}
+                                  {err.line !== undefined ? `:${err.line}` : ""}
+                                  {err.column !== undefined ? `:${err.column}` : ""}
+                                </span>
+                              )}
+                              {err.code && (
+                                <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">{err.code}</span>
+                              )}
+                            </div>
+                            <p className="mt-1 break-words text-rose-700 dark:text-rose-300">{err.message}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {selectedCheck.typecheck.output && (
+                      <pre className="mt-2 max-h-56 overflow-auto rounded-md bg-slate-50 p-2.5 font-mono text-[11px] text-slate-700 dark:bg-slate-950 dark:text-slate-300">
+                        {selectedCheck.typecheck.output}
+                      </pre>
+                    )}
+                  </div>
+
+                  {/* Trial run section */}
+                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">试运行</span>
+                      <div className="flex items-center gap-1.5">
+                        {selectedCheck.trial.timedOut && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            <AlertTriangle className="h-3 w-3" /> 超时
+                          </span>
+                        )}
+                        <StatusBadge
+                          value={!selectedCheck.trial.ran ? "idle" : selectedCheck.trial.passed ? "completed" : "error"}
+                          label={!selectedCheck.trial.ran ? "未运行" : selectedCheck.trial.passed ? "通过" : "失败"}
+                        />
+                      </div>
+                    </div>
+                    {selectedCheck.trial.ran &&
+                      selectedCheck.trial.passed &&
+                      (selectedCheck.trial.extensionErrors?.length ?? 0) === 0 &&
+                      (selectedCheck.trial.warnings?.length ?? 0) === 0 &&
+                      !selectedCheck.trial.stderr && (
+                        <p className="mt-2 text-slate-500 dark:text-slate-400">试运行通过，无扩展错误或警告。</p>
+                      )}
+                    {(selectedCheck.trial.extensionErrors?.length ?? 0) > 0 && (
+                      <div className="mt-2 space-y-2">
+                        <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">扩展错误</div>
+                        {selectedCheck.trial.extensionErrors.map((err, i) => (
+                          <div key={i} className="rounded-md border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                              <span className="break-all font-semibold text-slate-800 dark:text-slate-100">{err.extensionPath}</span>
+                              {err.event && (
+                                <span className="rounded bg-slate-200 px-1.5 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">{err.event}</span>
+                              )}
+                            </div>
+                            <p className="mt-1 break-words text-rose-700 dark:text-rose-300">{err.error}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {(selectedCheck.trial.warnings?.length ?? 0) > 0 && (
+                      <div className="mt-2 space-y-1">
+                        <div className="text-[11px] font-medium text-amber-600 dark:text-amber-400">警告</div>
+                        <ul className="space-y-1 rounded-md bg-amber-50 p-2.5 font-mono text-[11px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                          {selectedCheck.trial.warnings.map((w, i) => (
+                            <li key={i} className="break-words">{w}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {selectedCheck.trial.stderr && (
+                      <div className="mt-2">
+                        <div className="mb-1 text-[11px] font-medium text-slate-500">标准错误输出</div>
+                        <pre className="max-h-56 overflow-auto rounded-md bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
+                          {selectedCheck.trial.stderr}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <div className="text-center text-xs text-slate-400">选择检查报告查看详情</div>
@@ -559,6 +616,63 @@ export const DiagnosticsPage: React.FC = () => {
         </div>
       )}
 
+      {diffModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setDiffModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
+                </span>
+                <input
+                  value={diffRef}
+                  onChange={(e) => setDiffRef(e.target.value)}
+                  placeholder="基准快照 ref"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <span className="text-slate-400">→</span>
+                <input
+                  value={diffRef2}
+                  onChange={(e) => setDiffRef2(e.target.value)}
+                  placeholder="对比快照 ref2（留空与父提交比较）"
+                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  disabled={diffLoading}
+                  onClick={() => void loadDiff(diffRef, diffRef2)}
+                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {diffLoading ? "加载中..." : "比较"}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiffModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-5">
+              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
+              {!diffLoading && diffError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+                  {diffError}
+                </div>
+              )}
+              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
+            </div>
+          </div>
+        </div>
+      )}
+
       <ConfirmModal
         open={rollbackRef !== null}
         title={`回滚至快照 ${rollbackRef}`}
@@ -570,6 +684,63 @@ export const DiagnosticsPage: React.FC = () => {
         onCancel={() => setRollbackRef(null)}
       />
 
+      {diffModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setDiffModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
+                </span>
+                <input
+                  value={diffRef}
+                  onChange={(e) => setDiffRef(e.target.value)}
+                  placeholder="基准快照 ref"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <span className="text-slate-400">→</span>
+                <input
+                  value={diffRef2}
+                  onChange={(e) => setDiffRef2(e.target.value)}
+                  placeholder="对比快照 ref2（留空与父提交比较）"
+                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  disabled={diffLoading}
+                  onClick={() => void loadDiff(diffRef, diffRef2)}
+                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {diffLoading ? "加载中..." : "比较"}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiffModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-5">
+              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
+              {!diffLoading && diffError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+                  {diffError}
+                </div>
+              )}
+              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
+            </div>
+          </div>
+        </div>
+      )}
+
       <ConfirmModal
         open={revokeAdmin !== null}
         title={`撤销管理员 ${revokeAdmin}`}
@@ -580,6 +751,63 @@ export const DiagnosticsPage: React.FC = () => {
         onConfirm={confirmRevokeAdmin}
         onCancel={() => setRevokeAdmin(null)}
       />
+
+      {diffModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setDiffModalOpen(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
+                </span>
+                <input
+                  value={diffRef}
+                  onChange={(e) => setDiffRef(e.target.value)}
+                  placeholder="基准快照 ref"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <span className="text-slate-400">→</span>
+                <input
+                  value={diffRef2}
+                  onChange={(e) => setDiffRef2(e.target.value)}
+                  placeholder="对比快照 ref2（留空与父提交比较）"
+                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  disabled={diffLoading}
+                  onClick={() => void loadDiff(diffRef, diffRef2)}
+                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {diffLoading ? "加载中..." : "比较"}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiffModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-5">
+              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
+              {!diffLoading && diffError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+                  {diffError}
+                </div>
+              )}
+              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmModal
         open={revokePasskeyId !== null}

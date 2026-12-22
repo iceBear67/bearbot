@@ -57,8 +57,8 @@ const STATE_LABELS: Record<string, string> = {
 export const StatusBadge: React.FC<{ value: string; label?: string; className?: string }> = ({ value, label, className = "" }) => {
   const style = STATE_STYLES[value] ?? "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30";
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${style} ${className}`}>
-      <span className="h-1.5 w-1.5 rounded-full bg-current" />
+    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-medium ${style} ${className}`}>
+      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />
       {label ?? STATE_LABELS[value] ?? value}
     </span>
   );

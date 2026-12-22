@@ -78,7 +78,7 @@ func (ap *agentProc) onEvent(ev pirpc.Event) {
 		if ev.AutoCancelled {
 			s.log.Info("dialog request cancelled", "pid", ap.p.PID(), "method", r.Method, "title", r.Title)
 		} else {
-			s.log.Info("extension UI request", "pid", ap.p.PID(), "method", r.Method, "message", r.Message, "notifyType", r.NotifyType, "statusKey", r.StatusKey, "statusText", r.StatusText, "title", r.Title)
+			s.log.Debug("extension UI request", "pid", ap.p.PID(), "method", r.Method, "message", r.Message, "notifyType", r.NotifyType, "statusKey", r.StatusKey, "statusText", r.StatusText, "title", r.Title)
 		}
 	case "response":
 		s.log.Debug("late RPC response", "pid", ap.p.PID(), "record", string(ev.Raw))

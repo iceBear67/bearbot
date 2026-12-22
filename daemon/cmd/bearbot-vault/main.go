@@ -423,7 +423,7 @@ func (a *vaultApp) handleConnection(client net.Conn) {
 		return
 	}
 	if err := server.ServeConn(a.ctx, client, orig); err != nil && !errors.Is(err, context.Canceled) {
-		a.logger.Printf("代理连接处理失败")
+		a.logger.Printf("代理连接处理失败（%s）：%v", orig, err)
 	}
 }
 

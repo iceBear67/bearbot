@@ -337,14 +337,16 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             (data?.platforms ?? []).map((p) => (
               <div
                 key={p.name}
-                className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
+                className="flex max-w-full flex-col gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
               >
-                <span className="font-medium">{p.name}</span>
-                <StatusBadge value={p.state} />
+                <div className="flex items-center gap-2">
+                  <span className="font-medium">{p.name}</span>
+                  <StatusBadge value={p.state} />
+                </div>
                 {p.lastError && (
-                  <span className="max-w-xs truncate text-rose-600 dark:text-rose-400" title={p.lastError}>
+                  <div className="break-words text-rose-600 dark:text-rose-400">
                     {p.lastError}
-                  </span>
+                  </div>
                 )}
               </div>
             ))

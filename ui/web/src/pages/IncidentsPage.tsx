@@ -1,9 +1,19 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Play, RefreshCw, RotateCcw, Wrench } from "lucide-react";
 import { apiRequest, formatTime } from "../api/client";
 import type { IncidentRecord } from "../api/types";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { AssistantMessageView } from "../components/session/AssistantMessageView";
+import {
+  BashCardView,
+  CustomMessageCard,
+  InternalEntryCard,
+  SessionDividerView,
+  SummaryCardView,
+} from "../components/session/SessionDivider";
+import { UserMessageBubble } from "../components/session/UserMessageBubble";
+import { parseSessionEvents } from "../components/session/parseSession";
 
 interface IncidentDetail {
   incident: IncidentRecord;
@@ -98,6 +108,11 @@ export const IncidentsPage: React.FC = () => {
   };
 
   const inc = detail?.incident;
+  const parsedReplay = useMemo(
+    () => parseSessionEvents(detail?.recoveryEvents ?? []),
+    [detail?.recoveryEvents],
+  );
+  const nowMs = Date.now();
 
   return (
     <div className="space-y-4">
@@ -235,15 +250,28 @@ export const IncidentsPage: React.FC = () => {
 
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <h4 className="mb-3 text-sm font-semibold">Recovery Session 回放（{detail.recoveryEvents.length} 条）</h4>
-                <div ref={recoveryEventsRef} className="max-h-72 space-y-2 overflow-y-auto">
-                  {detail.recoveryEvents.length === 0 ? (
+                <div ref={recoveryEventsRef} className="max-h-[36rem] space-y-4 overflow-y-auto pr-1">
+                  {parsedReplay.items.length === 0 ? (
                     <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
                   ) : (
-                    detail.recoveryEvents.map((ev, idx) => (
-                      <pre key={idx} className="overflow-x-auto whitespace-pre-wrap rounded bg-slate-50 p-2 font-mono text-[11px] dark:bg-slate-950">
-                        {JSON.stringify(ev)}
-                      </pre>
-                    ))
+                    parsedReplay.items.map((item) => {
+                      switch (item.kind) {
+                        case "user":
+                          return <UserMessageBubble key={item.id} item={item} />;
+                        case "assistant":
+                          return <AssistantMessageView key={item.id} item={item} nowMs={nowMs} />;
+                        case "divider":
+                          return <SessionDividerView key={item.id} item={item} />;
+                        case "summary":
+                          return <SummaryCardView key={item.id} item={item} />;
+                        case "bash":
+                          return <BashCardView key={item.id} item={item} />;
+                        case "custom":
+                          return <CustomMessageCard key={item.id} item={item} />;
+                        case "internal":
+                          return <InternalEntryCard key={item.id} item={item} />;
+                      }
+                    })
                   )}
                 </div>
               </div>
