@@ -201,14 +201,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                 <YAxis tick={{ fontSize: 11 }} />
                 <Tooltip />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
-                {metric === "tokens" && (
-                  <>
-                    <Bar dataKey="inputTokens" name="输入" stackId="a" fill="#0284c7" />
-                    <Bar dataKey="outputTokens" name="输出" stackId="a" fill="#8b5cf6" />
-                    <Bar dataKey="cacheReadTokens" name="缓存命中" stackId="a" fill="#10b981" />
-                    <Bar dataKey="cacheWriteTokens" name="缓存写入" stackId="a" fill="#f59e0b" />
-                  </>
-                )}
+                {metric === "tokens" && <Bar dataKey="inputTokens" name="输入" stackId="a" fill="#0284c7" />}
+                {metric === "tokens" && <Bar dataKey="outputTokens" name="输出" stackId="a" fill="#8b5cf6" />}
+                {metric === "tokens" && <Bar dataKey="cacheReadTokens" name="缓存命中" stackId="a" fill="#10b981" />}
+                {metric === "tokens" && <Bar dataKey="cacheWriteTokens" name="缓存写入" stackId="a" fill="#f59e0b" />}
                 {metric === "cost" && <Bar dataKey="costUsd" name="费用 (USD)" fill="#0284c7" radius={[4, 4, 0, 0]} />}
                 {metric === "messages" && <Bar dataKey="messages" name="消息数" fill="#8b5cf6" radius={[4, 4, 0, 0]} />}
               </BarChart>
