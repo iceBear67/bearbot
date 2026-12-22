@@ -6,7 +6,14 @@ import { useWSTopic } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 
-const ALL_PLACEMENTS = ["header", "query", "body"];
+const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
+  { value: "header:*", label: "全部请求头（header:*）" },
+  { value: "authorization:basic", label: "Basic 认证（authorization:basic）" },
+  { value: "query:*", label: "全部查询参数（query:*）" },
+  { value: "path", label: "URL 路径（path）" },
+  { value: "body", label: "请求正文（body）" },
+];
+const PRESET_PLACEMENT_SET = new Set(PRESET_PLACEMENTS.map((p) => p.value));
 
 export const SecretsPage: React.FC = () => {
   const [vaultEnabled, setVaultEnabled] = useState(true);
@@ -24,6 +31,8 @@ export const SecretsPage: React.FC = () => {
   const [formHosts, setFormHosts] = useState("");
   const [formPaths, setFormPaths] = useState("");
   const [formPlacements, setFormPlacements] = useState<string[]>([]);
+  const [formHeaderNames, setFormHeaderNames] = useState("");
+  const [formQueryNames, setFormQueryNames] = useState("");
   const [formApplyHTTP, setFormApplyHTTP] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -81,16 +90,33 @@ export const SecretsPage: React.FC = () => {
     setFormHosts("");
     setFormPaths("");
     setFormPlacements([]);
+    setFormHeaderNames("");
+    setFormQueryNames("");
     setFormApplyHTTP(false);
     setDrawerMode("add");
   };
 
   const openEdit = (c: VaultCredential) => {
+    const raw = c.placements ?? [];
+    const presets: string[] = [];
+    const headerNames: string[] = [];
+    const queryNames: string[] = [];
+    for (const p of raw) {
+      if (PRESET_PLACEMENT_SET.has(p)) {
+        presets.push(p);
+      } else if (p.startsWith("header:")) {
+        headerNames.push(p.slice("header:".length));
+      } else if (p.startsWith("query:")) {
+        queryNames.push(p.slice("query:".length));
+      }
+    }
     setFormName(c.name);
     setFormSecret("");
     setFormHosts((c.hosts ?? []).join("\n"));
     setFormPaths((c.pathPrefixes ?? []).join("\n"));
-    setFormPlacements(c.placements ?? []);
+    setFormPlacements(presets);
+    setFormHeaderNames(headerNames.join("\n"));
+    setFormQueryNames(queryNames.join("\n"));
     setFormApplyHTTP(c.applyToHttp);
     setDrawerMode("edit");
   };
@@ -108,6 +134,9 @@ export const SecretsPage: React.FC = () => {
     try {
       const hosts = parseLines(formHosts);
       const pathPrefixes = parseLines(formPaths);
+      const headerPlacements = parseLines(formHeaderNames).map((h) => `header:${h.toLowerCase()}`);
+      const queryPlacements = parseLines(formQueryNames).map((q) => `query:${q}`);
+      const placements = Array.from(new Set([...formPlacements, ...headerPlacements, ...queryPlacements]));
       if (drawerMode === "add") {
         await apiRequest("/vault/credentials", {
           method: "POST",
@@ -116,7 +145,7 @@ export const SecretsPage: React.FC = () => {
             secret: formSecret,
             hosts,
             pathPrefixes,
-            placements: formPlacements,
+            placements,
             applyToHttp: formApplyHTTP,
           },
         });
@@ -126,7 +155,7 @@ export const SecretsPage: React.FC = () => {
           body: {
             hosts,
             pathPrefixes,
-            placements: formPlacements,
+            placements,
             applyToHttp: formApplyHTTP,
           },
         });
@@ -425,20 +454,44 @@ export const SecretsPage: React.FC = () => {
                 />
               </div>
               <div>
-                <label className="block font-medium">允许替换的位置（全不选表示全部位置）</label>
-                <div className="mt-1.5 flex gap-3">
-                  {ALL_PLACEMENTS.map((p) => (
-                    <label key={p} className="inline-flex items-center gap-1.5">
+                <label className="block font-medium">允许替换的位置（全部留空表示全部位置）</label>
+                <div className="mt-1.5 grid grid-cols-1 gap-1.5">
+                  {PRESET_PLACEMENTS.map((p) => (
+                    <label key={p.value} className="inline-flex items-center gap-2">
                       <input
                         type="checkbox"
-                        checked={formPlacements.includes(p)}
+                        checked={formPlacements.includes(p.value)}
                         onChange={(e) =>
-                          setFormPlacements((prev) => (e.target.checked ? [...prev, p] : prev.filter((x) => x !== p)))
+                          setFormPlacements((prev) =>
+                            e.target.checked ? [...prev, p.value] : prev.filter((x) => x !== p.value),
+                          )
                         }
                       />
-                      <span className="font-mono">{p}</span>
+                      <span className="font-mono">{p.label}</span>
                     </label>
                   ))}
+                </div>
+                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400">指定请求头（每行一个）</label>
+                    <textarea
+                      rows={2}
+                      value={formHeaderNames}
+                      onChange={(e) => setFormHeaderNames(e.target.value)}
+                      placeholder="Authorization&#10;X-API-Key"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 font-mono dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400">指定查询参数（每行一个）</label>
+                    <textarea
+                      rows={2}
+                      value={formQueryNames}
+                      onChange={(e) => setFormQueryNames(e.target.value)}
+                      placeholder="api_key&#10;token"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 font-mono dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
                 </div>
               </div>
               <label className="inline-flex items-center gap-2">
