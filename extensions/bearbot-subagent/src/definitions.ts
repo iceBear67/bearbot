@@ -356,6 +356,7 @@ export const MCP_SELECTOR_PREFIX = "mcp:";
 export const isMcpToolSelector = (selector: string): boolean => selector.startsWith(MCP_SELECTOR_PREFIX);
 
 const sanitizeMcpPart = (value: string): string => value.replace(/[^A-Za-z0-9_]/g, "_");
+const sanitizeMcpToolPattern = (value: string): string => value.replace(/[^A-Za-z0-9_*]/g, "_");
 
 const mcpServerPrefix = (server: string): string => `mcp__${sanitizeMcpPart(server)}__`;
 
@@ -377,7 +378,7 @@ function mcpSelectorMatchesName(selector: string, name: string): boolean {
   if (!name.startsWith(prefix)) return false;
   if (parsed.tool === "" || parsed.tool === "*") return true;
   const toolName = name.slice(prefix.length);
-  const toolPattern = sanitizeMcpPart(parsed.tool);
+  const toolPattern = sanitizeMcpToolPattern(parsed.tool);
   return toolPattern.includes("*") ? matchPattern(toolPattern, toolName) : toolPattern === toolName;
 }
 
@@ -387,7 +388,7 @@ function expandMcpSelector(selector: string, registry: readonly string[]): strin
   const prefix = mcpServerPrefix(parsed.server);
   const names = registry.filter((name) => name.startsWith(prefix));
   if (parsed.tool === "" || parsed.tool === "*") return names;
-  const toolPattern = sanitizeMcpPart(parsed.tool);
+  const toolPattern = sanitizeMcpToolPattern(parsed.tool);
   if (toolPattern.includes("*")) return names.filter((name) => matchPattern(toolPattern, name.slice(prefix.length)));
   const exact = `${prefix}${toolPattern}`;
   return names.filter((name) => name === exact);

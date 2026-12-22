@@ -17,7 +17,25 @@ const sortRuns = (items: SubagentSummary[]): SubagentSummary[] =>
     return (b.startedAt ?? 0) - (a.startedAt ?? 0);
   });
 
+function compareEvents(a: SubagentEvent, b: SubagentEvent): number {
+  if (a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) return a.seq - b.seq;
+  return a.ts - b.ts;
+}
+
 function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
+  if (event.seq !== undefined) {
+    const existing = events.findIndex((item) => item.seq === event.seq);
+    if (existing >= 0) {
+      const next = [...events];
+      next[existing] = event;
+      return next;
+    }
+    const last = events[events.length - 1];
+    if (!last || compareEvents(last, event) <= 0) {
+      return [...events.slice(-499), event];
+    }
+    return [...events.slice(-498), event].sort(compareEvents);
+  }
   if (event.kind === "thinking" || event.kind === "text") {
     const last = events[events.length - 1];
     if (last && last.kind === event.kind) {
@@ -165,11 +183,13 @@ export const SubagentsPage: React.FC = () => {
         if (!res.run) return prev;
         const normalized: SubagentRun = { ...res.run, events: res.run.events ?? [] };
         if (prev && prev.id === normalized.id) {
-          const keyOf = (ev: SubagentEvent) => `${ev.ts}:${ev.kind}:${ev.toolCallId ?? ""}`;
+          const keyOf = (ev: SubagentEvent) => ev.seq !== undefined
+            ? `seq:${ev.seq}`
+            : `${ev.ts}:${ev.kind}:${ev.toolCallId ?? ""}`;
           const merged = new Map<string, SubagentEvent>();
           for (const ev of prev.events) merged.set(keyOf(ev), ev);
           for (const ev of normalized.events) merged.set(keyOf(ev), ev);
-          normalized.events = [...merged.values()].sort((a, b) => a.ts - b.ts);
+          normalized.events = [...merged.values()].sort(compareEvents);
         }
         return normalized;
       });

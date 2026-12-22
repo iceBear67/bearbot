@@ -114,7 +114,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	defer s.mu.Unlock()
 	run, ok := s.runs[ev.RunID]
 	if !ok {
-		if ev.Kind != "started" && ev.Kind != "resumed" {
+		if ev.Kind != "started" && ev.Kind != "resumed" && ev.Kind != "stopped" {
 			return Summary{}, false
 		}
 		run = &Run{Summary: Summary{ID: ev.RunID, StartedAt: ev.TS, Status: "running"}}
@@ -192,6 +192,24 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		}
 		appendEvent(run, ev)
 	case "completed", "failed", "timed_out", "stopped":
+		if ev.Agent != "" {
+			run.Agent = ev.Agent
+		}
+		if ev.Task != "" {
+			run.Task = ev.Task
+		}
+		if ev.Origin != "" {
+			run.Origin = ev.Origin
+		}
+		if ev.Provider != "" {
+			run.Provider = ev.Provider
+		}
+		if ev.Model != "" {
+			run.Model = ev.Model
+		}
+		if ev.ThinkingLevel != "" {
+			run.ThinkingLevel = ev.ThinkingLevel
+		}
 		run.Status = ev.Kind
 		run.EndedAt = ev.TS
 		run.CurrentTool = ""

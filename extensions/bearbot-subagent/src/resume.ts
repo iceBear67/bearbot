@@ -229,19 +229,23 @@ export function findRunRecord(sessionDir: string, ref: string, cwd: string): Fou
   return null;
 }
 
+/** 把遗留的 running 记录收敛为可恢复的 stopped；restart 收敛与恢复前 stale 检查共用。 */
+export function staleStoppedRecord(record: RunRecord, now: number = Date.now()): RunRecord {
+  return {
+    ...record,
+    status: "stopped",
+    endedAt: now,
+    updatedAt: now,
+    error: "子代理在会话重启时中断，可恢复继续",
+  };
+}
+
 /** 会话重启后把遗留的 running 记录标成 stopped，保证它们可被恢复并让 UI 不再显示假运行中。 */
 export function reconcileStaleRuns(sessionDir: string, activeRunIds: ReadonlySet<string>): RunRecord[] {
   const reconciled: RunRecord[] = [];
   for (const record of listRunRecords(sessionDir)) {
     if (record.status !== "running" || activeRunIds.has(record.runId)) continue;
-    const now = Date.now();
-    const updated: RunRecord = {
-      ...record,
-      status: "stopped",
-      endedAt: now,
-      updatedAt: now,
-      error: "子代理在会话重启时中断，可恢复继续",
-    };
+    const updated = staleStoppedRecord(record);
     try {
       writeRunRecord(sessionDir, updated);
       reconciled.push(updated);

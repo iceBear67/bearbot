@@ -105,3 +105,15 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 		t.Fatalf("fresh resumed summary = %+v ok=%v", summary, ok)
 	}
 }
+
+func TestStoreAcceptsStaleStoppedForUnknownRun(t *testing.T) {
+	s := NewStore()
+	summary, ok := s.Apply(Event{RunID: "sa-stale", Kind: "stopped", Agent: "worker", Task: "长任务", Origin: "telegram:1", Error: "会话重启中断", Resumable: true, TS: 200})
+	if !ok || summary.Status != "stopped" || summary.Agent != "worker" || summary.Task != "长任务" || !summary.Resumable || summary.EndedAt != 200 {
+		t.Fatalf("stale stopped summary = %+v ok=%v", summary, ok)
+	}
+	run, ok := s.Get("sa-stale")
+	if !ok || len(run.Events) != 1 || run.Events[0].Seq != 1 {
+		t.Fatalf("stale stopped run = %+v ok=%v", run, ok)
+	}
+}

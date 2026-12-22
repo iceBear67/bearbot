@@ -207,6 +207,14 @@ describe("subagent markdown definitions", () => {
     ]);
     const oneTool: SubagentDefinition = { ...base, tools: ["mcp:chrome/take_screenshot"] };
     expect(resolveSubagentTools(oneTool, active, available)).toEqual(["mcp__chrome__take_screenshot"]);
+    const mixedWildcard: SubagentDefinition = { ...base, tools: ["read", "mcp:chrome/navigate*"] };
+    expect(resolveSubagentTools(mixedWildcard, active, available)).toEqual(["read", "mcp__chrome__navigate_page"]);
+    const wildcardDenied: SubagentDefinition = {
+      ...base,
+      tools: ["read", "mcp:chrome"],
+      denyTools: ["mcp:chrome/navigate*"],
+    };
+    expect(resolveSubagentTools(wildcardDenied, active, available)).toEqual(["read", "mcp__chrome__take_screenshot"]);
     const denied: SubagentDefinition = { ...base, tools: ["read", "mcp:chrome"], denyTools: ["mcp:chrome"] };
     expect(resolveSubagentTools(denied, active, available)).toEqual(["read"]);
     const missing: SubagentDefinition = { ...base, tools: ["read", "mcp:missing"] };

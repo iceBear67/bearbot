@@ -12,10 +12,8 @@ name: remote-dev
 description: 远程服务器的 ACP 开发代理
 transport: acp
 command: ssh
-args: ["dev@example.com", "/usr/local/bin/acp-agent", "--stdio"]
+args: ["dev@example.com", "env", "ACP_AGENT_MODE=edit", "/usr/local/bin/acp-agent", "--stdio"]
 cwd: /srv/app
-env:
-  ACP_AGENT_MODE: edit
 tools: deepseek_search, firecrawl_search, mcp:gitea
 timeoutMs: 7200000
 ---
@@ -41,12 +39,12 @@ timeoutMs: 3600000
 说明：
 
 - `command` 与 `args` 分别作为 argv 传给 `spawn`，不拼 shell；`args` 必须是字符串数组。
-- `env` 只会在安全基线上追加（`PATH`、`HOME`、locale、`TMPDIR` 等），不会传递主进程里的其他环境变量，也不会出现在日志、通知或产物里；stderr、JSON-RPC 错误、stopReason 与错误文本里的 `env` 值与本次宿主 bridge token 会自动脱敏，`subagent_list` 的结构化 details 也只返回公开摘要（参数个数与环境变量名，不含值或 `args`）。密钥不要写进 `command`/`args`，应放在 `env` 或外部命令自己的配置里。
+- `env` 只会在安全基线上追加到**本地启动的命令**（`PATH`、`HOME`、locale、`TMPDIR` 等），不会传递主进程里的其他环境变量；`command` 是 `ssh`/`ssh.exe` 时额外保留 `SSH_AUTH_SOCK` 供本机 ssh 客户端使用。OpenSSH 不会把本地 `env` 自动转发给远端命令，远端环境变量请写在 ssh 远程命令里（如上面的 `env ACP_AGENT_MODE=edit ...`）或远端 agent 自己的配置里；ssh 免密登录请使用 ssh config、`-i` 或 ssh-agent。长度至少 4 个字符的 `env` 值（更短的值不全局替换，避免误伤普通文本）与本次宿主 bridge 随机 token 会在 stderr、JSON-RPC 错误、stopReason、正常思考/正文/工具事件、最终摘要、运行记录/产物/完成通知与 `contact_supervisor` 消息里自动脱敏；`subagent_list` 的结构化 details 也只返回公开摘要（参数个数与环境变量名，不含值或 `args`）。密钥不要写进 `command`/`args`，应放在 `env`（仅本地命令）或外部命令自己的配置里。
 - ACP 子代理不会继承 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit` 等宿主内建工具（远程 agent 自带这些能力），也会强制剔除 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search`；`inheritTools: true` 仍会被拒绝。`subagent` 工具的按次 `extraTools` 在 ACP 模式下与 pi 模式共用同一套选择器解析（精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>`），可追加宿主侧扩展/MCP 工具，仍受 `denyTools`、禁止工具列表与“不暴露宿主内建工具”约束。
 - 远程 agent 自己完成文件与命令操作；这里声明的宿主工具用于补充远程缺少的检索、MCP 等服务，`contact_supervisor` 始终可用（非阻塞通知父会话）。
 - 宿主工具以 ACP v1 原生 MCP 服务器声明提供（随 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 传入）：
   - agent 在 `initialize` 声明 `agentCapabilities.mcpCapabilities.http: true` 时，声明 `{ "type": "http", "name": "bearbot-host", "url": "http://127.0.0.1:<端口>/mcp", "headers": [{ "name": "Authorization", "value": "Bearer <本次随机 token>" }] }`，宿主回环 HTTP 服务实现标准 MCP Streamable HTTP（`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`）。
-  - 未声明 HTTP 能力时按规范回退到所有 ACP agent 必须支持的 stdio：本地/同主机命令使用 `process.execPath` 运行扩展自带的 `acp-mcp-bridge.mjs`；`command` 是 `ssh`（或 `ssh.exe`）时，宿主自动给 ssh 追加 `-R 127.0.0.1:<远端随机端口>:127.0.0.1:<宿主本地端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（通过 `BEARBOT_ACP_MCP_URL` 指向远端回环端口的 `/rpc`），远程主机需要 `PATH` 中有 `node`（18+，提供全局 `fetch`；Claude Code ACP、Gemini CLI 等 Node 环境的 ACP agent 通常满足）。这样不依赖远程主机能访问宿主的脚本路径或本机回环端口。
+  - 未声明 HTTP 能力时按规范回退到所有 ACP agent 必须支持的 stdio：本地/同主机命令使用 `process.execPath` 运行扩展自带的 `acp-mcp-bridge.mjs`；`command` 是 `ssh`（或 `ssh.exe`）时，宿主自动给 ssh 追加 `-R 127.0.0.1:<远端随机端口>:127.0.0.1:<宿主本地端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（通过 `BEARBOT_ACP_MCP_URL` 指向远端回环端口的 `/rpc`），远程主机需要 `PATH` 中有 `node`（18+，通过 `node:http` 访问宿主回环服务；Claude Code ACP、Gemini CLI 等 Node 环境的 ACP agent 通常满足）。这样不依赖远程主机能访问宿主的脚本路径或本机回环端口。
   - SSH 反向转发失败（端口被占用、sshd 禁止 TCP 转发等）时 ssh 因 `ExitOnForwardFailure=yes` 直接退出，运行会失败并在错误里带上 ssh stderr 与“SSH 反向转发失败”提示，不会静默缺少宿主工具。非 `ssh` 的远程包装命令（如 `sshpass`、`docker exec`）不会被自动改写，需自行保证其目标环境能访问声明的回环地址，或改为直接使用 `ssh`。
 - 真实 ACP agent 调研：ACP v1 规范规定所有 agent 必须支持 stdio MCP，HTTP 仅在 `mcpCapabilities.http` 为 `true` 时可用（SSE 已弃用，不使用）；Claude Code ACP（`@agentclientprotocol/claude-agent-acp`）接受 `session/new` 中客户端提供的 stdio/http MCP 服务器；Gemini CLI 的 ACP 模式当前声明 `mcpCapabilities.http/sse` 并接受会话 `mcpServers`，若使用不具备动态 `mcpServers` 的旧版本或其它 agent，需要把 MCP 服务器预置在 agent 自己的配置中（例如 Gemini 的 `settings.json`/`--allowed-mcp-server-names`），否则宿主工具不会出现在该 agent 的工具列表里。
 
@@ -101,7 +99,7 @@ const result = await tools.subagent_resume({
 text(result);
 ```
 
-需要中止一个运行中的远程子代理时调用 `tools.subagent_stop({ runId })`；会话、ACP 会话元数据与占位 `.jsonl` 会保留。ACP agent 若声明了 `session/resume` 或 `loadSession`，恢复会复用原 ACP 会话（重放的历史更新不重复计入）；否则或恢复请求失败时会回退新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，但工作区改动仍在，需要在任务里说明先检查已有改动）。
+需要中止一个运行中的远程子代理时调用 `tools.subagent_stop({ runId })`；会话、ACP 会话元数据与占位 `.jsonl` 会保留。ACP agent 若声明了 `session/resume` 或 `loadSession`，恢复会复用原 ACP 会话（`session/resume` 失败且未中止时若支持 `loadSession` 会继续尝试 `session/load`；重放的历史更新不重复计入）；都不支持、原会话未建立或恢复请求均失败时会回退新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，但工作区改动仍在，需要在任务里说明先检查已有改动）。
 
 ## 3. 协议与恢复限制
 

@@ -803,6 +803,7 @@ export class SubagentRun {
     const toolNames = new Map<string, string>();
     const endedTools = new Set<string>();
 
+    const redact = (text: string): string => redactSecrets(text, redactionEnv);
     const clearTimers = (): void => {
       if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
       if (textTimer) { clearTimeout(textTimer); textTimer = null; }
@@ -810,12 +811,12 @@ export class SubagentRun {
     const pushThinking = (): void => {
       if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
       lastThinkingPush = Date.now();
-      if (thinkingBuf !== "") this.reporter.publish(this.event("thinking", { text: truncateText(thinkingBuf, MAX_EVENTS_TEXT) }));
+      if (thinkingBuf !== "") this.reporter.publish(this.event("thinking", { text: truncateText(redact(thinkingBuf), MAX_EVENTS_TEXT) }));
     };
     const pushText = (): void => {
       if (textTimer) { clearTimeout(textTimer); textTimer = null; }
       lastTextPush = Date.now();
-      if (textBuf !== "") this.reporter.publish(this.event("text", { text: truncateText(textBuf, MAX_EVENTS_TEXT) }));
+      if (textBuf !== "") this.reporter.publish(this.event("text", { text: truncateText(redact(textBuf), MAX_EVENTS_TEXT) }));
     };
     const scheduleThinking = (): void => {
       const now = Date.now();
@@ -841,7 +842,7 @@ export class SubagentRun {
     };
     const beginNewMessage = (): void => {
       flushBuffers();
-      if (messageText.trim() !== "") finalText = messageText.trim();
+      if (messageText.trim() !== "") finalText = redact(messageText.trim());
       messageText = "";
       thinkingBuf = "";
       textBuf = "";
@@ -858,8 +859,8 @@ export class SubagentRun {
       flushBuffers();
       this.reporter.publish(this.event("tool_end", {
         toolCallId,
-        toolName: toolName || toolCallId,
-        resultPreview: summarizeAcpToolUpdate(update),
+        toolName: redact(toolName || toolCallId),
+        resultPreview: redact(summarizeAcpToolUpdate(update)),
         isError: status === "failed" || status === "cancelled",
       }));
     };
@@ -870,7 +871,7 @@ export class SubagentRun {
       if (kind === "agent_thought_chunk") {
         const chunk = acpContentText(update.content);
         if (chunk !== "") {
-          thinkingBuf = truncateText(thinkingBuf + chunk, MAX_EVENTS_TEXT);
+          thinkingBuf = truncateText(redact(thinkingBuf + chunk), MAX_EVENTS_TEXT);
           scheduleThinking();
         }
         return;
@@ -884,7 +885,7 @@ export class SubagentRun {
         const chunk = acpContentText(update.content);
         if (chunk !== "") {
           messageText += chunk;
-          textBuf = truncateText(messageText, MAX_EVENTS_TEXT);
+          textBuf = truncateText(redact(messageText), MAX_EVENTS_TEXT);
           scheduleText();
         }
         return;
@@ -902,8 +903,8 @@ export class SubagentRun {
         flushBuffers();
         this.reporter.publish(this.event("tool_start", {
           toolCallId,
-          toolName,
-          argsSummary: summarizeArgs(update.rawInput),
+          toolName: redact(toolName),
+          argsSummary: redact(summarizeArgs(update.rawInput)),
         }));
         const status = typeof update.status === "string" ? update.status : "";
         if (status === "completed" || status === "failed" || status === "cancelled") recordToolEnd(toolCallId, update);
@@ -923,7 +924,7 @@ export class SubagentRun {
       const spawnCwd = resolveAcpSpawnCwd(sessionCwd, this.deps.cwd);
       const hostTools = createAcpHostTools(def, this.deps.parentTools, hostToolNames, {
         contactSupervisor: this.deps.contactSupervisor
-          ? (message) => this.deps.contactSupervisor!(message, { runId: this.runId, agent: def.name, origin: this.origin })
+          ? (message) => this.deps.contactSupervisor!(redact(message), { runId: this.runId, agent: def.name, origin: this.origin })
           : undefined,
       });
       toolset = new AcpHostToolset(hostTools, this.runId);
@@ -979,14 +980,16 @@ export class SubagentRun {
             if (this.abortController.signal.aborted) throw error;
             resumeError = redactSecrets(error instanceof Error ? error.message : String(error), redactionEnv);
           }
-        } else if (record.acpSessionId && canLoad) {
+        }
+        if (!resumed && record.acpSessionId && canLoad) {
           try {
             await client.loadSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
             this.acpSessionId = record.acpSessionId;
             resumed = true;
           } catch (error) {
             if (this.abortController.signal.aborted) throw error;
-            resumeError = redactSecrets(error instanceof Error ? error.message : String(error), redactionEnv);
+            const message = redactSecrets(error instanceof Error ? error.message : String(error), redactionEnv);
+            resumeError = resumeError === null ? message : `${resumeError}; ${message}`;
           }
         }
         if (!resumed) {
@@ -1008,7 +1011,7 @@ export class SubagentRun {
       if (result.stopReason === "cancelled") throw new Error("ACP 会话被取消");
       const stopError = acpStopReasonError(result.stopReason, redactionEnv);
       if (stopError) throw new Error(stopError);
-      if (messageText.trim() !== "") finalText = messageText.trim();
+      if (messageText.trim() !== "") finalText = redact(messageText.trim());
       if (finalText === "") throw new Error("ACP agent 结束时没有文字结果");
       flushBuffers();
       this.finish("completed", { summary: finalText });

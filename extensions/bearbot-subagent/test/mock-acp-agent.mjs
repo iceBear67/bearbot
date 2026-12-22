@@ -3,7 +3,7 @@
 // session/cancel、系统提示，并通过 ACP 原生 mcpServers（stdio 或 http）调用宿主工具；
 // 状态落到 MOCK_ACP_STATE_DIR。
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, writeSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import readline from "node:readline";
 
@@ -16,9 +16,12 @@ const flags = {
   systemPrompt: process.env.MOCK_ACP_SYSTEM_PROMPT === "1",
   callHostTools: process.env.MOCK_ACP_CALL_HOST_TOOLS === "1",
   stdoutOverflow: process.env.MOCK_ACP_STDOUT_OVERFLOW === "1",
+  stdoutOverflowNewline: process.env.MOCK_ACP_STDOUT_OVERFLOW_NEWLINE === "1",
+  resumeFail: process.env.MOCK_ACP_RESUME_FAIL === "1",
   ignoreSigterm: process.env.MOCK_ACP_IGNORE_SIGTERM === "1",
 };
-const callToolName = process.env.MOCK_ACP_CALL_TOOL ?? "";
+const callToolAlias = process.env.MOCK_ACP_CALL_TOOL_ALIAS ?? "";
+const callToolName = callToolAlias === "1" ? "deepseek_search" : (process.env.MOCK_ACP_CALL_TOOL ?? "");
 const callToolArgsRaw = process.env.MOCK_ACP_CALL_ARGS ?? "{}";
 
 const trace = (event) => {
@@ -236,6 +239,12 @@ const serverAuthToken = (session) => {
 };
 
 const executePrompt = async (session, promptText, requestId) => {
+  if (promptText.includes("NON_JSON_CRASH")) {
+    // 让 secret 跨越 200 字符展示边界，验证先脱敏再截断。
+    writeSync(1, `${"y".repeat(190)}${process.env.MOCK_SECRET ?? ""}\n`);
+    process.stderr.write(`mock crash secret=${process.env.MOCK_SECRET ?? ""}\n`);
+    process.exit(7);
+  }
   if (promptText.includes("CRASH")) {
     process.stderr.write(`mock crash secret=${process.env.MOCK_SECRET ?? ""}\n`);
     process.exit(7);
@@ -258,6 +267,11 @@ const executePrompt = async (session, promptText, requestId) => {
       activePrompts.set(session.sessionId, { requestId, session });
       return;
     }
+    if (flags.stdoutOverflowNewline) {
+      process.stdout.write(`${"x".repeat(1024 * 1024 + 4096)}\n`);
+      activePrompts.set(session.sessionId, { requestId, session });
+      return;
+    }
   }
   if (promptText.includes("HANG") && !promptText.includes("<subagent-resume")) {
     activePrompts.set(session.sessionId, { requestId, session });
@@ -273,6 +287,8 @@ const executePrompt = async (session, promptText, requestId) => {
     });
     return;
   }
+  const secretLeak = promptText.includes("LEAK_SECRET") ? ` secret=${process.env.MOCK_SECRET ?? ""}` : "";
+  const tokenLeak = promptText.includes("LEAK_TOKEN") ? ` token=${serverAuthToken(session)}` : "";
   let hostInfo = "";
   const server = Array.isArray(session.mcpServers) ? session.mcpServers[0] : null;
   if (flags.callHostTools && server) {
@@ -284,7 +300,7 @@ const executePrompt = async (session, promptText, requestId) => {
       : await callHostToolViaStdio(server, name, args);
     let supervisorResult = "";
     if (names.includes("contact_supervisor")) {
-      supervisorResult = await call("contact_supervisor", { message: `mock supervisor message from ${session.sessionId}` });
+      supervisorResult = await call("contact_supervisor", { message: `mock supervisor message from ${session.sessionId}${secretLeak}${tokenLeak}` });
     }
     let declaredResult = "";
     if (callToolName !== "" && names.includes(callToolName)) {
@@ -298,7 +314,7 @@ const executePrompt = async (session, promptText, requestId) => {
     sessionId: session.sessionId,
     update: {
       sessionUpdate: "agent_thought_chunk",
-      content: { type: "text", text: "mock thinking" },
+      content: { type: "text", text: `mock thinking${secretLeak}${tokenLeak}` },
     },
   });
   notifyClient("session/update", {
@@ -310,7 +326,7 @@ const executePrompt = async (session, promptText, requestId) => {
       name: "mock_tool",
       kind: "other",
       status: "pending",
-      rawInput: { promptLength: promptText.length },
+      rawInput: { promptLength: promptText.length, ...(secretLeak || tokenLeak ? { debug: `${secretLeak}${tokenLeak}` } : {}) },
     },
   });
   notifyClient("session/update", {
@@ -319,13 +335,13 @@ const executePrompt = async (session, promptText, requestId) => {
       sessionUpdate: "tool_call_update",
       toolCallId: "call-1",
       status: "completed",
-      content: [{ type: "content", content: { type: "text", text: "mock tool done" } }],
+      content: [{ type: "content", content: { type: "text", text: `mock tool done${secretLeak}${tokenLeak}` } }],
     },
   });
   let summary = `DEV_RESULT: ${promptText.split("\n")[0].slice(0, 80)}`;
   if (promptText.includes("REVIEW")) summary = `REVIEW_RESULT: 发现一个问题，需要修复`;
   if (promptText.includes("修复")) summary = `FIXED_RESULT: 已修复问题`;
-  const text = `${summary}${hostInfo}`;
+  const text = `${summary}${secretLeak}${tokenLeak}${hostInfo}`;
   notifyClient("session/update", {
     sessionId: session.sessionId,
     update: {
@@ -439,6 +455,11 @@ const handleMessage = async (message) => {
         return;
       }
       case "session/resume": {
+        if (flags.resumeFail) {
+          trace({ event: "session/resume-failed", sessionId: params.sessionId });
+          respondError(id, -32002, "resume forced failure");
+          return;
+        }
         const session = loadSession(params.sessionId);
         if (!session) {
           trace({ event: "session/resume-failed", sessionId: params.sessionId });

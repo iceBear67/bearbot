@@ -32,8 +32,10 @@ import {
   isResumableStatus,
   listRunRecords,
   reconcileStaleRuns,
+  staleStoppedRecord,
   statusLabel,
   subagentSessionDir,
+  writeRunRecord,
 } from "./src/resume.ts";
 
 const MERGE_DELAY_MS = 1500;
@@ -294,12 +296,21 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (!found) {
       throw new Error(`找不到可恢复的子代理：${ref}（需要 runId、sessionId 或保留的 subagent- 会话文件路径）${resumableHint(sessionDir)}`);
     }
-    const record = found.record;
+    let record = found.record;
     if (running.has(record.runId)) {
       throw new Error(`子代理 ${record.runId} 正在运行中，不需要恢复`);
     }
     if (record.status === "completed") {
       throw new Error(`子代理 ${record.runId} 已完成，无需恢复；如需新任务请重新派发`);
+    }
+    if (record.status === "running") {
+      // 本进程 running 表里没有它（多进程共享 agentDir 或 session_start 尚未收敛）：按会话重启中断收敛为 stopped。
+      record = staleStoppedRecord(record);
+      try {
+        writeRunRecord(sessionDir, record);
+      } catch {
+        // 元数据写入失败不阻断恢复，结束时仍会重写。
+      }
     }
     const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
     const def = agents.find((a) => a.name === record.agent);

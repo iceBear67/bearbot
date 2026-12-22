@@ -12,6 +12,7 @@ import {
   listRunRecords,
   readRunRecord,
   reconcileStaleRuns,
+  staleStoppedRecord,
   subagentSessionDir,
   writeRunRecord,
   type RunRecord,
@@ -101,6 +102,18 @@ describe("run records and resume lookup", () => {
     expect(isResumableStatus("stopped")).toBe(true);
     expect(isResumableStatus("completed")).toBe(false);
     expect(isResumableStatus("running")).toBe(false);
+  });
+
+  test("converts a stale running record into a resumable stopped record", () => {
+    const stale = staleStoppedRecord(
+      recordFor("sa-stale-helper", "/tmp/a.jsonl", { status: "running", endedAt: undefined }),
+      3000,
+    );
+    expect(stale.status).toBe("stopped");
+    expect(stale.endedAt).toBe(3000);
+    expect(stale.updatedAt).toBe(3000);
+    expect(stale.error).toContain("可恢复");
+    expect(stale.runId).toBe("sa-stale-helper");
   });
 
   test("reconciles stale running records after a session restart but keeps active runs", () => {

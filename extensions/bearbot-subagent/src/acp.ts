@@ -19,19 +19,32 @@ const SAFE_ENV_KEYS = [
   "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
 ] as const;
 
-export function buildAcpChildEnv(extra: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/** ssh 客户端认证所需的本机变量；仅在 command 是 ssh/ssh.exe 时透传，避免主进程密钥外泄。 */
+const SSH_ENV_KEYS = ["SSH_AUTH_SOCK"] as const;
+
+export function buildAcpChildEnv(
+  extra: Record<string, string>,
+  base: NodeJS.ProcessEnv = process.env,
+  options: { ssh?: boolean } = {},
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of SAFE_ENV_KEYS) {
     const value = base[key];
     if (value !== undefined) env[key] = value;
   }
+  if (options.ssh) {
+    for (const key of SSH_ENV_KEYS) {
+      const value = base[key];
+      if (value !== undefined) env[key] = value;
+    }
+  }
   return { ...env, ...extra };
 }
 
-/** 从子进程 stderr/错误文本里抹掉定义声明的 env 值，避免密钥进入错误、通知或产物。 */
+/** 从子进程输出/错误文本里抹掉定义声明的 env 值，避免密钥进入事件、通知或产物。 */
 export function redactSecrets(text: string, env: Record<string, string>): string {
   let out = text;
-  // 长值先替换，避免短值先命中把长密钥截成 `***后缀`；过短的值会误伤普通文本，直接跳过。
+  // 长值先替换，避免短值先命中把长密钥截成 `***后缀`；长度小于 4 的值会误伤普通文本，直接跳过（文档已说明）。
   const entries = Object.entries(env)
     .filter(([, value]) => value.length >= 4)
     .sort((a, b) => b[1].length - a[1].length);
@@ -192,7 +205,7 @@ export class AcpClient {
   }
 
   static async connect(options: AcpClientOptions): Promise<AcpClient> {
-    const env = buildAcpChildEnv(options.env);
+    const env = buildAcpChildEnv(options.env, process.env, { ssh: isSshCommand(options.command) });
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(options.command, options.args, {
@@ -270,7 +283,9 @@ export class AcpClient {
       const line = this.buffer.slice(0, newline).replace(/\r$/, "");
       this.buffer = this.buffer.slice(newline + 1);
       if (line.length > ACP_STDOUT_MAX_LINE_CHARS) {
-        this.noteStdoutWarning(`stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符，已忽略`);
+        const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
+        this.noteStdoutWarning(error.message);
+        this.failPending(error);
       } else if (line.trim() !== "") {
         this.onLine(line);
       }
@@ -289,7 +304,8 @@ export class AcpClient {
     try {
       message = JSON.parse(line);
     } catch {
-      this.noteStdoutWarning(`非 JSON 输出：${line.slice(0, 200)}`);
+      const redacted = redactSecrets(line, this.options.definitionEnv);
+      this.noteStdoutWarning(`非 JSON 输出：${redacted.slice(0, 200)}`);
       return;
     }
     if (typeof message !== "object" || message === null) return;

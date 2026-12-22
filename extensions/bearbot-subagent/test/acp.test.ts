@@ -12,7 +12,7 @@ import {
   type SubagentDefinition,
 } from "../src/definitions.ts";
 import { AcpHostToolset, createAcpHostTools } from "../src/acp-tools.ts";
-import { acpStopReasonError, buildSshReverseForwardArgs, isSshCommand, redactSecrets } from "../src/acp.ts";
+import { acpStopReasonError, buildAcpChildEnv, buildSshReverseForwardArgs, isSshCommand, redactSecrets } from "../src/acp.ts";
 import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
 import { buildAcpFreshResumePrompt, buildResumePrompt, findRunRecord, isSubagentSessionFile, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
 import { SubagentRun, type SubagentCompletion, type SubagentRunDeps } from "../src/runner.ts";
@@ -104,7 +104,7 @@ const localPort = Number(parts[3] ?? "0");
 const logPath = process.env.FAKE_SSH_LOG ?? "";
 if (logPath !== "") {
   try {
-    appendFileSync(logPath, JSON.stringify({ ts: Date.now(), args, destination, remotePort, localPort }) + "\\n");
+    appendFileSync(logPath, JSON.stringify({ ts: Date.now(), args, destination, remotePort, localPort, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null }) + "\\n");
   } catch {}
 }
 if (process.env.FAKE_SSH_FAIL_FORWARD === "1") {
@@ -466,6 +466,12 @@ describe("ACP host tool exposure", () => {
     });
     const extraDenied = resolveAcpHostToolsDetailed({ ...base, denyTools: ["mcp:chrome"] }, available, ["deepseek_search", "mcp:chrome"]);
     expect(extraDenied).toEqual({ tools: ["deepseek_search", CONTACT_SUPERVISOR_TOOL], unresolved: [] });
+    const wildcardExtra = resolveAcpHostToolsDetailed(
+      { ...base, denyTools: ["mcp:chrome/nav*"] },
+      available,
+      ["mcp:chrome/nav*", "mcp:chrome/take*"],
+    );
+    expect(wildcardExtra.tools).toEqual([CONTACT_SUPERVISOR_TOOL]);
     const extraMissing = resolveAcpHostToolsDetailed(base, available, ["not-a-host-tool", "mcp:missing"]);
     expect(extraMissing).toEqual({ tools: [CONTACT_SUPERVISOR_TOOL], unresolved: ["not-a-host-tool", "mcp:missing"] });
   });
@@ -480,6 +486,19 @@ describe("ACP host tool exposure", () => {
       "-o", "ExitOnForwardFailure=yes",
       "dev@example.com", "agent", "--stdio",
     ]);
+  });
+
+  test("buildAcpChildEnv preserves SSH_AUTH_SOCK only for ssh and never leaks other parent secrets", () => {
+    const base = { PATH: "/usr/bin", SSH_AUTH_SOCK: "/tmp/agent.sock", PARENT_SECRET: "parent-secret-value" };
+    const local = buildAcpChildEnv({ DEFINED: "value" }, base);
+    expect(local).toMatchObject({ PATH: "/usr/bin", DEFINED: "value" });
+    expect(local.SSH_AUTH_SOCK).toBeUndefined();
+    expect(local.PARENT_SECRET).toBeUndefined();
+
+    const ssh = buildAcpChildEnv({ DEFINED: "value" }, base, { ssh: true });
+    expect(ssh.SSH_AUTH_SOCK).toBe("/tmp/agent.sock");
+    expect(ssh.PARENT_SECRET).toBeUndefined();
+    expect(ssh.DEFINED).toBe("value");
   });
 });
 
@@ -625,7 +644,7 @@ describe("ACP subagent runs with mock agent", () => {
       MOCK_ACP_HTTP_MCP: "1",
       MOCK_ACP_SYSTEM_PROMPT: "1",
       MOCK_ACP_CALL_HOST_TOOLS: "1",
-      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_TOOL_ALIAS: "1",
       MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "acp" }),
     });
     const def = acpDefinition("remote-dev", env, {
@@ -676,7 +695,7 @@ describe("ACP subagent runs with mock agent", () => {
     const harness = makeHarness();
     const env = baseEnv(harness, {
       MOCK_ACP_CALL_HOST_TOOLS: "1",
-      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_TOOL_ALIAS: "1",
       MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "stdio" }),
     });
     const def = acpDefinition("remote-dev", env, { tools: ["deepseek_search", "mcp:chrome"] });
@@ -704,10 +723,12 @@ describe("ACP subagent runs with mock agent", () => {
     const harness = makeHarness();
     const sshPath = writeFakeSsh(join(harness.workspace, ".."));
     const sshLog = join(harness.workspace, "..", "ssh-log.ndjson");
+    savedEnv.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+    process.env.SSH_AUTH_SOCK = "/tmp/bearbot-test-ssh-agent.sock";
     const env = baseEnv(harness, {
       MOCK_ACP_HTTP_MCP: "1",
       MOCK_ACP_CALL_HOST_TOOLS: "1",
-      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_TOOL_ALIAS: "1",
       MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "remote-http" }),
       FAKE_SSH_LOG: sshLog,
     });
@@ -735,8 +756,9 @@ describe("ACP subagent runs with mock agent", () => {
     const remoteUrl = newSession?.mcpServers?.[0]?.url ?? "";
     expect(remoteUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
     const remotePort = Number(new URL(remoteUrl).port);
-    const sshLogs = readFileSync(sshLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; remotePort: number; localPort: number });
+    const sshLogs = readFileSync(sshLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; remotePort: number; localPort: number; sshAuthSock?: string | null });
     expect(sshLogs).toHaveLength(1);
+    expect(sshLogs[0]?.sshAuthSock).toBe("/tmp/bearbot-test-ssh-agent.sock");
     expect(sshLogs[0]?.remotePort).toBe(remotePort);
     expect(sshLogs[0]?.args.slice(0, 4)).toEqual([
       "-R", `127.0.0.1:${remotePort}:127.0.0.1:${sshLogs[0]?.localPort}`,
@@ -750,7 +772,7 @@ describe("ACP subagent runs with mock agent", () => {
     const sshLog = join(harness.workspace, "..", "ssh-log.ndjson");
     const env = baseEnv(harness, {
       MOCK_ACP_CALL_HOST_TOOLS: "1",
-      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_TOOL_ALIAS: "1",
       MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "remote-stdio" }),
       FAKE_SSH_LOG: sshLog,
     });
@@ -868,6 +890,48 @@ describe("ACP subagent runs with mock agent", () => {
     expect(redactSecrets("a-secret-long a-secret", { SHORT: "a-secret", LONG: "a-secret-long" })).toBe("*** ***");
     expect(redactSecrets("abc normal text", { TOKEN: "abc" })).toBe("abc normal text");
     expect(acpStopReasonError("weird-secret-value", { SECRET: "secret-value" })).toContain("weird-***");
+  });
+
+  test("redacts definition env secrets and bridge token in normal output, events, artifacts and contact_supervisor", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, {
+      MOCK_SECRET: "defined-secret-value",
+      MOCK_ACP_CALL_HOST_TOOLS: "1",
+    });
+    const def = acpDefinition("remote-dev", env, { tools: ["deepseek_search"] });
+    const handle = beginRun(harness, def, "LEAK_SECRET LEAK_TOKEN 正常输出脱敏测试");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("completed");
+    expect(completion?.summary).toContain("secret=***");
+    expect(completion?.summary).toContain("token=***");
+    expect(completion?.summary).not.toContain("defined-secret-value");
+    expect(completion?.summary).not.toMatch(/token=[0-9a-f]{48}/);
+    const artifact = readFileSync(join(harness.workspace, completion!.artifactPath), "utf8");
+    expect(artifact).not.toContain("defined-secret-value");
+    expect(artifact).not.toMatch(/token=[0-9a-f]{48}/);
+    const meta = readFileSync(join(harness.sessionDir, `${handle.run.runId}.meta.json`), "utf8");
+    expect(meta).not.toContain("defined-secret-value");
+    expect(JSON.stringify(harness.reporter.events)).not.toContain("defined-secret-value");
+    expect(JSON.stringify(harness.reporter.events)).not.toMatch(/[0-9a-f]{48}/);
+    expect(harness.supervisorMessages).toHaveLength(1);
+    expect(harness.supervisorMessages[0]).toContain("secret=***");
+    expect(harness.supervisorMessages[0]).toContain("token=***");
+    expect(harness.supervisorMessages[0]).not.toContain("defined-secret-value");
+    expect(harness.supervisorMessages[0]).not.toMatch(/[0-9a-f]{48}/);
+  });
+
+  test("redacts non-JSON stdout warnings before truncating the display text", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_SECRET: "defined-secret-value" });
+    const def = acpDefinition("remote-dev", env);
+    const handle = beginRun(harness, def, "NON_JSON_CRASH 脱敏测试");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("failed");
+    expect(completion?.error).toContain("非 JSON 输出");
+    expect(completion?.error).not.toContain("defined-secret-value");
+    expect(completion?.error).not.toContain("defined-s");
   });
 
   test("runs the developer -> reviewer -> fix feedback loop with persistent records and artifacts", async () => {
@@ -1057,6 +1121,30 @@ describe("ACP subagent runs with mock agent", () => {
     expect(lastPrompt).not.toContain("defined-secret-value");
   });
 
+  test("falls back from session/resume to session/load before a fresh ACP session", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_RESUME: "1", MOCK_ACP_LOAD_SESSION: "1", MOCK_ACP_RESUME_FAIL: "1" });
+    const def = acpDefinition("remote-resume-load", env);
+    const first = beginRun(harness, def, "HANG 等待超时的任务", { timeoutMs: 200 });
+    await first.settled;
+    const record = readRunRecord(harness.sessionDir, first.run.runId)!;
+    expect(record.status).toBe("timed_out");
+    const resumed = beginRun(harness, def, record.task, {
+      resume: { record, prompt: buildResumePrompt(record, "继续"), instruction: "继续" },
+    });
+    await resumed.settled;
+    const completion = resumed.completion();
+    expect(completion?.status).toBe("completed");
+    const finalRecord = readRunRecord(harness.sessionDir, first.run.runId)!;
+    expect(finalRecord.acpSessionId).toBe(record.acpSessionId);
+    const trace = readTrace(harness.tracePath);
+    expect(trace.some((entry) => entry.event === "session/resume-failed")).toBe(true);
+    expect(trace.some((entry) => entry.event === "session/load")).toBe(true);
+    expect(trace.filter((entry) => entry.event === "session/new")).toHaveLength(1);
+    const lastPrompt = trace.filter((entry) => entry.event === "session/prompt").at(-1)?.text ?? "";
+    expect(lastPrompt).not.toContain('fallback="fresh-session"');
+  });
+
   test("caps oversized ACP stdout lines and fails the pending request", async () => {
     const harness = makeHarness();
     const env = baseEnv(harness, { MOCK_ACP_STDOUT_OVERFLOW: "1" });
@@ -1065,6 +1153,17 @@ describe("ACP subagent runs with mock agent", () => {
     await handle.settled;
     expect(handle.completion()?.status).toBe("failed");
     expect(handle.completion()?.error).toContain("stdout");
+  });
+
+  test("fails the pending request for an oversized ACP stdout line that ends with a newline", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_STDOUT_OVERFLOW_NEWLINE: "1" });
+    const def = acpDefinition("remote-overflow-newline", env);
+    const handle = beginRun(harness, def, "STDOUT_OVERFLOW 换行测试", { timeoutMs: 2000 });
+    await handle.settled;
+    expect(handle.completion()?.status).toBe("failed");
+    expect(handle.completion()?.error).toContain("stdout");
+    expect(handle.completion()?.error).toContain("字符上限");
   });
 
   test("force-kills an ACP child that ignores SIGTERM during cleanup", async () => {
