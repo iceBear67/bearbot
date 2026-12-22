@@ -640,8 +640,10 @@ export const SessionPage: React.FC = () => {
 
   const liveStatusLine = useMemo(() => {
     if (!live || live.phase === "idle") return "主会话空闲 · 等待来自 IM 频道或控制台的新消息";
-    if (live.phase === "tool_running" && live.activeTool) {
-      return `正在执行工具 ${live.activeTool.toolName} · ${formatMs(activeToolElapsed)}`;
+    if (live.phase === "tool_running") {
+      return live.activeTool
+        ? `正在执行工具 ${live.activeTool.toolName} · ${formatMs(activeToolElapsed)}`
+        : "正在执行工具...";
     }
     if (live.phase === "responding") return "正在生成回复...";
     if (live.phase === "compacting") return "正在压缩会话上下文...";

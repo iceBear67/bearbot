@@ -95,13 +95,16 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
   if (!socketPath || isTrial || disabled) return;
 
   let lastWarnAt = 0;
-  const postAsync = (path: string, body: unknown): void => {
-    let payload: string;
-    try {
-      payload = JSON.stringify(body);
-    } catch {
-      return;
-    }
+  const liveQueue: string[] = [];
+  let liveInFlight = false;
+
+  const sendPost = (path: string, payload: string, onDone?: () => void): void => {
+    let finished = false;
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      onDone?.();
+    };
     const req = httpRequest(
       {
         socketPath,
@@ -115,6 +118,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
       },
       (res) => {
         res.resume();
+        res.on("end", finish);
+        res.on("error", finish);
       },
     );
     req.on("timeout", () => req.destroy());
@@ -124,8 +129,34 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
         lastWarnAt = now;
         process.stderr.write(`bearbot-telemetry：上报 ${path} 失败（不影响运行）：${err.message}\n`);
       }
+      finish();
     });
     req.end(payload);
+  };
+
+  const drainLiveQueue = (): void => {
+    if (liveInFlight || liveQueue.length === 0) return;
+    const payload = liveQueue.shift()!;
+    liveInFlight = true;
+    sendPost("/v1/telemetry/live", payload, () => {
+      liveInFlight = false;
+      drainLiveQueue();
+    });
+  };
+
+  const postAsync = (path: string, body: unknown): void => {
+    let payload: string;
+    try {
+      payload = JSON.stringify(body);
+    } catch {
+      return;
+    }
+    if (path === "/v1/telemetry/live") {
+      liveQueue.push(payload);
+      drainLiveQueue();
+      return;
+    }
+    sendPost(path, payload);
   };
 
   let provider = "";
@@ -312,38 +343,32 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     currentPhase = "idle";
-    syncContext(ctx, "context");
+    toolStarts.clear();
+    assistantMsgStart = 0;
+    syncContext(ctx, "state");
   });
 
   pi.on("model_select", (event, ctx) => {
     provider = event.model.provider;
     modelId = event.model.id;
+    if (ctx.isIdle()) currentPhase = "idle";
     syncContext(ctx, "context");
   });
 
   pi.on("thinking_level_select", (event, ctx) => {
     thinkingLevel = event.level;
+    if (ctx.isIdle()) currentPhase = "idle";
     syncContext(ctx, "context");
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
-    const t = ensureTurn();
+    ensureTurn();
     if (ctx.model) {
       provider = ctx.model.provider;
       modelId = ctx.model.id;
     }
     if (ctx.thinkingLevel) thinkingLevel = ctx.thinkingLevel;
-    currentPhase = "thinking";
     thinkingBuf = "";
-    postAsync("/v1/telemetry/live", {
-      ts: Date.now(),
-      kind: "state",
-      phase: "thinking",
-      threadId: t.threadId,
-      provider,
-      modelId,
-      thinkingLevel,
-    });
   });
 
   pi.on("agent_start", () => {
@@ -502,11 +527,12 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
     toolStarts.delete(event.toolCallId);
     const dur = typeof event.durationMs === "number" ? event.durationMs : started ? Math.max(0, now - started) : 0;
     if (turn) turn.toolMs += dur;
-    currentPhase = "thinking";
+    const nextPhase = toolStarts.size > 0 ? "tool_running" : "thinking";
+    currentPhase = nextPhase;
     postAsync("/v1/telemetry/live", {
       ts: now,
       kind: "tool_end",
-      phase: "thinking",
+      phase: nextPhase,
       threadId: turn?.threadId ?? "",
       toolCallId: event.toolCallId,
       toolName: event.toolName,
