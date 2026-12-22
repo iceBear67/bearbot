@@ -260,12 +260,12 @@ type connSession struct {
 	snapshot *vault.Snapshot
 }
 
-func (c *connSession) Snapshot() *vault.Snapshot { return c.snapshot }
+func (c *connSession) Snapshot() *vault.Snapshot     { return c.snapshot }
 func (c *connSession) Audit(credential, host string) { c.server.auditUsage(credential, host) }
-func (c *connSession) Prefix() []byte            { return c.prefix }
-func (c *connSession) ClientConn() net.Conn      { return c.conn }
-func (c *connSession) OriginalDst() Addr         { return c.dst }
-func (c *connSession) Writer() io.Writer         { return c.conn }
+func (c *connSession) Prefix() []byte                { return c.prefix }
+func (c *connSession) ClientConn() net.Conn          { return c.conn }
+func (c *connSession) OriginalDst() Addr             { return c.dst }
+func (c *connSession) Writer() io.Writer             { return c.conn }
 
 func (c *connSession) Reader() io.Reader {
 	if len(c.prefix) == 0 {
@@ -315,10 +315,12 @@ func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrP
 	}
 	firstByte := first[0]
 	prefix := []byte{firstByte}
+	var sniffedHost string
 
 	if firstByte == tlsRecordTypeHandshake {
-		raw, _, _ := readTLSClientHello(client, firstByte, s.maxClientHelloSize)
+		raw, hello, _ := readTLSClientHello(client, firstByte, s.maxClientHelloSize)
 		prefix = raw
+		sniffedHost = hello.normalizedSNI()
 	} else if firstByte >= 'A' && firstByte <= 'Z' {
 		lineBuf := make([]byte, 4096)
 		for bytes.IndexByte(prefix, '\n') < 0 && len(prefix) <= s.maxHeaderBytes {
@@ -344,7 +346,13 @@ func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrP
 		return err
 	}
 	session := &connSession{Context: ctx, server: s, prefix: prefix, conn: client, dst: dst, snapshot: snap}
-	return s.dispatcher.Serve(session, session)
+	if err := s.dispatcher.Serve(session, session); err != nil {
+		if sniffedHost != "" {
+			return fmt.Errorf("主机 %s：%w", sniffedHost, err)
+		}
+		return err
+	}
+	return nil
 }
 
 type closeWriter interface {

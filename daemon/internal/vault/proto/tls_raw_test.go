@@ -3,11 +3,13 @@ package proto
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -471,4 +473,31 @@ func TestLocalWebSocketUpgradeTunnel(t *testing.T) {
 		t.Fatal("二进制隧道数据不一致")
 	}
 	_ = conn.Close()
+}
+
+func TestServeConnIncludesSniffedHostnameOnError(t *testing.T) {
+	pki := newTestPKI(t)
+	snap := mustSnapshot(t, 1)
+	srv, _ := newProxyForTest(t, pki, snap, nil)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := netip.MustParseAddrPort(ln.Addr().String())
+	_ = ln.Close()
+
+	client, server := net.Pipe()
+	go func() {
+		defer client.Close()
+		_, _ = client.Write(buildClientHelloRecords("unreachable.example.test", []string{"http/1.1"}, 0))
+	}()
+
+	err = srv.ServeConn(context.Background(), server, closedAddr)
+	if err == nil {
+		t.Fatal("期望 ServeConn 返回连接失败错误")
+	}
+	if !strings.Contains(err.Error(), "unreachable.example.test") {
+		t.Fatalf("错误信息未包含探测到的主机名：%v", err)
+	}
 }
