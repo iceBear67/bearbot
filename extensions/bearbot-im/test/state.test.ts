@@ -107,6 +107,8 @@ describe("prompt templates", () => {
     expect(disabled).toContain("只检查对 `CLASSIFIER.md` 的修改");
     expect(disabled).not.toContain("在执行前都要经过 classifier 检查");
     expect(enabled).toContain("git --git-dir=/p/bearbot/snapshots.git --work-tree=/ log");
+    expect(enabled).toContain("task_run");
+    expect(enabled).toContain("subagent_list");
     expect(enabled).not.toMatch(/\{\{/);
   });
 

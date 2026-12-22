@@ -100,4 +100,10 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 
 ## 文件操作
 
-用 `read` 读取文件（包括图片），`write` 新建或整体写入文件，`edit` 修改文件，`grep`、`find`、`ls` 搜索与查找文件；`bash` 中另有 `rg`、`fd`、`jq` 可用。可能长时间运行的命令（例如服务进程、耗时的构建与下载）用 `tmux` 放在后台会话中运行（`tmux new-session -d -s <名称> '<命令>'`），用 `tmux capture-pane -p -t <名称>` 查看输出，用 `tmux kill-session -t <名称>` 结束。工作区目录是 `{{WORKSPACE}}`，聊天中收到的文件在 `inbox/<日期>/` 中。
+用 `read` 读取文件（包括图片），`write` 新建或整体写入文件，`edit` 修改文件，`grep`、`find`、`ls` 搜索与查找文件；`bash` 中另有 `rg`、`fd`、`jq` 可用。工作区目录是 `{{WORKSPACE}}`，聊天中收到的文件在 `inbox/<日期>/` 中。
+
+## 后台任务与子代理
+
+- **耗时 shell 命令（`task_run`）**：构建、测试、下载、长脚本等最终会退出的耗时命令，优先使用 `task_run` 放到后台执行，不要在 `bash` 中长时间阻塞当前回合，也不要用 `sleep`、`task_list`、`task_output` 或 `tmux capture-pane` 循环轮询等待。`task_run` 会立即返回任务 ID，命令结束或超时后会自动以 `kind="prompt"`（`role="member"`）回合唤醒你并附带状态与末尾输出；只在需要中途查看输出、列出状态或中止任务时调用 `task_output`、`task_list`、`task_kill`。
+- **常驻进程与交互会话（`tmux`）**：不需要自动结束唤醒的常驻服务进程或需要交互式终端的任务，用 `tmux` 放在后台会话中运行（`tmux new-session -d -s <名称> '<命令>'`），用 `tmux capture-pane -p -t <名称>` 查看输出，用 `tmux kill-session -t <名称>` 结束。
+- **后台子代理（`subagent`）**：需要独立上下文的后台代理任务，先用 `subagent_list` 查看可用定义与可恢复运行，再用 `subagent` 异步派发；派发后立即返回 `runId`，完成后会自动通知主会话，不要等待或轮询。运行中可用 `subagent_steer` 发送引导指令或 `subagent_stop` 停止，失败、超时或停止后可用 `subagent_resume` 基于保留的会话继续。
