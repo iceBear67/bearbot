@@ -506,19 +506,51 @@ func (s *Server) UIHandler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		sessionEvents, err := s.Sup.RecoverySessionEvents(id, 500)
-		if err != nil {
-			return nil, err
-		}
+		q := r.URL.Query()
 		logLines, _ := proc.TailFile(s.Paths.RecoveryLog(id), 300)
 		if logLines == nil {
 			logLines = []string{}
 		}
-		return map[string]any{
+		limit := parseIntParam(q.Get("limit"), 500, 1, agent.SessionEventsMaxLimit)
+		maxBytes := int64(parseIntParam(q.Get("maxBytes"), agent.SessionEventsDefaultMaxBytes, 1, agent.SessionEventsMaxBytes))
+		after, err := parseOptionalInt64Param(q.Get("after"))
+		if err != nil {
+			return nil, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
+		}
+		before, err := parseOptionalInt64Param(q.Get("before"))
+		if err != nil {
+			return nil, badRequest("before 必须是非负整数，收到 %q", q.Get("before"))
+		}
+		if after != nil && before != nil {
+			return nil, badRequest("after 与 before 不能同时指定")
+		}
+		page, err := s.Sup.RecoverySessionEventsPage(id, agent.SessionEventsQuery{
+			SessionID: id,
+			Limit:     limit,
+			MaxBytes:  maxBytes,
+			After:     after,
+			Before:    before,
+		})
+		if err != nil {
+			return nil, err
+		}
+		resp := map[string]any{
 			"incident":       rec,
-			"recoveryEvents": sessionEvents,
+			"recoveryEvents": page.Events,
 			"recoveryLog":    logLines,
-		}, nil
+			"startOffset":    page.StartOffset,
+			"nextOffset":     page.NextOffset,
+			"hasMore":        page.HasMore,
+			"reset":          page.Reset,
+		}
+		if q.Get("includeLive") != "0" || page.Reset {
+			var live any
+			if s.RecoveryLive != nil {
+				live = s.RecoveryLive.Snapshot(id)
+			}
+			resp["recoveryLive"] = live
+		}
+		return resp, nil
 	}))
 	mux.HandleFunc("POST /ctl/v1/repair", uiDecode(s, func(_ *http.Request, b struct {
 		Note  string `json:"note"`

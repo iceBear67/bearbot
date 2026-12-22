@@ -27,22 +27,23 @@ import (
 )
 
 type Server struct {
-	Sup       *agent.Supervisor
-	Gateway   *gateway.Supervisor
-	Vault     *vault.Runtime
-	Telemetry *telemetry.Store
-	Live      *telemetry.LiveState
-	Subagents *subagent.Store
-	Sysmon    *sysmon.Monitor
-	UIHub     *ui.Hub
-	UIAuth    *ui.AuthManager
-	UIRuntime *ui.Runtime
-	Users     *layout.Users
-	Paths     layout.Paths
-	Config    *config.Config
-	Log       *slog.Logger
-	DaemonLog *proc.LogWriter
-	Ctx       context.Context // daemon lifetime so lost connections do not interrupt operations (DESIGN 3)
+	Sup          *agent.Supervisor
+	Gateway      *gateway.Supervisor
+	Vault        *vault.Runtime
+	Telemetry    *telemetry.Store
+	Live         *telemetry.LiveState
+	RecoveryLive *RecoveryLiveTracker
+	Subagents    *subagent.Store
+	Sysmon       *sysmon.Monitor
+	UIHub        *ui.Hub
+	UIAuth       *ui.AuthManager
+	UIRuntime    *ui.Runtime
+	Users        *layout.Users
+	Paths        layout.Paths
+	Config       *config.Config
+	Log          *slog.Logger
+	DaemonLog    *proc.LogWriter
+	Ctx          context.Context // daemon lifetime so lost connections do not interrupt operations (DESIGN 3)
 }
 
 func ListenUnix(path string, mode os.FileMode, uid, gid uint32, users *layout.Users) (*net.UnixListener, error) {

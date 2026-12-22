@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/recovery"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
@@ -192,16 +193,29 @@ func (m *Manager) prepareAndStartRecovery(ctx context.Context, id string, checkC
 	rp, err := recovery.Start(ctx, recovery.Options{
 		Paths: h.Paths, Users: h.Users, Config: h.Config, Node: h.Node,
 		IncidentID: id, Log: m.RecoveryLog(id), Logger: h.Logger,
+		OnEvent: func(ev pirpc.Event) {
+			if h.OnRecoveryEvent != nil {
+				h.OnRecoveryEvent(id, ev)
+			}
+		},
 	})
 	if err != nil {
 		return nil, err
+	}
+	if h.OnRecoveryEvent != nil {
+		h.OnRecoveryEvent(id, pirpc.Event{Type: "recovery_start", At: time.Now()})
 	}
 	h.Logger.Info("recovery process started", "incident", id, "pid", rp.PID())
 	return rp, nil
 }
 
 func (m *Manager) stopRecovery(rp *recovery.Process) error {
-	if err := rp.Close(); err != nil {
+	id := rp.IncidentID()
+	err := rp.Close()
+	if m.h.OnRecoveryEvent != nil {
+		m.h.OnRecoveryEvent(id, pirpc.Event{Type: "recovery_stop", At: time.Now()})
+	}
+	if err != nil {
 		return fmt.Errorf("停止 recovery 进程失败：%w", err)
 	}
 	return recovery.RemoveProfile(m.h.Paths)

@@ -623,6 +623,13 @@ func (s *Supervisor) RecoverySessionEvents(incidentID string, limit int) ([]json
 	return readSessionJSONL(s.paths.RecoverySessionsDir, incidentID, limit)
 }
 
+func (s *Supervisor) RecoverySessionEventsPage(incidentID string, q SessionEventsQuery) (SessionEventsPage, error) {
+	if !incident.ValidID(incidentID) {
+		return SessionEventsPage{}, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", incidentID)
+	}
+	return readSessionJSONLPage(s.paths.RecoverySessionsDir, incidentID, q)
+}
+
 func findSessionJSONL(dir, sessionID string) (string, error) {
 	if sessionID == "" || strings.ContainsAny(sessionID, "/\\\x00") || strings.Contains(sessionID, "..") {
 		return "", nil

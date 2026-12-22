@@ -140,6 +140,7 @@ type Options struct {
 	Node, IncidentID string
 	Log              *proc.LogWriter
 	Logger           *slog.Logger
+	OnEvent          func(pirpc.Event)
 }
 
 type Process struct {
@@ -190,6 +191,9 @@ func (rp *Process) onEvent(ev pirpc.Event) {
 			rp.opts.Logger.Error("write recovery log", "err", err)
 		}
 	}
+	if rp.opts.OnEvent != nil {
+		rp.opts.OnEvent(ev)
+	}
 	var settled *TurnEnd
 	rp.mu.Lock()
 	if end, ok := ev.AssistantMessageEnd(); ok {
@@ -218,6 +222,7 @@ func (rp *Process) onEvent(ev pirpc.Event) {
 	}
 }
 
+func (rp *Process) IncidentID() string        { return rp.opts.IncidentID }
 func (rp *Process) PID() int                  { return rp.p.PID() }
 func (rp *Process) Done() <-chan struct{}     { return rp.p.Done() }
 func (rp *Process) Exit() proc.ExitStatus     { return rp.p.Exit() }

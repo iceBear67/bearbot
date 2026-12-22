@@ -15,6 +15,7 @@ import (
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/layout"
+	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
@@ -90,6 +91,7 @@ type Supervisor struct {
 	pendingRollbacks map[*pendingRollback]struct{}
 	rollbacks        uint64
 	onStateChange    func(wire.AgentState, string)
+	onRecoveryEvent  func(string, pirpc.Event)
 }
 
 func New(o Options) *Supervisor {
@@ -127,6 +129,7 @@ func New(o Options) *Supervisor {
 			}
 			return s.abortAndStop(ap)
 		},
+		OnRecoveryEvent: s.emitRecoveryEvent,
 	})
 	return s
 }
@@ -141,6 +144,21 @@ func (s *Supervisor) SetOnStateChange(fn func(wire.AgentState, string)) {
 	s.mu.Lock()
 	s.onStateChange = fn
 	s.mu.Unlock()
+}
+
+func (s *Supervisor) SetOnRecoveryEvent(fn func(incidentID string, ev pirpc.Event)) {
+	s.mu.Lock()
+	s.onRecoveryEvent = fn
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) emitRecoveryEvent(incidentID string, ev pirpc.Event) {
+	s.mu.Lock()
+	fn := s.onRecoveryEvent
+	s.mu.Unlock()
+	if fn != nil {
+		fn(incidentID, ev)
+	}
 }
 
 // SetStateForTest 直接设置监督器当前状态，供跨包接口测试构造指定状态；不触发状态事件与回调。

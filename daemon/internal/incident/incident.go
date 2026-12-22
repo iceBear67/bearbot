@@ -13,6 +13,7 @@ import (
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/layout"
+	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
@@ -87,20 +88,21 @@ func (f *Failure) Text() string {
 }
 
 type Host struct {
-	Paths       layout.Paths
-	Users       *layout.Users
-	Config      *config.Config
-	Repo        *snapshot.Repo
-	Logger      *slog.Logger
-	Node        string
-	State       func() *state.State
-	Update      func(func(*state.State)) error
-	SetWire     func(wire.AgentState, string)
-	Notify      func(string)
-	Check       func(context.Context) (*check.Report, error)
-	LockChanges func(context.Context) (func(), error)
-	StartAgent  func(context.Context, bool) error
-	StopAgent   func(context.Context) error
+	Paths           layout.Paths
+	Users           *layout.Users
+	Config          *config.Config
+	Repo            *snapshot.Repo
+	Logger          *slog.Logger
+	Node            string
+	State           func() *state.State
+	Update          func(func(*state.State)) error
+	SetWire         func(wire.AgentState, string)
+	Notify          func(string)
+	Check           func(context.Context) (*check.Report, error)
+	LockChanges     func(context.Context) (func(), error)
+	StartAgent      func(context.Context, bool) error
+	StopAgent       func(context.Context) error
+	OnRecoveryEvent func(incidentID string, ev pirpc.Event)
 }
 
 type Outcome int
