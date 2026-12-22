@@ -89,6 +89,8 @@ const definition = (patch: Partial<SubagentDefinition> = {}): SubagentDefinition
   inheritSkills: false,
   defaultContext: "fresh",
   timeoutMs: null,
+  transport: "pi",
+  acp: null,
   ...patch,
 });
 

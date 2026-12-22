@@ -16,7 +16,7 @@ Several other documents repeat parts of DESIGN.md for different readers. A chang
 | `skills/bearbot-extension-dev/SKILL.md` | the agent, when it writes extensions | the SDK API (DESIGN 8), check and apply (5.6, 9) |
 | `skills/bearbot-recovery/SKILL.md` | the recovery agent | the repair flow (DESIGN 5.7, 10) |
 | `extensions/bearbot-im/prompt/*.md` | the model, in every turn | the turn text (DESIGN 7.3), roles (7.4), btw (7.11) |
-| `extensions/bearbot-subagent/` | the agent and administrators | markdown subagent definitions (legacy pi-subagents fields `skills`/`thinking`/`systemPromptMode`/`inheritProjectContext`/`inheritSkills`/`defaultContext`, `mcp:` tool aliases), tool inheritance/deny rules and per-dispatch `extraTools`, 5-hour default timeout, resumable persisted sessions, completion notifications via `bearbot.prompt`, Web UI subagents page (DESIGN 7.12, `UI_DESIGN.md`) |
+| `extensions/bearbot-subagent/` | the agent and administrators | markdown subagent definitions (legacy pi-subagents fields `skills`/`thinking`/`systemPromptMode`/`inheritProjectContext`/`inheritSkills`/`defaultContext`, `mcp:` tool aliases), `transport: acp` external-command ACP backend (`command`/`args`/`cwd`/`env`, host tools via MCP-over-ACP or stdio bridge plus `contact_supervisor`, no inherited builtins), tool inheritance/deny rules and per-dispatch `extraTools`, 5-hour default timeout, resumable persisted sessions (`backend`/`acpSessionId`), completion notifications via `bearbot.prompt`, Web UI subagents page (DESIGN 7.12, `UI_DESIGN.md`, `docs/subagent-acp-workflow.md`) |
 | `README.md` | administrators | `/bb` and `!` commands, configuration, vault setup and commands |
 | this file | Claude Code | the architecture summary below |
 

@@ -18,8 +18,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { BUILTIN_TOOL_NAMES, FORBIDDEN_SUBAGENT_TOOLS, resolveSubagentTools, type SubagentDefinition } from "./definitions.ts";
-import { statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
+import { buildAcpFreshResumePrompt, statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
 import type { SubagentEvent, SubagentReporter } from "./report.ts";
+import { AcpClient, acpStopReasonError, resolveAcpSessionCwd, resolveAcpSpawnCwd, type AcpMcpServerDeclaration } from "./acp.ts";
+import { AcpHostToolset, createAcpHostTools } from "./acp-tools.ts";
 
 /** 与旧 bridge 的兜底一致：没有来源回合时把完成通知发到管理员 TG 私聊。 */
 export const FALLBACK_ORIGIN = "telegram:1084750068";
@@ -64,10 +66,12 @@ export interface SubagentRunDeps {
   workspaceDir: string;
   sessionDir: string;
   parentTools: ExtensionToolContext["tools"];
-  model: NonNullable<ExtensionContext["model"]>;
+  model: ExtensionContext["model"];
   modelRegistry: ExtensionContext["modelRegistry"];
   thinkingLevel: ExtensionContext["thinkingLevel"];
   parentSessionFile: string | null;
+  /** ACP 模式下 contact_supervisor 向父会话发消息的回调。 */
+  contactSupervisor?: (message: string, info: { runId: string; agent: string; origin: string }) => Promise<void> | void;
 }
 
 export interface SubagentRunInit {
@@ -83,6 +87,8 @@ export interface SubagentRunInit {
   resumeRecord?: RunRecord;
   sessionManager?: SessionManager;
   prompt?: string;
+  /** 恢复时的可选补充指令（ACP 不支持 session/load/resume 而新建会话时写入继续提示）。 */
+  resumeInstruction?: string;
 }
 
 function truncateText(value: string, max: number): string {
@@ -119,6 +125,48 @@ function summarizeResult(result: unknown): string {
   } catch {
     return "";
   }
+}
+
+function acpContentText(content: unknown): string {
+  if (typeof content === "object" && content !== null) {
+    const block = content as { type?: unknown; text?: unknown };
+    if (block.type === "text" && typeof block.text === "string") return block.text;
+    if (block.type === "resource_link" && typeof (content as { uri?: unknown }).uri === "string") {
+      return `[resource] ${(content as { uri: string }).uri}`;
+    }
+  }
+  if (Array.isArray(content)) {
+    return content.map((item) => acpContentText(item)).join("");
+  }
+  return "";
+}
+
+function summarizeAcpToolUpdate(update: Record<string, unknown>): string {
+  const rawOutput = update.rawOutput;
+  if (rawOutput !== undefined && rawOutput !== null) {
+    try { return truncateText(typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput), RESULT_MAX_CHARS); } catch { /* ignore */ }
+  }
+  const content = update.content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item !== "object" || item === null) continue;
+      const record = item as Record<string, unknown>;
+      if (record.type === "content" && record.content !== undefined) {
+        const text = acpContentText(record.content);
+        if (text !== "") parts.push(text);
+      } else if (record.type === "diff" && typeof record.path === "string") {
+        parts.push(`diff: ${record.path}`);
+      } else if (record.type === "terminal" && typeof record.terminalId === "string") {
+        parts.push(`terminal: ${record.terminalId}`);
+      } else {
+        const text = acpContentText(item);
+        if (text !== "") parts.push(text);
+      }
+    }
+    if (parts.length > 0) return truncateText(parts.join("\n"), RESULT_MAX_CHARS);
+  }
+  return "";
 }
 
 export function parsePositiveMs(value: unknown): number | null {
@@ -176,6 +224,7 @@ export function writeRunArtifact(
     `# 子代理运行 ${record.runId}`,
     "",
     `- 定义：${record.agent}`,
+    `- 后端：${record.backend === "acp" ? "ACP" : "pi"}`,
     `- 状态：${statusLabel(info.status)}`,
     `- 来源：${record.origin || "—"}`,
     `- 工作目录：${record.cwd || "—"}`,
@@ -184,6 +233,7 @@ export function writeRunArtifact(
     `- 统计：${record.turns} 轮，${record.toolCalls} 次工具调用，${record.totalTokens} tokens`,
     `- 恢复次数：${record.resumeCount}`,
     `- 会话：${record.sessionId}（${record.sessionFile}）`,
+    ...(record.acpSessionId ? [`- ACP 会话：${record.acpSessionId}`] : []),
     "",
     "## 任务",
     "",
@@ -365,11 +415,15 @@ export class SubagentRun {
   private readonly reporter: SubagentReporter;
   private readonly onComplete: (completion: SubagentCompletion) => void;
   private readonly onSettled: ((runId: string) => void) | null;
-  private readonly sessionManager: SessionManager;
+  private readonly sessionManager: SessionManager | null;
   private readonly promptText: string;
   private readonly resumeRecord: RunRecord | null;
+  private readonly resumeInstruction: string | null;
   private readonly abortController = new AbortController();
   private session: AgentSession | null = null;
+  private acpClient: AcpClient | null = null;
+  private acpHostToolset: AcpHostToolset | null = null;
+  private acpSessionId: string | null;
   private sessionFile: string;
   private disposed = false;
   private completed = false;
@@ -392,31 +446,46 @@ export class SubagentRun {
     this.onSettled = init.onSettled ?? null;
     this.timeoutMs = init.timeoutMs;
     this.resumeRecord = init.resumeRecord ?? null;
+    this.resumeInstruction = init.resumeInstruction?.trim() ?? null;
     this.runId = init.resumeRecord?.runId ?? `sa-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
     this.sessionId = init.resumeRecord?.sessionId ?? subagentSessionId(this.runId);
+    this.acpSessionId = init.resumeRecord?.acpSessionId ?? null;
     this.turns = init.resumeRecord?.turns ?? 0;
     this.toolCalls = init.resumeRecord?.toolCalls ?? 0;
     this.totalTokens = init.resumeRecord?.totalTokens ?? 0;
     this.resumeCount = init.resumeRecord ? init.resumeRecord.resumeCount + 1 : 0;
     this.startedAt = init.resumeRecord?.startedAt ?? Date.now();
-    this.sessionManager = init.sessionManager ?? SessionManager.create(init.deps.cwd, init.deps.sessionDir, {
-      id: this.sessionId,
-      ...(init.deps.parentSessionFile ? { parentSession: init.deps.parentSessionFile } : {}),
-    });
-    this.sessionFile = this.sessionManager.getSessionFile() ?? "";
+    if (init.sessionManager) {
+      this.sessionManager = init.sessionManager;
+      this.sessionFile = init.sessionManager.getSessionFile() ?? "";
+    } else if (init.def.transport === "acp" && init.resumeRecord?.sessionFile && existsSync(init.resumeRecord.sessionFile)) {
+      this.sessionManager = null;
+      this.sessionFile = init.resumeRecord.sessionFile;
+    } else {
+      const manager = SessionManager.create(init.deps.cwd, init.deps.sessionDir, {
+        id: this.sessionId,
+        ...(init.deps.parentSessionFile ? { parentSession: init.deps.parentSessionFile } : {}),
+      });
+      this.sessionManager = init.def.transport === "acp" ? null : manager;
+      this.sessionFile = manager.getSessionFile() ?? "";
+    }
     this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId);
   }
 
   start(toolNames: string[]): void {
     this.persistRecord({ status: "running" });
     const kind = this.resumeCount > 0 ? "resumed" : "started";
-    const thinkingLevel = resolveSubagentThinking(this.def, this.deps.thinkingLevel);
+    const thinkingLevel = this.def.transport === "acp" ? undefined : resolveSubagentThinking(this.def, this.deps.thinkingLevel);
+    const modelFields = this.def.transport === "acp"
+      ? { provider: "acp" }
+      : this.deps.model
+        ? { provider: this.deps.model.provider, model: this.deps.model.id }
+        : {};
     this.reporter.publish(this.event(kind, {
       agent: this.def.name,
       task: this.task,
       origin: this.origin,
-      provider: this.deps.model.provider,
-      model: this.deps.model.id,
+      ...modelFields,
       ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
       sessionFile: this.sessionFile,
       artifactPath: artifactRelativePath(this.runId),
@@ -443,6 +512,9 @@ export class SubagentRun {
     }
     if (!this.abortController.signal.aborted) this.abortController.abort(new Error(reason));
     if (this.session) void this.session.abort().catch(() => {});
+    if (this.acpClient && this.acpSessionId) {
+      try { this.acpClient.cancel(this.acpSessionId); } catch { /* ignore */ }
+    }
   }
 
   /** 会话关闭时立即收尾：标记 stopped、写记录与产物，不再向主会话发通知。 */
@@ -464,6 +536,14 @@ export class SubagentRun {
     if (this.session) {
       this.session.dispose();
       this.session = null;
+    }
+    if (this.acpHostToolset) {
+      void this.acpHostToolset.stop().catch(() => {});
+      this.acpHostToolset = null;
+    }
+    if (this.acpClient) {
+      this.acpClient.dispose();
+      this.acpClient = null;
     }
   }
 
@@ -498,6 +578,8 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRelativePath(this.runId),
+      ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
+      ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
       ...patch,
     };
     try {
@@ -509,6 +591,10 @@ export class SubagentRun {
   }
 
   private async execute(toolNames: string[]): Promise<void> {
+    if (this.def.transport === "acp") {
+      await this.executeAcp(toolNames);
+      return;
+    }
     let finalText = "";
     let thinkingBuf = "";
     let textBuf = "";
@@ -555,6 +641,8 @@ export class SubagentRun {
     };
 
     try {
+      if (!this.deps.model) throw new Error("agent 当前没有选择模型，无法运行 pi 子代理");
+      if (!this.sessionManager) throw new Error("pi 子代理缺少会话管理器");
       const { loader, missingSkills } = await createSubagentResourceLoader(this.def, this.deps);
       if (missingSkills.length > 0) {
         process.stderr.write(`bearbot-subagent：定义 ${this.def.name} 引用的技能不存在：${missingSkills.join(", ")}\n`);
@@ -654,6 +742,243 @@ export class SubagentRun {
     }
   }
 
+  private async executeAcp(hostToolNames: string[]): Promise<void> {
+    const def = this.def;
+    const acpConfig = def.acp;
+    if (!acpConfig) {
+      this.finish("failed", { error: "ACP 定义缺少 command/args 等启动配置", notify: !this.disposed });
+      return;
+    }
+    let client: AcpClient | null = null;
+    let toolset: AcpHostToolset | null = null;
+    let bridgeClose: (() => void) | null = null;
+    let finalText = "";
+    let messageText = "";
+    let currentMessageId: string | null = null;
+    let thinkingBuf = "";
+    let textBuf = "";
+    let lastThinkingPush = 0;
+    let lastTextPush = 0;
+    let thinkingTimer: NodeJS.Timeout | null = null;
+    let textTimer: NodeJS.Timeout | null = null;
+    const toolNames = new Map<string, string>();
+    const endedTools = new Set<string>();
+
+    const clearTimers = (): void => {
+      if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
+      if (textTimer) { clearTimeout(textTimer); textTimer = null; }
+    };
+    const pushThinking = (): void => {
+      if (thinkingTimer) { clearTimeout(thinkingTimer); thinkingTimer = null; }
+      lastThinkingPush = Date.now();
+      if (thinkingBuf !== "") this.reporter.publish(this.event("thinking", { text: truncateText(thinkingBuf, MAX_EVENTS_TEXT) }));
+    };
+    const pushText = (): void => {
+      if (textTimer) { clearTimeout(textTimer); textTimer = null; }
+      lastTextPush = Date.now();
+      if (textBuf !== "") this.reporter.publish(this.event("text", { text: truncateText(textBuf, MAX_EVENTS_TEXT) }));
+    };
+    const scheduleThinking = (): void => {
+      const now = Date.now();
+      const elapsed = now - lastThinkingPush;
+      if (elapsed >= THOUGHT_THROTTLE_MS) pushThinking();
+      else if (!thinkingTimer) {
+        thinkingTimer = setTimeout(pushThinking, THOUGHT_THROTTLE_MS - elapsed);
+        thinkingTimer.unref();
+      }
+    };
+    const scheduleText = (): void => {
+      const now = Date.now();
+      const elapsed = now - lastTextPush;
+      if (textBuf !== "" && elapsed >= TEXT_THROTTLE_MS) pushText();
+      else if (!textTimer && textBuf !== "") {
+        textTimer = setTimeout(pushText, Math.max(0, TEXT_THROTTLE_MS - elapsed));
+        textTimer.unref();
+      }
+    };
+    const flushBuffers = (): void => {
+      if (thinkingBuf !== "") pushThinking();
+      if (textBuf !== "") pushText();
+    };
+    const beginNewMessage = (): void => {
+      flushBuffers();
+      if (messageText.trim() !== "") finalText = messageText.trim();
+      messageText = "";
+      thinkingBuf = "";
+      textBuf = "";
+      this.turns += 1;
+    };
+    const recordToolEnd = (toolCallId: string, update: Record<string, unknown>): void => {
+      if (toolCallId === "" || endedTools.has(toolCallId)) return;
+      endedTools.add(toolCallId);
+      const toolName = toolNames.get(toolCallId)
+        ?? (typeof update.name === "string" && update.name !== "" ? update.name : null)
+        ?? (typeof update.title === "string" && update.title !== "" ? update.title : null)
+        ?? toolCallId;
+      const status = typeof update.status === "string" ? update.status : "";
+      flushBuffers();
+      this.reporter.publish(this.event("tool_end", {
+        toolCallId,
+        toolName: toolName || toolCallId,
+        resultPreview: summarizeAcpToolUpdate(update),
+        isError: status === "failed" || status === "cancelled",
+      }));
+    };
+
+    const onUpdate = (update: Record<string, unknown>, replaying: boolean): void => {
+      if (replaying) return;
+      const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+      if (kind === "agent_thought_chunk") {
+        const chunk = acpContentText(update.content);
+        if (chunk !== "") {
+          thinkingBuf = truncateText(thinkingBuf + chunk, MAX_EVENTS_TEXT);
+          scheduleThinking();
+        }
+        return;
+      }
+      if (kind === "agent_message_chunk") {
+        const messageId = typeof update.messageId === "string" ? update.messageId : null;
+        if (currentMessageId === null || (messageId !== null && messageId !== currentMessageId)) {
+          beginNewMessage();
+          currentMessageId = messageId ?? `message-${this.turns}`;
+        }
+        const chunk = acpContentText(update.content);
+        if (chunk !== "") {
+          messageText += chunk;
+          textBuf = truncateText(messageText, MAX_EVENTS_TEXT);
+          scheduleText();
+        }
+        return;
+      }
+      if (kind === "tool_call") {
+        const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+        if (toolCallId === "") return;
+        const toolName = typeof update.name === "string" && update.name !== ""
+          ? update.name
+          : typeof update.title === "string" && update.title !== ""
+            ? update.title
+            : typeof update.kind === "string" && update.kind !== "" ? update.kind : toolCallId;
+        toolNames.set(toolCallId, toolName);
+        this.toolCalls += 1;
+        flushBuffers();
+        this.reporter.publish(this.event("tool_start", {
+          toolCallId,
+          toolName,
+          argsSummary: summarizeArgs(update.rawInput),
+        }));
+        const status = typeof update.status === "string" ? update.status : "";
+        if (status === "completed" || status === "failed" || status === "cancelled") recordToolEnd(toolCallId, update);
+        return;
+      }
+      if (kind === "tool_call_update") {
+        const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+        if (toolCallId === "") return;
+        if (typeof update.name === "string" && update.name !== "" && !toolNames.has(toolCallId)) toolNames.set(toolCallId, update.name);
+        const status = typeof update.status === "string" ? update.status : "";
+        if (status === "completed" || status === "failed" || status === "cancelled") recordToolEnd(toolCallId, update);
+      }
+    };
+
+    try {
+      const sessionCwd = resolveAcpSessionCwd(acpConfig.cwd, this.deps.cwd);
+      const spawnCwd = resolveAcpSpawnCwd(sessionCwd, this.deps.cwd);
+      const hostTools = createAcpHostTools(def, this.deps.parentTools, hostToolNames, {
+        contactSupervisor: this.deps.contactSupervisor
+          ? (message) => this.deps.contactSupervisor!(message, { runId: this.runId, agent: def.name, origin: this.origin })
+          : undefined,
+      });
+      toolset = new AcpHostToolset(hostTools, this.runId);
+      this.acpHostToolset = toolset;
+      client = await AcpClient.connect({
+        command: acpConfig.command,
+        args: acpConfig.args,
+        cwd: spawnCwd,
+        env: acpConfig.env,
+        definitionEnv: acpConfig.env,
+        onUpdate,
+        onMcpMessage: (params) => toolset!.handleAcpMcpMessage(params, this.abortController.signal),
+      });
+      this.acpClient = client;
+      if (this.abortController.signal.aborted) throw new Error(this.stopError ?? "子代理已中止");
+      const capabilities = await client.initialize(undefined, this.abortController.signal);
+      const useAcpMcp = capabilities.agentCapabilities?.mcpCapabilities?.acp === true;
+      let mcpServers: AcpMcpServerDeclaration[];
+      if (useAcpMcp) {
+        mcpServers = [{ type: "acp", name: toolset.serverName, serverId: toolset.serverId }];
+      } else {
+        const bridge = await toolset.startStdioBridge();
+        bridgeClose = bridge.close;
+        mcpServers = [bridge.declaration];
+      }
+      const systemPromptCap = capabilities.agentCapabilities?.sessionCapabilities?.systemPrompt;
+      let systemPromptDecl: Record<string, unknown> | undefined;
+      if (systemPromptCap && def.systemPrompt.trim() !== "") {
+        const mode = def.systemPromptMode === "replace" && systemPromptCap.mode?.override ? "override" : "append";
+        systemPromptDecl = { mode, content: [{ type: "text", text: def.systemPrompt }] };
+      }
+      const sessionParams = {
+        cwd: sessionCwd,
+        mcpServers,
+        ...(systemPromptDecl ? { systemPrompt: systemPromptDecl } : {}),
+      };
+      let promptText = this.promptText;
+      let resumeMode = "new";
+      if (this.resumeRecord) {
+        const record = this.resumeRecord;
+        const canResume = Boolean(capabilities.agentCapabilities?.sessionCapabilities?.resume);
+        const canLoad = capabilities.agentCapabilities?.loadSession === true;
+        if (record.acpSessionId && canResume) {
+          await client.resumeSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
+          this.acpSessionId = record.acpSessionId;
+          resumeMode = "session/resume";
+        } else if (record.acpSessionId && canLoad) {
+          await client.loadSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
+          this.acpSessionId = record.acpSessionId;
+          resumeMode = "session/load";
+        } else {
+          const sessionId = await client.newSession(sessionParams, undefined, this.abortController.signal);
+          this.acpSessionId = sessionId;
+          resumeMode = "fresh";
+          promptText = buildAcpFreshResumePrompt(record, this.resumeInstruction ?? undefined);
+        }
+      } else {
+        const sessionId = await client.newSession(sessionParams, undefined, this.abortController.signal);
+        this.acpSessionId = sessionId;
+      }
+      this.persistRecord({ status: "running" });
+      if (!systemPromptDecl && def.systemPrompt.trim() !== "") {
+        promptText = `<subagent-system-prompt>\n${def.systemPrompt.trim()}\n</subagent-system-prompt>\n\n${promptText}`;
+      }
+      if (this.abortController.signal.aborted) throw new Error(this.stopError ?? "子代理已中止");
+      const result = await client.prompt(this.acpSessionId!, promptText, this.abortController.signal);
+      if (this.stopKind !== null) throw new Error(this.stopError ?? "子代理已中止");
+      if (result.stopReason === "cancelled") throw new Error("ACP 会话被取消");
+      const stopError = acpStopReasonError(result.stopReason);
+      if (stopError) throw new Error(stopError);
+      if (messageText.trim() !== "") finalText = messageText.trim();
+      if (finalText === "") throw new Error("ACP agent 结束时没有文字结果");
+      flushBuffers();
+      void resumeMode;
+      this.finish("completed", { summary: finalText });
+    } catch (error) {
+      clearTimers();
+      const status: Exclude<SubagentStatus, "running"> = this.stopKind ?? "failed";
+      const message = this.stopKind !== null
+        ? this.stopError ?? (error instanceof Error ? error.message : String(error))
+        : error instanceof Error ? error.message : String(error);
+      this.finish(status, { error: message, notify: !this.disposed && status !== "stopped" });
+    } finally {
+      clearTimers();
+      try { bridgeClose?.(); } catch { /* ignore */ }
+      if (toolset) {
+        try { await toolset.stop(); } catch { /* ignore */ }
+      }
+      this.acpHostToolset = null;
+      if (client) client.dispose();
+      this.acpClient = null;
+    }
+  }
+
   private finish(
     status: Exclude<SubagentStatus, "running">,
     info: { summary?: string; error?: string; notify?: boolean },
@@ -684,6 +1009,8 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRel,
+      ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
+      ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
       ...(info.summary === undefined ? {} : { summary: info.summary }),
       ...(info.error === undefined ? {} : { error: info.error }),
     };

@@ -15,7 +15,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | gateway | `gateway/` | 运行 chat-sdk 的 Node 进程。连接各 IM 平台与控制台；处理管理员令牌与 `/bb` 命令；保存管理员、绑定、消息记录（SQLite） |
 | `bearbot-ui` | `ui/` | Go 编写的 Web 控制台进程。通过 `/run/bearbot/ui-ctl.sock` 读取 daemon 状态、凭据库、讨论串与日志，提供 `/ui` 页面、Passkey 与 CLI 一次性令牌认证以及 WebSocket 实时事件 |
 | `bearbot-telemetry` | `extensions/bearbot-telemetry/` | 预装到 agent 进程的遥测扩展（UI 未启用时不采集）。上报模型用量、回合阶段耗时与主会话实时状态 |
-| `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话，完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
+| `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话（同进程 pi 或外部命令启动的 ACP agent），完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
 | recovery 扩展 | `extensions/bearbot-recovery/` | recovery agent 使用的工具：读取故障信息、提交修复报告 |
@@ -327,6 +327,31 @@ timeoutMs: 18000000
 - **恢复与停止**：失败、超时、停止（`subagent_stop`、会话关闭或进程重启遗留的运行）都会保留持久化会话文件与运行元数据（`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`）。主会话用 `subagent_resume` 传入 `runId`（也支持 `subagent-<runId>` 或保留的 `.jsonl` 路径）即可基于已有上下文与工作目录继续执行，保留已完成改动、不重复已完成步骤；可用 `instruction` 追加要求、`timeoutMs` 覆盖本次超时。已完成的运行不能恢复；恢复与停止只能由主会话工具发起（经过 classifier 检查）。
 - **产物与通知**：每次结束会把完整结果/错误与元数据写入工作区的 `subagent-out/<runId>.md`（通知与 UI 中给出路径）；子代理完成、失败或超时时通过 `bearbot.prompt()` 发起普通 `member` 通知回合并按来源合并，不使用 `pi.sendMessage(..., {triggerTurn: true})`，因此不会触发 `bearbot-im` 的 `claimRun` 中止诊断；旧 `subagent-bridge`/pi-subagents 的功能已吸收，不需要同时加载。
 - 子代理运行记录、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、恢复次数、会话与产物路径、流式步骤显示在 Web UI 的「子代理」页面，也可通过 `GET /ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{runId}` 读取。
+
+#### 外部 ACP Agent 子代理
+
+定义里写 `transport: acp` 时，派发会通过外部命令启动一个 ACP agent（例如远程服务器上的开发代理），远程 agent 自己带文件与 shell 工具，宿主不再把 pi 内建工具塞过去：
+
+```markdown
+---
+name: remote-dev
+description: 远程服务器上的 ACP 开发代理
+transport: acp
+command: ssh
+args: ["dev@example.com", "/usr/local/bin/acp-agent", "--stdio"]
+cwd: /srv/app
+env: { ACP_AGENT_MODE: edit }
+tools: deepseek_search, mcp:gitea
+timeoutMs: 7200000
+---
+你在远程服务器 /srv/app 上完成开发交付。
+```
+
+- `transport` 省略或为 `pi` 时保持原来的同进程 pi AgentSession 后端；为 `acp` 时必填非空 `command`（外部命令路径/名称，按 argv 传给 `spawn`，**不经过 shell**），`args` 必须是字符串数组，`cwd` 是 ACP 会话工作目录（相对路径按派发目录解析，子进程本地存在该目录时也作为进程 cwd），`env` 是字符串键值映射。子进程只继承 `PATH`、`HOME`、locale、`TMPDIR`、`XDG_*` 等安全基线变量，再叠加定义里的 `env`；不传递主进程其他环境变量，也不打印 `env` 值或 `args`（`subagent_list` 只显示命令、参数个数和环境变量名）。不要把密钥写进 `command`/`args`（日志无法把它们与普通参数区分），应放在定义 `env` 或外部命令自己的配置里；定义 `env` 值会在 stderr/错误文本里自动脱敏。`inheritTools: true` 在 ACP 模式下报错拒绝。
+- **工具暴露**：ACP 模式只把定义 `tools` 中明确声明的宿主侧工具（支持精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>` 选择器）暴露给远程 agent，并始终附带 `contact_supervisor`（非阻塞地向父会话发消息）。内建工具 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit`/`powershell` 即使写在 `tools` 里也不会暴露（远程 agent 自带），`subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search` 强制剔除，`extraTools` 在 ACP 模式下被拒绝。未声明 `tools` 时只暴露 `contact_supervisor`。
+- **ACP 协议**：宿主实现 ACP v1 over stdio（换行分隔 JSON-RPC 2.0）：`initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`、`session/update`（`agent_thought_chunk`/`agent_message_chunk`/`tool_call`/`tool_call_update` 映射为现有进度事件）、`session/request_permission`（无人值守自动选择 `allow_once`，其次 `allow_always`，否则 cancelled）。事件流、统计、产物仍走 `POST /v1/subagents/event` 与 `subagent-out/<runId>.md`。宿主工具回调优先使用 ACP RFD 草案的 MCP-over-ACP（agent 声明 `mcpCapabilities.acp` 时通过 `mcp/message` 提供 `tools/list`/`tools/call`），不支持时回退到 stdio MCP bridge（`session/new.mcpServers` 里给出本地 bridge 脚本与仅本次有效的回环 HTTP 地址/token）。agent 声明 `sessionCapabilities.systemPrompt` 时定义正文作为系统提示发送，否则在 prompt 前附带。
+- **超时/停止/恢复/通知**：超时或 `subagent_stop` 会发送 `session/cancel` 并关闭子进程，状态记为 `timed_out`/`stopped`，保留运行元数据（含 `acpSessionId`）与产物；成功/失败/超时通知、来源合并与非阻塞唤醒与 pi 后端一致，`contact_supervisor` 则通过普通 `bearbot.prompt()` 回合通知父会话。`subagent_resume` 在 ACP agent 支持 `session/resume` 时优先使用，其次 `loadSession` → `session/load`（重放的历史更新不重复计入统计/事件）；都不支持或原会话未建立时新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，工作区改动保留）。ACP 稳定协议不提供累计 token 数，`totalTokens` 保持 0；需要交互式认证的 agent 需在外部命令/环境中预认证。
+- 开发 → review/verify → 反馈修复的完整 codemode 编排示例与协议限制见 [`docs/subagent-acp-workflow.md`](docs/subagent-acp-workflow.md)。
 
 ## 命令行
 

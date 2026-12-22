@@ -9,6 +9,7 @@ import {
   isMcpToolSelector,
   loadDefinitions,
   normalizeToolSelectors,
+  resolveAcpHostToolsDetailed,
   resolveSubagentToolsDetailed,
   type SubagentDefinition,
 } from "./src/definitions.ts";
@@ -46,6 +47,19 @@ const toolResult = (text: string, details: unknown = undefined) => {
 };
 
 const formatDefinition = (def: SubagentDefinition): string => {
+  if (def.transport === "acp") {
+    const acp = def.acp;
+    const command = acp ? acp.command : "未配置";
+    const args = acp && acp.args.length > 0 ? `（args ${acp.args.length} 项）` : "";
+    const envKeys = acp && Object.keys(acp.env).length > 0 ? `，env: ${Object.keys(acp.env).join(", ")}` : "";
+    const cwd = acp?.cwd ?? "派发目录";
+    const tools = def.tools && def.tools.length > 0
+      ? `宿主工具：${def.tools.join(", ")}（另附 contact_supervisor；远程 agent 自带文件/shell 能力）`
+      : "宿主工具：仅 contact_supervisor（远程 agent 自带文件/shell 能力）";
+    const deny = def.denyTools.length > 0 ? `；禁止：${def.denyTools.join(", ")}` : "";
+    const timeout = def.timeoutMs !== null ? `；超时：${formatTimeout(def.timeoutMs)}` : "";
+    return `- ${def.name}：${def.description}\n  后端：ACP（${command}${args}，cwd: ${cwd}${envKeys}）；${tools}${deny}${timeout}`;
+  }
   const mode = def.inheritTools
     ? `继承主会话工具${def.tools && def.tools.length > 0 ? `（仅允许 ${def.tools.join(", ")}）` : ""}`
     : def.tools && def.tools.length > 0 ? `工具：${def.tools.join(", ")}` : "工具：默认只读（read, grep, find, ls）";
@@ -61,6 +75,14 @@ const formatDefinition = (def: SubagentDefinition): string => {
   const timeout = def.timeoutMs !== null ? `；超时：${formatTimeout(def.timeoutMs)}` : "";
   return `- ${def.name}：${def.description}\n  ${mode}${deny}${skills}${thinking}${promptMode}${context}${timeout}`;
 };
+
+const formatSupervisorContact = (info: { runId: string; agent: string; origin: string }, message: string): string =>
+  [
+    `[ACP 子代理 ${info.agent}（${info.runId}）通过 contact_supervisor 发来消息]`,
+    message,
+    "",
+    "这是后台 ACP 子代理的非阻塞进度/提问消息；请按需告知管理员，或在该子代理结束或停止后用 subagent_resume 传入 instruction 补充指示。",
+  ].join("\n");
 
 /**
  * bearbot-subagent (DESIGN 7.12)：原生后台子代理扩展。
@@ -157,6 +179,17 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     const active = pi.getActiveTools();
     // 同一进程内的父会话工具注册表：active 工具加 ctx.tools 可调用工具（含 deferred 的 mcp__* 工具）。
     const available = [...new Set([...active, ...ctx.tools.map((t) => t.name)])];
+    if (def.transport === "acp") {
+      if (extraTools.length > 0) {
+        throw new Error(`ACP 子代理 ${def.name} 只暴露定义 tools 中明确声明的宿主侧工具，不支持 extraTools`);
+      }
+      const { tools: acpTools, unresolved } = resolveAcpHostToolsDetailed(def, available);
+      if (unresolved.length > 0) {
+        const hint = unresolved.some(isMcpToolSelector) ? "；MCP 工具形如 mcp__<server>__<tool>，请确认父会话已连接对应服务器" : "";
+        throw new Error(`ACP 子代理 ${def.name} 的以下宿主工具选择器没有匹配到父会话工具注册表：${unresolved.join(", ")}${hint}`);
+      }
+      return acpTools;
+    }
     const { tools: toolNames, unresolved } = resolveSubagentToolsDetailed(def, active, available, extraTools);
     if (unresolved.length > 0) {
       const hint = unresolved.some(isMcpToolSelector) ? "；MCP 工具形如 mcp__<server>__<tool>，请确认父会话已连接对应服务器" : "";
@@ -176,7 +209,6 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     ctx: ExtensionToolContext,
     cwd: string,
   ): SubagentRunDeps => {
-    if (!ctx.model) throw new Error("agent 当前没有选择模型，无法派发子代理");
     const sessionDir = sessionDirOf(cwd);
     return {
       cwd,
@@ -188,6 +220,13 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       modelRegistry: ctx.modelRegistry,
       thinkingLevel: ctx.thinkingLevel,
       parentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
+      contactSupervisor: async (message, info) => {
+        await bearbot.prompt({
+          role: "member",
+          origin: info.origin || lastOrigin || FALLBACK_ORIGIN,
+          text: formatSupervisorContact(info, message),
+        });
+      },
     };
   };
 
@@ -204,6 +243,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
     if (running.size >= MAX_RUNS) {
       throw new Error(`同时运行的子代理已达上限 ${MAX_RUNS}，请等待已有子代理完成后再派发`);
+    }
+    if (def.transport === "pi" && !ctx.model) {
+      throw new Error("agent 当前没有选择模型，无法派发 pi 子代理");
     }
     const timeoutMs = resolveTimeoutMs(def, timeoutOverride);
     const deps = buildDeps(ctx, ctx.cwd);
@@ -258,9 +300,6 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (record.status === "completed") {
       throw new Error(`子代理 ${record.runId} 已完成，无需恢复；如需新任务请重新派发`);
     }
-    if (!existsSync(found.sessionFile)) {
-      throw new Error(`子代理 ${record.runId} 的会话文件不存在，无法恢复：${found.sessionFile}`);
-    }
     const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
     const def = agents.find((a) => a.name === record.agent);
     if (!def) {
@@ -268,17 +307,26 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       const detail = errors.length > 0 ? `\n定义加载错误：\n${errors.join("\n")}` : "";
       throw new Error(`没有名为 ${record.agent} 的子代理定义，无法恢复 ${record.runId}。可用：${available}${detail}`);
     }
-    if (!ctx.model) throw new Error("agent 当前没有选择模型，无法恢复子代理");
-    let opened: SessionManager;
-    try {
-      opened = SessionManager.open(found.sessionFile, sessionDir);
-    } catch (error) {
-      throw new Error(`打开子代理会话失败：${error instanceof Error ? error.message : String(error)}`);
+    const recordBackend = record.backend ?? "pi";
+    if (recordBackend !== def.transport) {
+      throw new Error(`运行 ${record.runId} 的后端是 ${recordBackend}，但定义 ${def.name} 现在是 ${def.transport}，无法恢复`);
     }
-    if (opened.getSessionId() !== record.sessionId) {
-      throw new Error(`会话文件与运行记录不匹配：${opened.getSessionId()} ≠ ${record.sessionId}`);
+    if (def.transport === "pi" && !existsSync(found.sessionFile)) {
+      throw new Error(`子代理 ${record.runId} 的会话文件不存在，无法恢复：${found.sessionFile}`);
     }
-    const cwd = opened.getCwd() || record.cwd || ctx.cwd;
+    if (def.transport === "pi" && !ctx.model) throw new Error("agent 当前没有选择模型，无法恢复子代理");
+    let opened: SessionManager | undefined;
+    if (def.transport === "pi") {
+      try {
+        opened = SessionManager.open(found.sessionFile, sessionDir);
+      } catch (error) {
+        throw new Error(`打开子代理会话失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (opened.getSessionId() !== record.sessionId) {
+        throw new Error(`会话文件与运行记录不匹配：${opened.getSessionId()} ≠ ${record.sessionId}`);
+      }
+    }
+    const cwd = (opened?.getCwd() || record.cwd || ctx.cwd);
     if (!existsSync(cwd)) {
       throw new Error(`子代理原工作目录不存在，无法恢复：${cwd}`);
     }
@@ -296,8 +344,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       onSettled: (runId) => { running.delete(runId); },
       timeoutMs,
       resumeRecord: record,
-      sessionManager: opened,
+      ...(opened ? { sessionManager: opened } : {}),
       prompt: buildResumePrompt(record, options.instruction),
+      ...(options.instruction === undefined ? {} : { resumeInstruction: options.instruction }),
     });
     running.set(run.runId, run);
     run.start(toolNames);
@@ -307,14 +356,15 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "派发子代理",
-    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行，完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器，仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
+    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（仅 pi 后端；ACP 后端只暴露定义明确声明的宿主工具与 contact_supervisor，会拒绝 extraTools），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
     promptSnippet: "派发、恢复与停止后台子代理（subagent、subagent_list、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
       "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
-      "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
+      "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。ACP 后端不支持 extraTools。",
+      "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 中声明的宿主侧工具和 contact_supervisor；需要多阶段开发/审查/修复时在主会话用 codemode 分阶段派发，靠完成通知继续，不要轮询等待。",
     ],
     parameters: Type.Object({
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
@@ -345,9 +395,11 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         throw new Error(`没有名为 ${agentName} 的子代理定义。可用：${available}${detail}`);
       }
       const { run, toolNames, timeoutMs } = launch(def, task, ctx, params.timeoutMs, extraTools);
+      const backend = def.transport === "acp" ? "（ACP 后端）" : "";
+      const toolsLabel = def.transport === "acp" ? "宿主工具" : "可用工具";
       return toolResult(
-        `已异步派发子代理 ${def.name}（runId：${run.runId}）。\n可用工具：${toolNames.join(", ")}。\n超时：${formatTimeout(timeoutMs)}（${timeoutMs}ms）。\n子代理正在后台运行，完成后结果会自动通知；当前回合不需要等待，可以继续处理其他事情。`,
-        { runId: run.runId, agent: def.name, tools: toolNames, timeoutMs },
+        `已异步派发子代理 ${def.name}${backend}（runId：${run.runId}）。\n${toolsLabel}：${toolNames.join(", ")}。\n超时：${formatTimeout(timeoutMs)}（${timeoutMs}ms）。\n子代理正在后台运行，完成后结果会自动通知；当前回合不需要等待，可以继续处理其他事情。`,
+        { runId: run.runId, agent: def.name, backend: def.transport, tools: toolNames, timeoutMs },
       );
     },
   });
@@ -355,7 +407,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_list",
     label: "子代理定义与可恢复运行",
-    description: "列出工作区 .pi/agents 与 agent 目录 agents 下可用的后台子代理定义、工具限制与加载错误，以及保留的可恢复运行。只读操作，不派发任何子代理。",
+    description: "列出工作区 .pi/agents 与 agent 目录 agents 下可用的后台子代理定义、后端（pi/ACP）、工具限制与加载错误，以及保留的可恢复运行。只读操作，不派发任何子代理。",
     promptSnippet: "查看可用子代理定义与可恢复运行（subagent_list）",
     parameters: Type.Object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -386,7 +438,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_resume",
     label: "恢复子代理",
-    description: "基于保留的子代理会话与运行记录恢复失败、超时或停止的子代理，立即返回并在后台继续执行。保留原上下文、工作目录与已完成改动，不重复已完成步骤；子代理不能恢复其他子代理。可用 runId、sessionId（subagent-<runId>）或保留的会话 .jsonl 文件路径定位；可使用 subagent_list 查看可恢复的 runId。",
+    description: "基于保留的子代理会话与运行记录恢复失败、超时或停止的子代理，立即返回并在后台继续执行。保留原上下文、工作目录与已完成改动，不重复已完成步骤；子代理不能恢复其他子代理。pi 后端打开保留的会话文件；ACP 后端重新启动外部 ACP agent，优先使用 session/resume，其次 session/load，agent 不支持或原会话未建立时新建 ACP 会话并在继续提示里重述任务与补充指令（远程上下文丢失但工作区改动保留）。可用 runId、sessionId（subagent-<runId>）或保留的会话 .jsonl 文件路径定位；可使用 subagent_list 查看可恢复的 runId。",
     promptSnippet: "恢复失败/超时/停止的后台子代理（subagent_resume）",
     promptGuidelines: [
       "subagent_resume 立即返回，后台恢复后完成后会发通知；不要轮询等待。",

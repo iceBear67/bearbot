@@ -168,6 +168,7 @@ describe("subagent markdown definitions", () => {
       name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
       inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+      transport: "pi", acp: null,
     };
     expect(resolveSubagentTools(base, ["read", "bash", "subagent"])).toEqual([...DEFAULT_SUBAGENT_TOOLS]);
 
@@ -186,6 +187,7 @@ describe("subagent markdown definitions", () => {
       name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
       inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+      transport: "pi", acp: null,
     };
     const active = ["read", "grep", "subagent", "codemode"];
     const available = [
@@ -215,6 +217,7 @@ describe("subagent markdown definitions", () => {
       name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
       inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+      transport: "pi", acp: null,
     };
     const active = ["read", "grep", "bash", "subagent", "codemode", "deepseek_search"];
     const available = [...active, "mcp__chrome__navigate_page", "mcp__chrome__take_screenshot"];
@@ -250,6 +253,7 @@ describe("subagent markdown definitions", () => {
       name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: ["grep"], denyTools: [],
       inheritTools: false, agentsMd: true, skills: ["demo"], thinking: null, systemPromptMode: "append",
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+      transport: "pi", acp: null,
     };
     expect(resolveSubagentTools(base, ["grep"], ["grep"])).toEqual(["grep", "read"]);
     expect(resolveSubagentTools({ ...base, denyTools: ["read"] }, ["grep"], ["grep"])).toEqual(["grep"]);

@@ -22,6 +22,19 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "med
 
 export type SubagentSystemPromptMode = "append" | "replace";
 export type SubagentDefaultContext = "fresh";
+export type SubagentTransport = "pi" | "acp";
+
+/** ACP 外部命令后端的启动配置：argv 直接交给 spawn，不经过 shell。 */
+export interface SubagentAcpConfig {
+  command: string;
+  args: string[];
+  /** ACP 会话 cwd；null 表示使用本次派发的工作目录。相对路径在派发时基于派发目录解析。 */
+  cwd: string | null;
+  /** 附加到子进程环境变量的键值对；不会打印，也不会继承主进程的其他环境变量。 */
+  env: Record<string, string>;
+}
+
+export const CONTACT_SUPERVISOR_TOOL = "contact_supervisor";
 
 export interface SubagentDefinition {
   name: string;
@@ -46,6 +59,10 @@ export interface SubagentDefinition {
   defaultContext: SubagentDefaultContext;
   /** 该定义的单次运行超时（毫秒）；null 表示使用扩展全局默认（5 小时或 BEARBOT_SUBAGENT_TIMEOUT_MS）。 */
   timeoutMs: number | null;
+  /** pi：当前同进程 pi AgentSession（默认）；acp：通过外部命令启动 ACP agent。 */
+  transport: SubagentTransport;
+  /** transport 为 acp 时的外部命令配置；pi 后端为 null。 */
+  acp: SubagentAcpConfig | null;
 }
 
 export interface DefinitionLoadResult {
@@ -103,6 +120,53 @@ export function parseDefinitionFile(path: string, fallbackName: string): { def?:
   if (typeof fm.description !== "string" || fm.description.trim() === "") {
     return { error: `${path}: description 必须是非空字符串` };
   }
+
+  let transport: SubagentTransport = "pi";
+  if (fm.transport !== undefined && fm.transport !== null) {
+    if (fm.transport !== "pi" && fm.transport !== "acp") {
+      return { error: `${path}: transport 必须是 pi 或 acp` };
+    }
+    transport = fm.transport;
+  }
+  let acpCommand: string | null = null;
+  let acpArgs: string[] = [];
+  let acpCwd: string | null = null;
+  const acpEnv: Record<string, string> = {};
+  if (transport === "acp") {
+    if (typeof fm.command !== "string" || fm.command.trim() === "") {
+      return { error: `${path}: transport: acp 需要非空 command（外部命令路径，按 argv 启动，不经过 shell）` };
+    }
+    if (/[\0\r\n]/.test(fm.command)) {
+      return { error: `${path}: command 不能包含 NUL 或换行符` };
+    }
+    acpCommand = fm.command.trim();
+    if (fm.args !== undefined && fm.args !== null) {
+      if (!Array.isArray(fm.args) || fm.args.some((arg) => typeof arg !== "string")) {
+        return { error: `${path}: args 必须是字符串数组（按 argv 传给 spawn，不经过 shell）` };
+      }
+      acpArgs = [...(fm.args as string[])];
+    }
+    if (fm.cwd !== undefined && fm.cwd !== null) {
+      if (typeof fm.cwd !== "string" || fm.cwd.trim() === "" || fm.cwd.includes("\0")) {
+        return { error: `${path}: cwd 必须是非空字符串` };
+      }
+      acpCwd = fm.cwd.trim();
+    }
+    if (fm.env !== undefined && fm.env !== null) {
+      if (typeof fm.env !== "object" || Array.isArray(fm.env)) {
+        return { error: `${path}: env 必须是字符串键值映射` };
+      }
+      for (const [key, value] of Object.entries(fm.env as Record<string, unknown>)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          return { error: `${path}: env 变量名不合法：${key}` };
+        }
+        if (typeof value !== "string") {
+          return { error: `${path}: env.${key} 必须是字符串` };
+        }
+        acpEnv[key] = value;
+      }
+    }
+  }
   const tools = splitList(fm.tools);
   if (fm.tools !== undefined && tools === null) return { error: `${path}: tools 必须是逗号分隔字符串或字符串数组` };
   const denyTools = splitList(fm.denyTools) ?? [];
@@ -157,6 +221,9 @@ export function parseDefinitionFile(path: string, fallbackName: string): { def?:
 
   const inheritTools = parseBool(fm.inheritTools, false);
   if (inheritTools === null) return { error: `${path}: inheritTools 必须是布尔值` };
+  if (transport === "acp" && inheritTools) {
+    return { error: `${path}: transport: acp 不支持 inheritTools: true；ACP 子代理只暴露 tools 中明确声明的宿主侧工具` };
+  }
   const agentsMd = parseBool(fm.agentsMd, true);
   if (agentsMd === null) return { error: `${path}: agentsMd 必须是布尔值` };
   const inheritSkills = parseBool(fm.inheritSkills, false);
@@ -189,6 +256,8 @@ export function parseDefinitionFile(path: string, fallbackName: string): { def?:
       inheritSkills,
       defaultContext,
       timeoutMs,
+      transport,
+      acp: transport === "acp" && acpCommand !== null ? { command: acpCommand, args: acpArgs, cwd: acpCwd, env: acpEnv } : null,
     },
   };
 }
@@ -359,6 +428,43 @@ export function resolveSubagentToolsDetailed(
   if (def.skills.length > 0 && !selected.includes("read") && !denied("read") && !FORBIDDEN_SET.has("read")) {
     selected.push("read");
   }
+  return { tools: selected, unresolved: [...new Set(unresolved)] };
+}
+
+/**
+ * ACP 后端的宿主侧工具：只使用定义里 tools 明确声明的选择器，永远不补默认只读工具，
+ * 也剔除 pi 内建读写/shell 工具（远程 agent 自带这些能力）与递归/恢复/停止/编排工具；
+ * contact_supervisor 始终追加，用于远程 agent 向父会话发消息。
+ */
+export function resolveAcpHostToolsDetailed(
+  def: SubagentDefinition,
+  availableTools: readonly string[],
+): SubagentToolResolution {
+  const registry = [...new Set(availableTools)];
+  const unresolved: string[] = [];
+  const base: string[] = [];
+  for (const selector of def.tools ?? []) {
+    if (isMcpToolSelector(selector)) {
+      const matches = expandMcpSelector(selector, registry);
+      if (matches.length === 0) unresolved.push(selector);
+      base.push(...matches);
+    } else if (selector.includes("*")) {
+      const matches = registry.filter((name) => matchPattern(selector, name));
+      if (matches.length === 0) unresolved.push(selector);
+      base.push(...matches);
+    } else if (BUILTIN_TOOL_NAMES.has(selector) || FORBIDDEN_SET.has(selector) || selector === CONTACT_SUPERVISOR_TOOL) {
+      continue;
+    } else if (registry.includes(selector)) {
+      base.push(selector);
+    } else {
+      unresolved.push(selector);
+    }
+  }
+  const denied = (name: string): boolean =>
+    def.denyTools.some((pattern) => isMcpToolSelector(pattern) ? mcpSelectorMatchesName(pattern, name) : matchPattern(pattern, name));
+  const selected = [...new Set(base)].filter((name) =>
+    !denied(name) && !FORBIDDEN_SET.has(name) && !BUILTIN_TOOL_NAMES.has(name));
+  if (!selected.includes(CONTACT_SUPERVISOR_TOOL)) selected.push(CONTACT_SUPERVISOR_TOOL);
   return { tools: selected, unresolved: [...new Set(unresolved)] };
 }
 
