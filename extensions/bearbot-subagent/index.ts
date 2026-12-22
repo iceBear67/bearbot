@@ -383,7 +383,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "派发子代理",
-    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
+    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
     promptSnippet: "派发、引导、恢复与停止后台子代理（subagent、subagent_list、subagent_steer、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
@@ -396,7 +396,6 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     parameters: Type.Object({
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
       task: Type.String({ minLength: 1, description: "完整、可独立执行的任务说明" }),
-      async: Type.Optional(Type.Boolean({ description: "必须为 true；subagent 一律异步后台执行" })),
       timeoutMs: Type.Optional(Type.Number({ description: "可选单次运行超时（毫秒，正整数）；默认 5 小时（18000000）" })),
       extraTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         description: "可选：仅本次生效、在定义允许的工具基础上追加的工具名/通配模式/mcp:<server> 选择器数组；仍受 denyTools 与禁用工具约束",
@@ -404,7 +403,6 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      if (params.async === false) throw new Error("subagent 只能异步派发：async 必须为 true 或省略");
       const task = params.task.trim();
       if (task === "") throw new Error("task 不能为空");
       const agentName = params.agent.trim();
