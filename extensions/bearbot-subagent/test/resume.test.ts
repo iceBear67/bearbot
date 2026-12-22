@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import { subagentSessionId } from "../../shared/subagent-session.ts";
 import {
+  buildAcpFreshResumePrompt,
   buildResumePrompt,
   findRunRecord,
   isResumableStatus,
@@ -81,6 +82,19 @@ describe("run records and resume lookup", () => {
     expect(JSON.stringify(context.messages)).toContain("完成了第一步");
   });
 
+  test("rejects metadata whose sessionId does not belong to the recorded run", () => {
+    const root = temp();
+    const sessionDir = subagentSessionDir(root, root);
+    const runId = "sa-bad-session";
+    const file = join(sessionDir, `${runId}.meta.json`);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(file, JSON.stringify(recordFor(runId, join(sessionDir, "x.jsonl"), {
+      sessionId: "main-session-id",
+    })));
+    expect(readRunRecord(sessionDir, runId)).toBeNull();
+    expect(findRunRecord(sessionDir, runId, root)).toBeNull();
+  });
+
   test("only failed, timed_out and stopped runs are resumable", () => {
     expect(isResumableStatus("failed")).toBe(true);
     expect(isResumableStatus("timed_out")).toBe(true);
@@ -112,5 +126,16 @@ describe("resume continuation prompt", () => {
     expect(prompt).toContain("不要重复已经完成的步骤");
     expect(prompt).not.toContain("<subagent-task");
     expect(buildResumePrompt({ runId: "sa-1", agent: "worker", task: "完成三步任务" }, "只处理第二步")).toContain("补充要求：只处理第二步");
+  });
+
+  test("records a redacted-looking fallback reason in fresh ACP resume prompt", () => {
+    const prompt = buildAcpFreshResumePrompt(
+      { runId: "sa-2", agent: "remote", task: "原任务" },
+      "继续修复",
+      "unknown session",
+    );
+    expect(prompt).toContain('fallback="fresh-session"');
+    expect(prompt).toContain("上次恢复失败原因：unknown session");
+    expect(prompt).toContain("补充要求：继续修复");
   });
 });

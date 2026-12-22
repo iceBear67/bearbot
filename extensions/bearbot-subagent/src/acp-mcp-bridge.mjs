@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import readline from "node:readline";
 
 const url = process.env.BEARBOT_ACP_MCP_URL ?? "";
@@ -8,16 +10,49 @@ const send = (message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 };
 
-const callHost = async (method, params) => {
-  if (url === "" || token === "") throw new Error("missing bridge env");
-  const res = await fetch(url, {
+const callHost = (method, params) => new Promise((resolve, reject) => {
+  if (url === "" || token === "") {
+    reject(new Error("missing bridge env"));
+    return;
+  }
+  let target;
+  try {
+    target = new URL(url);
+  } catch (error) {
+    reject(error);
+    return;
+  }
+  const payload = JSON.stringify({ method, params });
+  const requester = target.protocol === "https:" ? httpsRequest : httpRequest;
+  const req = requester(target, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-    body: JSON.stringify({ method, params }),
+    headers: {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(payload),
+      authorization: `Bearer ${token}`,
+    },
+  }, (res) => {
+    const chunks = [];
+    res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    res.on("error", reject);
+    res.on("end", () => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        reject(new Error(`host bridge HTTP ${status}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch (error) {
+        reject(error);
+      }
+    });
   });
-  if (!res.ok) throw new Error(`host bridge HTTP ${res.status}`);
-  return await res.json();
-};
+  // 不设置默认 5 分钟超时：宿主工具可能运行很久，生命周期由 ACP 运行超时与取消控制。
+  req.setTimeout(0);
+  req.on("error", reject);
+  req.end(payload);
+});
 
 const handle = async (line) => {
   if (line.trim() === "") return;

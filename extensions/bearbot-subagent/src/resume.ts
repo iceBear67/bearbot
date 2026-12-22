@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { runIdFromSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
+import { runIdFromSubagentSessionId } from "../../shared/subagent-session.ts";
 
 /** 子代理会话与运行元数据的保留目录名（位于 agentDir 下，随持久化 profile 保留）。 */
 export const SUBAGENT_SESSIONS_DIR = "subagent-sessions";
@@ -77,13 +77,15 @@ function parseRecord(raw: unknown): RunRecord | null {
   if (typeof value.agent !== "string" || value.agent === "") return null;
   if (typeof value.task !== "string") return null;
   if (typeof value.sessionFile !== "string" || value.sessionFile === "") return null;
+  const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
+  if (sessionId === "" || runIdFromSubagentSessionId(sessionId) !== value.runId) return null;
   const status = value.status;
   if (status !== "running" && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "stopped") {
     return null;
   }
   return {
     runId: value.runId,
-    sessionId: typeof value.sessionId === "string" ? value.sessionId : subagentSessionId(value.runId),
+    sessionId,
     sessionFile: value.sessionFile,
     agent: value.agent,
     task: value.task,
@@ -267,13 +269,16 @@ export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "t
 export function buildAcpFreshResumePrompt(
   record: Pick<RunRecord, "runId" | "agent" | "task">,
   instruction?: string,
+  fallbackReason?: string,
 ): string {
   const extra = instruction?.trim() ?? "";
+  const reason = fallbackReason?.trim() ?? "";
   return [
     `<subagent-resume run-id="${record.runId}" agent="${record.agent}" fallback="fresh-session">`,
     `原任务：${record.task}`,
     "",
-    "原 ACP 会话无法恢复（当前 ACP agent 不支持 session/load 或 session/resume，或上次运行尚未建立会话），已在同一工作目录新建 ACP 会话。请先检查磁盘上已完成的改动与上下文文件，保留已有工作，不要重复已经完成的步骤；继续完成原任务并给出完整结果。",
+    "原 ACP 会话无法恢复（当前 ACP agent 不支持 session/load 或 session/resume、恢复请求失败，或上次运行尚未建立会话），已在同一工作目录新建 ACP 会话。请先检查磁盘上已完成的改动与上下文文件，保留已有工作，不要重复已经完成的步骤；继续完成原任务并给出完整结果。",
+    ...(reason === "" ? [] : ["", `上次恢复失败原因：${reason}`]),
     ...(extra === "" ? [] : ["", `补充要求：${extra}`]),
     "</subagent-resume>",
   ].join("\n");

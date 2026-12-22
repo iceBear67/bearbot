@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,9 +12,9 @@ import {
   type SubagentDefinition,
 } from "../src/definitions.ts";
 import { AcpHostToolset, createAcpHostTools } from "../src/acp-tools.ts";
-import { buildSshReverseForwardArgs, isSshCommand } from "../src/acp.ts";
+import { acpStopReasonError, buildSshReverseForwardArgs, isSshCommand, redactSecrets } from "../src/acp.ts";
 import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
-import { buildAcpFreshResumePrompt, buildResumePrompt, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
+import { buildAcpFreshResumePrompt, buildResumePrompt, findRunRecord, isSubagentSessionFile, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
 import { SubagentRun, type SubagentCompletion, type SubagentRunDeps } from "../src/runner.ts";
 
 const MOCK_AGENT = fileURLToPath(new URL("./mock-acp-agent.mjs", import.meta.url));
@@ -69,6 +70,7 @@ interface TraceEvent {
   systemPrompt?: unknown;
   envHasParentSecret?: boolean;
   envHasDefinitionSecret?: boolean;
+  pid?: number;
 }
 
 
@@ -164,6 +166,26 @@ const waitFor = async (check: () => boolean, timeoutMs = 3000): Promise<void> =>
   while (!check()) {
     if (Date.now() > deadline) throw new Error("等待条件超时");
     await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+const rawHttpRequest = (port: number, payload: Buffer): Promise<string> => new Promise((resolve, reject) => {
+  const socket = connect(port, "127.0.0.1", () => {
+    socket.write(payload);
+  });
+  let data = "";
+  socket.on("data", (chunk) => { data += chunk.toString("latin1"); });
+  socket.on("end", () => resolve(data));
+  socket.on("error", reject);
+  socket.setTimeout(3000, () => { socket.destroy(); reject(new Error("raw HTTP 超时")); });
+});
+
+const isProcessAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 };
 
@@ -350,6 +372,34 @@ describe("ACP definition frontmatter", () => {
     });
   });
 
+  test("accepts legacy pi-only fields on ACP definitions and ignores them for host tool resolution", () => {
+    const dir = temp();
+    const file = join(dir, "remote-legacy.md");
+    writeFileSync(file, [
+      "---",
+      "name: remote-legacy",
+      "description: 带旧字段的 ACP 代理",
+      "transport: acp",
+      `command: ${JSON.stringify(process.execPath)}`,
+      `args: ${JSON.stringify([MOCK_AGENT])}`,
+      "skills: demo",
+      "thinking: high",
+      "inheritProjectContext: false",
+      "inheritSkills: true",
+      "agentsMd: false",
+      "defaultContext: fresh",
+      "tools: deepseek_search",
+      "---",
+      "正文",
+    ].join("\n"));
+    const parsed = parseDefinitionFile(file, "remote-legacy");
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.def?.transport).toBe("acp");
+    expect(parsed.def?.skills).toEqual(["demo"]);
+    const resolved = resolveAcpHostToolsDetailed(parsed.def!, ["deepseek_search", "read"]);
+    expect(resolved).toEqual({ tools: ["deepseek_search", CONTACT_SUPERVISOR_TOOL], unresolved: [] });
+  });
+
   test("rejects invalid ACP fields and inheritTools with acp", () => {
     const dir = temp();
     const cases: Array<[string, string, RegExp]> = [
@@ -497,6 +547,22 @@ describe("ACP native mcpServers declarations", () => {
       });
       expect(wrongToken.status).toBe(401);
 
+      // 与期望长度相同但含多字节字符的 Authorization 头必须得到 401，且不能让 timingSafeEqual 抛异常。
+      const badAuthHeader = Buffer.concat([
+        Buffer.from("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\nAuthorization: Bearer ", "latin1"),
+        Buffer.alloc(48, 0xe9),
+        Buffer.from("\r\n\r\n{}", "latin1"),
+      ]);
+      const rawResponse = await rawHttpRequest(toolset.port, badAuthHeader);
+      expect(rawResponse).toContain("401");
+
+      const oversized = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: `{"x":"${"a".repeat(4 * 1024 * 1024 + 16)}"}`,
+      });
+      expect(oversized.status).toBe(413);
+
       const init = await fetch(declaration.url, {
         method: "POST",
         headers,
@@ -597,6 +663,10 @@ describe("ACP subagent runs with mock agent", () => {
     expect(record?.backend).toBe("acp");
     expect(record?.acpSessionId).toMatch(/^mock-/);
     expect(record?.status).toBe("completed");
+    expect(record?.sessionFile).toMatch(/_subagent-sa-[^/]+\.jsonl$/);
+    expect(existsSync(record!.sessionFile)).toBe(true);
+    expect(isSubagentSessionFile(record!.sessionFile)).toBe(true);
+    expect(findRunRecord(harness.sessionDir, record!.sessionFile, harness.workspace)?.record.runId).toBe(handle.run.runId);
     const artifact = readFileSync(join(harness.workspace, completion!.artifactPath), "utf8");
     expect(artifact).toContain("- 后端：ACP");
     expect(artifact).toContain(`- ACP 会话：${record?.acpSessionId}`);
@@ -768,6 +838,38 @@ describe("ACP subagent runs with mock agent", () => {
     expect(artifact).not.toContain("parent-secret-value");
   });
 
+  test("redacts JSON-RPC errors, unknown stopReason and bridge tokens", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_SECRET: "defined-secret-value" });
+    const def = acpDefinition("remote-dev", env);
+
+    const rpcError = beginRun(harness, def, "RPC_ERROR 测试");
+    await rpcError.settled;
+    expect(rpcError.completion()?.status).toBe("failed");
+    expect(rpcError.completion()?.error).toContain("mock rpc error secret=***");
+    expect(rpcError.completion()?.error).not.toContain("defined-secret-value");
+    const rpcArtifact = readFileSync(join(harness.workspace, rpcError.completion()!.artifactPath), "utf8");
+    expect(rpcArtifact).not.toContain("defined-secret-value");
+
+    const badStop = beginRun(harness, def, "BAD_STOP 测试");
+    await badStop.settled;
+    expect(badStop.completion()?.status).toBe("failed");
+    expect(badStop.completion()?.error).toContain("ACP agent 以异常原因停止：weird-***");
+    expect(badStop.completion()?.error).not.toContain("defined-secret-value");
+
+    const tokenEcho = beginRun(harness, def, "ECHO_BRIDGE_TOKEN 测试");
+    await tokenEcho.settled;
+    expect(tokenEcho.completion()?.status).toBe("failed");
+    expect(tokenEcho.completion()?.error).toContain("bridge token=***");
+    expect(tokenEcho.completion()?.error).not.toMatch(/bridge token=[0-9a-f]{48}/);
+  });
+
+  test("redactSecrets replaces longer values first and skips overly short values", () => {
+    expect(redactSecrets("a-secret-long a-secret", { SHORT: "a-secret", LONG: "a-secret-long" })).toBe("*** ***");
+    expect(redactSecrets("abc normal text", { TOKEN: "abc" })).toBe("abc normal text");
+    expect(acpStopReasonError("weird-secret-value", { SECRET: "secret-value" })).toContain("weird-***");
+  });
+
   test("runs the developer -> reviewer -> fix feedback loop with persistent records and artifacts", async () => {
     const harness = makeHarness();
     const env = baseEnv(harness);
@@ -833,6 +935,8 @@ describe("ACP subagent runs with mock agent", () => {
     const resumedCompletion = resumed.completion();
     expect(resumedCompletion?.status).toBe("completed");
     expect(resumedCompletion?.summary).toContain("DEV_RESULT");
+    expect(resumedCompletion?.summary).not.toContain("REPLAY_SHOULD_BE_IGNORED");
+    expect(resumedCompletion?.turns).toBeLessThanOrEqual(2);
     const resumedRecord = readRunRecord(harness.sessionDir, timedOut.run.runId);
     expect(resumedRecord?.resumeCount).toBe(1);
     expect(resumedRecord?.acpSessionId).toBe(timeoutRecord?.acpSessionId);
@@ -906,5 +1010,79 @@ describe("ACP subagent runs with mock agent", () => {
     expect(lastPrompt).toContain("补充修复要求");
     expect(lastPrompt).toContain("原任务：HANG 等待超时的任务");
     expect(finalTrace.filter((entry) => entry.event === "session/new").length).toBe(3);
+  });
+
+  test("falls back to a fresh ACP session when session/resume fails with an RPC error", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_RESUME: "1", MOCK_SECRET: "defined-secret-value" });
+    const def = acpDefinition("remote-resume-fail", env);
+    const failedRecord: RunRecord = {
+      runId: "sa-fallback-1",
+      sessionId: "subagent-sa-fallback-1",
+      sessionFile: join(harness.sessionDir, "x_subagent-sa-fallback-1.jsonl"),
+      agent: "remote-resume-fail",
+      task: "原任务在远程恢复失败后继续",
+      origin: "telegram:1",
+      cwd: harness.workspace,
+      status: "failed",
+      startedAt: 1000,
+      updatedAt: 2000,
+      endedAt: 2000,
+      turns: 1,
+      toolCalls: 0,
+      totalTokens: 0,
+      resumeCount: 0,
+      timeoutMs: 5000,
+      backend: "acp",
+      acpSessionId: "missing-remote-session",
+    };
+    const resumed = beginRun(harness, def, failedRecord.task, {
+      resume: {
+        record: failedRecord,
+        prompt: buildResumePrompt(failedRecord, "继续修复"),
+        instruction: "继续修复",
+      },
+    });
+    await resumed.settled;
+    const completion = resumed.completion();
+    expect(completion?.status).toBe("completed");
+    const record = readRunRecord(harness.sessionDir, failedRecord.runId);
+    expect(record?.acpSessionId).not.toBe(failedRecord.acpSessionId);
+    const trace = readTrace(harness.tracePath);
+    expect(trace.some((entry) => entry.event === "session/resume-failed")).toBe(true);
+    expect(trace.some((entry) => entry.event === "session/new")).toBe(true);
+    const lastPrompt = trace.filter((entry) => entry.event === "session/prompt").at(-1)?.text ?? "";
+    expect(lastPrompt).toContain('fallback="fresh-session"');
+    expect(lastPrompt).toContain("上次恢复失败原因：unknown session");
+    expect(lastPrompt).not.toContain("defined-secret-value");
+  });
+
+  test("caps oversized ACP stdout lines and fails the pending request", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_STDOUT_OVERFLOW: "1" });
+    const def = acpDefinition("remote-overflow", env);
+    const handle = beginRun(harness, def, "STDOUT_OVERFLOW 测试");
+    await handle.settled;
+    expect(handle.completion()?.status).toBe("failed");
+    expect(handle.completion()?.error).toContain("stdout");
+  });
+
+  test("force-kills an ACP child that ignores SIGTERM during cleanup", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_IGNORE_SIGTERM: "1" });
+    const def = acpDefinition("remote-stubborn", env);
+    const handle = beginRun(harness, def, "忽略 SIGTERM 的清理测试");
+    await handle.settled;
+    expect(handle.completion()?.status).toBe("completed");
+    const pid = readTrace(harness.tracePath).find((entry) => entry.event === "session/new")?.pid;
+    expect(typeof pid).toBe("number");
+    await waitFor(() => !isProcessAlive(pid!), 2000);
+    expect(isProcessAlive(pid!)).toBe(false);
+  });
+
+  test("stdio bridge uses node http without the default global fetch timeout", () => {
+    const source = readFileSync(new URL("../src/acp-mcp-bridge.mjs", import.meta.url), "utf8");
+    expect(source).toContain("node:http");
+    expect(source).not.toMatch(/\bfetch\s*\(/);
   });
 });

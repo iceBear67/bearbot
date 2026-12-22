@@ -9,6 +9,7 @@ import {
   parseDefinitionFile,
   resolveSubagentTools,
   resolveSubagentToolsDetailed,
+  toPublicSubagentDefinition,
   type SubagentDefinition,
 } from "../src/definitions.ts";
 
@@ -210,6 +211,69 @@ describe("subagent markdown definitions", () => {
     expect(resolveSubagentTools(denied, active, available)).toEqual(["read"]);
     const missing: SubagentDefinition = { ...base, tools: ["read", "mcp:missing"] };
     expect(resolveSubagentToolsDetailed(missing, active, available)).toEqual({ tools: ["read"], unresolved: ["mcp:missing"] });
+
+    const unknownExact = resolveSubagentToolsDetailed(
+      { ...base, tools: ["read", "not-a-tool", "missing__*"] },
+      active,
+      available,
+    );
+    expect(unknownExact.tools).toEqual(["read"]);
+    expect(unknownExact.unresolved).toEqual(["not-a-tool", "missing__*"]);
+
+    const inheritUnknown = resolveSubagentToolsDetailed(
+      { ...base, inheritTools: true, tools: ["read", "missing__*", "not-active"] },
+      active,
+      available,
+    );
+    expect(inheritUnknown.tools).toEqual(["read"]);
+    expect(inheritUnknown.unresolved).toEqual(["missing__*", "not-active"]);
+  });
+
+  test("public definition DTO for subagent_list omits ACP env values and args", () => {
+    const def: SubagentDefinition = {
+      name: "remote",
+      description: "远程代理",
+      systemPrompt: "秘密提示",
+      sourcePath: "/tmp/remote.md",
+      tools: ["deepseek_search"],
+      denyTools: ["bash"],
+      inheritTools: false,
+      agentsMd: true,
+      skills: [],
+      thinking: null,
+      systemPromptMode: "append",
+      inheritProjectContext: null,
+      inheritSkills: false,
+      defaultContext: "fresh",
+      timeoutMs: 1234,
+      transport: "acp",
+      acp: {
+        command: "ssh",
+        args: ["dev@example.com", "--token", "secret-arg-value"],
+        cwd: "/srv/app",
+        env: { REMOTE_TOKEN: "secret-env-value" },
+      },
+    };
+    const publicDef = toPublicSubagentDefinition(def);
+    const serialized = JSON.stringify(publicDef);
+    expect(serialized).not.toContain("secret-env-value");
+    expect(serialized).not.toContain("secret-arg-value");
+    expect(serialized).not.toContain("秘密提示");
+    expect(publicDef).toEqual({
+      name: "remote",
+      description: "远程代理",
+      sourcePath: "/tmp/remote.md",
+      tools: ["deepseek_search"],
+      denyTools: ["bash"],
+      transport: "acp",
+      timeoutMs: 1234,
+      acp: {
+        command: "ssh",
+        argsCount: 3,
+        envKeys: ["REMOTE_TOKEN"],
+        cwd: "/srv/app",
+      },
+    });
   });
 
   test("extraTools appends over definition allowlist but respects denyTools and forbidden tools", () => {

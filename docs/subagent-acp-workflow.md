@@ -41,7 +41,7 @@ timeoutMs: 3600000
 说明：
 
 - `command` 与 `args` 分别作为 argv 传给 `spawn`，不拼 shell；`args` 必须是字符串数组。
-- `env` 只会在安全基线上追加（`PATH`、`HOME`、locale、`TMPDIR` 等），不会传递主进程里的其他环境变量，也不会出现在日志、通知或产物里；stderr/错误里的 `env` 值会自动脱敏。密钥不要写进 `command`/`args`，应放在 `env` 或外部命令自己的配置里。
+- `env` 只会在安全基线上追加（`PATH`、`HOME`、locale、`TMPDIR` 等），不会传递主进程里的其他环境变量，也不会出现在日志、通知或产物里；stderr、JSON-RPC 错误、stopReason 与错误文本里的 `env` 值与本次宿主 bridge token 会自动脱敏，`subagent_list` 的结构化 details 也只返回公开摘要（参数个数与环境变量名，不含值或 `args`）。密钥不要写进 `command`/`args`，应放在 `env` 或外部命令自己的配置里。
 - ACP 子代理不会继承 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit` 等宿主内建工具（远程 agent 自带这些能力），也会强制剔除 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search`；`inheritTools: true` 仍会被拒绝。`subagent` 工具的按次 `extraTools` 在 ACP 模式下与 pi 模式共用同一套选择器解析（精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>`），可追加宿主侧扩展/MCP 工具，仍受 `denyTools`、禁止工具列表与“不暴露宿主内建工具”约束。
 - 远程 agent 自己完成文件与命令操作；这里声明的宿主工具用于补充远程缺少的检索、MCP 等服务，`contact_supervisor` 始终可用（非阻塞通知父会话）。
 - 宿主工具以 ACP v1 原生 MCP 服务器声明提供（随 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 传入）：
@@ -101,7 +101,7 @@ const result = await tools.subagent_resume({
 text(result);
 ```
 
-需要中止一个运行中的远程子代理时调用 `tools.subagent_stop({ runId })`；会话与元数据会保留。ACP agent 若声明了 `session/resume` 或 `loadSession`，恢复会复用原 ACP 会话；否则会新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，但工作区改动仍在，需要在任务里说明先检查已有改动）。
+需要中止一个运行中的远程子代理时调用 `tools.subagent_stop({ runId })`；会话、ACP 会话元数据与占位 `.jsonl` 会保留。ACP agent 若声明了 `session/resume` 或 `loadSession`，恢复会复用原 ACP 会话（重放的历史更新不重复计入）；否则或恢复请求失败时会回退新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，但工作区改动仍在，需要在任务里说明先检查已有改动）。
 
 ## 3. 协议与恢复限制
 

@@ -15,6 +15,8 @@ const flags = {
   httpMcp: process.env.MOCK_ACP_HTTP_MCP === "1",
   systemPrompt: process.env.MOCK_ACP_SYSTEM_PROMPT === "1",
   callHostTools: process.env.MOCK_ACP_CALL_HOST_TOOLS === "1",
+  stdoutOverflow: process.env.MOCK_ACP_STDOUT_OVERFLOW === "1",
+  ignoreSigterm: process.env.MOCK_ACP_IGNORE_SIGTERM === "1",
 };
 const callToolName = process.env.MOCK_ACP_CALL_TOOL ?? "";
 const callToolArgsRaw = process.env.MOCK_ACP_CALL_ARGS ?? "{}";
@@ -219,10 +221,43 @@ const callHostToolViaStdio = async (server, name, args) => {
   }
 };
 
+const serverAuthToken = (session) => {
+  const server = Array.isArray(session.mcpServers) ? session.mcpServers[0] : null;
+  if (!server) return "";
+  if (Array.isArray(server.env)) {
+    const entry = server.env.find((item) => item?.name === "BEARBOT_ACP_MCP_TOKEN");
+    if (typeof entry?.value === "string") return entry.value;
+  }
+  if (Array.isArray(server.headers)) {
+    const entry = server.headers.find((item) => item?.name === "Authorization");
+    if (typeof entry?.value === "string") return entry.value.replace(/^Bearer /, "");
+  }
+  return "";
+};
+
 const executePrompt = async (session, promptText, requestId) => {
   if (promptText.includes("CRASH")) {
     process.stderr.write(`mock crash secret=${process.env.MOCK_SECRET ?? ""}\n`);
     process.exit(7);
+  }
+  if (promptText.includes("RPC_ERROR")) {
+    respondError(requestId, -32000, `mock rpc error secret=${process.env.MOCK_SECRET ?? ""}`);
+    return;
+  }
+  if (promptText.includes("ECHO_BRIDGE_TOKEN")) {
+    respondError(requestId, -32000, `bridge token=${serverAuthToken(session)}`);
+    return;
+  }
+  if (promptText.includes("BAD_STOP")) {
+    respond(requestId, { stopReason: `weird-${process.env.MOCK_SECRET ?? ""}` });
+    return;
+  }
+  if (promptText.includes("STDOUT_OVERFLOW")) {
+    if (flags.stdoutOverflow) {
+      process.stdout.write("x".repeat(1024 * 1024 + 4096));
+      activePrompts.set(session.sessionId, { requestId, session });
+      return;
+    }
   }
   if (promptText.includes("HANG") && !promptText.includes("<subagent-resume")) {
     activePrompts.set(session.sessionId, { requestId, session });
@@ -406,6 +441,7 @@ const handleMessage = async (message) => {
       case "session/resume": {
         const session = loadSession(params.sessionId);
         if (!session) {
+          trace({ event: "session/resume-failed", sessionId: params.sessionId });
           respondError(id, -32002, "unknown session");
           return;
         }
@@ -414,6 +450,21 @@ const handleMessage = async (message) => {
         if (params.systemPrompt !== undefined) session.systemPrompt = params.systemPrompt;
         saveSession(session);
         trace({ event: "session/resume", sessionId: params.sessionId, cwd: params.cwd, pid: process.pid, mcpServers: normalizeServersForTrace(params.mcpServers) });
+        // 模拟部分 agent 在 session/resume 时也回放历史 update，宿主应像 session/load 一样忽略。
+        for (const entry of session.history) {
+          notifyClient("session/update", {
+            sessionId: session.sessionId,
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: entry.prompt } },
+          });
+          notifyClient("session/update", {
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `resume-replay-${entry.prompt.length}`,
+              content: { type: "text", text: entry.response },
+            },
+          });
+        }
         respond(id, {});
         return;
       }
@@ -459,6 +510,9 @@ rl.on("line", (line) => {
   void handleMessage(message);
 });
 rl.on("close", () => {
-  process.exit(0);
+  if (!flags.ignoreSigterm) process.exit(0);
 });
-process.on("SIGTERM", () => process.exit(0));
+process.on("SIGTERM", () => {
+  if (!flags.ignoreSigterm) process.exit(0);
+});
+if (flags.ignoreSigterm) setInterval(() => {}, 1000);

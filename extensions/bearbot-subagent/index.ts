@@ -11,6 +11,7 @@ import {
   normalizeToolSelectors,
   resolveAcpHostToolsDetailed,
   resolveSubagentToolsDetailed,
+  toPublicSubagentDefinition,
   type SubagentDefinition,
 } from "./src/definitions.ts";
 import { SubagentReporter } from "./src/report.ts";
@@ -137,8 +138,11 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (entry.items.length === 0) return;
     const text = formatCompletionPrompt(entry.items);
     void bearbot.prompt({ role: "member", origin, text }).catch((error: unknown) => {
+      const retained = entry.items
+        .map((item) => `${item.runId}${item.artifactPath === "" ? "" : `（产物：${item.artifactPath}）`}`)
+        .join("、");
       report(
-        "子代理完成通知发送失败",
+        `子代理完成通知发送失败（结果保留在产物与 Web UI：${retained}）`,
         error instanceof Error ? (error.stack ?? error.message) : String(error),
       );
     });
@@ -383,7 +387,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         throw new Error("timeoutMs 必须是正整数（毫秒）");
       }
       const extraTools = normalizeToolSelectors(params.extraTools);
-      if (extraTools === null) throw new Error("extraTools 必须是字符串数组或逗号分隔字符串");
+      if (extraTools === null) throw new Error("extraTools 必须是字符串数组");
       const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
       const def = agents.find((a) => a.name === agentName);
       if (!def) {
@@ -428,7 +432,11 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         "",
         "定义文件位置：<workspace>/.pi/agents/*.md 与 <agentDir>/agents/*.md（同名时工作区覆盖全局）。",
       ];
-      return toolResult(lines.join("\n"), { agents, errors, resumable });
+      return toolResult(lines.join("\n"), {
+        agents: agents.map(toPublicSubagentDefinition),
+        errors,
+        resumable,
+      });
     },
   });
 
@@ -439,7 +447,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     promptSnippet: "恢复失败/超时/停止的后台子代理（subagent_resume）",
     promptGuidelines: [
       "subagent_resume 立即返回，后台恢复后完成后会发通知；不要轮询等待。",
-      "恢复会沿用原 runId 与会话历史，模型根据已有上下文继续，不会重放原任务说明。",
+      "恢复会沿用原 runId 与会话历史，模型根据已有上下文继续，不会重新发送 <subagent-task> 任务块（继续提示里会重述原任务）。",
       "恢复使用当前主会话模型与该定义的工具配置；原工作目录、会话文件与工作区改动都会保留。",
     ],
     parameters: Type.Object({

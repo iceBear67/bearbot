@@ -169,8 +169,14 @@ export function createAcpHostTools(
 function authorizationMatches(header: string | string[] | undefined, token: string): boolean {
   const auth = Array.isArray(header) ? header[0] ?? "" : header ?? "";
   const expected = `Bearer ${token}`;
-  if (auth.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(auth), Buffer.from(expected));
+  const authBytes = Buffer.from(auth, "utf8");
+  const expectedBytes = Buffer.from(expected, "utf8");
+  if (authBytes.length !== expectedBytes.length) return false;
+  try {
+    return timingSafeEqual(authBytes, expectedBytes);
+  } catch {
+    return false;
+  }
 }
 
 export class AcpHostToolset {
@@ -187,6 +193,11 @@ export class AcpHostToolset {
 
   get port(): number {
     return this.localPort;
+  }
+
+  /** 本次运行的宿主 MCP bearer token；仅供 runner 加入错误文本脱敏集合，不作为对外能力暴露。 */
+  get authToken(): string {
+    return this.token;
   }
 
   descriptors(): McpToolDescriptor[] {
@@ -266,10 +277,24 @@ export class AcpHostToolset {
     const signalController = new AbortController();
     this.abortController = signalController;
     const server = createServer((req, res) => {
-      void this.handleHttpRequest(req, res, token, signalController.signal);
+      void this.handleHttpRequest(req, res, token, signalController.signal).catch((error: unknown) => {
+        try {
+          if (res.writableEnded) return;
+          const payload = JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+          });
+          res.writeHead(500, { "content-type": "application/json", "content-length": Buffer.byteLength(payload) });
+          res.end(payload);
+        } catch {
+          // 响应已经无法写入时忽略。
+        }
+      });
     });
-    server.requestTimeout = 0;
-    server.headersTimeout = 0;
+    // 回环 bridge 只在单次本地请求内通信，给出有界请求/头超时，避免异常客户端长时间占用连接。
+    server.requestTimeout = 30_000;
+    server.headersTimeout = 10_000;
     await new Promise<void>((resolveListening, rejectListening) => {
       server.once("error", rejectListening);
       server.listen(0, "127.0.0.1", () => {
@@ -381,6 +406,7 @@ export class AcpHostToolset {
       total += buf.length;
       if (total > MAX_BRIDGE_BODY_BYTES) {
         send(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Payload too large" } });
+        req.destroy();
         return { ok: false };
       }
       chunks.push(buf);

@@ -45,17 +45,17 @@ export interface SubagentDefinition {
   denyTools: string[];
   inheritTools: boolean;
   agentsMd: boolean;
-  /** 定义声明的技能名（旧 pi-subagents 的 skill/skills 字段），加载后注入子代理提示或过滤继承技能。 */
+  /** 定义声明的技能名（旧 pi-subagents 的 skill/skills 字段，仅 pi 后端生效），加载后注入子代理提示或过滤继承技能。 */
   skills: string[];
-  /** 覆盖思考等级；null 表示沿用主会话当前思考等级。 */
+  /** 覆盖思考等级（仅 pi 后端生效）；null 表示沿用主会话当前思考等级。 */
   thinking: ThinkingLevel | null;
-  /** 正文如何进入系统提示：append 追加到默认提示后，replace 替换成定义正文。 */
+  /** 正文如何进入系统提示：append 追加到默认提示后，replace 替换成定义正文（pi 与 ACP 都支持）。 */
   systemPromptMode: SubagentSystemPromptMode;
-  /** 旧字段：true 继承标准项目上下文文件，false 不注入；null 表示未声明，回落到 agentsMd 规则。 */
+  /** 旧字段（仅 pi 后端生效）：true 继承标准项目上下文文件，false 不注入；null 表示未声明，回落到 agentsMd 规则。 */
   inheritProjectContext: boolean | null;
-  /** 旧字段：true 继承主会话可用技能；false 只注入定义里显式列出的 skills。 */
+  /** 旧字段（仅 pi 后端生效）：true 继承主会话可用技能；false 只注入定义里显式列出的 skills。 */
   inheritSkills: boolean;
-  /** 目前只支持 fresh（独立空上下文）；fork 会被拒绝。 */
+  /** 目前只支持 fresh（独立空上下文）；fork 会被拒绝（pi 后端语义，ACP 忽略）。 */
   defaultContext: SubagentDefaultContext;
   /** 该定义的单次运行超时（毫秒）；null 表示使用扩展全局默认（5 小时或 BEARBOT_SUBAGENT_TIMEOUT_MS）。 */
   timeoutMs: number | null;
@@ -68,6 +68,46 @@ export interface SubagentDefinition {
 export interface DefinitionLoadResult {
   agents: SubagentDefinition[];
   errors: string[];
+}
+
+export interface PublicSubagentAcpConfig {
+  command: string;
+  argsCount: number;
+  envKeys: string[];
+  cwd: string | null;
+}
+
+/** 供 subagent_list 工具结果 details 使用的公开摘要，不包含 ACP env 值与 args。 */
+export interface PublicSubagentDefinition {
+  name: string;
+  description: string;
+  sourcePath: string;
+  tools: string[] | null;
+  denyTools: string[];
+  transport: SubagentTransport;
+  timeoutMs: number | null;
+  acp?: PublicSubagentAcpConfig | null;
+}
+
+export function toPublicSubagentDefinition(def: SubagentDefinition): PublicSubagentDefinition {
+  const base: PublicSubagentDefinition = {
+    name: def.name,
+    description: def.description,
+    sourcePath: def.sourcePath,
+    tools: def.tools,
+    denyTools: def.denyTools,
+    transport: def.transport,
+    timeoutMs: def.timeoutMs,
+  };
+  if (def.transport === "acp") {
+    return {
+      ...base,
+      acp: def.acp
+        ? { command: def.acp.command, argsCount: def.acp.args.length, envKeys: Object.keys(def.acp.env), cwd: def.acp.cwd }
+        : null,
+    };
+  }
+  return base;
 }
 
 export interface SubagentToolResolution {
@@ -418,10 +458,15 @@ export function resolveSubagentToolsDetailed(
     if (def.tools && def.tools.length > 0) {
       const nonMcpPatterns = def.tools.filter((pattern) => !isMcpToolSelector(pattern));
       const mcpSelectors = def.tools.filter(isMcpToolSelector);
-      if (nonMcpPatterns.length > 0) {
-        for (const name of parentActiveTools) {
-          if (matchesAny(nonMcpPatterns, name)) base.push(name);
+      for (const pattern of nonMcpPatterns) {
+        const matches = parentActiveTools.filter((name) => matchPattern(pattern, name));
+        if (matches.length === 0) {
+          if (pattern.includes("*") || (!BUILTIN_TOOL_NAMES.has(pattern) && !FORBIDDEN_SET.has(pattern))) {
+            unresolved.push(pattern);
+          }
+          continue;
         }
+        base.push(...matches);
       }
       for (const selector of mcpSelectors) {
         const matches = expandMcpSelector(selector, registry);
@@ -438,9 +483,15 @@ export function resolveSubagentToolsDetailed(
         if (matches.length === 0) unresolved.push(selector);
         base.push(...matches);
       } else if (selector.includes("*")) {
-        base.push(...registry.filter((name) => matchPattern(selector, name)));
-      } else {
+        const matches = registry.filter((name) => matchPattern(selector, name));
+        if (matches.length === 0) unresolved.push(selector);
+        base.push(...matches);
+      } else if (BUILTIN_TOOL_NAMES.has(selector) || FORBIDDEN_SET.has(selector)) {
         base.push(selector);
+      } else if (registry.includes(selector)) {
+        base.push(selector);
+      } else {
+        unresolved.push(selector);
       }
     }
   } else {

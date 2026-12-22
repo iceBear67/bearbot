@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -26,6 +26,7 @@ import {
   buildSshReverseForwardArgs,
   isSshCommand,
   pickRemoteForwardPort,
+  redactSecrets,
   resolveAcpSessionCwd,
   resolveAcpSpawnCwd,
   type AcpMcpServerDeclaration,
@@ -211,6 +212,31 @@ export function formatTimeout(ms: number): string {
   if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
   if (ms % 1000 === 0) return `${ms / 1000} 秒`;
   return `${ms} 毫秒`;
+}
+
+/** ACP 运行没有 pi 消息会话；仍写入只含 session 头部的占位 .jsonl，保持会话路径与恢复定位一致。 */
+function writeAcpSessionPlaceholder(
+  sessionFile: string,
+  cwd: string,
+  sessionId: string,
+  startedAt: number,
+  parentSessionFile: string | null,
+): void {
+  if (sessionFile === "" || existsSync(sessionFile)) return;
+  try {
+    mkdirSync(dirname(sessionFile), { recursive: true, mode: 0o700 });
+    const header = {
+      type: "session",
+      version: 3,
+      id: sessionId,
+      timestamp: new Date(startedAt).toISOString(),
+      cwd,
+      ...(parentSessionFile ? { parentSession: parentSessionFile } : {}),
+    };
+    writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  } catch {
+    // 占位文件写入失败不影响 ACP 运行；元数据仍可按 runId/sessionId 定位。
+  }
 }
 
 export function artifactRelativePath(runId: string): string {
@@ -477,6 +503,9 @@ export class SubagentRun {
       });
       this.sessionManager = init.def.transport === "acp" ? null : manager;
       this.sessionFile = manager.getSessionFile() ?? "";
+    }
+    if (init.def.transport === "acp") {
+      writeAcpSessionPlaceholder(this.sessionFile, init.deps.cwd, this.sessionId, this.startedAt, init.deps.parentSessionFile);
     }
     this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId);
   }
@@ -761,6 +790,7 @@ export class SubagentRun {
     let client: AcpClient | null = null;
     let toolset: AcpHostToolset | null = null;
     let sshRemote = false;
+    let redactionEnv: Record<string, string> = { ...acpConfig.env };
     let finalText = "";
     let messageText = "";
     let currentMessageId: string | null = null;
@@ -899,6 +929,7 @@ export class SubagentRun {
       toolset = new AcpHostToolset(hostTools, this.runId);
       this.acpHostToolset = toolset;
       const hostServer = await toolset.start();
+      redactionEnv = { ...acpConfig.env, BEARBOT_ACP_MCP_TOKEN: toolset.authToken };
       sshRemote = isSshCommand(acpConfig.command);
       const remoteMcpPort = sshRemote ? pickRemoteForwardPort(hostServer.port) : null;
       const spawnArgs = sshRemote && remoteMcpPort !== null
@@ -909,7 +940,7 @@ export class SubagentRun {
         args: spawnArgs,
         cwd: spawnCwd,
         env: acpConfig.env,
-        definitionEnv: acpConfig.env,
+        definitionEnv: redactionEnv,
         onUpdate,
       });
       this.acpClient = client;
@@ -933,24 +964,35 @@ export class SubagentRun {
         ...(systemPromptDecl ? { systemPrompt: systemPromptDecl } : {}),
       };
       let promptText = this.promptText;
-      let resumeMode = "new";
       if (this.resumeRecord) {
         const record = this.resumeRecord;
         const canResume = Boolean(capabilities.agentCapabilities?.sessionCapabilities?.resume);
         const canLoad = capabilities.agentCapabilities?.loadSession === true;
+        let resumeError: string | null = null;
+        let resumed = false;
         if (record.acpSessionId && canResume) {
-          await client.resumeSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
-          this.acpSessionId = record.acpSessionId;
-          resumeMode = "session/resume";
+          try {
+            await client.resumeSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
+            this.acpSessionId = record.acpSessionId;
+            resumed = true;
+          } catch (error) {
+            if (this.abortController.signal.aborted) throw error;
+            resumeError = redactSecrets(error instanceof Error ? error.message : String(error), redactionEnv);
+          }
         } else if (record.acpSessionId && canLoad) {
-          await client.loadSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
-          this.acpSessionId = record.acpSessionId;
-          resumeMode = "session/load";
-        } else {
+          try {
+            await client.loadSession({ sessionId: record.acpSessionId, ...sessionParams }, undefined, this.abortController.signal);
+            this.acpSessionId = record.acpSessionId;
+            resumed = true;
+          } catch (error) {
+            if (this.abortController.signal.aborted) throw error;
+            resumeError = redactSecrets(error instanceof Error ? error.message : String(error), redactionEnv);
+          }
+        }
+        if (!resumed) {
           const sessionId = await client.newSession(sessionParams, undefined, this.abortController.signal);
           this.acpSessionId = sessionId;
-          resumeMode = "fresh";
-          promptText = buildAcpFreshResumePrompt(record, this.resumeInstruction ?? undefined);
+          promptText = buildAcpFreshResumePrompt(record, this.resumeInstruction ?? undefined, resumeError ?? undefined);
         }
       } else {
         const sessionId = await client.newSession(sessionParams, undefined, this.abortController.signal);
@@ -964,12 +1006,11 @@ export class SubagentRun {
       const result = await client.prompt(this.acpSessionId!, promptText, this.abortController.signal);
       if (this.stopKind !== null) throw new Error(this.stopError ?? "子代理已中止");
       if (result.stopReason === "cancelled") throw new Error("ACP 会话被取消");
-      const stopError = acpStopReasonError(result.stopReason);
+      const stopError = acpStopReasonError(result.stopReason, redactionEnv);
       if (stopError) throw new Error(stopError);
       if (messageText.trim() !== "") finalText = messageText.trim();
       if (finalText === "") throw new Error("ACP agent 结束时没有文字结果");
       flushBuffers();
-      void resumeMode;
       this.finish("completed", { summary: finalText });
     } catch (error) {
       clearTimers();
@@ -977,6 +1018,7 @@ export class SubagentRun {
       let message = this.stopKind !== null
         ? this.stopError ?? (error instanceof Error ? error.message : String(error))
         : error instanceof Error ? error.message : String(error);
+      message = redactSecrets(message, redactionEnv);
       if (sshRemote && /remote port forwarding failed/i.test(message)) {
         message += "\n（SSH 反向转发失败：宿主 MCP 服务无法在远端监听；请确认远程 sshd 允许 TCP 转发且端口未被占用）";
       }

@@ -9,6 +9,8 @@ export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_HANDSHAKE_TIMEOUT_MS = 60_000;
 const STDERR_MAX_BYTES = 16 * 1024;
 const STDOUT_WARNING_MAX_CHARS = 2048;
+/** ACP stdout 单行最大长度；超过时丢弃该行并使挂起请求失败，避免无换行输出耗尽宿主内存。 */
+export const ACP_STDOUT_MAX_LINE_CHARS = 1024 * 1024;
 
 /** 子进程默认继承的安全环境变量白名单；不把主进程里的密钥转发给外部命令。 */
 const SAFE_ENV_KEYS = [
@@ -29,13 +31,26 @@ export function buildAcpChildEnv(extra: Record<string, string>, base: NodeJS.Pro
 /** 从子进程 stderr/错误文本里抹掉定义声明的 env 值，避免密钥进入错误、通知或产物。 */
 export function redactSecrets(text: string, env: Record<string, string>): string {
   let out = text;
-  for (const [key, value] of Object.entries(env)) {
-    if (value === "") continue;
-    const secretish = /(KEY|TOKEN|SECRET|PASS|CRED)/i.test(key);
-    if (value.length < 4 && !secretish) continue;
+  // 长值先替换，避免短值先命中把长密钥截成 `***后缀`；过短的值会误伤普通文本，直接跳过。
+  const entries = Object.entries(env)
+    .filter(([, value]) => value.length >= 4)
+    .sort((a, b) => b[1].length - a[1].length);
+  for (const [, value] of entries) {
     out = out.split(value).join("***");
   }
   return out;
+}
+
+function redactUnknown(value: unknown, env: Record<string, string>, depth = 0): unknown {
+  if (depth > 8) return undefined;
+  if (typeof value === "string") return redactSecrets(value, env);
+  if (Array.isArray(value)) return value.map((item) => redactUnknown(item, env, depth + 1));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) out[key] = redactUnknown(item, env, depth + 1);
+    return out;
+  }
+  return value;
 }
 
 export function resolveAcpSessionCwd(configured: string | null, dispatchCwd: string): string {
@@ -158,6 +173,8 @@ export class AcpClient {
   private nextId = 1;
   private buffer = "";
   private stderrText = "";
+  private readonly stderrBufferLimit: number;
+  private killTimer: NodeJS.Timeout | null = null;
   private stdoutWarnings: string[] = [];
   private exited = false;
   private closing = false;
@@ -168,6 +185,9 @@ export class AcpClient {
   private constructor(child: ChildProcessWithoutNullStreams, options: AcpClientOptions) {
     this.child = child;
     this.options = options;
+    const maxSecret = Math.max(0, ...Object.values(options.definitionEnv).map((value) => value.length));
+    // 多保留一个最长密钥长度的重叠区，避免密钥跨 16KB 环形截断边界时残留尾部。
+    this.stderrBufferLimit = STDERR_MAX_BYTES + Math.min(maxSecret, STDERR_MAX_BYTES);
     this.attach();
   }
 
@@ -181,6 +201,8 @@ export class AcpClient {
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
+        // POSIX 下让外部命令成为独立进程组，停止/关闭时能一并终止包装脚本的子进程。
+        detached: process.platform !== "win32",
       }) as ChildProcessWithoutNullStreams;
     } catch (error) {
       throw new Error(`启动 ACP agent 失败（${basename(options.command)}）：${textFromError(error)}`);
@@ -217,7 +239,7 @@ export class AcpClient {
     this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => {
-      this.stderrText = (this.stderrText + chunk).slice(-STDERR_MAX_BYTES);
+      this.stderrText = (this.stderrText + chunk).slice(-this.stderrBufferLimit);
     });
     this.child.stdin.on("error", () => {
       // 进程已退出时写 stdin 会 EPIPE；由 exit 处理统一报错。
@@ -228,6 +250,10 @@ export class AcpClient {
     this.child.on("exit", (code, signal) => {
       this.exited = true;
       this.exitInfo = { code, signal };
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
       for (const waiter of this.exitWaiters.splice(0)) waiter();
       if (!this.closing) {
         const detail = this.stderrTail();
@@ -243,8 +269,18 @@ export class AcpClient {
     while (newline !== -1) {
       const line = this.buffer.slice(0, newline).replace(/\r$/, "");
       this.buffer = this.buffer.slice(newline + 1);
-      if (line.trim() !== "") this.onLine(line);
+      if (line.length > ACP_STDOUT_MAX_LINE_CHARS) {
+        this.noteStdoutWarning(`stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符，已忽略`);
+      } else if (line.trim() !== "") {
+        this.onLine(line);
+      }
       newline = this.buffer.indexOf("\n");
+    }
+    if (this.buffer.length > ACP_STDOUT_MAX_LINE_CHARS) {
+      this.buffer = "";
+      const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
+      this.noteStdoutWarning(error.message);
+      this.failPending(error);
     }
   }
 
@@ -277,10 +313,11 @@ export class AcpClient {
     pending.cleanupAbort?.();
     if (msg.error !== undefined && msg.error !== null) {
       const err = msg.error as { code?: unknown; message?: unknown; data?: unknown };
+      const rawMessage = typeof err.message === "string" ? err.message : "ACP 请求失败";
       pending.reject(new AcpRpcError(
         typeof err.code === "number" ? err.code : -32603,
-        typeof err.message === "string" ? err.message : "ACP 请求失败",
-        err.data,
+        redactSecrets(rawMessage, this.options.definitionEnv),
+        redactUnknown(err.data, this.options.definitionEnv),
       ));
       return;
     }
@@ -306,8 +343,11 @@ export class AcpClient {
       }
       respondError(-32601, `Method not found: ${method}`);
     } catch (error) {
-      if (error instanceof AcpRpcError) respondError(error.code, error.message, error.data);
-      else respondError(-32603, redactSecrets(textFromError(error), this.options.definitionEnv));
+      if (error instanceof AcpRpcError) {
+        respondError(error.code, redactSecrets(error.message, this.options.definitionEnv), redactUnknown(error.data, this.options.definitionEnv));
+      } else {
+        respondError(-32603, redactSecrets(textFromError(error), this.options.definitionEnv));
+      }
     }
   }
 
@@ -441,7 +481,13 @@ export class AcpClient {
     timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<void> {
-    await this.request("session/resume", params, { timeoutMs, ...(signal ? { signal } : {}) });
+    // 部分 agent 在 session/resume 时也会回放历史 update；与 session/load 一样忽略重放事件。
+    this.replayingSessions.add(params.sessionId);
+    try {
+      await this.request("session/resume", params, { timeoutMs, ...(signal ? { signal } : {}) });
+    } finally {
+      this.replayingSessions.delete(params.sessionId);
+    }
   }
 
   async prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<{ stopReason: string }> {
@@ -475,6 +521,20 @@ export class AcpClient {
     return parts.join("\n").trim();
   }
 
+  private killChild(signal: NodeJS.Signals): void {
+    if (this.exited) return;
+    const pid = this.child.pid;
+    if (process.platform !== "win32" && pid !== undefined && pid > 0) {
+      try {
+        process.kill(-pid, signal);
+        return;
+      } catch {
+        // 进程组已不存在或未创建时退回直接终止子进程。
+      }
+    }
+    try { this.child.kill(signal); } catch { /* ignore */ }
+  }
+
   /** 中止活动请求并关闭进程；等待不超过宽限期后强制 SIGKILL。 */
   dispose(graceMs = 200): void {
     if (this.closing) return;
@@ -483,13 +543,13 @@ export class AcpClient {
     this.failPending(new Error("ACP 连接已关闭"));
     try { this.child.stdin.end(); } catch { /* ignore */ }
     if (this.exited) return;
-    try { this.child.kill("SIGTERM"); } catch { /* ignore */ }
-    const timer = setTimeout(() => {
-      if (!this.exited) {
-        try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
-      }
+    this.killChild("SIGTERM");
+    // 不 unref 强杀定时器：会话关闭时宿主进程可能马上退出，必须留出时间送达 SIGKILL；
+    // 子进程正常退出时会在 exit 处理器里清理该定时器。
+    this.killTimer = setTimeout(() => {
+      this.killTimer = null;
+      if (!this.exited) this.killChild("SIGKILL");
     }, Math.max(0, graceMs));
-    timer.unref?.();
   }
 
   /** 等待进程退出（测试与收尾用）。 */
@@ -516,7 +576,7 @@ export class AcpClient {
 }
 
 /** 将 ACP stopReason 映射为可读错误；end_turn/cancelled 返回 null。 */
-export function acpStopReasonError(stopReason: string): string | null {
+export function acpStopReasonError(stopReason: string, env: Record<string, string> = {}): string | null {
   switch (stopReason) {
     case "end_turn":
     case "cancelled":
@@ -528,6 +588,6 @@ export function acpStopReasonError(stopReason: string): string | null {
     case "refusal":
       return "ACP agent 拒绝继续（refusal）";
     default:
-      return `ACP agent 以异常原因停止：${stopReason}`;
+      return `ACP agent 以异常原因停止：${redactSecrets(stopReason, env)}`;
   }
 }
