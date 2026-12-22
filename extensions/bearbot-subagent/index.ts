@@ -85,7 +85,7 @@ const formatSupervisorContact = (info: { runId: string; agent: string; origin: s
     `[ACP 子代理 ${info.agent}（${info.runId}）通过 contact_supervisor 发来消息]`,
     message,
     "",
-    "这是后台 ACP 子代理的非阻塞进度/提问消息；请按需告知管理员，或在该子代理结束或停止后用 subagent_resume 传入 instruction 补充指示。",
+    "这是后台 ACP 子代理的非阻塞进度/提问消息；请按需告知管理员，或通过 subagent_steer（运行中）或 subagent_resume（结束/停止后）向它补充指示。",
   ].join("\n");
 
 /**
@@ -384,7 +384,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     name: "subagent",
     label: "派发子代理",
     description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
-    promptSnippet: "派发、恢复与停止后台子代理（subagent、subagent_list、subagent_resume、subagent_stop）",
+    promptSnippet: "派发、引导、恢复与停止后台子代理（subagent、subagent_list、subagent_steer、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
@@ -495,6 +495,35 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       return toolResult(
         `已恢复子代理 ${agent}（runId：${run.runId}，第 ${resumeCount} 次恢复）。\n可用工具：${toolNames.join(", ")}。\n超时：${formatTimeout(timeoutMs)}（${timeoutMs}ms）。\n子代理正在后台基于原会话继续执行，完成后结果会自动通知；当前回合不需要等待。`,
         { runId: run.runId, sessionId: run.sessionId, agent, resumeCount, tools: toolNames, timeoutMs },
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_steer",
+    label: "引导子代理",
+    description: "向正在运行的后台子代理发送实时引导指令（宿主 → 子代理/远程 ACP agent），不停止运行记录，立即返回。pi 后端调用会话 steer()；ACP 后端取消当前轮次并在同一 ACP 会话中带上新指示继续执行。若子代理已结束或停止，请改用 subagent_resume。",
+    promptSnippet: "向运行中的后台子代理发送实时引导（subagent_steer）",
+    parameters: Type.Object({
+      runId: Type.String({ minLength: 1, description: "正在运行的 runId（sa-…）或 sessionId（subagent-sa-…）" }),
+      message: Type.String({ minLength: 1, description: "要发送给子代理的引导指令" }),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (trial) throw new Error("试运行中不能引导子代理");
+      if (isSubagentSession(ctx.sessionManager.getSessionId())) {
+        throw new Error("子代理不能引导其他子代理");
+      }
+      const raw = params.runId.trim();
+      const runId = runIdFromSubagentSessionId(raw) ?? raw;
+      const run = running.get(runId);
+      if (!run) throw new Error(`没有正在运行的子代理：${raw}`);
+      const message = params.message.trim();
+      if (message === "") throw new Error("message 不能为空");
+      await run.steer(message);
+      return toolResult(
+        `已向子代理 ${run.runId} 发送引导指令；子代理会在当前会话内按新指示继续执行。`,
+        { runId: run.runId, sessionId: run.sessionId, backend: run.backend },
       );
     },
   });

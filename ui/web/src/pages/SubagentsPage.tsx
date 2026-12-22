@@ -257,21 +257,17 @@ export const SubagentsPage: React.FC = () => {
   useWSTopic("subagents", onListEvent);
   useWSTopic(selectedId ? `subagent:${selectedId}` : null, onDetailEvent);
 
-  const steps = useMemo(() => (detail ? buildSteps(detail.events) : []), [detail]);
-  const selected = useMemo(() => {
-    const base = detail ?? runs.find((r) => r.id === selectedId) ?? null;
-    if (base && !detail) return base;
-    if (base && detail) return { ...base, ...detail };
-    return null;
-  }, [detail, runs, selectedId]);
+  const detailSteps = useMemo(() => (detail ? buildSteps(detail.events) : []), [detail]);
+  const selected = useMemo(
+    () => detail ?? runs.find((r) => r.id === selectedId) ?? null,
+    [detail, runs, selectedId],
+  );
 
   const formatElapsed = (run: SubagentSummary): string => {
     if (!run.startedAt) return "—";
     const end = run.endedAt || nowMs;
     return formatMs(Math.max(0, end - run.startedAt));
   };
-
-  const detailSteps = useMemo(() => (detail ? buildSteps(detail.events) : steps), [detail, steps]);
 
   const assistantItem = useMemo<Extract<ChatItem, { kind: "assistant" }> | null>(() => {
     if (!detail) return null;

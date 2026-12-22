@@ -10,7 +10,6 @@ const BRIDGE_SCRIPT_PATH = fileURLToPath(new URL("./acp-mcp-bridge.mjs", import.
 const BRIDGE_SCRIPT_SOURCE = readFileSync(BRIDGE_SCRIPT_PATH, "utf8").replace(/^#![^\n]*\n/, "");
 export const HOST_SERVER_NAME = "bearbot-host";
 export const HOST_MCP_HTTP_PATH = "/mcp";
-export const HOST_BRIDGE_RPC_PATH = "/rpc";
 const MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024;
 
 export interface McpContent {
@@ -267,8 +266,7 @@ export class AcpHostToolset {
 
   /**
    * 启动本地回环 HTTP 服务：
-   * - `/mcp`：标准 MCP Streamable HTTP JSON-RPC 端点，供声明 mcpCapabilities.http 的 agent 原生连接；
-   * - `/rpc`：内部 JSON 端点，供本地或命令侧注入的 stdio bridge 转发工具调用。
+   * `/mcp`：标准 MCP Streamable HTTP JSON-RPC 端点，供 HTTP 能力 agent 与 stdio bridge 共用。
    */
   async start(): Promise<{ port: number; close: () => void }> {
     if (this.server) throw new Error("ACP 宿主 MCP 服务已经启动");
@@ -345,7 +343,7 @@ export class AcpHostToolset {
       }];
     }
     const env = [
-      { name: "BEARBOT_ACP_MCP_URL", value: `${base}${HOST_BRIDGE_RPC_PATH}` },
+      { name: "BEARBOT_ACP_MCP_URL", value: `${base}${HOST_MCP_HTTP_PATH}` },
       { name: "BEARBOT_ACP_MCP_TOKEN", value: this.token },
     ];
     if (options.remote) {
@@ -391,10 +389,6 @@ export class AcpHostToolset {
       await this.handleMcpHttpRequest(req, res, signal, send, sendEmpty);
       return;
     }
-    if (path === HOST_BRIDGE_RPC_PATH) {
-      await this.handleBridgeRpcRequest(req, res, signal, send);
-      return;
-    }
     sendEmpty(404);
   }
 
@@ -416,32 +410,6 @@ export class AcpHostToolset {
     } catch {
       send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } });
       return { ok: false };
-    }
-  }
-
-  private async handleBridgeRpcRequest(
-    req: IncomingMessage,
-    res: ServerResponse,
-    signal: AbortSignal,
-    send: (status: number, body: unknown) => void,
-  ): Promise<void> {
-    if (req.method !== "POST") {
-      send(405, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Method not allowed" } });
-      return;
-    }
-    try {
-      const parsed = await this.readJsonBody(req, res, send);
-      if (!parsed.ok) return;
-      const body = typeof parsed.value === "object" && parsed.value !== null ? parsed.value as { method?: unknown; params?: unknown } : {};
-      const method = typeof body.method === "string" ? body.method : "";
-      if (method === "") {
-        send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "缺少 method" } });
-        return;
-      }
-      const outcome = await this.handleMcpMethod(method, body.params, signal);
-      send(200, outcome);
-    } catch (error) {
-      send(500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
     }
   }
 

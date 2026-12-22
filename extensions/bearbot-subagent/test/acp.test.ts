@@ -536,7 +536,7 @@ describe("ACP native mcpServers declarations", () => {
       const remoteDecl = remoteStdio[0] as { command: string; args: string[]; env: Array<{ name: string; value: string }> };
       expect(remoteDecl.args.slice(0, 2)).toEqual(["--input-type=module", "-e"]);
       expect(remoteDecl.args[2]).toContain("BEARBOT_ACP_MCP_URL");
-      expect(remoteDecl.env[0]?.value).toBe("http://127.0.0.1:34567/rpc");
+      expect(remoteDecl.env[0]?.value).toBe("http://127.0.0.1:34567/mcp");
 
       const remoteHttp = toolset.mcpServers({ supportsHttp: true, remote: true, remotePort: 34567 });
       expect(remoteHttp[0]).toMatchObject({ type: "http", name: "bearbot-host", url: "http://127.0.0.1:34567/mcp" });
@@ -1177,6 +1177,26 @@ describe("ACP subagent runs with mock agent", () => {
     expect(typeof pid).toBe("number");
     await waitFor(() => !isProcessAlive(pid!), 2000);
     expect(isProcessAlive(pid!)).toBe(false);
+  });
+
+  test("steers a running ACP subagent live on the same session", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness);
+    const def = acpDefinition("remote-steer", env);
+    const handle = beginRun(harness, def, "HANG 等待 steer 指令");
+    await waitFor(() => readTrace(harness.tracePath).some((entry) => entry.event === "session/prompt"), 2000);
+    await handle.run.steer("请直接完成任务并输出最终结果");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("completed");
+    expect(completion?.summary).toContain("DEV_RESULT");
+    const trace = readTrace(harness.tracePath);
+    const prompts = trace.filter((entry) => entry.event === "session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]?.sessionId).toBe(prompts[0]?.sessionId);
+    expect(prompts[1]?.text).toContain("<subagent-steer");
+    expect(prompts[1]?.text).toContain("请直接完成任务并输出最终结果");
+    expect(trace.some((entry) => entry.event === "cancelled")).toBe(true);
   });
 
   test("stdio bridge uses node http without the default global fetch timeout", () => {

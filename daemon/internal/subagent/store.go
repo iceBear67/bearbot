@@ -24,7 +24,13 @@ const (
 	IDPattern = `^[A-Za-z0-9._-]{1,100}$`
 )
 
-var validID = regexp.MustCompile(IDPattern)
+var (
+	validID    = regexp.MustCompile(IDPattern)
+	validKinds = map[string]bool{
+		"started": true, "resumed": true, "thinking": true, "text": true, "tool_start": true,
+		"tool_end": true, "completed": true, "failed": true, "timed_out": true, "stopped": true,
+	}
+)
 
 // ValidID 判断 runId 是否合法。
 func ValidID(id string) bool { return validID.MatchString(id) }
@@ -114,10 +120,6 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	if ev.TS <= 0 {
 		ev.TS = time.Now().UnixMilli()
 	}
-	validKinds := map[string]bool{
-		"started": true, "resumed": true, "thinking": true, "text": true, "tool_start": true,
-		"tool_end": true, "completed": true, "failed": true, "timed_out": true, "stopped": true,
-	}
 	if !validKinds[ev.Kind] {
 		return Summary{}, false
 	}
@@ -158,24 +160,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		run.Resumable = false
 		run.appendEvent(ev)
 	case "resumed":
-		if ev.Agent != "" {
-			run.Agent = ev.Agent
-		}
-		if ev.Task != "" {
-			run.Task = ev.Task
-		}
-		if ev.Origin != "" {
-			run.Origin = ev.Origin
-		}
-		if ev.Provider != "" {
-			run.Provider = ev.Provider
-		}
-		if ev.Model != "" {
-			run.Model = ev.Model
-		}
-		if ev.ThinkingLevel != "" {
-			run.ThinkingLevel = ev.ThinkingLevel
-		}
+		run.applyMeta(ev)
 		run.Status = "running"
 		run.EndedAt = 0
 		run.CurrentTool = ""
@@ -203,24 +188,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		}
 		run.appendEvent(ev)
 	case "completed", "failed", "timed_out", "stopped":
-		if ev.Agent != "" {
-			run.Agent = ev.Agent
-		}
-		if ev.Task != "" {
-			run.Task = ev.Task
-		}
-		if ev.Origin != "" {
-			run.Origin = ev.Origin
-		}
-		if ev.Provider != "" {
-			run.Provider = ev.Provider
-		}
-		if ev.Model != "" {
-			run.Model = ev.Model
-		}
-		if ev.ThinkingLevel != "" {
-			run.ThinkingLevel = ev.ThinkingLevel
-		}
+		run.applyMeta(ev)
 		run.Status = ev.Kind
 		run.EndedAt = ev.TS
 		run.CurrentTool = ""
@@ -272,6 +240,27 @@ func truncateEvent(ev Event) Event {
 	ev.SessionFile = truncateRunes(ev.SessionFile, pathFieldMaxLen)
 	ev.ArtifactPath = truncateRunes(ev.ArtifactPath, pathFieldMaxLen)
 	return ev
+}
+
+func (r *Run) applyMeta(ev Event) {
+	if ev.Agent != "" {
+		r.Agent = ev.Agent
+	}
+	if ev.Task != "" {
+		r.Task = ev.Task
+	}
+	if ev.Origin != "" {
+		r.Origin = ev.Origin
+	}
+	if ev.Provider != "" {
+		r.Provider = ev.Provider
+	}
+	if ev.Model != "" {
+		r.Model = ev.Model
+	}
+	if ev.ThinkingLevel != "" {
+		r.ThinkingLevel = ev.ThinkingLevel
+	}
 }
 
 func (r *Run) appendEvent(ev Event) {

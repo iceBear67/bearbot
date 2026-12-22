@@ -15,7 +15,7 @@ export const BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /** 无论定义里怎么写都不能交给子代理的工具：防止递归派发与通过 codemode/tool_search 间接触达父会话工具。 */
-export const FORBIDDEN_SUBAGENT_TOOLS = ["subagent", "subagent_list", "subagent_resume", "subagent_stop", "codemode", "tool_search"] as const;
+export const FORBIDDEN_SUBAGENT_TOOLS = ["subagent", "subagent_list", "subagent_resume", "subagent_stop", "subagent_steer", "codemode", "tool_search"] as const;
 
 const FORBIDDEN_SET = new Set<string>(FORBIDDEN_SUBAGENT_TOOLS);
 const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -401,43 +401,42 @@ const buildDenyMatcher = (denyTools: readonly string[]): ((name: string) => bool
 };
 
 /**
- * 解析按次追加的 extraTools：pi 与 ACP 共用同一套选择器语义（精确名、通配、mcp:<server>），
- * ACP 模式只跳过宿主内建工具，递归/恢复/停止/编排工具随后统一剔除。
+ * 解析工具选择器列表（精确名、通配、mcp:<server>），pi 与 ACP 共用同一套匹配逻辑。
+ * allowBuiltins 为 false 时跳过宿主内建、禁止与 contact_supervisor 工具（ACP 模式下由解析器补在末尾）。
  */
-function resolveExtraToolSelectors(
-  extraTools: readonly string[],
+function resolveToolSelectors(
+  selectors: readonly string[],
   registry: readonly string[],
   allowBuiltins: boolean,
   unresolved: string[],
 ): string[] {
-  const extra: string[] = [];
-  for (const rawSelector of extraTools) {
+  const matched: string[] = [];
+  for (const rawSelector of selectors) {
     const selector = rawSelector.trim();
     if (selector === "") continue;
     if (isMcpToolSelector(selector)) {
       const matches = expandMcpSelector(selector, registry);
       if (matches.length === 0) unresolved.push(selector);
-      extra.push(...matches);
+      matched.push(...matches);
     } else if (selector.includes("*")) {
       const matches = registry.filter((name) => matchPattern(selector, name));
       if (matches.length === 0) unresolved.push(selector);
-      extra.push(...matches);
+      matched.push(...matches);
     } else if (allowBuiltins) {
       if (BUILTIN_TOOL_NAMES.has(selector) || registry.includes(selector) || FORBIDDEN_SET.has(selector)) {
-        extra.push(selector);
+        matched.push(selector);
       } else {
         unresolved.push(selector);
       }
     } else if (FORBIDDEN_SET.has(selector) || BUILTIN_TOOL_NAMES.has(selector) || selector === CONTACT_SUPERVISOR_TOOL) {
-      // ACP 模式不暴露宿主内建与编排工具，contact_supervisor 始终由解析器补在末尾。
       continue;
     } else if (registry.includes(selector)) {
-      extra.push(selector);
+      matched.push(selector);
     } else {
       unresolved.push(selector);
     }
   }
-  return extra;
+  return matched;
 }
 
 /**
@@ -478,28 +477,12 @@ export function resolveSubagentToolsDetailed(
       base.push(...parentActiveTools);
     }
   } else if (def.tools && def.tools.length > 0) {
-    for (const selector of def.tools) {
-      if (isMcpToolSelector(selector)) {
-        const matches = expandMcpSelector(selector, registry);
-        if (matches.length === 0) unresolved.push(selector);
-        base.push(...matches);
-      } else if (selector.includes("*")) {
-        const matches = registry.filter((name) => matchPattern(selector, name));
-        if (matches.length === 0) unresolved.push(selector);
-        base.push(...matches);
-      } else if (BUILTIN_TOOL_NAMES.has(selector) || FORBIDDEN_SET.has(selector)) {
-        base.push(selector);
-      } else if (registry.includes(selector)) {
-        base.push(selector);
-      } else {
-        unresolved.push(selector);
-      }
-    }
+    base.push(...resolveToolSelectors(def.tools, registry, true, unresolved));
   } else {
     base.push(...DEFAULT_SUBAGENT_TOOLS);
   }
 
-  const extra = resolveExtraToolSelectors(extraTools, registry, true, unresolved);
+  const extra = resolveToolSelectors(extraTools, registry, true, unresolved);
   const denied = buildDenyMatcher(def.denyTools);
 
   const selected = [...new Set([...base, ...extra])].filter((name) => !denied(name) && !FORBIDDEN_SET.has(name));
@@ -522,25 +505,10 @@ export function resolveAcpHostToolsDetailed(
 ): SubagentToolResolution {
   const registry = [...new Set(availableTools)];
   const unresolved: string[] = [];
-  const base: string[] = [];
-  for (const selector of def.tools ?? []) {
-    if (isMcpToolSelector(selector)) {
-      const matches = expandMcpSelector(selector, registry);
-      if (matches.length === 0) unresolved.push(selector);
-      base.push(...matches);
-    } else if (selector.includes("*")) {
-      const matches = registry.filter((name) => matchPattern(selector, name));
-      if (matches.length === 0) unresolved.push(selector);
-      base.push(...matches);
-    } else if (BUILTIN_TOOL_NAMES.has(selector) || FORBIDDEN_SET.has(selector) || selector === CONTACT_SUPERVISOR_TOOL) {
-      continue;
-    } else if (registry.includes(selector)) {
-      base.push(selector);
-    } else {
-      unresolved.push(selector);
-    }
-  }
-  base.push(...resolveExtraToolSelectors(extraTools, registry, false, unresolved));
+  const base = [
+    ...resolveToolSelectors(def.tools ?? [], registry, false, unresolved),
+    ...resolveToolSelectors(extraTools, registry, false, unresolved),
+  ];
   const denied = buildDenyMatcher(def.denyTools);
   const selected = [...new Set(base)].filter((name) =>
     !denied(name) && !FORBIDDEN_SET.has(name) && !BUILTIN_TOOL_NAMES.has(name));

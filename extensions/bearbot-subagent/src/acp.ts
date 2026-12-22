@@ -2,9 +2,24 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import {
+  AGENT_METHODS,
+  CLIENT_METHODS,
+  PROTOCOL_VERSION,
+  RequestError,
+  client as createAcpClient,
+  ndJsonStream,
+  type ClientConnection,
+  type InitializeResponse,
+  type McpServer,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionNotification,
+} from "@agentclientprotocol/sdk";
 
-/** ACP 协议版本（协议 major 1）。 */
-export const ACP_PROTOCOL_VERSION = 1;
+/** ACP 协议版本（来自 @agentclientprotocol/sdk）。 */
+export const ACP_PROTOCOL_VERSION = PROTOCOL_VERSION;
 /** initialize / session 建立阶段的请求超时。 */
 export const ACP_HANDSHAKE_TIMEOUT_MS = 60_000;
 const STDERR_MAX_BYTES = 16 * 1024;
@@ -93,23 +108,13 @@ export class AcpRpcError extends Error {
   }
 }
 
-export interface AcpAgentCapabilities {
-  protocolVersion?: number;
-  agentCapabilities?: {
-    loadSession?: boolean;
-    promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
-    mcpCapabilities?: { http?: boolean; sse?: boolean };
-    sessionCapabilities?: {
-      resume?: unknown;
-      close?: unknown;
+export type AcpAgentCapabilities = Omit<Partial<InitializeResponse>, "agentCapabilities"> & {
+  agentCapabilities?: Omit<NonNullable<InitializeResponse["agentCapabilities"]>, "sessionCapabilities"> & {
+    sessionCapabilities?: NonNullable<NonNullable<InitializeResponse["agentCapabilities"]>["sessionCapabilities"]> & {
       systemPrompt?: { mode?: { append?: unknown; override?: unknown } };
-      [key: string]: unknown;
     };
-    [key: string]: unknown;
   };
-  agentInfo?: { name?: string; title?: string; version?: string };
-  authMethods?: Array<{ id?: string; name?: string; description?: string }>;
-}
+};
 
 export interface AcpMcpStdioServerDeclaration {
   name: string;
@@ -160,38 +165,28 @@ export interface AcpClientOptions {
   onUpdate: (update: Record<string, unknown>, replaying: boolean) => void;
 }
 
-interface PendingRequest {
-  method: string;
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout | null;
-  cleanupAbort?: () => void;
-}
-
 function textFromError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * ACP v1 over stdio 的最小客户端：spawn(argv) 启动外部 agent，按换行分隔的 JSON-RPC 2.0 通信，
- * 处理 session/update 通知、session/request_permission、退出与超时。宿主工具只通过 session 的
- * 原生 mcpServers 声明暴露。
+ * 基于 @agentclientprotocol/sdk 的 ACP v1 stdio 客户端：
+ * spawn(argv) 启动外部 agent，经 ndJsonStream + ClientConnection 通信，
+ * 并在边界保留 stdout 单行上限、非 JSON 警告脱敏、stderr 尾部收集与进程组清理。
  */
 export class AcpClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly options: AcpClientOptions;
-  private readonly pending = new Map<number, PendingRequest>();
+  private readonly connection: ClientConnection;
   private readonly replayingSessions = new Set<string>();
   private readonly abortController = new AbortController();
-  private nextId = 1;
-  private buffer = "";
   private stderrText = "";
   private readonly stderrBufferLimit: number;
   private killTimer: NodeJS.Timeout | null = null;
   private stdoutWarnings: string[] = [];
   private exited = false;
   private closing = false;
-  private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  private fatalError: Error | null = null;
   private exitWaiters: Array<() => void> = [];
   capabilities: AcpAgentCapabilities | null = null;
 
@@ -201,6 +196,16 @@ export class AcpClient {
     const maxSecret = Math.max(0, ...Object.values(options.definitionEnv).map((value) => value.length));
     // 多保留一个最长密钥长度的重叠区，避免密钥跨 16KB 环形截断边界时残留尾部。
     this.stderrBufferLimit = STDERR_MAX_BYTES + Math.min(maxSecret, STDERR_MAX_BYTES);
+
+    const input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
+    const guardedInput = input.pipeThrough(this.createStdoutGuard());
+    const output = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
+    const stream = ndJsonStream(output, guardedInput, { maxMessageBytes: ACP_STDOUT_MAX_LINE_CHARS * 4 });
+
+    const app = createAcpClient()
+      .onRequest(CLIENT_METHODS.session_request_permission, ({ params }) => this.permissionOutcome(params))
+      .onNotification(CLIENT_METHODS.session_update, ({ params }) => this.handleSessionUpdate(params));
+    this.connection = app.connect(stream);
     this.attach();
   }
 
@@ -247,9 +252,55 @@ export class AcpClient {
     return this.exited;
   }
 
+  private createStdoutGuard(): TransformStream<Uint8Array, Uint8Array> {
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let buffer = "";
+    const handleLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>): boolean => {
+      if (line.length > ACP_STDOUT_MAX_LINE_CHARS) {
+        const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
+        this.noteStdoutWarning(error.message);
+        this.failConnection(error);
+        controller.error(error);
+        return false;
+      }
+      if (line.trim() === "") return true;
+      try {
+        JSON.parse(line);
+      } catch {
+        const redacted = redactSecrets(line, this.options.definitionEnv);
+        this.noteStdoutWarning(`非 JSON 输出：${redacted.slice(0, 200)}`);
+        return true;
+      }
+      controller.enqueue(encoder.encode(`${line}\n`));
+      return true;
+    };
+    return new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        buffer += decoder.decode(chunk, { stream: true });
+        let newline = buffer.indexOf("\n");
+        while (newline !== -1) {
+          const line = buffer.slice(0, newline).replace(/\r$/, "");
+          buffer = buffer.slice(newline + 1);
+          if (!handleLine(line, controller)) return;
+          newline = buffer.indexOf("\n");
+        }
+        if (buffer.length > ACP_STDOUT_MAX_LINE_CHARS) {
+          buffer = "";
+          const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
+          this.noteStdoutWarning(error.message);
+          this.failConnection(error);
+          controller.error(error);
+        }
+      },
+      flush: (controller) => {
+        buffer += decoder.decode();
+        if (buffer.length > 0) handleLine(buffer.replace(/\r$/, ""), controller);
+      },
+    });
+  }
+
   private attach(): void {
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => {
       this.stderrText = (this.stderrText + chunk).slice(-this.stderrBufferLimit);
@@ -258,11 +309,10 @@ export class AcpClient {
       // 进程已退出时写 stdin 会 EPIPE；由 exit 处理统一报错。
     });
     this.child.on("error", (error) => {
-      this.failPending(new Error(`ACP 进程错误：${redactSecrets(error.message, this.options.definitionEnv)}`));
+      this.failConnection(new Error(`ACP 进程错误：${redactSecrets(error.message, this.options.definitionEnv)}`));
     });
     this.child.on("exit", (code, signal) => {
       this.exited = true;
-      this.exitInfo = { code, signal };
       if (this.killTimer) {
         clearTimeout(this.killTimer);
         this.killTimer = null;
@@ -271,194 +321,128 @@ export class AcpClient {
       if (!this.closing) {
         const detail = this.stderrTail();
         const suffix = detail === "" ? "" : `\nstderr: ${detail}`;
-        this.failPending(new Error(`ACP 进程已退出（code=${code ?? "null"}, signal=${signal ?? "null"}）${suffix}`));
+        this.failConnection(new Error(`ACP 进程已退出（code=${code ?? "null"}, signal=${signal ?? "null"}）${suffix}`));
       }
     });
   }
 
-  private onStdout(chunk: string): void {
-    this.buffer += chunk;
-    let newline = this.buffer.indexOf("\n");
-    while (newline !== -1) {
-      const line = this.buffer.slice(0, newline).replace(/\r$/, "");
-      this.buffer = this.buffer.slice(newline + 1);
-      if (line.length > ACP_STDOUT_MAX_LINE_CHARS) {
-        const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
-        this.noteStdoutWarning(error.message);
-        this.failPending(error);
-      } else if (line.trim() !== "") {
-        this.onLine(line);
-      }
-      newline = this.buffer.indexOf("\n");
-    }
-    if (this.buffer.length > ACP_STDOUT_MAX_LINE_CHARS) {
-      this.buffer = "";
-      const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
-      this.noteStdoutWarning(error.message);
-      this.failPending(error);
-    }
-  }
-
-  private onLine(line: string): void {
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      const redacted = redactSecrets(line, this.options.definitionEnv);
-      this.noteStdoutWarning(`非 JSON 输出：${redacted.slice(0, 200)}`);
-      return;
-    }
-    if (typeof message !== "object" || message === null) return;
-    const msg = message as Record<string, unknown>;
-    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined && msg.id !== null;
-    const method = typeof msg.method === "string" ? msg.method : null;
-    if (method !== null) {
-      if (hasId) {
-        void this.handleRequest(msg.id, method, msg.params);
-      } else {
-        this.handleNotification(method, msg.params);
-      }
-      return;
-    }
-    if (!hasId) return;
-    const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
-    const pending = Number.isFinite(id) ? this.pending.get(id) : undefined;
-    if (!pending) return;
-    this.pending.delete(id);
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.cleanupAbort?.();
-    if (msg.error !== undefined && msg.error !== null) {
-      const err = msg.error as { code?: unknown; message?: unknown; data?: unknown };
-      const rawMessage = typeof err.message === "string" ? err.message : "ACP 请求失败";
-      pending.reject(new AcpRpcError(
-        typeof err.code === "number" ? err.code : -32603,
-        redactSecrets(rawMessage, this.options.definitionEnv),
-        redactUnknown(err.data, this.options.definitionEnv),
-      ));
-      return;
-    }
-    pending.resolve(msg.result ?? {});
+  private failConnection(error: Error): void {
+    if (!this.fatalError) this.fatalError = error;
+    this.connection.close(error);
   }
 
   private noteStdoutWarning(text: string): void {
     if (this.stdoutWarnings.length < 8) this.stdoutWarnings.push(text);
   }
 
-  private async handleRequest(id: unknown, method: string, rawParams: unknown): Promise<void> {
-    const respond = (result: unknown): void => {
-      this.write({ jsonrpc: "2.0", id, result });
-    };
-    const respondError = (code: number, message: string, data?: unknown): void => {
-      this.write({ jsonrpc: "2.0", id, error: { code, message, ...(data === undefined ? {} : { data }) } });
-    };
-    const params = typeof rawParams === "object" && rawParams !== null ? rawParams as Record<string, unknown> : {};
-    try {
-      if (method === "session/request_permission") {
-        respond(this.permissionOutcome(params));
-        return;
-      }
-      respondError(-32601, `Method not found: ${method}`);
-    } catch (error) {
-      if (error instanceof AcpRpcError) {
-        respondError(error.code, redactSecrets(error.message, this.options.definitionEnv), redactUnknown(error.data, this.options.definitionEnv));
-      } else {
-        respondError(-32603, redactSecrets(textFromError(error), this.options.definitionEnv));
-      }
-    }
-  }
-
-  private permissionOutcome(params: Record<string, unknown>): Record<string, unknown> {
+  private permissionOutcome(params: RequestPermissionRequest): RequestPermissionResponse {
     if (this.abortController.signal.aborted) return { outcome: { outcome: "cancelled" } };
     const options = Array.isArray(params.options) ? params.options : [];
-    const typed = options.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null);
-    const selected = typed.find((item) => item.kind === "allow_once")
-      ?? typed.find((item) => item.kind === "allow_always");
-    const optionId = selected && typeof selected.optionId === "string" ? selected.optionId : "";
-    if (optionId === "") return { outcome: { outcome: "cancelled" } };
-    return { outcome: { outcome: "selected", optionId } };
+    const selected = options.find((item) => item.kind === "allow_once")
+      ?? options.find((item) => item.kind === "allow_always");
+    if (!selected?.optionId) return { outcome: { outcome: "cancelled" } };
+    return { outcome: { outcome: "selected", optionId: selected.optionId } };
   }
 
-  private handleNotification(method: string, rawParams: unknown): void {
-    if (method !== "session/update") return;
-    const params = typeof rawParams === "object" && rawParams !== null ? rawParams as Record<string, unknown> : {};
-    const update = params.update;
+  private handleSessionUpdate(params: SessionNotification): void {
+    const update = params?.update;
     if (typeof update !== "object" || update === null) return;
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
     const replaying = sessionId !== "" && this.replayingSessions.has(sessionId);
     try {
-      this.options.onUpdate(update as Record<string, unknown>, replaying);
+      this.options.onUpdate(update as unknown as Record<string, unknown>, replaying);
     } catch {
       // 事件消费错误不影响协议读取。
     }
   }
 
-  private write(message: Record<string, unknown>): void {
-    if (this.exited || this.closing) return;
-    try {
-      this.child.stdin.write(`${JSON.stringify(message)}\n`);
-    } catch {
-      // exit 事件统一处理。
+  private async normalizeError(error: unknown): Promise<Error> {
+    if (this.fatalError) return this.fatalError;
+    if (!this.closing && !(error instanceof RequestError)) {
+      if (!this.exited) await this.waitForExit(500);
+      if (this.fatalError) return this.fatalError;
+      if (this.exited) {
+        const detail = this.stderrTail();
+        const suffix = detail === "" ? "" : `\nstderr: ${detail}`;
+        return new Error(`ACP 进程已退出${suffix}`);
+      }
     }
+    if (error instanceof RequestError) {
+      return new AcpRpcError(
+        error.code,
+        redactSecrets(error.message, this.options.definitionEnv),
+        redactUnknown(error.data, this.options.definitionEnv),
+      );
+    }
+    return new Error(redactSecrets(textFromError(error), this.options.definitionEnv));
   }
 
-  request(
+  private async runWithControls<T>(
     method: string,
-    params: Record<string, unknown>,
+    call: () => Promise<T>,
     options: { timeoutMs?: number; signal?: AbortSignal; onAbort?: () => void } = {},
-  ): Promise<unknown> {
+  ): Promise<T> {
     if (this.exited) {
       const detail = this.stderrTail();
-      return Promise.reject(new Error(`ACP 进程已退出${detail === "" ? "" : `\nstderr: ${detail}`}`));
+      throw this.fatalError ?? new Error(`ACP 进程已退出${detail === "" ? "" : `\nstderr: ${detail}`}`);
     }
     if (options.signal?.aborted) {
-      return Promise.reject(new Error(textFromError(options.signal.reason ?? "ACP 请求已中止")));
+      throw new Error(textFromError(options.signal.reason ?? "ACP 请求已中止"));
     }
-    const id = this.nextId++;
-    return new Promise((resolveRequest, rejectRequest) => {
-      const pending: PendingRequest = {
-        method,
-        resolve: resolveRequest,
-        reject: rejectRequest,
-        timer: null,
+    return await new Promise<T>((resolveCall, rejectCall) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      const cleanup = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (options.signal) options.signal.removeEventListener("abort", onAbort);
+      };
+      const settleResolve = (value: T): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveCall(value);
+      };
+      const settleReject = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectCall(error instanceof Error ? error : new Error(String(error)));
+      };
+      const onAbort = (): void => {
+        try { options.onAbort?.(); } catch { /* ignore */ }
+        settleReject(new Error(textFromError(options.signal!.reason ?? "ACP 请求已中止")));
       };
       if (options.timeoutMs !== undefined) {
-        pending.timer = setTimeout(() => {
-          if (!this.pending.has(id)) return;
-          this.pending.delete(id);
-          pending.cleanupAbort?.();
-          rejectRequest(new Error(`ACP 请求超时（${method}，${options.timeoutMs}ms）`));
+        timer = setTimeout(() => {
+          settleReject(new Error(`ACP 请求超时（${method}，${options.timeoutMs}ms）`));
         }, options.timeoutMs);
-        pending.timer.unref?.();
+        timer.unref?.();
       }
       if (options.signal) {
-        const onAbort = (): void => {
-          if (!this.pending.has(id)) return;
-          this.pending.delete(id);
-          if (pending.timer) clearTimeout(pending.timer);
-          try { options.onAbort?.(); } catch { /* ignore */ }
-          rejectRequest(new Error(textFromError(options.signal!.reason ?? "ACP 请求已中止")));
-        };
         options.signal.addEventListener("abort", onAbort, { once: true });
-        pending.cleanupAbort = () => options.signal!.removeEventListener("abort", onAbort);
       }
-      this.pending.set(id, pending);
-      this.write({ jsonrpc: "2.0", id, method, params });
+      call().then(settleResolve, (error) => {
+        void this.normalizeError(error).then(settleReject);
+      });
     });
   }
 
-  notify(method: string, params: Record<string, unknown>): void {
-    this.write({ jsonrpc: "2.0", method, params });
-  }
-
   async initialize(timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<AcpAgentCapabilities> {
-    const result = await this.request("initialize", {
-      protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-      },
-      clientInfo: { name: "bearbot", title: "bearbot-subagent", version: "1.0.0" },
-    }, { timeoutMs, ...(signal ? { signal } : {}) });
+    const result = await this.runWithControls(
+      AGENT_METHODS.initialize,
+      () => this.connection.agent.request(AGENT_METHODS.initialize, {
+        protocolVersion: ACP_PROTOCOL_VERSION,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: { name: "bearbot", title: "bearbot-subagent", version: "1.0.0" },
+      }),
+      { timeoutMs, ...(signal ? { signal } : {}) },
+    );
     const capabilities = (typeof result === "object" && result !== null ? result : {}) as AcpAgentCapabilities;
     const version = capabilities.protocolVersion;
     if (typeof version === "number" && version !== ACP_PROTOCOL_VERSION) {
@@ -473,9 +457,16 @@ export class AcpClient {
     timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<string> {
-    const result = await this.request("session/new", params, { timeoutMs, ...(signal ? { signal } : {}) });
-    const sessionId = typeof result === "object" && result !== null ? (result as { sessionId?: unknown }).sessionId : undefined;
-    if (typeof sessionId !== "string" || sessionId === "") throw new Error("ACP session/new 没有返回 sessionId");
+    const result = await this.runWithControls(
+      AGENT_METHODS.session_new,
+      () => this.connection.agent.request<{ sessionId?: unknown }>(AGENT_METHODS.session_new, {
+        ...params,
+        mcpServers: params.mcpServers as unknown as McpServer[],
+      }),
+      { timeoutMs, ...(signal ? { signal } : {}) },
+    );
+    const sessionId = typeof result?.sessionId === "string" ? result.sessionId : "";
+    if (sessionId === "") throw new Error("ACP session/new 没有返回 sessionId");
     return sessionId;
   }
 
@@ -486,7 +477,14 @@ export class AcpClient {
   ): Promise<void> {
     this.replayingSessions.add(params.sessionId);
     try {
-      await this.request("session/load", params, { timeoutMs, ...(signal ? { signal } : {}) });
+      await this.runWithControls(
+        AGENT_METHODS.session_load,
+        () => this.connection.agent.request(AGENT_METHODS.session_load, {
+          ...params,
+          mcpServers: params.mcpServers as unknown as McpServer[],
+        }),
+        { timeoutMs, ...(signal ? { signal } : {}) },
+      );
     } finally {
       this.replayingSessions.delete(params.sessionId);
     }
@@ -500,31 +498,40 @@ export class AcpClient {
     // 部分 agent 在 session/resume 时也会回放历史 update；与 session/load 一样忽略重放事件。
     this.replayingSessions.add(params.sessionId);
     try {
-      await this.request("session/resume", params, { timeoutMs, ...(signal ? { signal } : {}) });
+      await this.runWithControls(
+        AGENT_METHODS.session_resume,
+        () => this.connection.agent.request(AGENT_METHODS.session_resume, {
+          ...params,
+          mcpServers: params.mcpServers as unknown as McpServer[],
+        }),
+        { timeoutMs, ...(signal ? { signal } : {}) },
+      );
     } finally {
       this.replayingSessions.delete(params.sessionId);
     }
   }
 
   async prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<{ stopReason: string }> {
-    const result = await this.request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text }],
-    }, {
-      signal,
-      onAbort: () => {
-        this.notify("session/cancel", { sessionId });
-        this.abortController.abort(new Error("ACP 会话已取消"));
+    const result = await this.runWithControls(
+      AGENT_METHODS.session_prompt,
+      () => this.connection.agent.request(AGENT_METHODS.session_prompt, {
+        sessionId,
+        prompt: [{ type: "text", text }],
+      }),
+      {
+        signal,
+        onAbort: () => {
+          this.cancel(sessionId);
+          this.abortController.abort(new Error("ACP 会话已取消"));
+        },
       },
-    });
-    const stopReason = typeof result === "object" && result !== null
-      ? (result as { stopReason?: unknown }).stopReason
-      : undefined;
-    return { stopReason: typeof stopReason === "string" ? stopReason : "end_turn" };
+    );
+    return { stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn" };
   }
 
   cancel(sessionId: string): void {
-    this.notify("session/cancel", { sessionId });
+    if (this.exited || this.closing) return;
+    void this.connection.agent.notify(AGENT_METHODS.session_cancel, { sessionId }).catch(() => {});
   }
 
   stderrTail(): string {
@@ -556,7 +563,7 @@ export class AcpClient {
     if (this.closing) return;
     this.closing = true;
     this.abortController.abort(new Error("ACP 连接已关闭"));
-    this.failPending(new Error("ACP 连接已关闭"));
+    this.connection.close(new Error("ACP 连接已关闭"));
     try { this.child.stdin.end(); } catch { /* ignore */ }
     if (this.exited) return;
     this.killChild("SIGTERM");
@@ -579,15 +586,6 @@ export class AcpClient {
         resolveWait();
       });
     });
-  }
-
-  private failPending(error: Error): void {
-    for (const [id, pending] of this.pending) {
-      this.pending.delete(id);
-      if (pending.timer) clearTimeout(pending.timer);
-      pending.cleanupAbort?.();
-      pending.reject(error);
-    }
   }
 }
 
