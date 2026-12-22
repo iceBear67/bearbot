@@ -362,7 +362,8 @@ daemon 启动时工作区目录为空，就写入以下模板（`bearbot:bearbot
 
 ```
 /opt/bearbot/                           root，bearbot 与 bearbot-gw 只能读取
-├── gateway/                            gateway：dist/（编译产物）、node_modules/、package.json、drizzle/（数据库迁移文件）
+├── node_modules/                       gateway 与预装扩展共用的运行时依赖（来自 node-build 阶段的 `npm prune --omit=dev`）
+├── gateway/                            gateway：dist/（编译产物）、package.json、drizzle/（数据库迁移文件）
 ├── extensions/bearbot-im/              对接扩展（package.json 清单只列出 index.ts，目录中的 test/ 不会被 pi 加载，第 7.1 节）
 ├── extensions/bearbot-recovery/        recovery 扩展（目录中的 tsconfig.json 与 test/ 不会被 pi 加载）
 ├── sdk/index.ts                        bearbot SDK
@@ -2295,7 +2296,7 @@ RUN uv python install ${PYTHON_VERSION} \
 RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
 RUN npm install --prefix /opt/bearbot/toolchain typescript@${TYPESCRIPT_VERSION} @types/node@24
 
-COPY --from=node-build /src/node_modules /opt/bearbot/gateway/node_modules
+COPY --from=node-build /src/node_modules /opt/bearbot/node_modules
 COPY --from=node-build /src/gateway/dist /opt/bearbot/gateway/dist
 COPY --from=node-build /src/gateway/package.json /opt/bearbot/gateway/package.json
 COPY --from=node-build /src/gateway/drizzle /opt/bearbot/gateway/drizzle
@@ -2332,7 +2333,7 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/bearbotd"]
 CMD ["run", "--config", "/bearbot/config/bearbot.toml"]
 ```
 
-- node-build 阶段只构建 gateway：根目录的 `package.json` 是 npm workspaces（`gateway`、`packages/*`，`packages/` 目前不存在），`allowScripts` 禁止 `better-sqlite3`（包内带预编译文件）、`esbuild`、`@google/genai`、`protobufjs` 的安装脚本，所以 `npm ci` 不执行 node-gyp，这个阶段不需要 `python3` 与编译工具。`npm prune --omit=dev` 去掉开发依赖后，根目录的 `node_modules` 复制为 `/opt/bearbot/gateway/node_modules`。`gateway/drizzle` 必须复制：迁移目录按模块自身的位置查找。
+- node-build 阶段只构建 gateway：根目录的 `package.json` 是 npm workspaces（`gateway`、`packages/*`，`packages/` 目前不存在），`allowScripts` 禁止 `better-sqlite3`（包内带预编译文件）、`esbuild`、`@google/genai`、`protobufjs` 的安装脚本，所以 `npm ci` 不执行 node-gyp，这个阶段不需要 `python3` 与编译工具。`npm prune --omit=dev` 去掉开发依赖后，根目录的 `node_modules` 复制为 `/opt/bearbot/node_modules`，供 `/opt/bearbot/gateway` 与 `/opt/bearbot/extensions` 共同解析运行时依赖（包含 `bearbot-subagent` 使用的 `@agentclientprotocol/sdk` 与 `zod`）。`gateway/drizzle` 必须复制：迁移目录按模块自身的位置查找。
 - 最终阶段保留 `build-essential`，agent 在扩展目录中安装原生 npm 模块时要编译。`node:24-bookworm-slim` 已经有 uid、gid 为 1000 的用户与组 `node`，所以先用 `userdel --remove node` 删除它，再按默认的 `BEARBOT_UID`、`BEARBOT_GID`、`BEARBOT_GW_UID`、`BEARBOT_VAULT_UID` 创建 `bearbot`、`bearbot-gw` 与 `bearbot-vault`。`useradd -M -u ${BEARBOT_VAULT_UID} -U -s /usr/sbin/nologin bearbot-vault` 创建同名主组，没有家目录，也不加入 `bearbot` 组；`bearbot` 同样不属于 `bearbot-vault` 组。
 - 同一个 Go 模块构建 `bearbot-vault` 并复制到 `/usr/local/bin/bearbot-vault`（0755）。启用凭据库时容器需要 `--cap-add NET_ADMIN`，不要同时授予其他不必要的 capability；`docker-compose.yml` 的 `cap_add` 给出 `NET_ADMIN` 示例。运行时信任文件与数据库由 daemon 创建，第 5.2、17 节描述。
 - 镜像安装 `sudo`，`/usr/local/bin/apt` 与 `/usr/local/bin/apt-get` 是 `container/apt-wrapper` 的副本，拒绝 `-o`、`--option`、`-c`、`--config-file` 等配置参数，以及包含路径分隔符、通配符或 `.deb` 的参数，并在执行前清除 `APT_CONFIG`。`/etc/sudoers.d/bearbot`（root 0440）只允许 `bearbot` 免密码以 root 运行这两个包装脚本，其他命令不能通过 sudo 执行。提示禁止 agent 尝试提权、修改 sudoers 或绕过这些限制。agent 用它们安装已配置软件源中的临时工具，不能安装本地 `.deb` 文件；apt 安装的软件位于容器文件系统，容器重建后丢失；提示要求编写扩展与长期工具时使用预装软件（包含 `jq`）、扩展目录的 npm 依赖、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`。

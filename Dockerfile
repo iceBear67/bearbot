@@ -62,7 +62,7 @@ RUN uv python install ${PYTHON_VERSION} \
 RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
 RUN npm install --prefix /opt/bearbot/toolchain typescript@${TYPESCRIPT_VERSION} @types/node@24
 
-COPY --from=node-build /src/node_modules /opt/bearbot/gateway/node_modules
+COPY --from=node-build /src/node_modules /opt/bearbot/node_modules
 COPY --from=node-build /src/gateway/dist /opt/bearbot/gateway/dist
 COPY --from=node-build /src/gateway/package.json /opt/bearbot/gateway/package.json
 COPY --from=node-build /src/gateway/drizzle /opt/bearbot/gateway/drizzle

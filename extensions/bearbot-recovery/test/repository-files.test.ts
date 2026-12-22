@@ -83,5 +83,9 @@ describe("Dockerfile", () => {
 		expect(destinations["sdk/"]).toBe("/opt/bearbot/sdk/");
 		expect(destinations["skills/"]).toBe("/opt/bearbot/skills/");
 		expect(destinations["recovery-profile/"]).toBe("/opt/bearbot/recovery-profile/");
+		const nodeModulesCopy = copyInstructions().find(
+			(copy) => copy.from === "node-build" && copy.sources.includes("/src/node_modules"),
+		);
+		expect(nodeModulesCopy?.destination).toBe("/opt/bearbot/node_modules");
 	});
 });
