@@ -105,6 +105,7 @@ export interface LiveEvent {
   isError?: boolean;
   text?: string;
   role?: string;
+  agentState?: string;
   context?: ContextUsage;
 }
 

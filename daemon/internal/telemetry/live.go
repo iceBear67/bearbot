@@ -236,6 +236,9 @@ func (l *LiveState) Apply(ev LiveEvent) LiveEvent {
 			l.responsePreview = ""
 			l.activeUserText = ""
 			l.activeThreadID = ""
+		} else if l.phase == "thinking" {
+			l.thinkingPreview = ""
+			l.responsePreview = ""
 		}
 	}
 

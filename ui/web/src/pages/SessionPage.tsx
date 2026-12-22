@@ -94,14 +94,14 @@ export const SessionPage: React.FC = () => {
   }, [parsed.items, showInternal]);
 
   const live = session.data?.live ?? null;
-  const { isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
-    () => buildStreamingItems(live, parsed.items, "live"),
-    [live, parsed.items],
+  const { items: timelineItems, isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
+    () => buildStreamingItems(live, visibleItems, "live"),
+    [live, visibleItems],
   );
 
   const scroll = useAutoFollowScroll<HTMLDivElement>({
     threshold: 80,
-    deps: [visibleItems, streamingUserItem, streamingAssistantItem, live?.updatedAt],
+    deps: [timelineItems, streamingUserItem, streamingAssistantItem, live?.updatedAt],
   });
 
   const handleCopySessionId = async () => {
@@ -314,7 +314,7 @@ export const SessionPage: React.FC = () => {
                 </div>
               )}
 
-              {visibleItems.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
+              {timelineItems.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
                 <div className="flex flex-col items-center justify-center py-20 text-center">
                   <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-200 bg-white text-sky-600 shadow-xs dark:border-slate-800 dark:bg-slate-900 dark:text-sky-400">
                     <Bot className="h-6 w-6" />
@@ -326,7 +326,7 @@ export const SessionPage: React.FC = () => {
                 </div>
               ) : (
                 <SessionTimeline
-                  items={visibleItems}
+                  items={timelineItems}
                   nowMs={nowMs}
                   streamingUserItem={streamingUserItem}
                   streamingAssistantItem={streamingAssistantItem}

@@ -146,7 +146,7 @@ export const IncidentsPage: React.FC = () => {
     [detail?.events],
   );
   const live = detail?.live ?? null;
-  const { isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
+  const { items: timelineItems, isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
     () => buildStreamingItems(live, parsedReplay.items, "recovery-live"),
     [live, parsedReplay.items],
   );
@@ -311,11 +311,11 @@ export const IncidentsPage: React.FC = () => {
                   className="max-h-[36rem] overflow-y-auto pr-1"
                 >
                   <div ref={eventsScroll.contentRef} className="space-y-4">
-                    {parsedReplay.items.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
+                    {timelineItems.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
                       <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
                     ) : (
                       <SessionTimeline
-                        items={parsedReplay.items}
+                        items={timelineItems}
                         nowMs={nowMs}
                         streamingUserItem={streamingUserItem}
                         streamingAssistantItem={streamingAssistantItem}

@@ -352,6 +352,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
       if (
         item.kind === "message" ||
         item.kind === "context" ||
+        item.kind === "tool_end" ||
         (item.kind === "state" && item.phase === "idle")
       ) {
         scheduleSync(false);

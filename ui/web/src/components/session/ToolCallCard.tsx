@@ -12,8 +12,20 @@ interface ToolCallCardProps {
 }
 
 function summarizeArgsPreview(args: unknown, argsSummary?: string): string {
+  let obj: Record<string, unknown> | null = null;
   if (args && typeof args === "object" && !Array.isArray(args)) {
-    const obj = args as Record<string, unknown>;
+    obj = args as Record<string, unknown>;
+  } else if (argsSummary) {
+    try {
+      const parsed: unknown = JSON.parse(argsSummary);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 摘要可能已被截断为非完整 JSON，直接按原文展示。
+    }
+  }
+  if (obj) {
     for (const key of ["command", "cmd", "path", "file_path", "filePath", "query", "url", "pattern", "target", "action"]) {
       const val = obj[key];
       if (typeof val === "string" && val.trim().length > 0) {

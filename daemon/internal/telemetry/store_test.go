@@ -149,10 +149,16 @@ func TestLiveStateStreamingAndTurnTools(t *testing.T) {
 	dur := int64(35)
 	isErr := false
 	live.Apply(LiveEvent{Kind: "tool_end", ToolCallID: "call-1", ToolName: "read", DurationMs: &dur, IsError: &isErr, ResultPreview: "# Bearbot"})
+	live.Apply(LiveEvent{Kind: "state", Phase: "thinking"})
+	snap = live.Snapshot()
+	if snap.ThinkingPreview != "" || snap.ResponsePreview != "" || snap.ActiveUserText != "hello bearbot" || len(snap.TurnTools) != 1 {
+		t.Fatalf("snap after next assistant state(thinking) = %+v", snap)
+	}
+	live.Apply(LiveEvent{Kind: "thinking", Text: "summarizing findings"})
 	live.Apply(LiveEvent{Kind: "text_delta", Text: "Here is the summary."})
 
 	snap = live.Snapshot()
-	if snap.Phase != "responding" || snap.ThinkingPreview != "inspecting workspace" || snap.ResponsePreview != "Here is the summary." {
+	if snap.Phase != "responding" || snap.ThinkingPreview != "summarizing findings" || snap.ResponsePreview != "Here is the summary." {
 		t.Fatalf("snap during streaming = %+v", snap)
 	}
 	if len(snap.TurnTools) != 1 || !snap.TurnTools[0].Done || snap.TurnTools[0].ResultPreview != "# Bearbot" || snap.TurnTools[0].DurationMs == nil || *snap.TurnTools[0].DurationMs != 35 {
