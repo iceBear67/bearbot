@@ -1,15 +1,20 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Skill } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
+import type { SubagentDefinition } from "../src/definitions.ts";
 import {
   artifactRelativePath,
+  createSubagentResourceLoader,
   DEFAULT_TIMEOUT_MS,
   formatCompletionPrompt,
   formatTimeout,
   isSubagentSession,
   parsePositiveMs,
+  resolveSubagentThinking,
   resolveTimeoutMs,
+  selectSubagentSkills,
   writeRunArtifact,
   type SubagentCompletion,
 } from "../src/runner.ts";
@@ -65,6 +70,103 @@ describe("run timeout resolution", () => {
     expect(parsePositiveMs(0)).toBeNull();
     expect(parsePositiveMs(-5)).toBeNull();
     expect(() => resolveTimeoutMs({ timeoutMs: null }, -1, undefined)).toThrow(/timeoutMs/);
+  });
+});
+
+const definition = (patch: Partial<SubagentDefinition> = {}): SubagentDefinition => ({
+  name: "worker",
+  description: "d",
+  systemPrompt: "",
+  sourcePath: "",
+  tools: null,
+  denyTools: [],
+  inheritTools: false,
+  agentsMd: true,
+  skills: [],
+  thinking: null,
+  systemPromptMode: "append",
+  inheritProjectContext: null,
+  inheritSkills: false,
+  defaultContext: "fresh",
+  timeoutMs: null,
+  ...patch,
+});
+
+const skill = (name: string): Skill => ({
+  name,
+  description: `${name} skill`,
+  filePath: `/tmp/skills/${name}/SKILL.md`,
+  baseDir: `/tmp/skills/${name}`,
+  sourceInfo: { path: `/tmp/skills/${name}/SKILL.md`, source: "local", scope: "temporary", origin: "top-level" },
+  disableModelInvocation: false,
+});
+
+describe("legacy definition runtime semantics", () => {
+  test("thinking overrides the parent thinking level when configured", () => {
+    expect(resolveSubagentThinking({ thinking: "high" }, "medium")).toBe("high");
+    expect(resolveSubagentThinking({ thinking: null }, "medium")).toBe("medium");
+    expect(resolveSubagentThinking({ thinking: null }, undefined)).toBeUndefined();
+  });
+
+  test("selectSubagentSkills filters explicit skills or inherits all and reports missing", () => {
+    const available = [skill("demo"), skill("other"), skill("pi-subagents")];
+    expect(selectSubagentSkills({ skills: ["demo", "missing"], inheritSkills: false }, available)).toEqual({
+      skills: [available[0]],
+      missing: ["missing"],
+    });
+    expect(selectSubagentSkills({ skills: [], inheritSkills: true }, available).skills.map((s) => s.name)).toEqual(["demo", "other"]);
+    expect(selectSubagentSkills({ skills: ["missing"], inheritSkills: true }, available)).toEqual({
+      skills: [available[0], available[1]],
+      missing: ["missing"],
+    });
+  });
+
+  test("builds resource loader for replace, project context and skills switches", async () => {
+    const workspace = temp();
+    const agentDir = join(workspace, "agent");
+    mkdirSync(join(workspace, ".pi", "skills", "demo"), { recursive: true });
+    mkdirSync(join(workspace, ".pi", "skills", "other"), { recursive: true });
+    writeFileSync(join(workspace, ".pi", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: 演示技能\n---\n演示\n");
+    writeFileSync(join(workspace, ".pi", "skills", "other", "SKILL.md"), "---\nname: other\ndescription: 其他技能\n---\n其他\n");
+    writeFileSync(join(workspace, "AGENTS.md"), "工作区规则\n");
+
+    const replace = await createSubagentResourceLoader(definition({
+      systemPrompt: "子代理正文",
+      systemPromptMode: "replace",
+      inheritProjectContext: false,
+      agentsMd: true,
+      skills: ["demo"],
+      inheritSkills: false,
+    }), { cwd: workspace, agentDir });
+    expect(replace.loader.getSystemPrompt()).toBe("子代理正文");
+    expect(replace.loader.getSkills().skills.map((s) => s.name)).toEqual(["demo"]);
+    expect(replace.loader.getAgentsFiles().agentsFiles).toEqual([]);
+    expect(replace.loader.getAppendSystemPrompt()).toEqual([]);
+    expect(replace.missingSkills).toEqual([]);
+
+    const appended = await createSubagentResourceLoader(definition({
+      systemPrompt: "追加正文",
+      systemPromptMode: "append",
+      inheritProjectContext: null,
+      agentsMd: true,
+    }), { cwd: workspace, agentDir });
+    expect(appended.loader.getSystemPrompt()).toBeUndefined();
+    const appendText = appended.loader.getAppendSystemPrompt().join("\n\n");
+    expect(appendText).toContain("追加正文");
+    expect(appendText).toContain("<agents-md path=\"AGENTS.md\">");
+    expect(appendText).toContain("工作区规则");
+
+    const inherited = await createSubagentResourceLoader(definition({
+      inheritProjectContext: true,
+      agentsMd: false,
+      inheritSkills: true,
+    }), { cwd: workspace, agentDir });
+    expect(inherited.loader.getAgentsFiles().agentsFiles.some((file) => file.path.endsWith("AGENTS.md"))).toBe(true);
+    expect(inherited.loader.getSkills().skills.map((s) => s.name).sort()).toEqual(["demo", "other"]);
+
+    const missing = await createSubagentResourceLoader(definition({ skills: ["nope"], inheritSkills: false }), { cwd: workspace, agentDir });
+    expect(missing.missingSkills).toEqual(["nope"]);
+    expect(missing.loader.getSkills().skills).toEqual([]);
   });
 });
 

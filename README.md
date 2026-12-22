@@ -301,7 +301,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 
 ### 后台子代理
 
-主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。
+主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。`subagent` 参数为 `agent`、`task`、`async`（只能为 `true` 或省略）、`timeoutMs` 与 `extraTools`：`extraTools` 是字符串数组（工具名、`*` 通配模式或 `mcp:<服务器>` 选择器），仅本次生效，在定义允许的工具基础上追加，但仍受定义 `denyTools` 与禁用工具约束，且每次都在同一进程内按父会话工具注册表解析。
 
 定义文件为 `<workspace>/.pi/agents/*.md`（同名覆盖 `<agentDir>/agents/*.md` 的全局定义），格式为 YAML frontmatter + 系统提示正文：
 
@@ -309,7 +309,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 ---
 name: worker
 description: 处理代码或资料任务的后台子代理
-tools: read, grep, find, ls, bash, edit, write
+tools: read, grep, find, ls, bash, edit, write, mcp:chrome
 denyTools: subagent, subagent_list, codemode, tool_search
 inheritTools: false
 agentsMd: true
@@ -319,10 +319,11 @@ timeoutMs: 18000000
 ```
 
 - `description` 必填；`name` 可选，默认文件名，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`；`timeoutMs` 可选，单次运行超时（毫秒，正整数）；
+- `tools`、`denyTools` 为逗号分隔字符串或数组，支持精确工具名、`*` 通配与旧 pi-subagents 的 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 前缀别名；`mcp:<服务器>` 按父会话工具注册表展开为实际的 `mcp__<服务器>__*` 工具（含 deferred MCP 工具），匹配不到会报错并提示可用形式；
 - `inheritTools: true` 继承主会话当前工具（可用 `tools` 白名单与 `denyTools` 黑名单进一步限制）；`false` 时使用 `tools` 指定列表，未指定则默认只读 `read`、`grep`、`find`、`ls`；
-- `agentsMd` 控制是否把工作区 `AGENTS.md` 注入子代理系统提示（默认开启）；
+- 旧 pi-subagents 定义字段按原意兼容：`skills`（也接受单数 `skill`，逗号分隔字符串或数组）在加载后把指定技能的 `SKILL.md` 目录注入子代理提示（找不到时告警继续），同时保证有 `read` 可加载技能文件；`thinking`（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）覆盖主会话思考等级；`systemPromptMode` 为 `append`（默认，正文追加在默认系统提示后）或 `replace`（定义正文替换默认系统提示）；`inheritProjectContext` 显式决定是否继承标准项目上下文文件（`true` 继承，`false` 不注入），未声明时沿用 `agentsMd`（默认开启，注入工作区 `AGENTS.md`）；`inheritSkills`（默认 `false`）为 `true` 时继承主会话可用技能，否则只注入定义 `skills`；`defaultContext` 只支持 `fresh`（每次独立空上下文），`fork` 会被明确拒绝。未知 frontmatter 字段忽略；
 - 默认单次运行超时为 5 小时（`18000000` ms），优先级为 `subagent` 工具参数 `timeoutMs` > 定义 `timeoutMs` > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）> 默认 `18000000`；超时记为 `timed_out`，保留会话与改动并通知主会话，可恢复继续；
-- 无论配置如何，子代理都不能拿到 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`（内建工具由子会话创建，父会话可调用的扩展与 MCP 工具按允许列表继承）；子代理会话使用 pi 默认 compaction 提示，不套用聊天状态快照提示；
+- 无论配置如何，子代理都不能拿到 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`（内建工具由子会话创建，父会话可调用的扩展与 MCP 工具按允许列表继承；`extraTools` 也无法绕过该限制）；子代理会话使用 pi 默认 compaction 提示，不套用聊天状态快照提示；
 - **恢复与停止**：失败、超时、停止（`subagent_stop`、会话关闭或进程重启遗留的运行）都会保留持久化会话文件与运行元数据（`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`）。主会话用 `subagent_resume` 传入 `runId`（也支持 `subagent-<runId>` 或保留的 `.jsonl` 路径）即可基于已有上下文与工作目录继续执行，保留已完成改动、不重复已完成步骤；可用 `instruction` 追加要求、`timeoutMs` 覆盖本次超时。已完成的运行不能恢复；恢复与停止只能由主会话工具发起（经过 classifier 检查）。
 - **产物与通知**：每次结束会把完整结果/错误与元数据写入工作区的 `subagent-out/<runId>.md`（通知与 UI 中给出路径）；子代理完成、失败或超时时通过 `bearbot.prompt()` 发起普通 `member` 通知回合并按来源合并，不使用 `pi.sendMessage(..., {triggerTurn: true})`，因此不会触发 `bearbot-im` 的 `claimRun` 中止诊断；旧 `subagent-bridge`/pi-subagents 的功能已吸收，不需要同时加载。
 - 子代理运行记录、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、恢复次数、会话与产物路径、流式步骤显示在 Web UI 的「子代理」页面，也可通过 `GET /ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{runId}` 读取。

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -12,10 +13,11 @@ import {
   type CreateAgentSessionOptions,
   type ExtensionContext,
   type ExtensionToolContext,
+  type Skill,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
-import { FORBIDDEN_SUBAGENT_TOOLS, resolveSubagentTools, type SubagentDefinition } from "./definitions.ts";
+import { BUILTIN_TOOL_NAMES, FORBIDDEN_SUBAGENT_TOOLS, resolveSubagentTools, type SubagentDefinition } from "./definitions.ts";
 import { statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
 import type { SubagentEvent, SubagentReporter } from "./report.ts";
 
@@ -55,8 +57,6 @@ export interface SubagentCompletion {
   resumable: boolean;
   timeoutMs: number;
 }
-
-const BUILTIN_TOOL_NAMES = new Set(["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"]);
 
 export interface SubagentRunDeps {
   cwd: string;
@@ -239,6 +239,88 @@ function readWorkspaceAgentsMd(cwd: string): string | null {
   }
 }
 
+/** 思考等级：定义里的 thinking 覆盖主会话等级，否则沿用主会话当前等级。 */
+export function resolveSubagentThinking(
+  def: Pick<SubagentDefinition, "thinking">,
+  parentThinking?: ThinkingLevel,
+): ThinkingLevel | undefined {
+  return def.thinking ?? parentThinking;
+}
+
+/**
+ * 选择注入子代理提示的技能：inheritSkills 继承可用技能（排除 pi-subagents 编排技能），
+ * 否则只保留定义 skills 显式列出的技能；找不到的名字进入 missing 供告警。
+ */
+export function selectSubagentSkills(
+  def: Pick<SubagentDefinition, "skills" | "inheritSkills">,
+  available: readonly Skill[],
+): { skills: Skill[]; missing: string[] } {
+  const usable = available.filter((skill) => skill.name !== "pi-subagents");
+  const byName = new Map(usable.map((skill) => [skill.name, skill]));
+  const selected: Skill[] = [];
+  if (def.inheritSkills) selected.push(...usable);
+  const missing: string[] = [];
+  for (const name of [...new Set(def.skills)]) {
+    const skill = byName.get(name);
+    if (!skill) {
+      missing.push(name);
+      continue;
+    }
+    if (!selected.includes(skill)) selected.push(skill);
+  }
+  return { skills: selected, missing };
+}
+
+/**
+ * 创建子代理的资源加载器：
+ * - systemPromptMode=replace 用定义正文替换默认系统提示；append 追加在默认提示之后；
+ * - inheritProjectContext 显式声明时决定是否加载标准项目上下文（AGENTS.md 等）；未声明时沿用 agentsMd 注入工作区 AGENTS.md；
+ * - inheritSkills 或定义 skills 非空时加载技能，并按 selectSubagentSkills 过滤或注入。
+ */
+export async function createSubagentResourceLoader(
+  def: Pick<SubagentDefinition, "systemPrompt" | "systemPromptMode" | "inheritProjectContext" | "agentsMd" | "skills" | "inheritSkills">,
+  deps: Pick<SubagentRunDeps, "cwd" | "agentDir">,
+): Promise<{ loader: DefaultResourceLoader; missingSkills: string[] }> {
+  const appendSystemPrompt: string[] = [];
+  let systemPrompt: string | undefined;
+  if (def.systemPromptMode === "replace") {
+    if (def.systemPrompt !== "") systemPrompt = def.systemPrompt;
+  } else if (def.systemPrompt !== "") {
+    appendSystemPrompt.push(def.systemPrompt);
+  }
+  let noContextFiles = true;
+  if (def.inheritProjectContext === true) {
+    noContextFiles = false;
+  } else if (def.inheritProjectContext === false) {
+    noContextFiles = true;
+  } else if (def.agentsMd) {
+    const agentsMd = readWorkspaceAgentsMd(deps.cwd);
+    if (agentsMd !== null) appendSystemPrompt.push(`<agents-md path="AGENTS.md">\n${agentsMd}\n</agents-md>`);
+  }
+  const wantsSkills = def.inheritSkills || def.skills.length > 0;
+  let missingSkills: string[] = [];
+  const loader = new DefaultResourceLoader({
+    cwd: deps.cwd,
+    agentDir: deps.agentDir,
+    noExtensions: true,
+    noSkills: !wantsSkills,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles,
+    ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+    ...(appendSystemPrompt.length > 0 ? { appendSystemPrompt } : {}),
+    ...(wantsSkills ? {
+      skillsOverride: (base) => {
+        const selected = selectSubagentSkills(def, base.skills);
+        missingSkills = selected.missing;
+        return { skills: selected.skills, diagnostics: base.diagnostics };
+      },
+    } : {}),
+  });
+  await loader.reload();
+  return { loader, missingSkills };
+}
+
 function buildPrompt(def: SubagentDefinition, task: string, runId: string): string {
   return [
     `<subagent-task run-id="${runId}" agent="${def.name}">`,
@@ -328,13 +410,14 @@ export class SubagentRun {
   start(toolNames: string[]): void {
     this.persistRecord({ status: "running" });
     const kind = this.resumeCount > 0 ? "resumed" : "started";
+    const thinkingLevel = resolveSubagentThinking(this.def, this.deps.thinkingLevel);
     this.reporter.publish(this.event(kind, {
       agent: this.def.name,
       task: this.task,
       origin: this.origin,
       provider: this.deps.model.provider,
       model: this.deps.model.id,
-      ...(this.deps.thinkingLevel === undefined ? {} : { thinkingLevel: this.deps.thinkingLevel }),
+      ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
       sessionFile: this.sessionFile,
       artifactPath: artifactRelativePath(this.runId),
       ...(this.resumeCount > 0 ? { resumeCount: this.resumeCount } : {}),
@@ -472,27 +555,17 @@ export class SubagentRun {
     };
 
     try {
-      const agentsMd = this.def.agentsMd ? readWorkspaceAgentsMd(this.deps.cwd) : null;
-      const appendSystemPrompt: string[] = [];
-      if (this.def.systemPrompt !== "") appendSystemPrompt.push(this.def.systemPrompt);
-      if (agentsMd !== null) appendSystemPrompt.push(`<agents-md path="AGENTS.md">\n${agentsMd}\n</agents-md>`);
-      const loader = new DefaultResourceLoader({
-        cwd: this.deps.cwd,
-        agentDir: this.deps.agentDir,
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
-        ...(appendSystemPrompt.length > 0 ? { appendSystemPrompt } : {}),
-      });
-      await loader.reload();
+      const { loader, missingSkills } = await createSubagentResourceLoader(this.def, this.deps);
+      if (missingSkills.length > 0) {
+        process.stderr.write(`bearbot-subagent：定义 ${this.def.name} 引用的技能不存在：${missingSkills.join(", ")}\n`);
+      }
+      const effectiveThinking = resolveSubagentThinking(this.def, this.deps.thinkingLevel);
       const { session } = await createAgentSession({
         cwd: this.deps.cwd,
         ...(this.deps.agentDir ? { agentDir: this.deps.agentDir } : {}),
         sessionManager: this.sessionManager,
         model: this.deps.model,
-        ...(this.deps.thinkingLevel !== undefined ? { thinkingLevel: this.deps.thinkingLevel } : {}),
+        ...(effectiveThinking !== undefined ? { thinkingLevel: effectiveThinking } : {}),
         ...(await modelRuntimeOptions(this.deps.modelRegistry, this.deps.model.provider)),
         tools: toolNames,
         customTools: inheritedCustomTools(this.deps.parentTools, toolNames),

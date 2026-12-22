@@ -451,7 +451,7 @@ export default function (pi: ExtensionAPI) {
 - `pi.events` 上以 `bearbot:` 开头的事件名保留给 `bearbot-im`。
 - 扩展要向其他扩展提供接口时，使用 `<扩展名>:<事件>` 形式的事件名，请求与响应的方式与 `bearbot:connect` 相同：在载荷中放回调函数。
 - 依赖其他扩展的扩展，在 `session_start` 中建立联系，这时所有扩展都已加载完毕。
-- 后台子代理由预装的 `bearbot-subagent` 扩展负责：完成、失败或超时时它用 `bearbot.prompt({role: "member", origin, text})` 通知主会话（`origin` 为派发时最近一次 `onTurnStart` 的来源，缺省回退管理员 TG 私聊；1.5s 内同来源完成会合并，按 `runId:resumeCount` 去重）；`bearbot.prompt` 发起的是普通 `kind="prompt"` 回合，会排在主会话队列中串行处理。不要用 `pi.sendMessage(..., {triggerTurn: true})` 或自定义消息触发回合，否则 `bearbot-im` 的 `claimRun` 会中止并记“中止了不是由 bearbot-im 发起的一轮（自定义消息 …）”诊断；需要唤醒父会话（包括以后需要 supervisor 决策的场景）一律走 `bearbot.prompt()`。子代理失败/超时/停止后可用 `subagent_resume` 继续。
+- 后台子代理由预装的 `bearbot-subagent` 扩展负责：完成、失败或超时时它用 `bearbot.prompt({role: "member", origin, text})` 通知主会话（`origin` 为派发时最近一次 `onTurnStart` 的来源，缺省回退管理员 TG 私聊；1.5s 内同来源完成会合并，按 `runId:resumeCount` 去重）；`bearbot.prompt` 发起的是普通 `kind="prompt"` 回合，会排在主会话队列中串行处理。不要用 `pi.sendMessage(..., {triggerTurn: true})` 或自定义消息触发回合，否则 `bearbot-im` 的 `claimRun` 会中止并记“中止了不是由 bearbot-im 发起的一轮（自定义消息 …）”诊断；需要唤醒父会话（包括以后需要 supervisor 决策的场景）一律走 `bearbot.prompt()`。子代理失败/超时/停止后可用 `subagent_resume` 继续。子代理定义支持旧 pi-subagents 的 `skills`、`thinking`、`systemPromptMode`、`inheritProjectContext`、`inheritSkills` 与 `mcp:` 工具别名，派发时可用 `extraTools` 按次追加工具（仍受 `denyTools` 与递归/编排禁用工具约束）。
 
 ## 10. 可以用中间件与订阅者实现的功能
 

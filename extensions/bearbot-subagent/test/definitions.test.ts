@@ -5,8 +5,11 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   DEFAULT_SUBAGENT_TOOLS,
   loadDefinitions,
+  normalizeToolSelectors,
   parseDefinitionFile,
   resolveSubagentTools,
+  resolveSubagentToolsDetailed,
+  type SubagentDefinition,
 } from "../src/definitions.ts";
 
 const dirs: string[] = [];
@@ -68,12 +71,83 @@ describe("subagent markdown definitions", () => {
     expect(result.errors[0]).toContain("bad.md");
   });
 
-  test("defaults: inheritTools false, agentsMd true, tools null, timeoutMs null", () => {
+  test("defaults: inheritTools false, agentsMd true, tools null, timeoutMs null, legacy fields safe defaults", () => {
     const dir = temp();
     const file = join(dir, "scout.md");
     writeFileSync(file, "---\ndescription: 探查\n---\n");
     const parsed = parseDefinitionFile(file, "scout");
-    expect(parsed.def).toMatchObject({ name: "scout", inheritTools: false, agentsMd: true, tools: null, denyTools: [], timeoutMs: null });
+    expect(parsed.def).toMatchObject({
+      name: "scout",
+      inheritTools: false,
+      agentsMd: true,
+      tools: null,
+      denyTools: [],
+      timeoutMs: null,
+      skills: [],
+      thinking: null,
+      systemPromptMode: "append",
+      inheritProjectContext: null,
+      inheritSkills: false,
+      defaultContext: "fresh",
+    });
+  });
+
+  test("parses legacy pi-subagents fields and ignores unknown fields", () => {
+    const dir = temp();
+    const file = join(dir, "chaoxing-homework.md");
+    writeFileSync(file, [
+      "---",
+      "name: chaoxing-homework",
+      "description: 学习通作业巡检",
+      "tools: read, grep, find, ls, bash, write, mcp:chrome",
+      "skills: chaoxing, chrome-mcp",
+      "thinking: high",
+      "systemPromptMode: replace",
+      "inheritProjectContext: false",
+      "inheritSkills: false",
+      "defaultContext: fresh",
+      "timeoutMs: 2400000",
+      "unknownField: ignored",
+      "---",
+      "",
+      "你是学习通作业巡检子代理。",
+      "",
+    ].join("\n"));
+    const parsed = parseDefinitionFile(file, "fallback");
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.def).toMatchObject({
+      name: "chaoxing-homework",
+      tools: ["read", "grep", "find", "ls", "bash", "write", "mcp:chrome"],
+      skills: ["chaoxing", "chrome-mcp"],
+      thinking: "high",
+      systemPromptMode: "replace",
+      inheritProjectContext: false,
+      inheritSkills: false,
+      defaultContext: "fresh",
+      timeoutMs: 2400000,
+      systemPrompt: "你是学习通作业巡检子代理。",
+    });
+  });
+
+  test("supports singular skill alias and rejects invalid legacy values", () => {
+    const dir = temp();
+    const alias = join(dir, "alias.md");
+    writeFileSync(alias, "---\nname: alias\ndescription: d\nskill: [a, b]\n---\n");
+    expect(parseDefinitionFile(alias, "alias").def?.skills).toEqual(["a", "b"]);
+
+    const cases: Array<[string, string, RegExp]> = [
+      ["bad-thinking", "thinking: ultra", /thinking/],
+      ["bad-mode", "systemPromptMode: hybrid", /systemPromptMode/],
+      ["fork", "defaultContext: fork", /fork/],
+      ["bad-context", "inheritProjectContext: maybe", /inheritProjectContext/],
+      ["bad-inherit-skills", "inheritSkills: maybe", /inheritSkills/],
+      ["bad-skills", "skills: 1", /skills/],
+    ];
+    for (const [name, field, pattern] of cases) {
+      const file = join(dir, `${name}.md`);
+      writeFileSync(file, `---\nname: ${name}\ndescription: d\n${field}\n---\n`);
+      expect(parseDefinitionFile(file, name).error).toMatch(pattern);
+    }
   });
 
   test("parses timeoutMs and rejects invalid values", () => {
@@ -90,17 +164,95 @@ describe("subagent markdown definitions", () => {
   });
 
   test("resolveSubagentTools applies defaults, allowlist, denylist, inheritance and blocks recursion", () => {
-    const base = { name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [], inheritTools: false, agentsMd: true, timeoutMs: null };
+    const base: SubagentDefinition = {
+      name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
+      inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
+      inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+    };
     expect(resolveSubagentTools(base, ["read", "bash", "subagent"])).toEqual([...DEFAULT_SUBAGENT_TOOLS]);
 
-    const allow = { ...base, tools: ["read", "bash", "subagent", "subagent_list", "subagent_resume", "subagent_stop"] };
+    const allow: SubagentDefinition = { ...base, tools: ["read", "bash", "subagent", "subagent_list", "subagent_resume", "subagent_stop"] };
     expect(resolveSubagentTools(allow, ["read", "bash", "subagent"])).toEqual(["read", "bash"]);
 
-    const inherit = { ...base, inheritTools: true, tools: ["read", "bash", "im_send"], denyTools: ["bash"] };
+    const inherit: SubagentDefinition = { ...base, inheritTools: true, tools: ["read", "bash", "im_send"], denyTools: ["bash"] };
     expect(resolveSubagentTools(inherit, ["read", "bash", "im_send", "write", "subagent"])).toEqual(["read", "im_send"]);
 
-    const inheritAll = { ...base, inheritTools: true, denyTools: ["write", "subagent*"] };
+    const inheritAll: SubagentDefinition = { ...base, inheritTools: true, denyTools: ["write", "subagent*"] };
     expect(resolveSubagentTools(inheritAll, ["read", "write", "subagent", "subagent_list", "codemode", "tool_search", "im_send"])).toEqual(["read", "im_send"]);
+  });
+
+  test("expands mcp: prefix aliases against the parent registry including deferred tools", () => {
+    const base: SubagentDefinition = {
+      name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
+      inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
+      inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+    };
+    const active = ["read", "grep", "subagent", "codemode"];
+    const available = [
+      ...active,
+      "mcp__chrome__navigate_page",
+      "mcp__chrome__take_screenshot",
+      "mcp__chrome_devtools__other",
+      "mcp__teamcity__list_builds",
+    ];
+    const def: SubagentDefinition = { ...base, tools: ["read", "grep", "mcp:chrome"] };
+    expect(resolveSubagentTools(def, active, available)).toEqual([
+      "read",
+      "grep",
+      "mcp__chrome__navigate_page",
+      "mcp__chrome__take_screenshot",
+    ]);
+    const oneTool: SubagentDefinition = { ...base, tools: ["mcp:chrome/take_screenshot"] };
+    expect(resolveSubagentTools(oneTool, active, available)).toEqual(["mcp__chrome__take_screenshot"]);
+    const denied: SubagentDefinition = { ...base, tools: ["read", "mcp:chrome"], denyTools: ["mcp:chrome"] };
+    expect(resolveSubagentTools(denied, active, available)).toEqual(["read"]);
+    const missing: SubagentDefinition = { ...base, tools: ["read", "mcp:missing"] };
+    expect(resolveSubagentToolsDetailed(missing, active, available)).toEqual({ tools: ["read"], unresolved: ["mcp:missing"] });
+  });
+
+  test("extraTools appends over definition allowlist but respects denyTools and forbidden tools", () => {
+    const base: SubagentDefinition = {
+      name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
+      inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
+      inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+    };
+    const active = ["read", "grep", "bash", "subagent", "codemode", "deepseek_search"];
+    const available = [...active, "mcp__chrome__navigate_page", "mcp__chrome__take_screenshot"];
+
+    expect(resolveSubagentTools(base, active, available, ["bash", "mcp:chrome", "subagent", "subagent_list", "codemode", "tool_search"])).toEqual([
+      ...DEFAULT_SUBAGENT_TOOLS,
+      "bash",
+      "mcp__chrome__navigate_page",
+      "mcp__chrome__take_screenshot",
+    ]);
+
+    const denied: SubagentDefinition = { ...base, denyTools: ["bash"] };
+    expect(resolveSubagentTools(denied, active, available, ["bash", "deepseek_search"])).toEqual([
+      ...DEFAULT_SUBAGENT_TOOLS,
+      "deepseek_search",
+    ]);
+
+    const inherit: SubagentDefinition = { ...base, inheritTools: true, tools: ["read"] };
+    expect(resolveSubagentTools(inherit, active, available, ["mcp:chrome"])).toEqual([
+      "read",
+      "mcp__chrome__navigate_page",
+      "mcp__chrome__take_screenshot",
+    ]);
+
+    const unknown = resolveSubagentToolsDetailed(base, active, available, ["not-a-tool", "mcp__chrome__*"]);
+    expect(unknown.tools).toContain("mcp__chrome__navigate_page");
+    expect(unknown.unresolved).toEqual(["not-a-tool"]);
+    expect(normalizeToolSelectors([" read ", "", "bash"])).toEqual(["read", "bash"]);
+  });
+
+  test("explicit skills add read tool when missing unless denied", () => {
+    const base: SubagentDefinition = {
+      name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: ["grep"], denyTools: [],
+      inheritTools: false, agentsMd: true, skills: ["demo"], thinking: null, systemPromptMode: "append",
+      inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
+    };
+    expect(resolveSubagentTools(base, ["grep"], ["grep"])).toEqual(["grep", "read"]);
+    expect(resolveSubagentTools({ ...base, denyTools: ["read"] }, ["grep"], ["grep"])).toEqual(["grep"]);
   });
 
   test("rejects invalid name and missing description", () => {

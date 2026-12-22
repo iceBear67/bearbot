@@ -4,7 +4,14 @@ import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
 import { runIdFromSubagentSessionId } from "../shared/subagent-session.ts";
-import { loadDefinitions, resolveSubagentTools, type SubagentDefinition } from "./src/definitions.ts";
+import {
+  FORBIDDEN_SUBAGENT_TOOLS,
+  isMcpToolSelector,
+  loadDefinitions,
+  normalizeToolSelectors,
+  resolveSubagentToolsDetailed,
+  type SubagentDefinition,
+} from "./src/definitions.ts";
 import { SubagentReporter } from "./src/report.ts";
 import {
   FALLBACK_ORIGIN,
@@ -43,8 +50,16 @@ const formatDefinition = (def: SubagentDefinition): string => {
     ? `继承主会话工具${def.tools && def.tools.length > 0 ? `（仅允许 ${def.tools.join(", ")}）` : ""}`
     : def.tools && def.tools.length > 0 ? `工具：${def.tools.join(", ")}` : "工具：默认只读（read, grep, find, ls）";
   const deny = def.denyTools.length > 0 ? `；禁止：${def.denyTools.join(", ")}` : "";
+  const skills = def.skills.length > 0 ? `；技能：${def.skills.join(", ")}` : "";
+  const thinking = def.thinking !== null ? `；思考：${def.thinking}` : "";
+  const promptMode = def.systemPromptMode === "replace" ? "；替换系统提示" : "；追加系统提示";
+  const context = def.inheritProjectContext === true
+    ? "；继承项目上下文"
+    : def.inheritProjectContext === false
+      ? "；不继承项目上下文"
+      : def.agentsMd ? "；包含 AGENTS.md" : "；不包含 AGENTS.md";
   const timeout = def.timeoutMs !== null ? `；超时：${formatTimeout(def.timeoutMs)}` : "";
-  return `- ${def.name}：${def.description}\n  ${mode}${deny}${def.agentsMd ? "；包含 AGENTS.md" : "；不包含 AGENTS.md"}${timeout}`;
+  return `- ${def.name}：${def.description}\n  ${mode}${deny}${skills}${thinking}${promptMode}${context}${timeout}`;
 };
 
 /**
@@ -134,14 +149,24 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
   };
 
-  const resolveToolsFor = (def: SubagentDefinition, ctx: ExtensionToolContext): string[] => {
+  const resolveToolsFor = (
+    def: SubagentDefinition,
+    ctx: ExtensionToolContext,
+    extraTools: readonly string[] = [],
+  ): string[] => {
     const active = pi.getActiveTools();
+    // 同一进程内的父会话工具注册表：active 工具加 ctx.tools 可调用工具（含 deferred 的 mcp__* 工具）。
     const available = [...new Set([...active, ...ctx.tools.map((t) => t.name)])];
-    const toolNames = resolveSubagentTools(def, active, available);
+    const { tools: toolNames, unresolved } = resolveSubagentToolsDetailed(def, active, available, extraTools);
+    if (unresolved.length > 0) {
+      const hint = unresolved.some(isMcpToolSelector) ? "；MCP 工具形如 mcp__<server>__<tool>，请确认父会话已连接对应服务器" : "";
+      throw new Error(`子代理 ${def.name} 的以下工具选择器没有匹配到父会话工具注册表：${unresolved.join(", ")}${hint}`);
+    }
     if (toolNames.length === 0) {
       throw new Error(`子代理 ${def.name} 可用工具为空，请检查 tools / denyTools 配置`);
     }
-    if (toolNames.some((name) => name === "subagent" || name === "subagent_list" || name === "subagent_resume" || name === "subagent_stop" || name === "codemode" || name === "tool_search")) {
+    const forbidden = new Set<string>(FORBIDDEN_SUBAGENT_TOOLS);
+    if (toolNames.some((name) => forbidden.has(name))) {
       throw new Error("子代理不能继承递归派发、恢复/停止或工具编排工具");
     }
     return toolNames;
@@ -171,6 +196,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     task: string,
     ctx: ExtensionToolContext,
     timeoutOverride?: number,
+    extraTools: readonly string[] = [],
   ): { run: SubagentRun; toolNames: string[]; timeoutMs: number } => {
     if (trial) throw new Error("试运行中不能派发子代理");
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
@@ -181,7 +207,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
     const timeoutMs = resolveTimeoutMs(def, timeoutOverride);
     const deps = buildDeps(ctx, ctx.cwd);
-    const toolNames = resolveToolsFor(def, ctx);
+    const toolNames = resolveToolsFor(def, ctx, extraTools);
     const origin = lastOrigin ?? FALLBACK_ORIGIN;
     const run = new SubagentRun({
       def,
@@ -281,19 +307,23 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "派发子代理",
-    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行，完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。可用定义与工具限制请先调用 subagent_list 查看。",
+    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行，完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器，仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
     promptSnippet: "派发、恢复与停止后台子代理（subagent、subagent_list、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
       "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
+      "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
     ],
     parameters: Type.Object({
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
       task: Type.String({ minLength: 1, description: "完整、可独立执行的任务说明" }),
       async: Type.Optional(Type.Boolean({ description: "必须为 true；subagent 一律异步后台执行" })),
       timeoutMs: Type.Optional(Type.Number({ description: "可选单次运行超时（毫秒，正整数）；默认 5 小时（18000000）" })),
+      extraTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+        description: "可选：仅本次生效、在定义允许的工具基础上追加的工具名/通配模式/mcp:<server> 选择器数组；仍受 denyTools 与禁用工具约束",
+      })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -305,6 +335,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       if (params.timeoutMs !== undefined && parsePositiveMs(params.timeoutMs) === null) {
         throw new Error("timeoutMs 必须是正整数（毫秒）");
       }
+      const extraTools = normalizeToolSelectors(params.extraTools);
+      if (extraTools === null) throw new Error("extraTools 必须是字符串数组或逗号分隔字符串");
       const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
       const def = agents.find((a) => a.name === agentName);
       if (!def) {
@@ -312,7 +344,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         const detail = errors.length > 0 ? `\n定义加载错误：\n${errors.join("\n")}` : "";
         throw new Error(`没有名为 ${agentName} 的子代理定义。可用：${available}${detail}`);
       }
-      const { run, toolNames, timeoutMs } = launch(def, task, ctx, params.timeoutMs);
+      const { run, toolNames, timeoutMs } = launch(def, task, ctx, params.timeoutMs, extraTools);
       return toolResult(
         `已异步派发子代理 ${def.name}（runId：${run.runId}）。\n可用工具：${toolNames.join(", ")}。\n超时：${formatTimeout(timeoutMs)}（${timeoutMs}ms）。\n子代理正在后台运行，完成后结果会自动通知；当前回合不需要等待，可以继续处理其他事情。`,
         { runId: run.runId, agent: def.name, tools: toolNames, timeoutMs },
