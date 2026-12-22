@@ -181,7 +181,7 @@ func Install(cfg Config) error {
 	if ipv6 {
 		families = append(families, familyIPv6)
 	}
-	uidData := binary.BigEndian.AppendUint32(nil, cfg.SkUID)
+	uidData := binary.NativeEndian.AppendUint32(nil, cfg.SkUID)
 
 	for _, port := range cfg.InterceptTCPPorts {
 		for _, fam := range families {

@@ -385,9 +385,8 @@ func TestRunTimeoutKillsTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := ReadEntry(pid)
-	if err == nil && e.State != 'Z' {
-		t.Fatalf("grandchild %d survived the timeout: %+v", pid, e)
+	if e, err := ReadEntry(pid); err == nil {
+		requireDead(t, []Entry{e})
 	}
 }
 

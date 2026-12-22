@@ -635,6 +635,7 @@ describe("dispatcher prompt() targets error handling", () => {
       sendUserMessage: (content: unknown) => {
         sentMessages.push(content);
       },
+      events: { emit: () => {}, on: () => () => {} },
     } as unknown as ExtensionAPI;
     const ctx = {
       isIdle: () => true,
@@ -737,6 +738,7 @@ describe("audit fixes #48-#56", () => {
       sendUserMessage: (content: unknown, opts?: unknown) => {
         sentPayloads.push({ content, opts });
       },
+      events: { emit: () => {}, on: () => () => {} },
     } as unknown as ExtensionAPI;
     const ctx = {
       isIdle: () => true,

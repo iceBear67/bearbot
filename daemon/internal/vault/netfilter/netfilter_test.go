@@ -1,6 +1,8 @@
 package netfilter
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 )
 
 func hasNetAdmin() bool {
@@ -211,7 +214,7 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 	t.Cleanup(func() { _ = Remove() })
 
 	cfg := Config{
-		SkUID:             uint32(os.Getuid()),
+		SkUID:             1000,
 		InterceptTCPPorts: []int{80, 443},
 		BlockUDPPorts:     []int{443},
 		ListenPort:        15001,
@@ -224,16 +227,58 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 		t.Fatalf("表应存在：exists=%v err=%v", exists, err)
 	}
 
-	emptyCfg := Config{SkUID: uint32(os.Getuid()), ListenPort: 15002}
-	if err := Install(emptyCfg); err != nil {
-		t.Fatalf("替换为空端口表失败：%v", err)
-	}
 	conn, err := nftables.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundNat, foundFilter bool
+	table, err := findTable(conn)
+	if err != nil || table == nil {
+		t.Fatalf("找不到表：%v", err)
+	}
 	chains, err := conn.ListChains()
+	if err != nil {
+		t.Fatalf("列出链失败：%v", err)
+	}
+	wantUIDData := binary.NativeEndian.AppendUint32(nil, cfg.SkUID)
+	var natRules, filterRules int
+	for _, ch := range chains {
+		if ch.Table == nil || ch.Table.Name != tableName {
+			continue
+		}
+		rules, err := conn.GetRules(table, ch)
+		if err != nil {
+			t.Fatalf("列出链 %s 的规则失败：%v", ch.Name, err)
+		}
+		switch ch.Name {
+		case natChainName:
+			natRules = len(rules)
+		case fltChainName:
+			filterRules = len(rules)
+		}
+		for _, rule := range rules {
+			if len(rule.Exprs) < 2 {
+				t.Fatalf("链 %s 规则表达式过短：%#v", ch.Name, rule.Exprs)
+			}
+			meta, ok := rule.Exprs[0].(*expr.Meta)
+			if !ok || meta.Key != expr.MetaKeySKUID {
+				t.Fatalf("链 %s 规则首个表达式应为 MetaKeySKUID，得到 %#v", ch.Name, rule.Exprs[0])
+			}
+			cmp, ok := rule.Exprs[1].(*expr.Cmp)
+			if !ok || cmp.Op != expr.CmpOpEq || !bytes.Equal(cmp.Data, wantUIDData) {
+				t.Fatalf("链 %s 规则 skuid 编码错误：得到 %#v，期望 Data=%x", ch.Name, rule.Exprs[1], wantUIDData)
+			}
+		}
+	}
+	if natRules == 0 || filterRules == 0 {
+		t.Fatalf("规则数量异常：nat=%d filter=%d", natRules, filterRules)
+	}
+
+	emptyCfg := Config{SkUID: uint32(os.Getuid()), ListenPort: 15002}
+	if err := Install(emptyCfg); err != nil {
+		t.Fatalf("替换为空端口表失败：%v", err)
+	}
+	var foundNat, foundFilter bool
+	chains, err = conn.ListChains()
 	if err != nil {
 		t.Fatalf("列出链失败：%v", err)
 	}
@@ -251,7 +296,7 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 	if !foundNat || !foundFilter {
 		t.Fatalf("表内缺少输出链：nat=%v filter=%v", foundNat, foundFilter)
 	}
-	table, err := findTable(conn)
+	table, err = findTable(conn)
 	if err != nil || table == nil {
 		t.Fatalf("找不到表：%v", err)
 	}
