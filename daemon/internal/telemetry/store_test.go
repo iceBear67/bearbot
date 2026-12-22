@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -85,6 +86,81 @@ func TestStoreSummaryAndCleanup(t *testing.T) {
 	}
 	if len(turns) != 10 || len(usages) != 2 {
 		t.Fatalf("thread metrics: turns=%d usages=%d", len(turns), len(usages))
+	}
+}
+
+func TestStoreSummaryRange(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "telemetry-range.db")
+	store, err := OpenStore(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	loc := time.Now().Location()
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, loc)
+	day0 := base.AddDate(0, 0, -5)
+	day1 := base.AddDate(0, 0, -2)
+	day2 := base
+
+	for _, ev := range []UsageEvent{
+		{TS: day0.UnixMilli(), DateLocal: day0.Format("2006-01-02"), Provider: "anthropic", Model: "claude", InputTokens: 100, OutputTokens: 50, CostUSD: 0.002, ThreadID: "t1"},
+		{TS: day1.UnixMilli(), DateLocal: day1.Format("2006-01-02"), Provider: "anthropic", Model: "claude", InputTokens: 500, OutputTokens: 200, CacheReadTokens: 100, CostUSD: 0.01, ThreadID: "t1"},
+		{TS: day2.UnixMilli(), DateLocal: day2.Format("2006-01-02"), Provider: "anthropic", Model: "claude", InputTokens: 1000, OutputTokens: 500, CostUSD: 0.02, ThreadID: "t1"},
+	} {
+		if err := store.RecordUsage(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordTurn(TurnMetric{TS: day1.UnixMilli(), ThreadID: "t1", ChannelID: "t1", TotalMs: 400, ModelMs: 300, Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordTurn(TurnMetric{TS: day2.UnixMilli(), ThreadID: "t1", ChannelID: "t1", TotalMs: 900, ModelMs: 700, Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single historical date: Selected = day1, Daily = 14 days ending day1, Latencies filtered to day1
+	single, err := store.SummaryRange(base, day1.Format("2006-01-02"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.Range.Start != day1.Format("2006-01-02") || single.Range.End != day1.Format("2006-01-02") || single.Range.Days != 1 {
+		t.Fatalf("single range = %+v", single.Range)
+	}
+	if single.Selected.TotalTokens != 800 || single.Selected.Messages != 1 {
+		t.Fatalf("single selected = %+v", single.Selected)
+	}
+	if len(single.Daily) != 14 || single.Daily[len(single.Daily)-1].Date != day1.Format("2006-01-02") {
+		t.Fatalf("single daily len=%d last=%+v", len(single.Daily), single.Daily[len(single.Daily)-1])
+	}
+	if single.Latencies.SampleCount != 1 || single.Latencies.Phases[0].P50Ms != 400 {
+		t.Fatalf("single latencies = %+v", single.Latencies)
+	}
+
+	// Multi-day range [day0 .. day1]: 4 days inclusive
+	ranged, err := store.SummaryRange(base, day0.Format("2006-01-02"), day1.Format("2006-01-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ranged.Range.Days != 4 || len(ranged.Daily) != 4 {
+		t.Fatalf("range days=%d daily=%d", ranged.Range.Days, len(ranged.Daily))
+	}
+	if ranged.Selected.TotalTokens != 950 || ranged.Selected.Messages != 2 {
+		t.Fatalf("range selected = %+v", ranged.Selected)
+	}
+	if ranged.Daily[0].Date != day0.Format("2006-01-02") || ranged.Daily[3].Date != day1.Format("2006-01-02") {
+		t.Fatalf("range daily endpoints = %s .. %s", ranged.Daily[0].Date, ranged.Daily[3].Date)
+	}
+	if ranged.Latencies.SampleCount != 1 {
+		t.Fatalf("range latencies = %+v", ranged.Latencies)
+	}
+
+	// Invalid format and inverted bounds fail with ErrInvalidDateRange
+	if _, err := store.SummaryRange(base, "2026-6-1", ""); !errors.Is(err, ErrInvalidDateRange) {
+		t.Fatalf("bad format err = %v, want ErrInvalidDateRange", err)
+	}
+	if _, err := store.SummaryRange(base, day2.Format("2006-01-02"), day0.Format("2006-01-02")); !errors.Is(err, ErrInvalidDateRange) {
+		t.Fatalf("inverted range err = %v, want ErrInvalidDateRange", err)
 	}
 }
 

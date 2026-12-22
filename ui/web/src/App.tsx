@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { Button, LoadingIndicator } from "material/react";
+import { TonalCard } from "./components/TonalCard";
 import { apiRequest, onUnauthorized } from "./api/client";
 import type { AuthConfig, AuthMe } from "./api/types";
 import { useWSStatus, useWSTopic, wsManager, type WSEvent } from "./api/ws";
@@ -13,7 +15,16 @@ import { SessionPage } from "./pages/SessionPage";
 import { SubagentsPage } from "./pages/SubagentsPage";
 import { ThreadsPage } from "./pages/ThreadsPage";
 
-const VALID_PAGES: PageId[] = ["overview", "threads", "session", "subagents", "secrets", "logs", "incidents", "diagnostics"];
+const VALID_PAGES: PageId[] = [
+  "overview",
+  "threads",
+  "session",
+  "subagents",
+  "secrets",
+  "logs",
+  "incidents",
+  "diagnostics",
+];
 
 function pageFromLocation(): PageId {
   const path = window.location.pathname.replace(/^\/ui\/?/, "").split("/")[0] as PageId;
@@ -25,19 +36,8 @@ export const App: React.FC = () => {
   const [me, setMe] = useState<AuthMe | null>(null);
   const [page, setPage] = useState<PageId>(pageFromLocation);
   const [agentState, setAgentState] = useState("starting");
-  const [dark, setDark] = useState<boolean>(() => {
-    const saved = window.localStorage.getItem("bearbot-ui-theme");
-    if (saved === "dark") return true;
-    if (saved === "light") return false;
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
-  });
   const [bootErr, setBootErr] = useState<string | null>(null);
   const wsStatus = useWSStatus();
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-    window.localStorage.setItem("bearbot-ui-theme", dark ? "dark" : "light");
-  }, [dark]);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -123,24 +123,29 @@ export const App: React.FC = () => {
 
   if (bootErr) {
     return (
-      <div className="flex min-h-screen items-center justify-center p-6">
-        <div className="max-w-md rounded-xl border border-rose-200 bg-white p-6 text-center shadow-sm dark:border-rose-900 dark:bg-slate-900">
-          <div className="text-sm font-semibold text-rose-600 dark:text-rose-400">无法连接 bearbot 后端</div>
-          <p className="mt-2 text-xs text-slate-600 dark:text-slate-400">{bootErr}</p>
-          <button
-            type="button"
-            onClick={loadAuth}
-            className="mt-4 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700"
-          >
-            重试
-          </button>
-        </div>
+      <div className="flex min-h-dvh items-center justify-center bg-md-surface p-6">
+        <TonalCard tone="low" padding="lg" className="w-full max-w-md rounded-[28px]!">
+          <div className="p-2 text-center">
+            <div className="text-base font-medium text-md-error">无法连接 bearbot 后端</div>
+            <p className="mt-2 text-xs leading-relaxed text-md-on-surface-variant">{bootErr}</p>
+            <div className="mt-5">
+              <Button variant="filled" onClick={loadAuth}>
+                重试
+              </Button>
+            </div>
+          </div>
+        </TonalCard>
       </div>
     );
   }
 
   if (!authConfig || !me) {
-    return <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">正在加载控制台...</div>;
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-md-surface text-sm text-md-on-surface-variant">
+        <LoadingIndicator />
+        <span>正在加载控制台...</span>
+      </div>
+    );
   }
 
   if (!me.authenticated) {
@@ -154,8 +159,6 @@ export const App: React.FC = () => {
       wsStatus={wsStatus}
       agentState={agentState}
       deviceName={me.deviceName}
-      dark={dark}
-      onToggleTheme={() => setDark((d) => !d)}
       onLogout={handleLogout}
     >
       {page === "overview" && <OverviewPage onAgentState={setAgentState} />}

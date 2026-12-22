@@ -19,8 +19,11 @@ const (
 	retentionDays     = 90
 	cleanupInterval   = 6 * time.Hour
 	dailyWindowDays   = 14
+	maxQueryDays      = 366
 	latencySampleSize = 200
 )
+
+var ErrInvalidDateRange = errors.New("日期区间无效")
 
 type UsageEvent struct {
 	ID               int64   `json:"id,omitempty"`
@@ -81,7 +84,15 @@ type LatencySummary struct {
 	Phases      []PhaseLatency `json:"phases"`
 }
 
+type DateRange struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+	Days  int    `json:"days"`
+}
+
 type Summary struct {
+	Range     DateRange      `json:"range"`
+	Selected  UsageTotals    `json:"selected"`
 	Today     UsageTotals    `json:"today"`
 	Total     UsageTotals    `json:"total"`
 	Daily     []DailyUsage   `json:"daily"`
@@ -336,17 +347,72 @@ func (s *Store) Cleanup(now time.Time) error {
 	return nil
 }
 
+func parseLocalDate(raw string, loc *time.Location) (time.Time, error) {
+	t, err := time.ParseInLocation("2006-01-02", raw, loc)
+	if err != nil || t.Format("2006-01-02") != raw {
+		return time.Time{}, fmt.Errorf("%w：日期 %q 格式必须为 YYYY-MM-DD", ErrInvalidDateRange, raw)
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc), nil
+}
+
+func calendarDaysInclusive(start, end time.Time) int {
+	s := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	e := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.UTC)
+	return int(e.Sub(s)/(24*time.Hour)) + 1
+}
+
+func resolveDateRange(now time.Time, startStr, endStr string) (startTime, endTime time.Time, dr DateRange, explicit bool, err error) {
+	localNow := now.Local()
+	loc := localNow.Location()
+	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	if startStr == "" && endStr == "" {
+		todayStr := today.Format("2006-01-02")
+		return today, today, DateRange{Start: todayStr, End: todayStr, Days: 1}, false, nil
+	}
+	explicit = true
+	if startStr == "" {
+		startStr = endStr
+	}
+	if endStr == "" {
+		endStr = startStr
+	}
+	startTime, err = parseLocalDate(startStr, loc)
+	if err != nil {
+		return time.Time{}, time.Time{}, DateRange{}, true, err
+	}
+	endTime, err = parseLocalDate(endStr, loc)
+	if err != nil {
+		return time.Time{}, time.Time{}, DateRange{}, true, err
+	}
+	if startTime.After(endTime) {
+		return time.Time{}, time.Time{}, DateRange{}, true, fmt.Errorf("%w：开始日期 %s 不能晚于结束日期 %s", ErrInvalidDateRange, startStr, endStr)
+	}
+	days := calendarDaysInclusive(startTime, endTime)
+	if days > maxQueryDays {
+		return time.Time{}, time.Time{}, DateRange{}, true, fmt.Errorf("%w：查询区间不能超过 %d 天", ErrInvalidDateRange, maxQueryDays)
+	}
+	return startTime, endTime, DateRange{Start: startStr, End: endStr, Days: days}, true, nil
+}
+
 func (s *Store) Summary(now time.Time) (*Summary, error) {
+	return s.SummaryRange(now, "", "")
+}
+
+func (s *Store) SummaryRange(now time.Time, startStr, endStr string) (*Summary, error) {
+	startTime, endTime, dr, explicit, err := resolveDateRange(now, startStr, endStr)
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, errors.New("遥测数据库已关闭")
 	}
-	localNow := now.Local()
-	todayStr := localNow.Format("2006-01-02")
-	startDate := localNow.AddDate(0, 0, -(dailyWindowDays - 1)).Format("2006-01-02")
+	todayStr := now.Local().Format("2006-01-02")
 
 	var out Summary
+	out.Range = dr
 	if err := s.db.QueryRow(
 		`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
@@ -373,16 +439,42 @@ func (s *Store) Summary(now time.Time) (*Summary, error) {
 		return nil, err
 	}
 
-	byDate := make(map[string]UsageTotals, dailyWindowDays)
+	if dr.Start == todayStr && dr.End == todayStr {
+		out.Selected = out.Today
+	} else {
+		if err := s.db.QueryRow(
+			`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+			        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+			        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
+			 FROM usage_events WHERE date_local >= ? AND date_local <= ?`, dr.Start, dr.End,
+		).Scan(
+			&out.Selected.InputTokens, &out.Selected.OutputTokens,
+			&out.Selected.CacheReadTokens, &out.Selected.CacheWriteTokens,
+			&out.Selected.TotalTokens, &out.Selected.CostUSD, &out.Selected.Messages,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	windowStart := startTime
+	windowDays := dr.Days
+	if dr.Days == 1 {
+		windowStart = endTime.AddDate(0, 0, -(dailyWindowDays - 1))
+		windowDays = dailyWindowDays
+	}
+	windowStartStr := windowStart.Format("2006-01-02")
+	windowEndStr := endTime.Format("2006-01-02")
+
+	byDate := make(map[string]UsageTotals, windowDays)
 	rows, err := s.db.Query(
 		`SELECT date_local,
 		        COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
 		        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
 		 FROM usage_events
-		 WHERE date_local >= ?
+		 WHERE date_local >= ? AND date_local <= ?
 		 GROUP BY date_local
-		 ORDER BY date_local ASC`, startDate,
+		 ORDER BY date_local ASC`, windowStartStr, windowEndStr,
 	)
 	if err != nil {
 		return nil, err
@@ -402,13 +494,20 @@ func (s *Store) Summary(now time.Time) (*Summary, error) {
 	}
 	rows.Close()
 
-	out.Daily = make([]DailyUsage, 0, dailyWindowDays)
-	for i := dailyWindowDays - 1; i >= 0; i-- {
-		d := localNow.AddDate(0, 0, -i).Format("2006-01-02")
+	out.Daily = make([]DailyUsage, 0, windowDays)
+	for i := 0; i < windowDays; i++ {
+		d := windowStart.AddDate(0, 0, i).Format("2006-01-02")
 		out.Daily = append(out.Daily, DailyUsage{Date: d, UsageTotals: byDate[d]})
 	}
 
-	lat, err := s.queryLatenciesLocked()
+	var startMs, endMs *int64
+	if explicit {
+		sMs := startTime.UnixMilli()
+		eMs := endTime.AddDate(0, 0, 1).UnixMilli()
+		startMs = &sMs
+		endMs = &eMs
+	}
+	lat, err := s.queryLatenciesLocked(startMs, endMs)
 	if err != nil {
 		return nil, err
 	}
@@ -416,13 +515,27 @@ func (s *Store) Summary(now time.Time) (*Summary, error) {
 	return &out, nil
 }
 
-func (s *Store) queryLatenciesLocked() (LatencySummary, error) {
-	rows, err := s.db.Query(
-		`SELECT total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms
-		 FROM turn_metrics
-		 ORDER BY ts DESC, id DESC
-		 LIMIT ?`, latencySampleSize,
+func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, error) {
+	var (
+		rows *sql.Rows
+		err  error
 	)
+	if startMs != nil && endMs != nil {
+		rows, err = s.db.Query(
+			`SELECT total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms
+			 FROM turn_metrics
+			 WHERE ts >= ? AND ts < ?
+			 ORDER BY ts DESC, id DESC
+			 LIMIT ?`, *startMs, *endMs, latencySampleSize,
+		)
+	} else {
+		rows, err = s.db.Query(
+			`SELECT total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms
+			 FROM turn_metrics
+			 ORDER BY ts DESC, id DESC
+			 LIMIT ?`, latencySampleSize,
+		)
+	}
 	if err != nil {
 		return LatencySummary{}, err
 	}

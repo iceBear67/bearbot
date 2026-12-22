@@ -161,11 +161,11 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 - 使用已引入的 `modernc.org/sqlite` 在 `/bearbot/profile/bearbot/daemon/telemetry.db`（WAL 模式，root 0600）保存两张表：
   - `usage_events`：`id`、`ts`（Unix 毫秒）、`date_local`（`YYYY-MM-DD`）、`provider`、`model`、`thinking_level`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost_usd`、`thread_id`。
   - `turn_metrics`：`id`、`ts`、`thread_id`、`channel_id`、`total_ms`、`model_ms`、`tool_ms`、`queue_wait_ms`、`classifier_ms`、`settle_ms`、`send_ms`、`tool_calls`、`status`。
-- 聚合查询接口直接提供：
-  - 今日与累计 Token 总量、费用、消息数；
-  - 近 14 天按日堆叠统计（`input`、`output`、`cacheRead`、`cacheWrite`、`costUsd`、`messages`）；
-  - 今日 Token 构成占比；
-  - 最近 200 个回合各阶段耗时的 `p50` 与 `p90` 分位值。
+- 聚合查询接口（`GET /ctl/v1/overview` 与 `GET /ctl/v1/telemetry/summary`，支持可选查询参数 `date=YYYY-MM-DD` 或 `start=YYYY-MM-DD&end=YYYY-MM-DD`）直接提供：
+  - 所选单日或区间（`range`、`selected`）、今日（`today`）与 90 天留存累计（`total`）Token 总量、费用、消息数；
+  - 按日堆叠统计（`input`、`output`、`cacheRead`、`cacheWrite`、`costUsd`、`messages`）：单日模式返回截至所选日期的 14 天窗口，多日区间返回区间内全部自然日；
+  - 所选时段的 Token 构成占比；
+  - 最近 200 个回合（显式指定日期/区间时限定于对应本地时间范围）各阶段耗时的 `p50` 与 `p90` 分位值。
 - 定时清理：保留最近 90 天的明细记录。
 
 #### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `daemon/internal/subagent/`）
@@ -245,10 +245,11 @@ ui/
 │       ├── ws.go                 # 多路复用 WebSocket Hub、主题订阅与会话撤销断连
 │       ├── static.go             # //go:embed dist/* 托管 /ui 前端静态资源
 │       └── dist/                 # 前端构建产物（Vite base: "/ui/"）
-└── web/                          # React 19 + TypeScript + Vite + Tailwind CSS v4 + Recharts + Lucide + @simplewebauthn/browser
+└── web/                          # React 19 + TypeScript + Vite + material (Material Design 3) + Tailwind CSS v4 + Recharts + Lucide + @simplewebauthn/browser
     └── src/
         ├── api/                  # REST 客户端（/ui/api/v1）+ WebSocket 实时订阅 Hook（/ui/api/v1/ws）
-        ├── components/           # 侧边栏、图表组件、状态徽章、日志查看器、差异对比视图、确认弹窗
+        ├── theme/                # 基于 material/theme/2025 的 Material Design 3 动态色阶（跟随系统 / 浅色 / 深色）与图表色板
+        ├── components/           # 基于 material/react 的自适应导航框架、主题切换器、图表组件、状态徽章、差异对比视图、对话框与会话组件
         └── pages/
             ├── LoginPage.tsx         # Passkey 登录、新设备 CLI 审批注册、非 Passkey 令牌登录页
             ├── OverviewPage.tsx      # 运行总览（Token 趋势图、构成图、耗时分布、服务器资源仪表盘与进程表）
@@ -263,14 +264,15 @@ ui/
 
 ### 8. 前端页面与视觉设计
 
-- **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
-- **视觉与交互风格**：现代高密度运维控制台风格，默认提供干净的浅色与深色双主题（支持一键切换并记住偏好），清晰的信息层级、圆角卡片、柔和边框与等宽数字/代码字体；顶部状态栏实时显示 WebSocket 连接状态与当前 Agent 状态。
+- **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、`material`（`md3.io` Material Design 3 组件库与 2025 动态配色方案）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
+- **视觉与交互风格**：基于 `material/react` 组件库与 `material/theme/2025` 动态色阶构建的 Material Design 3 Expressive 运维控制台，全站卡片仅通过容器色阶区分层级，去除常规卡片投影；默认采用「跟随系统」主题模式，通过外置首屏脚本 `/ui/theme-init.js`（符合 `script-src 'self'` CSP）在渲染前应用主题标记与 `theme-color`，并实时监听操作系统 `prefers-color-scheme` 变化，同时支持手动切换并记忆「跟随系统 / 浅色 / 深色」三态偏好。界面按桌面端展开式 `NavigationRail`、平板端折叠式 `NavigationRail` 与手机端 `AppBar` 配合 `NavigationBar` 和模态 `NavigationDrawer` 三级断点自适应，并支持移动端 PWA 安装（提供 `/ui/manifest.webmanifest`、标准及 `maskable` 与 Apple Touch 图标、仅缓存静态外壳并跳过 `/ui/api/` 的 `/ui/sw.js` Service Worker、`no-cache` 响应头以及安全区留白）；讨论串与故障页在窄屏下采用列表与详情切换视图，宽表页面在手机端切换为卡片列表。顶部应用栏实时显示 WebSocket 连接状态与当前 Agent 状态。
 - **八大核心页面**：
   1. **运行总览（Overview）**：
-     - 顶部四联 KPI 卡片：今日 Token 用量与费用、累计 Token 用量与消息数、当前模型/提供方/思考等级、活跃讨论串与收发统计；
-     - 近 14 天用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，悬停查看当日明细）；
-     - 今日 Token 构成（Recharts 环形图，展示各分量占比）；
-     - 响应耗时分布（7 项阶段耗时的 p50 与 p90 水平对比条形图）；
+     - 顶部日期与区间控制条：提供「今日 / 昨日 / 近 7 天 / 近 14 天 / 近 30 天」快捷预设、前后时段步进按钮，以及基于 `material/react` 模态 `Datepicker` 的单日与自定义日期区间选择器；
+     - Material 3 Expressive 便当盒主指标区：所选时段 Token 与费用主卡片与 90 天累计卡片采用高对比彩色容器色阶与占据主体约三分之二面积的大字号彩色核心数字，搭配费用、消息数与缓存命中率胶囊徽标；侧栏紧凑呈现活跃讨论串统计与当前模型/思考等级；
+     - 用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，点击柱条可直接切至对应单日）；
+     - 所选时段 Token 构成（Recharts 环形图与居中总量数字，配合分量占比色阶网格）；
+     - 响应耗时分布（所选时段内 7 项阶段耗时的 p50 与 p90 水平对比条形图）；
      - 服务器资源面板（内存、根分区磁盘、CPU 负载三个环形仪表盘，配合系统运行时长、各 bearbot 子进程 PID / RSS / 状态列表，每 2 秒通过 WebSocket 实时刷新）。
   2. **讨论串对话（Threads）**：
      - 左侧为 Gateway 全部讨论串列表（按最近活跃排序，显示平台图标、频道名称、触发模式、收发消息数、未读高亮）；

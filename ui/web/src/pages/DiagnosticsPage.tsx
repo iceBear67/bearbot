@@ -1,10 +1,34 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Fingerprint, GitCompare, KeyRound, Play, RefreshCw, RotateCcw, Shield, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Fingerprint,
+  GitCompare,
+  KeyRound,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  Trash2,
+} from "lucide-react";
+import {
+  Button,
+  ButtonGroup,
+  ButtonGroupItem,
+  Dialog,
+  LoadingIndicator,
+  Search,
+  Tab,
+  Tabs,
+  TextField,
+} from "material/react";
 import { apiRequest, formatTime } from "../api/client";
 import type { AdminInfo, CheckReport, PasskeyRecord, SnapshotListing } from "../api/types";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DiffViewer } from "../components/DiffViewer";
+import { iconHtml } from "../components/iconHtml";
+import { TonalCard } from "../components/TonalCard";
 
 type SubTab = "snapshots" | "classifier" | "checks" | "admins" | "passkeys";
 
@@ -91,15 +115,6 @@ export const DiagnosticsPage: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    if (!diffModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDiffModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [diffModalOpen]);
-
   const handleRunCheck = async () => {
     setRunningCheck(true);
     setError(null);
@@ -175,277 +190,411 @@ export const DiagnosticsPage: React.FC = () => {
     ["passkeys", "Passkey 设备"],
   ];
 
+  const filteredDecisions = [...decisions]
+    .reverse()
+    .slice(0, 30)
+    .filter((d) => decisionFilter === "all" || d.decision === decisionFilter)
+    .filter(
+      (d) =>
+        !decisionSearch.trim() ||
+        JSON.stringify(d).toLowerCase().includes(decisionSearch.trim().toLowerCase()),
+    );
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
-        <div className="flex flex-wrap gap-1.5">
-          {tabs.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setSubTab(id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium ${
-                subTab === id ? "bg-sky-600 text-white" : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-              }`}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0 flex-1 overflow-x-auto">
+          <div className="hidden sm:block">
+            <Tabs
+              variant="secondary"
+              ariaLabel="诊断模块"
+              value={subTab}
+              onChange={(e) => {
+                const next = e.detail.value as SubTab | null;
+                if (next && tabs.some(([id]) => id === next)) setSubTab(next);
+              }}
             >
-              {label}
-            </button>
-          ))}
+              {tabs.map(([id, label]) => (
+                <Tab key={id} value={id} label={label} />
+              ))}
+            </Tabs>
+          </div>
+          <div className="sm:hidden">
+            <Tabs
+              variant="secondary"
+              scrollable
+              ariaLabel="诊断模块"
+              value={subTab}
+              onChange={(e) => {
+                const next = e.detail.value as SubTab | null;
+                if (next && tabs.some(([id]) => id === next)) setSubTab(next);
+              }}
+            >
+              {tabs.map(([id, label]) => (
+                <Tab key={id} value={id} label={label} />
+              ))}
+            </Tabs>
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={loadCurrent}
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> 刷新
-        </button>
+        <Button variant="tonal" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void loadCurrent()}>
+          刷新
+        </Button>
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+        <div className="rounded-2xl bg-md-success-container px-4 py-2.5 text-xs text-md-on-success-container">
           {notice}
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+        <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
           {error}
         </div>
       )}
 
       {subTab === "snapshots" && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900">
-            <span>
-              当前运行：<strong className="font-mono">{snapshots?.Running || "—"}</strong>
-            </span>
-            <span>
-              last-good：<strong className="font-mono">{snapshots?.LastGood || "—"}</strong>
-            </span>
-            <span>
-              默认回滚目标：<strong className="font-mono">{snapshots?.DefaultTarget || "—"}</strong>
-            </span>
+          <TonalCard tone="container" className="w-full rounded-[24px]!">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-md-on-surface-variant">
+              <span>
+                当前运行：<strong className="font-mono text-md-on-surface">{snapshots?.Running || "—"}</strong>
+              </span>
+              <span>
+                last-good：<strong className="font-mono text-md-on-surface">{snapshots?.LastGood || "—"}</strong>
+              </span>
+              <span>
+                默认回滚目标：<strong className="font-mono text-md-on-surface">{snapshots?.DefaultTarget || "—"}</strong>
+              </span>
+            </div>
+          </TonalCard>
+
+          {/* Mobile snapshot cards */}
+          <div className="space-y-2.5 md:hidden">
+            {(snapshots?.Entries ?? []).length === 0 ? (
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无快照记录</div>
+              </TonalCard>
+            ) : (
+              (snapshots?.Entries ?? []).map((e) => (
+                <TonalCard key={e.Ref} tone="low" className="w-full rounded-[24px]!">
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-md-on-surface">{e.Ref}</span>
+                      <span className="font-mono text-[11px] text-md-on-surface-variant">{formatTime(e.Time)}</span>
+                    </div>
+                    <div className="text-md-on-surface">{e.Summary}</div>
+                    <div className="font-mono text-[11px] text-md-on-surface-variant">发起者：{e.Requester || "—"}</div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(GitCompare, 14)}
+                        onClick={() => {
+                          setDiffRef(e.Ref);
+                          setDiffRef2("");
+                          void loadDiff(e.Ref, "");
+                        }}
+                      >
+                        差异
+                      </Button>
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(RotateCcw, 14)}
+                        className="mtrl-danger-button"
+                        onClick={() => setRollbackRef(e.Ref)}
+                      >
+                        回滚
+                      </Button>
+                    </div>
+                  </div>
+                </TonalCard>
+              ))
+            )}
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                  <th className="px-4 py-2.5 font-medium">引用</th>
-                  <th className="px-4 py-2.5 font-medium">时间</th>
-                  <th className="px-4 py-2.5 font-medium">摘要</th>
-                  <th className="px-4 py-2.5 font-medium">发起者</th>
-                  <th className="whitespace-nowrap px-4 py-2.5 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {(snapshots?.Entries ?? []).map((e) => (
-                  <tr key={e.Ref}>
-                    <td className="whitespace-nowrap px-4 py-2.5 font-mono font-semibold">{e.Ref}</td>
-                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{formatTime(e.Time)}</td>
-                    <td className="px-4 py-2.5">{e.Summary}</td>
-                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{e.Requester || "—"}</td>
-                    <td className="whitespace-nowrap px-4 py-2.5 text-right">
-                      <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDiffRef(e.Ref);
-                            setDiffRef2("");
-                            void loadDiff(e.Ref, "");
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-slate-200 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                        >
-                          <GitCompare className="h-3 w-3 shrink-0" /> 差异
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRollbackRef(e.Ref)}
-                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-rose-200 px-2.5 py-1 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/40"
-                        >
-                          <RotateCcw className="h-3 w-3 shrink-0" /> 回滚
-                        </button>
-                      </div>
-                    </td>
+          {/* Desktop snapshot table */}
+          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="text-md-on-surface-variant">
+                    <th className="px-3 py-2.5 font-medium">引用</th>
+                    <th className="px-3 py-2.5 font-medium">时间</th>
+                    <th className="px-3 py-2.5 font-medium">摘要</th>
+                    <th className="px-3 py-2.5 font-medium">发起者</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">操作</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-md-outline-variant/30">
+                  {(snapshots?.Entries ?? []).map((e) => (
+                    <tr key={e.Ref} className="transition-colors hover:bg-md-surface-container/70">
+                      <td className="whitespace-nowrap px-3 py-3 font-mono font-semibold text-md-on-surface">{e.Ref}</td>
+                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
+                        {formatTime(e.Time)}
+                      </td>
+                      <td className="px-3 py-3 text-md-on-surface">{e.Summary}</td>
+                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
+                        {e.Requester || "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 text-right">
+                        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                          <Button
+                            variant="tonal"
+                            size="xs"
+                            icon={iconHtml(GitCompare, 13)}
+                            onClick={() => {
+                              setDiffRef(e.Ref);
+                              setDiffRef2("");
+                              void loadDiff(e.Ref, "");
+                            }}
+                          >
+                            差异
+                          </Button>
+                          <Button
+                            variant="tonal"
+                            size="xs"
+                            icon={iconHtml(RotateCcw, 13)}
+                            className="mtrl-danger-button"
+                            onClick={() => setRollbackRef(e.Ref)}
+                          >
+                            回滚
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </TonalCard>
         </div>
       )}
 
       {subTab === "classifier" && (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {(["all", "allow", "deny"] as const).map((f) => (
-              <button
-                key={f}
-                type="button"
-                onClick={() => setDecisionFilter(f)}
-                className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
-                  decisionFilter === f ? "bg-sky-600 text-white" : "border border-slate-200 dark:border-slate-700"
-                }`}
-              >
-                {f === "all" ? "全部" : f === "allow" ? "仅放行" : "仅拒绝"}
-              </button>
-            ))}
-            <input
-              value={decisionSearch}
-              onChange={(e) => setDecisionSearch(e.target.value)}
-              placeholder="搜索工具名或理由..."
-              className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-            />
+          <div className="flex flex-wrap items-center gap-2.5">
+            <ButtonGroup
+              kind="connected"
+              variant="tonal"
+              selection="single"
+              required
+              size="xs"
+              ariaLabel="决策过滤"
+              value={decisionFilter}
+              onChange={(e) => {
+                const next = e.detail.value;
+                if (next === "all" || next === "allow" || next === "deny") setDecisionFilter(next);
+              }}
+            >
+              <ButtonGroupItem value="all" label="全部" />
+              <ButtonGroupItem value="allow" label="仅放行" />
+              <ButtonGroupItem value="deny" label="仅拒绝" />
+            </ButtonGroup>
+            <div className="w-full sm:w-64">
+              <Search
+                placeholder="搜索工具名或理由..."
+                value={decisionSearch}
+                className="w-full"
+                onInput={(e) => setDecisionSearch((e.detail as { value?: string })?.value ?? "")}
+              />
+            </div>
           </div>
-          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                  <th className="whitespace-nowrap px-4 py-2.5">时间</th>
-                  <th className="whitespace-nowrap px-4 py-2.5">工具</th>
-                  <th className="whitespace-nowrap px-4 py-2.5">决策</th>
-                  <th className="whitespace-nowrap px-4 py-2.5">依据</th>
-                  <th className="px-4 py-2.5">理由</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {[...decisions]
-                  .reverse()
-                  .slice(0, 30)
-                  .filter((d) => decisionFilter === "all" || d.decision === decisionFilter)
-                  .filter((d) => !decisionSearch.trim() || JSON.stringify(d).toLowerCase().includes(decisionSearch.trim().toLowerCase()))
-                  .map((d, i) => (
-                    <tr key={i}>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{formatTime(String(d.time ?? ""))}</td>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono font-semibold">{String(d.tool ?? "—")}</td>
-                      <td className="whitespace-nowrap px-4 py-2.5">
+
+          {/* Mobile classifier cards */}
+          <div className="space-y-2.5 md:hidden">
+            {filteredDecisions.length === 0 ? (
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无匹配决策记录</div>
+              </TonalCard>
+            ) : (
+              filteredDecisions.map((d, i) => (
+                <TonalCard key={i} tone="low" className="w-full rounded-[24px]!">
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-md-on-surface">{String(d.tool ?? "—")}</span>
+                      <StatusBadge value={String(d.decision ?? "")} />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-md-on-surface-variant">
+                      <span>依据：{String(d.basis ?? "—")}</span>
+                      <span>{formatTime(String(d.time ?? ""))}</span>
+                    </div>
+                    {Boolean(d.reason) && (
+                      <div className="leading-relaxed text-md-on-surface-variant">{String(d.reason)}</div>
+                    )}
+                  </div>
+                </TonalCard>
+              ))
+            )}
+          </div>
+
+          {/* Desktop classifier table */}
+          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="text-md-on-surface-variant">
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">时间</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">工具</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">决策</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">依据</th>
+                    <th className="px-3 py-2.5 font-medium">理由</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-md-outline-variant/30">
+                  {filteredDecisions.map((d, i) => (
+                    <tr key={i} className="transition-colors hover:bg-md-surface-container/70">
+                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
+                        {formatTime(String(d.time ?? ""))}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3 font-mono font-semibold text-md-on-surface">
+                        {String(d.tool ?? "—")}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-3">
                         <StatusBadge value={String(d.decision ?? "")} />
                       </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500">{String(d.basis ?? "—")}</td>
-                      <td className="px-4 py-2.5">{String(d.reason ?? "")}</td>
+                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
+                        {String(d.basis ?? "—")}
+                      </td>
+                      <td className="px-3 py-3 text-md-on-surface">{String(d.reason ?? "")}</td>
                     </tr>
                   ))}
-              </tbody>
-            </table>
-          </div>
-          <div className="text-right text-[11px] text-slate-400">仅展示最近 30 条决策记录</div>
+                </tbody>
+              </table>
+            </div>
+          </TonalCard>
+          <div className="text-right text-[11px] text-md-on-surface-variant">仅展示最近 30 条决策记录</div>
         </div>
       )}
 
       {subTab === "checks" && (
         <div className="space-y-4">
           <div className="flex justify-end">
-            <button
-              type="button"
+            <Button
+              variant="filled"
+              size="s"
               disabled={runningCheck}
-              onClick={handleRunCheck}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+              loading={runningCheck}
+              icon={iconHtml(Play, 15)}
+              onClick={() => void handleRunCheck()}
             >
-              <Play className="h-3.5 w-3.5" /> {runningCheck ? "正在执行检查..." : "立即运行检查"}
-            </button>
+              {runningCheck ? "正在执行检查..." : "立即运行检查"}
+            </Button>
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+            <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <div className="space-y-1">
                 {checks.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-400">暂无历史检查报告</div>
+                  <div className="p-6 text-center text-xs text-md-on-surface-variant">暂无历史检查报告</div>
                 ) : (
                   checks.map((c) => (
                     <button
                       key={c.id}
                       type="button"
                       onClick={() => setSelectedCheck(c)}
-                      className={`flex w-full items-center justify-between px-4 py-3 text-left text-xs ${
-                        selectedCheck?.id === c.id ? "bg-sky-50 dark:bg-sky-500/15" : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                      className={`flex w-full items-center justify-between gap-2 rounded-2xl px-3.5 py-3 text-left text-xs transition-colors ${
+                        selectedCheck?.id === c.id
+                          ? "bg-md-secondary-container text-md-on-secondary-container"
+                          : "text-md-on-surface hover:bg-md-surface-container"
                       }`}
                     >
-                      <span className="font-mono font-medium">{c.id}</span>
+                      <span className="truncate font-mono font-medium">{c.id}</span>
                       <StatusBadge value={c.passed ? "completed" : "error"} label={c.passed ? "通过" : "未通过"} />
                     </button>
                   ))
                 )}
               </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2 dark:border-slate-800 dark:bg-slate-900">
+            </TonalCard>
+            <TonalCard tone="low" className="w-full rounded-[24px]! lg:col-span-2">
               {selectedCheck ? (
                 <div className="space-y-4 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-                    <div>
-                      <div className="font-mono text-sm font-bold">{selectedCheck.id}</div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-sm font-bold text-md-on-surface">{selectedCheck.id}</div>
                       {selectedCheck.reportPath && (
-                        <div className="mt-0.5 break-all font-mono text-[11px] text-slate-400">{selectedCheck.reportPath}</div>
+                        <div className="mt-0.5 break-all font-mono text-[11px] text-md-on-surface-variant">
+                          {selectedCheck.reportPath}
+                        </div>
                       )}
                     </div>
-                    <StatusBadge value={selectedCheck.passed ? "completed" : "error"} label={selectedCheck.passed ? "通过" : "未通过"} />
+                    <StatusBadge
+                      value={selectedCheck.passed ? "completed" : "error"}
+                      label={selectedCheck.passed ? "通过" : "未通过"}
+                    />
                   </div>
 
                   {/* Location check section */}
-                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                  <div className="rounded-2xl bg-md-surface-container p-3.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">位置检查</span>
+                      <span className="font-semibold text-md-on-surface">位置检查</span>
                       <StatusBadge
                         value={selectedCheck.location.passed ? "completed" : "error"}
                         label={selectedCheck.location.passed ? "通过" : "失败"}
                       />
                     </div>
                     {selectedCheck.location.message && (
-                      <p className="mt-2 text-slate-600 dark:text-slate-300">{selectedCheck.location.message}</p>
+                      <p className="mt-2 text-md-on-surface-variant">{selectedCheck.location.message}</p>
                     )}
                     {(selectedCheck.location.violations?.length ?? 0) > 0 && (
-                      <ul className="mt-2 space-y-1 rounded-md bg-rose-50 p-2.5 font-mono text-[11px] text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+                      <ul className="mt-2 space-y-1 rounded-xl bg-md-error-container p-2.5 font-mono text-[11px] text-md-on-error-container">
                         {selectedCheck.location.violations.map((v, i) => (
-                          <li key={i} className="break-words">{v}</li>
+                          <li key={i} className="break-words">
+                            {v}
+                          </li>
                         ))}
                       </ul>
                     )}
                   </div>
 
                   {/* Typecheck section */}
-                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                  <div className="rounded-2xl bg-md-surface-container p-3.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">类型检查</span>
+                      <span className="font-semibold text-md-on-surface">类型检查</span>
                       <StatusBadge
                         value={!selectedCheck.typecheck.ran ? "idle" : selectedCheck.typecheck.passed ? "completed" : "error"}
                         label={!selectedCheck.typecheck.ran ? "未运行" : selectedCheck.typecheck.passed ? "通过" : "失败"}
                       />
                     </div>
-                    {selectedCheck.typecheck.ran && (selectedCheck.typecheck.errors?.length ?? 0) === 0 && selectedCheck.typecheck.passed && (
-                      <p className="mt-2 text-slate-500 dark:text-slate-400">未发现类型错误。</p>
-                    )}
+                    {selectedCheck.typecheck.ran &&
+                      (selectedCheck.typecheck.errors?.length ?? 0) === 0 &&
+                      selectedCheck.typecheck.passed && (
+                        <p className="mt-2 text-md-on-surface-variant">未发现类型错误。</p>
+                      )}
                     {(selectedCheck.typecheck.errors?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-2">
                         {selectedCheck.typecheck.errors.map((err, i) => (
-                          <div key={i} className="rounded-md border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                          <div key={i} className="rounded-xl bg-md-error-container/70 p-2.5 text-md-on-error-container">
                             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                               {err.file && (
-                                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                <span className="font-semibold">
                                   {err.file}
                                   {err.line !== undefined ? `:${err.line}` : ""}
                                   {err.column !== undefined ? `:${err.column}` : ""}
                                 </span>
                               )}
                               {err.code && (
-                                <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">{err.code}</span>
+                                <span className="rounded-md bg-md-on-error-container/10 px-1.5 py-0.5">{err.code}</span>
                               )}
                             </div>
-                            <p className="mt-1 break-words text-rose-700 dark:text-rose-300">{err.message}</p>
+                            <p className="mt-1 break-words">{err.message}</p>
                           </div>
                         ))}
                       </div>
                     )}
                     {selectedCheck.typecheck.output && (
-                      <pre className="mt-2 max-h-56 overflow-auto rounded-md bg-slate-50 p-2.5 font-mono text-[11px] text-slate-700 dark:bg-slate-950 dark:text-slate-300">
+                      <pre className="mt-2 max-h-56 overflow-auto rounded-xl bg-md-surface-container-lowest p-2.5 font-mono text-[11px] text-md-on-surface dark:bg-md-surface-container-low">
                         {selectedCheck.typecheck.output}
                       </pre>
                     )}
                   </div>
 
                   {/* Trial run section */}
-                  <div className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">
+                  <div className="rounded-2xl bg-md-surface-container p-3.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">试运行</span>
+                      <span className="font-semibold text-md-on-surface">试运行</span>
                       <div className="flex items-center gap-1.5">
                         {selectedCheck.trial.timedOut && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2.5 py-0.5 text-[11px] font-medium text-md-on-warning-container">
                             <AlertTriangle className="h-3 w-3" /> 超时
                           </span>
                         )}
@@ -460,38 +609,40 @@ export const DiagnosticsPage: React.FC = () => {
                       (selectedCheck.trial.extensionErrors?.length ?? 0) === 0 &&
                       (selectedCheck.trial.warnings?.length ?? 0) === 0 &&
                       !selectedCheck.trial.stderr && (
-                        <p className="mt-2 text-slate-500 dark:text-slate-400">试运行通过，无扩展错误或警告。</p>
+                        <p className="mt-2 text-md-on-surface-variant">试运行通过，无扩展错误或警告。</p>
                       )}
                     {(selectedCheck.trial.extensionErrors?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-2">
-                        <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">扩展错误</div>
+                        <div className="text-[11px] font-medium text-md-error">扩展错误</div>
                         {selectedCheck.trial.extensionErrors.map((err, i) => (
-                          <div key={i} className="rounded-md border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                          <div key={i} className="rounded-xl bg-md-error-container/70 p-2.5 text-md-on-error-container">
                             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                              <span className="break-all font-semibold text-slate-800 dark:text-slate-100">{err.extensionPath}</span>
+                              <span className="break-all font-semibold">{err.extensionPath}</span>
                               {err.event && (
-                                <span className="rounded bg-slate-200 px-1.5 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-300">{err.event}</span>
+                                <span className="rounded-md bg-md-on-error-container/10 px-1.5 py-0.5">{err.event}</span>
                               )}
                             </div>
-                            <p className="mt-1 break-words text-rose-700 dark:text-rose-300">{err.error}</p>
+                            <p className="mt-1 break-words">{err.error}</p>
                           </div>
                         ))}
                       </div>
                     )}
                     {(selectedCheck.trial.warnings?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-1">
-                        <div className="text-[11px] font-medium text-amber-600 dark:text-amber-400">警告</div>
-                        <ul className="space-y-1 rounded-md bg-amber-50 p-2.5 font-mono text-[11px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                        <div className="text-[11px] font-medium text-md-warning">警告</div>
+                        <ul className="space-y-1 rounded-xl bg-md-warning-container/70 p-2.5 font-mono text-[11px] text-md-on-warning-container">
                           {selectedCheck.trial.warnings.map((w, i) => (
-                            <li key={i} className="break-words">{w}</li>
+                            <li key={i} className="break-words">
+                              {w}
+                            </li>
                           ))}
                         </ul>
                       </div>
                     )}
                     {selectedCheck.trial.stderr && (
                       <div className="mt-2">
-                        <div className="mb-1 text-[11px] font-medium text-slate-500">标准错误输出</div>
-                        <pre className="max-h-56 overflow-auto rounded-md bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
+                        <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">标准错误输出</div>
+                        <pre className="max-h-56 overflow-auto rounded-xl bg-md-terminal-bg p-2.5 font-mono text-[11px] text-md-terminal-fg">
                           {selectedCheck.trial.stderr}
                         </pre>
                       </div>
@@ -499,179 +650,254 @@ export const DiagnosticsPage: React.FC = () => {
                   </div>
                 </div>
               ) : (
-                <div className="text-center text-xs text-slate-400">选择检查报告查看详情</div>
+                <div className="py-8 text-center text-xs text-md-on-surface-variant">选择检查报告查看详情</div>
               )}
-            </div>
+            </TonalCard>
           </div>
         </div>
       )}
 
       {subTab === "admins" && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <Shield className="h-4 w-4 text-sky-500" /> IM 平台管理员
+          <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
+                <Shield className="h-4 w-4 text-md-primary" /> IM 平台管理员
+              </div>
+              <Button variant="filled" size="s" icon={iconHtml(KeyRound, 15)} onClick={() => void handleCreateAdminToken()}>
+                生成管理员绑定令牌
+              </Button>
             </div>
-            <button
-              type="button"
-              onClick={handleCreateAdminToken}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700"
-            >
-              <KeyRound className="h-3.5 w-3.5" /> 生成管理员绑定令牌
-            </button>
-          </div>
+          </TonalCard>
           {newAdminToken && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs dark:border-emerald-900 dark:bg-emerald-950/40">
-              <div className="flex items-center gap-1.5 font-semibold text-emerald-800 dark:text-emerald-200">
+            <div className="rounded-2xl bg-md-success-container p-4 text-xs text-md-on-success-container">
+              <div className="flex items-center gap-1.5 font-semibold">
                 <CheckCircle2 className="h-4 w-4" /> 已生成管理员令牌（到期时间：{newAdminToken.expiresAt}）
               </div>
-              <code className="mt-2 block rounded bg-slate-900 px-3 py-2 font-mono text-sky-300">{newAdminToken.token}</code>
+              <code className="mt-2 block overflow-x-auto rounded-xl bg-md-terminal-bg px-3.5 py-2.5 font-mono text-[#96ccff]">
+                {newAdminToken.token}
+              </code>
             </div>
           )}
-          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+
+          {/* Mobile admins cards */}
+          <div className="space-y-2.5 md:hidden">
+            {admins.map((a) => (
+              <TonalCard key={a.identity} tone="low" className="w-full rounded-[24px]!">
+                <div className="space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="break-all font-mono font-semibold text-md-on-surface">{a.identity}</span>
+                    {!a.builtin && (
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(Trash2, 13)}
+                        className="mtrl-danger-button"
+                        onClick={() => setRevokeAdmin(a.identity)}
+                      >
+                        撤销
+                      </Button>
+                    )}
+                  </div>
+                  <div className="text-md-on-surface-variant">显示名：{a.displayName || "—"}</div>
+                  <div className="break-all font-mono text-[11px] text-md-on-surface-variant">
+                    通知讨论串：{a.notifyThread || "—"}
+                  </div>
+                  <div className="font-mono text-[11px] text-md-on-surface-variant">
+                    添加时间：{a.builtin ? "内置" : formatTime(a.addedAt)}
+                  </div>
+                </div>
+              </TonalCard>
+            ))}
+          </div>
+
+          {/* Desktop admins table */}
+          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                  <th className="px-4 py-2.5">身份</th>
-                  <th className="px-4 py-2.5">显示名</th>
-                  <th className="px-4 py-2.5">通知讨论串</th>
-                  <th className="px-4 py-2.5">添加时间</th>
-                  <th className="px-4 py-2.5 text-right">操作</th>
+                <tr className="text-md-on-surface-variant">
+                  <th className="px-3 py-2.5 font-medium">身份</th>
+                  <th className="px-3 py-2.5 font-medium">显示名</th>
+                  <th className="px-3 py-2.5 font-medium">通知讨论串</th>
+                  <th className="px-3 py-2.5 font-medium">添加时间</th>
+                  <th className="px-3 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              <tbody className="divide-y divide-md-outline-variant/30">
                 {admins.map((a) => (
-                  <tr key={a.identity}>
-                    <td className="px-4 py-2.5 font-mono font-semibold">{a.identity}</td>
-                    <td className="px-4 py-2.5">{a.displayName || "—"}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">{a.notifyThread || "—"}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-500">{a.builtin ? "内置" : formatTime(a.addedAt)}</td>
-                    <td className="px-4 py-2.5 text-right">
+                  <tr key={a.identity} className="transition-colors hover:bg-md-surface-container/70">
+                    <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{a.identity}</td>
+                    <td className="px-3 py-3 text-md-on-surface">{a.displayName || "—"}</td>
+                    <td className="px-3 py-3 font-mono text-md-on-surface-variant">{a.notifyThread || "—"}</td>
+                    <td className="px-3 py-3 font-mono text-md-on-surface-variant">
+                      {a.builtin ? "内置" : formatTime(a.addedAt)}
+                    </td>
+                    <td className="px-3 py-3 text-right">
                       {!a.builtin && (
-                        <button
-                          type="button"
+                        <Button
+                          variant="tonal"
+                          size="xs"
+                          icon={iconHtml(Trash2, 13)}
+                          className="mtrl-danger-button"
                           onClick={() => setRevokeAdmin(a.identity)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-200 px-2 py-1 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
                         >
-                          <Trash2 className="h-3 w-3" /> 撤销
-                        </button>
+                          撤销
+                        </Button>
                       )}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
+          </TonalCard>
         </div>
       )}
 
       {subTab === "passkeys" && (
         <div className="space-y-4">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <Fingerprint className="h-4 w-4 text-sky-500" /> 已注册的 Passkey 设备（{passkeys.length}）
+          <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
+              <Fingerprint className="h-4 w-4 text-md-primary" /> 已注册的 Passkey 设备（{passkeys.length}）
             </div>
-            <p className="mt-1 text-xs text-slate-500">撤销任意 Passkey 后，该设备绑定的全部活跃浏览器会话与 WebSocket 连接会立即断开。</p>
+            <p className="mt-1 text-xs text-md-on-surface-variant">
+              撤销任意 Passkey 后，该设备绑定的全部活跃浏览器会话与 WebSocket 连接会立即断开。
+            </p>
+          </TonalCard>
+
+          {/* Mobile passkeys cards */}
+          <div className="space-y-2.5 md:hidden">
+            {passkeys.length === 0 ? (
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无已注册的 Passkey 设备</div>
+              </TonalCard>
+            ) : (
+              passkeys.map((pk) => (
+                <TonalCard key={pk.keyId} tone="low" className="w-full rounded-[24px]!">
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-md-on-surface">{pk.keyId}</span>
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(Trash2, 13)}
+                        className="mtrl-danger-button"
+                        onClick={() => setRevokePasskeyId(pk.keyId)}
+                      >
+                        撤销
+                      </Button>
+                    </div>
+                    <div className="text-md-on-surface">{pk.name}</div>
+                    <div className="flex flex-wrap justify-between gap-1 font-mono text-[11px] text-md-on-surface-variant">
+                      <span>注册：{formatTime(pk.createdAt)}</span>
+                      <span>最近：{formatTime(pk.lastUsedAt)}</span>
+                    </div>
+                  </div>
+                </TonalCard>
+              ))
+            )}
           </div>
-          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+
+          {/* Desktop passkeys table */}
+          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                  <th className="px-4 py-2.5">标识</th>
-                  <th className="px-4 py-2.5">设备名称</th>
-                  <th className="px-4 py-2.5">注册时间</th>
-                  <th className="px-4 py-2.5">最近使用</th>
-                  <th className="px-4 py-2.5 text-right">操作</th>
+                <tr className="text-md-on-surface-variant">
+                  <th className="px-3 py-2.5 font-medium">标识</th>
+                  <th className="px-3 py-2.5 font-medium">设备名称</th>
+                  <th className="px-3 py-2.5 font-medium">注册时间</th>
+                  <th className="px-3 py-2.5 font-medium">最近使用</th>
+                  <th className="px-3 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              <tbody className="divide-y divide-md-outline-variant/30">
                 {passkeys.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                    <td colSpan={5} className="px-3 py-8 text-center text-md-on-surface-variant">
                       暂无已注册的 Passkey 设备
                     </td>
                   </tr>
                 ) : (
                   passkeys.map((pk) => (
-                    <tr key={pk.keyId}>
-                      <td className="px-4 py-2.5 font-mono font-semibold">{pk.keyId}</td>
-                      <td className="px-4 py-2.5">{pk.name}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(pk.createdAt)}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(pk.lastUsedAt)}</td>
-                      <td className="px-4 py-2.5 text-right">
-                        <button
-                          type="button"
+                    <tr key={pk.keyId} className="transition-colors hover:bg-md-surface-container/70">
+                      <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{pk.keyId}</td>
+                      <td className="px-3 py-3 text-md-on-surface">{pk.name}</td>
+                      <td className="px-3 py-3 font-mono text-md-on-surface-variant">{formatTime(pk.createdAt)}</td>
+                      <td className="px-3 py-3 font-mono text-md-on-surface-variant">{formatTime(pk.lastUsedAt)}</td>
+                      <td className="px-3 py-3 text-right">
+                        <Button
+                          variant="tonal"
+                          size="xs"
+                          icon={iconHtml(Trash2, 13)}
+                          className="mtrl-danger-button"
                           onClick={() => setRevokePasskeyId(pk.keyId)}
-                          className="inline-flex items-center gap-1 rounded border border-rose-200 px-2 py-1 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
                         >
-                          <Trash2 className="h-3 w-3" /> 撤销
-                        </button>
+                          撤销
+                        </Button>
                       </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
-          </div>
+          </TonalCard>
         </div>
       )}
 
-      {diffModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-          onClick={() => setDiffModalOpen(false)}
-        >
-          <div
-            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
-                </span>
-                <input
-                  value={diffRef}
-                  onChange={(e) => setDiffRef(e.target.value)}
-                  placeholder="基准快照 ref"
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <span className="text-slate-400">→</span>
-                <input
-                  value={diffRef2}
-                  onChange={(e) => setDiffRef2(e.target.value)}
-                  placeholder="对比快照 ref2（留空与父提交比较）"
-                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <button
-                  type="button"
-                  disabled={diffLoading}
-                  onClick={() => void loadDiff(diffRef, diffRef2)}
-                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  {diffLoading ? "加载中..." : "比较"}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDiffModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto p-5">
-              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
-              {!diffLoading && diffError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-                  {diffError}
-                </div>
-              )}
-              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
-            </div>
+      <Dialog
+        open={diffModalOpen}
+        headline="快照差异"
+        size="large"
+        closeButton
+        onClose={() => setDiffModalOpen(false)}
+        actions={
+          <Button variant="text" onClick={() => setDiffModalOpen(false)}>
+            关闭
+          </Button>
+        }
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <TextField
+              variant="filled"
+              density="compact"
+              label="基准快照 ref"
+              value={diffRef}
+              className="w-full sm:w-44"
+              onInput={(e) => setDiffRef(e.detail.value)}
+            />
+            <TextField
+              variant="filled"
+              density="compact"
+              label="对比快照 ref2（留空与父提交比较）"
+              value={diffRef2}
+              className="w-full sm:w-60"
+              onInput={(e) => setDiffRef2(e.detail.value)}
+            />
+            <Button
+              variant="filled"
+              size="s"
+              disabled={diffLoading}
+              loading={diffLoading}
+              icon={iconHtml(GitCompare, 15)}
+              onClick={() => void loadDiff(diffRef, diffRef2)}
+            >
+              {diffLoading ? "加载中..." : "比较"}
+            </Button>
           </div>
+          {diffLoading && (
+            <div className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-md-on-surface-variant">
+              <LoadingIndicator />
+              <span>正在加载差异...</span>
+            </div>
+          )}
+          {!diffLoading && diffError && (
+            <div className="rounded-2xl bg-md-error-container px-4 py-3 text-xs text-md-on-error-container">
+              {diffError}
+            </div>
+          )}
+          {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
         </div>
-      )}
+      </Dialog>
 
       <ConfirmModal
         open={rollbackRef !== null}
@@ -684,63 +910,6 @@ export const DiagnosticsPage: React.FC = () => {
         onCancel={() => setRollbackRef(null)}
       />
 
-      {diffModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-          onClick={() => setDiffModalOpen(false)}
-        >
-          <div
-            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
-                </span>
-                <input
-                  value={diffRef}
-                  onChange={(e) => setDiffRef(e.target.value)}
-                  placeholder="基准快照 ref"
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <span className="text-slate-400">→</span>
-                <input
-                  value={diffRef2}
-                  onChange={(e) => setDiffRef2(e.target.value)}
-                  placeholder="对比快照 ref2（留空与父提交比较）"
-                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <button
-                  type="button"
-                  disabled={diffLoading}
-                  onClick={() => void loadDiff(diffRef, diffRef2)}
-                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  {diffLoading ? "加载中..." : "比较"}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDiffModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto p-5">
-              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
-              {!diffLoading && diffError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-                  {diffError}
-                </div>
-              )}
-              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
-            </div>
-          </div>
-        </div>
-      )}
-
       <ConfirmModal
         open={revokeAdmin !== null}
         title={`撤销管理员 ${revokeAdmin}`}
@@ -751,63 +920,6 @@ export const DiagnosticsPage: React.FC = () => {
         onConfirm={confirmRevokeAdmin}
         onCancel={() => setRevokeAdmin(null)}
       />
-
-      {diffModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-          onClick={() => setDiffModalOpen(false)}
-        >
-          <div
-            className="flex max-h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  <GitCompare className="h-4 w-4 text-sky-500" /> 快照差异
-                </span>
-                <input
-                  value={diffRef}
-                  onChange={(e) => setDiffRef(e.target.value)}
-                  placeholder="基准快照 ref"
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <span className="text-slate-400">→</span>
-                <input
-                  value={diffRef2}
-                  onChange={(e) => setDiffRef2(e.target.value)}
-                  placeholder="对比快照 ref2（留空与父提交比较）"
-                  className="w-56 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-                <button
-                  type="button"
-                  disabled={diffLoading}
-                  onClick={() => void loadDiff(diffRef, diffRef2)}
-                  className="rounded-lg bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  {diffLoading ? "加载中..." : "比较"}
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDiffModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto p-5">
-              {diffLoading && <div className="py-12 text-center text-xs text-slate-500">正在加载差异...</div>}
-              {!diffLoading && diffError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-                  {diffError}
-                </div>
-              )}
-              {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
-            </div>
-          </div>
-        </div>
-      )}
 
       <ConfirmModal
         open={revokePasskeyId !== null}

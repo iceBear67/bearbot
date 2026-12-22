@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Copy, Check, Loader2, Wrench } from "lucide-react";
+import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Loader2, Wrench } from "lucide-react";
 import { formatMs } from "../../api/client";
 import type { AssistantStep, SessionImage } from "./parseSession";
 
@@ -94,60 +94,60 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
 
   return (
     <div
-      className={`my-1.5 overflow-hidden rounded-xl border text-xs transition ${
+      className={`my-1.5 overflow-hidden rounded-2xl text-xs transition-colors ${
         running
-          ? "border-amber-300/80 bg-amber-50/50 dark:border-amber-800/70 dark:bg-amber-950/25"
+          ? "bg-md-warning-container/45"
           : step.isError
-            ? "border-rose-200 bg-rose-50/50 dark:border-rose-900/60 dark:bg-rose-950/20"
-            : "border-slate-200/90 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/70"
+            ? "bg-md-error-container/45"
+            : "bg-md-surface-container"
       }`}
     >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
+        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-md-on-surface/5"
       >
         {running ? (
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400" />
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-md-warning" />
         ) : step.isError ? (
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-md-error" />
         ) : (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-md-success" />
         )}
-        <span className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-md-surface-container-highest px-2 py-0.5 font-mono text-[11px] font-semibold text-md-on-surface">
           <Wrench className="h-3 w-3 opacity-70" />
           {step.toolName}
         </span>
         {preview && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-md-on-surface-variant">
             {preview}
           </span>
         )}
         {!preview && <span className="flex-1" />}
         {elapsed !== undefined && (
-          <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+          <span className="shrink-0 font-mono text-[11px] tabular-nums text-md-on-surface-variant">
             {formatMs(elapsed)}
           </span>
         )}
         {open ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-md-on-surface-variant" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-md-on-surface-variant" />
         )}
       </button>
 
       {open && (
-        <div className="space-y-2.5 border-t border-slate-200/80 bg-white/70 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
+        <div className="space-y-2.5 bg-md-surface-container-lowest/90 px-3.5 py-3 dark:bg-md-surface-container-low">
           {step.argsError && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+            <div className="rounded-xl bg-md-error-container px-3 py-2 text-[11px] text-md-on-error-container">
               参数解析错误：{step.argsError}
             </div>
           )}
 
           {fullArgs && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">调用参数</div>
-              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-slate-100/90 p-2.5 font-mono text-[11px] text-slate-700 dark:bg-slate-900 dark:text-slate-300">
+              <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">调用参数</div>
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-md-surface-container p-2.5 font-mono text-[11px] text-md-on-surface">
                 {fullArgs}
               </pre>
             </div>
@@ -156,16 +156,16 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
           {(resultText || (step.resultImages && step.resultImages.length > 0)) && (
             <div>
               <div className="mb-1 flex items-center justify-between">
-                <span className={`text-[11px] font-medium ${step.isError ? "text-rose-600 dark:text-rose-400" : "text-slate-500 dark:text-slate-400"}`}>
+                <span className={`text-[11px] font-medium ${step.isError ? "text-md-error" : "text-md-on-surface-variant"}`}>
                   {step.isError ? "执行错误" : "执行结果"}
                 </span>
                 {resultText && (
                   <button
                     type="button"
                     onClick={(e) => void handleCopyResult(e)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
                   >
-                    {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    {copied ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3" />}
                     <span>{copied ? "已复制" : "复制"}</span>
                   </button>
                 )}
@@ -173,10 +173,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
               {resultText && (
                 <>
                   <pre
-                    className={`max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg p-2.5 font-mono text-[11px] ${
+                    className={`max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-xl p-2.5 font-mono text-[11px] ${
                       step.isError
-                        ? "bg-rose-50 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
-                        : "bg-slate-100/90 text-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        ? "bg-md-error-container/60 text-md-on-error-container"
+                        : "bg-md-surface-container text-md-on-surface"
                     }`}
                   >
                     {displayedResult}
@@ -185,7 +185,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                     <button
                       type="button"
                       onClick={() => setShowFullResult((v) => !v)}
-                      className="mt-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                      className="mt-1.5 text-[11px] font-medium text-md-primary hover:underline"
                     >
                       {showFullResult ? "收起完整输出" : "展开完整输出"}
                     </button>
@@ -199,7 +199,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                       key={idx}
                       type="button"
                       onClick={() => onPreviewImage?.(img)}
-                      className="overflow-hidden rounded-lg border border-slate-200 transition hover:opacity-90 dark:border-slate-700"
+                      className="overflow-hidden rounded-xl transition hover:opacity-90"
                     >
                       <img
                         src={`data:${img.mimeType};base64,${img.data}`}
@@ -215,20 +215,20 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
 
           {step.nestedCalls && step.nestedCalls.length > 0 && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">
                 嵌套工具调用（{step.nestedCalls.length}）
               </div>
               <div className="space-y-1">
                 {step.nestedCalls.map((nc) => (
                   <div
                     key={nc.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                    className="flex items-center justify-between gap-2 rounded-xl bg-md-surface-container px-2.5 py-1.5 font-mono text-[11px]"
                   >
-                    <span className="truncate text-slate-700 dark:text-slate-300">
+                    <span className="truncate text-md-on-surface">
                       {nc.name}
                       {nc.error ? ` · ${nc.error}` : ""}
                     </span>
-                    <span className="shrink-0 text-slate-400">
+                    <span className="shrink-0 text-md-on-surface-variant">
                       {nc.status}
                       {nc.durationMs !== undefined ? ` · ${formatMs(nc.durationMs)}` : ""}
                     </span>

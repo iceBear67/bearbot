@@ -54,7 +54,15 @@ export interface PhaseLatency {
   p90Ms: number;
 }
 
+export interface DateRange {
+  start: string;
+  end: string;
+  days: number;
+}
+
 export interface TelemetrySummary {
+  range?: DateRange;
+  selected?: UsageTotals;
   today: UsageTotals;
   total: UsageTotals;
   daily: DailyUsage[];

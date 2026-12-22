@@ -1,0 +1,34 @@
+{
+  "id": "/ui/",
+  "name": "bearbot 控制台",
+  "short_name": "bearbot",
+  "description": "bearbot 智能体运维与实时监控控制台",
+  "start_url": "/ui/",
+  "scope": "/ui/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#F9F9FF",
+  "theme_color": "#F9F9FF",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/ui/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/ui/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/ui/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

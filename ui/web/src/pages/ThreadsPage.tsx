@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Search, Terminal, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Terminal, X } from "lucide-react";
+import { Button, IconButton, Search, TextField } from "material/react";
 import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
 import type { ThreadMessage, ThreadSummary, TurnMetric, UsageEvent } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { PlatformBadge } from "../components/Badges";
+import { iconHtml } from "../components/iconHtml";
 
 const THREAD_LIST_INITIAL_LIMIT = 40;
 const THREAD_LIST_STEP = 40;
@@ -17,6 +19,7 @@ export const ThreadsPage: React.FC = () => {
   const [hasMoreThreads, setHasMoreThreads] = useState(false);
   const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
   const [unread, setUnread] = useState<Record<string, boolean>>({});
   const [threadSearch, setThreadSearch] = useState("");
   const [debouncedThreadSearch, setDebouncedThreadSearch] = useState("");
@@ -57,34 +60,37 @@ export const ThreadsPage: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [msgSearch]);
 
-  const loadThreads = useCallback(async (limit = threadLimit) => {
-    const reqId = ++threadsReqIdRef.current;
-    try {
-      const q = debouncedThreadSearch.trim() ? `&search=${encodeURIComponent(debouncedThreadSearch.trim())}` : "";
-      const res = await apiRequest<{ totalThreads?: number; threads: ThreadSummary[] }>(`/threads?limit=${limit}${q}`);
-      if (reqId !== threadsReqIdRef.current) return;
-      const list = res.threads ?? [];
-      const seqMap: Record<string, number> = { ...lastSeqRef.current };
-      for (const t of list) seqMap[t.threadId] = t.lastSeq;
-      lastSeqRef.current = seqMap;
-      setThreads(list);
-      const total = res.totalThreads;
-      setHasMoreThreads(
-        debouncedThreadSearch.trim()
-          ? list.length >= limit && limit < 500
-          : list.length >= limit && (total === undefined || list.length < total) && limit < 500,
-      );
-      setSelectedId((prev) => prev ?? list[0]?.threadId ?? null);
-      setError(null);
-    } catch (e) {
-      if (reqId !== threadsReqIdRef.current) return;
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (reqId === threadsReqIdRef.current) {
-        setLoadingMoreThreads(false);
+  const loadThreads = useCallback(
+    async (limit = threadLimit) => {
+      const reqId = ++threadsReqIdRef.current;
+      try {
+        const q = debouncedThreadSearch.trim() ? `&search=${encodeURIComponent(debouncedThreadSearch.trim())}` : "";
+        const res = await apiRequest<{ totalThreads?: number; threads: ThreadSummary[] }>(`/threads?limit=${limit}${q}`);
+        if (reqId !== threadsReqIdRef.current) return;
+        const list = res.threads ?? [];
+        const seqMap: Record<string, number> = { ...lastSeqRef.current };
+        for (const t of list) seqMap[t.threadId] = t.lastSeq;
+        lastSeqRef.current = seqMap;
+        setThreads(list);
+        const total = res.totalThreads;
+        setHasMoreThreads(
+          debouncedThreadSearch.trim()
+            ? list.length >= limit && limit < 500
+            : list.length >= limit && (total === undefined || list.length < total) && limit < 500,
+        );
+        setSelectedId((prev) => prev ?? list[0]?.threadId ?? null);
+        setError(null);
+      } catch (e) {
+        if (reqId !== threadsReqIdRef.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (reqId === threadsReqIdRef.current) {
+          setLoadingMoreThreads(false);
+        }
       }
-    }
-  }, [debouncedThreadSearch, threadLimit]);
+    },
+    [debouncedThreadSearch, threadLimit],
+  );
 
   const handleLoadMoreThreads = () => {
     if (loadingMoreThreads || !hasMoreThreads) return;
@@ -224,7 +230,7 @@ export const ThreadsPage: React.FC = () => {
       pendingScrollRef.current = null;
       setAtBottom(true);
     }
-  }, [messages, selectedId]);
+  }, [messages, selectedId, mobileView]);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -269,10 +275,13 @@ export const ThreadsPage: React.FC = () => {
     setSavingName(true);
     try {
       const nextName = nameDraft.trim() || null;
-      const res = await apiRequest<{ thread: ThreadSummary | null }>(`/threads/${encodeURIComponent(selectedId)}/name`, {
-        method: "PUT",
-        body: { channelName: nextName },
-      });
+      const res = await apiRequest<{ thread: ThreadSummary | null }>(
+        `/threads/${encodeURIComponent(selectedId)}/name`,
+        {
+          method: "PUT",
+          body: { channelName: nextName },
+        },
+      );
       if (res.thread) {
         const updated = res.thread;
         setThreads((prev) => prev.map((t) => (t.threadId === updated.threadId ? updated : t)));
@@ -286,25 +295,27 @@ export const ThreadsPage: React.FC = () => {
     }
   };
 
+  const showMobileDetail = mobileView === "detail" && selectedId !== null;
+
   return (
-    <div className="flex h-[calc(100vh-7.5rem)] gap-4 overflow-hidden">
+    <div className="flex h-full min-h-0 flex-1 gap-4 overflow-hidden">
       {/* Left thread list */}
-      <div className="flex w-80 shrink-0 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="border-b border-slate-200 p-3 dark:border-slate-800">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
-            <input
-              type="text"
-              value={threadSearch}
-              onChange={(e) => setThreadSearch(e.target.value)}
-              placeholder="搜索讨论串或频道..."
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950"
-            />
-          </div>
+      <div
+        className={`${
+          showMobileDetail ? "hidden lg:flex" : "flex"
+        } w-full shrink-0 flex-col overflow-hidden rounded-[24px] bg-md-surface-container-low lg:w-80 xl:w-88`}
+      >
+        <div className="p-3 pb-2">
+          <Search
+            placeholder="搜索讨论串或频道..."
+            value={threadSearch}
+            className="w-full"
+            onInput={(e) => setThreadSearch((e.detail as { value?: string })?.value ?? "")}
+          />
         </div>
-        <div className="flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800/70">
+        <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
           {threads.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-400">暂无讨论串记录</div>
+            <div className="p-8 text-center text-xs text-md-on-surface-variant">暂无讨论串记录</div>
           ) : (
             threads.map((t) => {
               const active = t.threadId === selectedId;
@@ -313,9 +324,14 @@ export const ThreadsPage: React.FC = () => {
                 <button
                   key={t.threadId}
                   type="button"
-                  onClick={() => setSelectedId(t.threadId)}
-                  className={`block w-full px-3.5 py-3 text-left transition ${
-                    active ? "bg-sky-50 dark:bg-sky-500/15" : "hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                  onClick={() => {
+                    setSelectedId(t.threadId);
+                    setMobileView("detail");
+                  }}
+                  className={`block w-full rounded-2xl px-3.5 py-3 text-left transition-colors ${
+                    active
+                      ? "bg-md-secondary-container text-md-on-secondary-container"
+                      : "text-md-on-surface hover:bg-md-surface-container"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -323,13 +339,13 @@ export const ThreadsPage: React.FC = () => {
                       <PlatformBadge platform={t.platform} />
                       <span className="truncate text-xs font-semibold">{t.channelName || t.channelId}</span>
                     </div>
-                    {isUnread && <span className="h-2 w-2 shrink-0 rounded-full bg-sky-500" />}
+                    {isUnread && <span className="h-2 w-2 shrink-0 rounded-full bg-md-primary" />}
                   </div>
-                  <div className="mt-1 truncate text-xs text-slate-600 dark:text-slate-400">
+                  <div className="mt-1.5 truncate text-xs opacity-80">
                     {t.lastSenderName ? `${t.lastSenderName}：` : ""}
                     {t.lastText || "（无文本）"}
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] opacity-65">
                     <span>
                       入 {t.inboundCount} · 出 {t.outboundCount}
                       {t.trigger ? ` · ${t.trigger}` : ""}
@@ -341,138 +357,155 @@ export const ThreadsPage: React.FC = () => {
             })
           )}
           {hasMoreThreads && (
-            <div className="p-2.5 text-center">
-              <button
-                type="button"
+            <div className="p-2 text-center">
+              <Button
+                variant="tonal"
+                size="xs"
                 disabled={loadingMoreThreads}
+                loading={loadingMoreThreads}
                 onClick={() => void handleLoadMoreThreads()}
-                className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="w-full"
               >
                 {loadingMoreThreads ? "加载中..." : "加载更多讨论串"}
-              </button>
+              </Button>
             </div>
           )}
         </div>
       </div>
 
       {/* Right conversation stream */}
-      <div className="flex min-w-0 flex-1 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              {selectedThread && <PlatformBadge platform={selectedThread.platform} />}
-              {editingName ? (
-                <form
-                  className="flex min-w-0 flex-1 items-center gap-1.5"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void saveRename();
-                  }}
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={nameDraft}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") setEditingName(false);
+      <div
+        className={`${
+          showMobileDetail ? "flex" : "hidden lg:flex"
+        } min-w-0 flex-1 flex-col overflow-hidden rounded-[24px] bg-md-surface-container-low`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5 bg-md-surface-container px-3 py-2.5 sm:px-4 sm:py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="lg:hidden">
+              <IconButton
+                variant="standard"
+                size="s"
+                icon={iconHtml(ArrowLeft, 18)}
+                ariaLabel="返回讨论串列表"
+                onClick={() => setMobileView("list")}
+              />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                {selectedThread && <PlatformBadge platform={selectedThread.platform} />}
+                {editingName ? (
+                  <form
+                    className="flex min-w-0 flex-1 items-center gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void saveRename();
                     }}
-                    placeholder="输入频道名称（留空恢复默认）"
-                    disabled={savingName}
-                    className="w-60 max-w-full rounded-lg border border-sky-400 bg-slate-50 px-2.5 py-1 text-xs outline-none dark:bg-slate-950"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingName}
-                    title="保存名称"
-                    className="rounded-md bg-sky-600 p-1 text-white transition hover:bg-sky-700 disabled:opacity-50"
                   >
-                    <Check className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingName}
-                    onClick={() => setEditingName(false)}
-                    title="取消"
-                    className="rounded-md border border-slate-200 p-1 text-slate-500 transition hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </form>
-              ) : (
-                <>
-                  <h2 className="truncate text-sm font-semibold">{selectedThread?.channelName || selectedId || "请选择讨论串"}</h2>
-                  {selectedThread?.bound && (
-                    <button
-                      type="button"
-                      onClick={startRename}
-                      title="修改频道名称"
-                      className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </>
+                    <TextField
+                      variant="filled"
+                      density="compact"
+                      placeholder="输入频道名称（留空恢复默认）"
+                      value={nameDraft}
+                      disabled={savingName}
+                      className="w-full max-w-60"
+                      onInput={(e) => setNameDraft(e.detail.value)}
+                    />
+                    <IconButton
+                      variant="filled"
+                      size="xs"
+                      type="submit"
+                      disabled={savingName}
+                      icon={iconHtml(Check, 16)}
+                      ariaLabel="保存名称"
+                      title="保存名称"
+                    />
+                    <IconButton
+                      variant="standard"
+                      size="xs"
+                      disabled={savingName}
+                      icon={iconHtml(X, 16)}
+                      ariaLabel="取消"
+                      title="取消"
+                      onClick={() => setEditingName(false)}
+                    />
+                  </form>
+                ) : (
+                  <>
+                    <h2 className="truncate text-sm font-semibold text-md-on-surface">
+                      {selectedThread?.channelName || selectedId || "请选择讨论串"}
+                    </h2>
+                    {selectedThread?.bound && (
+                      <IconButton
+                        variant="standard"
+                        size="xs"
+                        icon={iconHtml(Pencil, 15)}
+                        ariaLabel="修改频道名称"
+                        title="修改频道名称"
+                        onClick={startRename}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+              {selectedId && selectedThread?.channelName && selectedThread.channelName !== selectedId && (
+                <div className="mt-0.5 truncate font-mono text-[11px] text-md-on-surface-variant">{selectedId}</div>
               )}
             </div>
-            {selectedId && selectedThread?.channelName && selectedThread.channelName !== selectedId && (
-              <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">{selectedId}</div>
-            )}
           </div>
-          <div className="relative w-60">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-            <input
-              type="text"
-              value={msgSearch}
-              onChange={(e) => setMsgSearch(e.target.value)}
+
+          <div className="w-full sm:w-60">
+            <Search
               placeholder="筛选本串消息关键字..."
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950"
+              value={msgSearch}
+              className="w-full"
+              onInput={(e) => setMsgSearch((e.detail as { value?: string })?.value ?? "")}
             />
           </div>
         </div>
 
-        {error && <div className="bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">{error}</div>}
+        {error && <div className="bg-md-error-container px-4 py-2 text-xs text-md-on-error-container">{error}</div>}
 
         <div className="relative flex min-h-0 flex-1 flex-col">
-          <div ref={listRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto p-4">
-            <div ref={contentRef} className="space-y-3">
+          <div ref={listRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+            <div ref={contentRef} className="space-y-3.5">
               {hasMore && (
                 <div className="text-center">
-                  <button
-                    type="button"
+                  <Button
+                    variant="tonal"
+                    size="xs"
                     disabled={loadingMore}
-                    onClick={handleLoadMore}
-                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-3 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    loading={loadingMore}
+                    icon={iconHtml(ChevronUp, 15)}
+                    onClick={() => void handleLoadMore()}
                   >
-                    <ChevronUp className="h-3.5 w-3.5" />
                     {loadingMore ? "加载中..." : "向上加载更早历史"}
-                  </button>
+                  </Button>
                 </div>
               )}
 
               {messages.length === 0 ? (
-                <div className="py-12 text-center text-xs text-slate-400">暂无消息</div>
+                <div className="py-12 text-center text-xs text-md-on-surface-variant">暂无消息</div>
               ) : (
                 messages.map((m) => {
                   const isOut = m.direction === "out";
                   const { turn, usage } = metricForMessage(m);
                   return (
                     <div key={m.seq} className={`flex flex-col ${isOut ? "items-end" : "items-start"}`}>
-                      <div className="mb-1 flex items-center gap-2 text-[11px] text-slate-500">
-                        <span className="font-medium text-slate-700 dark:text-slate-300">{m.sender.name}</span>
+                      <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-md-on-surface-variant">
+                        <span className="font-medium text-md-on-surface">{m.sender.name}</span>
                         {m.kind === "command" && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                          <span className="inline-flex items-center gap-0.5 rounded-md bg-md-warning-container px-1.5 py-0.5 text-md-on-warning-container">
                             <Terminal className="h-3 w-3" /> 命令
                           </span>
                         )}
                         <span className="font-mono">{formatTime(m.createdAt)}</span>
-                        <span className="font-mono text-slate-400">#{m.seq}</span>
+                        <span className="font-mono opacity-75">#{m.seq}</span>
                       </div>
                       <div
-                        className={`max-w-[80%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                        className={`max-w-[90%] whitespace-pre-wrap break-words px-4 py-2.5 text-sm leading-relaxed sm:max-w-[80%] ${
                           isOut
-                            ? "bg-sky-600 text-white"
-                            : "border border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-100"
+                            ? "rounded-[22px] rounded-tr-md bg-md-primary text-md-on-primary"
+                            : "rounded-[22px] rounded-tl-md bg-md-surface-container-high text-md-on-surface"
                         }`}
                       >
                         {m.text || (m.command ? `/${m.command.name} ${m.command.args}` : "（无文本）")}
@@ -481,7 +514,7 @@ export const ThreadsPage: React.FC = () => {
                             {m.attachments.map((att, idx) => (
                               <div key={idx} className="flex items-center gap-1.5">
                                 <Paperclip className="h-3 w-3 shrink-0" />
-                                <span>
+                                <span className="break-all">
                                   [{att.type}] {att.name}
                                   {att.error ? `（错误：${att.error}）` : ""}
                                 </span>
@@ -491,15 +524,15 @@ export const ThreadsPage: React.FC = () => {
                         )}
                       </div>
                       {(turn || usage) && (
-                        <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-500">
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-md-on-surface-variant">
                           {turn && (
-                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-md-surface-container px-2.5 py-0.5 font-mono">
                               <Clock className="h-3 w-3" />
                               {formatMs(turn.totalMs)}（模型 {formatMs(turn.modelMs)} / 工具 {formatMs(turn.toolMs)}）
                             </span>
                           )}
                           {usage && (
-                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono dark:bg-slate-800">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-md-surface-container px-2.5 py-0.5 font-mono">
                               <Coins className="h-3 w-3" />
                               {formatNumber(usage.totalTokens)} tok
                             </span>
@@ -514,15 +547,16 @@ export const ThreadsPage: React.FC = () => {
           </div>
 
           {!atBottom && messages.length > 0 && (
-            <button
-              type="button"
-              onClick={() => scrollToBottom("smooth")}
-              title="回到底部最新消息"
-              className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white/95 px-3 py-1.5 text-xs font-medium text-slate-700 shadow-md backdrop-blur-xs transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <ArrowDown className="h-3.5 w-3.5" />
-              <span>回到底部</span>
-            </button>
+            <div className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2">
+              <Button
+                variant="elevated"
+                size="xs"
+                icon={iconHtml(ArrowDown, 15)}
+                onClick={() => scrollToBottom("smooth")}
+              >
+                回到底部
+              </Button>
+            </div>
           )}
         </div>
       </div>

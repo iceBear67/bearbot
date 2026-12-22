@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -12,34 +12,89 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Cpu, Coins, Layers, MessageSquare, RefreshCw, Server } from "lucide-react";
+import {
+  Calendar,
+  CalendarRange,
+  ChevronLeft,
+  ChevronRight,
+  Coins,
+  Cpu,
+  Layers,
+  MessageSquare,
+  RefreshCw,
+  Server,
+} from "lucide-react";
+import { Button, ButtonGroup, ButtonGroupItem, Datepicker, IconButton, LoadingIndicator } from "material/react";
 import { apiRequest, formatBytes, formatDurationSec, formatMs, formatNumber } from "../api/client";
-import type { OverviewResponse, SysmonSample } from "../api/types";
+import type { DailyUsage, OverviewResponse, SysmonSample } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { Gauge } from "../components/Gauge";
+import { iconHtml } from "../components/iconHtml";
+import { TonalCard } from "../components/TonalCard";
+import { useTheme } from "../theme/ThemeProvider";
+import {
+  describeRange,
+  detectPreset,
+  getTodayLocalDate,
+  normalizeRange,
+  parsePickerIsoValue,
+  presetToRange,
+  shiftLocalDate,
+  shiftRangeWindow,
+  type DatePreset,
+  type LocalDateRange,
+} from "../utils/dateRange";
 
-const PIE_COLORS = ["#0284c7", "#8b5cf6", "#10b981", "#f59e0b"];
+type DatepickerHost = HTMLElement & { show?: () => void; close?: () => void };
 
 export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> = ({ onAgentState }) => {
+  const { chartPalette } = useTheme();
+  const [today, setToday] = useState<string>(() => getTodayLocalDate());
+  const [range, setRange] = useState<LocalDateRange>(() => {
+    const t = getTodayLocalDate();
+    return { start: t, end: t };
+  });
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [metric, setMetric] = useState<"tokens" | "cost" | "messages">("tokens");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const refreshTimerRef = useRef<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await apiRequest<OverviewResponse>("/overview");
-      setData(res);
-      setError(null);
-      if (res.agent?.state) onAgentState?.(res.agent.state);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [onAgentState]);
+  const refreshTimerRef = useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
+  const singlePickerRef = useRef<DatepickerHost | null>(null);
+  const rangePickerRef = useRef<DatepickerHost | null>(null);
+
+  const minSelectableDate = useMemo(() => shiftLocalDate(today, -89), [today]);
+  const activePreset = useMemo(() => detectPreset(range, today), [range, today]);
+  const rangeCopy = useMemo(() => describeRange(range, today), [range, today]);
+
+  const load = useCallback(
+    async (targetRange: LocalDateRange = range) => {
+      const seq = ++reqSeqRef.current;
+      const currentToday = getTodayLocalDate();
+      setToday((prev) => (prev === currentToday ? prev : currentToday));
+      setRefreshing(true);
+      try {
+        const params = new URLSearchParams({ start: targetRange.start, end: targetRange.end });
+        const res = await apiRequest<OverviewResponse>(`/overview?${params.toString()}`);
+        if (seq !== reqSeqRef.current) return;
+        setData(res);
+        setError(null);
+        if (res.agent?.state) onAgentState?.(res.agent.state);
+      } catch (e) {
+        if (seq !== reqSeqRef.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [onAgentState, range],
+  );
 
   const scheduleLoad = useCallback(() => {
     if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
@@ -50,14 +105,14 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
   }, [load]);
 
   useEffect(() => {
-    void load();
+    void load(range);
     return () => {
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
     };
-  }, [load]);
+  }, [load, range]);
 
   useWSReconnect(load);
 
@@ -73,7 +128,12 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
           const nextHist = [...prevHist.slice(-59), sample];
           return { ...prev, sysmon: { latest: sample, history: nextHist } };
         });
-      } else if (payload.kind === "telemetry_updated" || payload.kind === "turn_recorded" || payload.kind === "agent_state" || payload.kind === "session_meta") {
+      } else if (
+        payload.kind === "telemetry_updated" ||
+        payload.kind === "turn_recorded" ||
+        payload.kind === "agent_state" ||
+        payload.kind === "session_meta"
+      ) {
         scheduleLoad();
       }
     },
@@ -82,198 +142,534 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
 
   useWSTopic("overview", onOverviewEvent);
 
+  const handlePresetChange = (value: unknown) => {
+    if (value === "today" || value === "yesterday" || value === "7d" || value === "14d" || value === "30d") {
+      setRange(presetToRange(value as DatePreset, today));
+    }
+  };
+
+  const handleStep = (direction: -1 | 1) => {
+    setRange((prev) => shiftRangeWindow(prev, direction, today));
+  };
+
+  const handlePickerChange = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const parsed = parsePickerIsoValue(raw);
+    if (!parsed) return;
+    setRange(normalizeRange(parsed.start, parsed.end, today));
+  };
+
+  const handleBarClick = (entry: unknown) => {
+    const row =
+      entry && typeof entry === "object" && "payload" in entry
+        ? (entry as { payload?: DailyUsage }).payload
+        : (entry as DailyUsage | undefined);
+    if (row?.date) {
+      setRange({ start: row.date, end: row.date });
+    }
+  };
+
   if (loading && !data) {
-    return <div className="py-12 text-center text-sm text-slate-500">正在加载运行总览...</div>;
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-md-on-surface-variant">
+        <LoadingIndicator />
+        <span>正在加载运行总览...</span>
+      </div>
+    );
   }
 
-  const today = data?.telemetry?.today;
+  const selected = data?.telemetry?.selected ?? data?.telemetry?.today;
   const total = data?.telemetry?.total;
   const daily = data?.telemetry?.daily ?? [];
   const latencies = data?.telemetry?.latencies;
   const sys = data?.sysmon?.latest;
 
-  const pieData = [
-    { name: "输入", value: today?.inputTokens ?? 0 },
-    { name: "输出", value: today?.outputTokens ?? 0 },
-    { name: "缓存命中", value: today?.cacheReadTokens ?? 0 },
-    { name: "缓存写入", value: today?.cacheWriteTokens ?? 0 },
-  ].filter((d) => d.value > 0);
+  const selectedTotalTokens = selected?.totalTokens ?? 0;
+  const cumulativeTotalTokens = total?.totalTokens ?? 0;
+  const cacheHitPct =
+    selectedTotalTokens > 0 ? Math.round(((selected?.cacheReadTokens ?? 0) / selectedTotalTokens) * 100) : 0;
+  const periodSharePct =
+    cumulativeTotalTokens > 0 ? Math.min(100, Math.round((selectedTotalTokens / cumulativeTotalTokens) * 100)) : 0;
+
+  const pieCategories = [
+    { key: "input", name: "输入", value: selected?.inputTokens ?? 0, color: chartPalette.input },
+    { key: "output", name: "输出", value: selected?.outputTokens ?? 0, color: chartPalette.output },
+    { key: "cacheRead", name: "缓存命中", value: selected?.cacheReadTokens ?? 0, color: chartPalette.cacheRead },
+    { key: "cacheWrite", name: "缓存写入", value: selected?.cacheWriteTokens ?? 0, color: chartPalette.cacheWrite },
+  ];
+  const pieData = pieCategories.filter((d) => d.value > 0);
+
+  const tooltipStyle: React.CSSProperties = {
+    backgroundColor: chartPalette.tooltipBg,
+    border: "none",
+    borderRadius: "16px",
+    color: chartPalette.tooltipText,
+    fontSize: "12px",
+    boxShadow: "none",
+  };
+
+  const canStepNext = range.end < today;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-5">
       {error && (
-        <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
-          <span>{error}</span>
-          <button type="button" onClick={load} className="inline-flex items-center gap-1 font-medium underline">
-            <RefreshCw className="h-3.5 w-3.5" />
+        <div className="flex items-center justify-between gap-3 rounded-[24px] bg-md-error-container px-4 py-3 text-sm text-md-on-error-container">
+          <span className="min-w-0 break-words">{error}</span>
+          <Button variant="text" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void load()}>
             重试
-          </button>
+          </Button>
         </div>
       )}
 
-      {/* Top 4 KPI cards */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>今日 Token 与费用</span>
-            <Coins className="h-4 w-4 text-sky-500" />
+      {/* Expressive Date & Range Control Strip */}
+      <TonalCard tone="low" padding="sm" className="rounded-[28px]!">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+            <ButtonGroup
+              kind="connected"
+              variant="tonal"
+              selection="single"
+              size="xs"
+              ariaLabel="快捷日期预设"
+              value={activePreset === "custom" ? "" : activePreset}
+              onChange={(e) => handlePresetChange(e.detail.value)}
+            >
+              <ButtonGroupItem value="today" label="今日" />
+              <ButtonGroupItem value="yesterday" label="昨日" />
+              <ButtonGroupItem value="7d" label="近 7 天" />
+              <ButtonGroupItem value="14d" label="近 14 天" />
+              <ButtonGroupItem value="30d" label="近 30 天" />
+            </ButtonGroup>
           </div>
-          <div className="mt-2 font-mono text-2xl font-bold tabular-nums">{formatNumber(today?.totalTokens ?? 0)}</div>
-          <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-mono tabular-nums">${(today?.costUsd ?? 0).toFixed(4)}</span>
-            <span>{today?.messages ?? 0} 条助手消息</span>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 lg:justify-end">
+            <div className="flex items-center gap-1 rounded-full bg-md-surface-container px-1.5 py-1">
+              <IconButton
+                variant="standard"
+                size="xs"
+                icon={iconHtml(ChevronLeft, 18)}
+                ariaLabel="上一时段"
+                title="上一时段"
+                onClick={() => handleStep(-1)}
+              />
+              <span className="px-1.5 font-mono text-xs font-medium tabular-nums text-md-on-surface">
+                {rangeCopy.compactBadge}
+              </span>
+              <IconButton
+                variant="standard"
+                size="xs"
+                icon={iconHtml(ChevronRight, 18)}
+                ariaLabel="下一时段"
+                title="下一时段"
+                disabled={!canStepNext}
+                onClick={() => handleStep(1)}
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="tonal"
+                size="xs"
+                icon={iconHtml(Calendar, 14)}
+                onClick={() => singlePickerRef.current?.show?.()}
+              >
+                选单日
+              </Button>
+              <Button
+                variant="tonal"
+                size="xs"
+                icon={iconHtml(CalendarRange, 14)}
+                onClick={() => rangePickerRef.current?.show?.()}
+              >
+                选区间
+              </Button>
+            </div>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>累计 Token 与消息数</span>
-            <Layers className="h-4 w-4 text-violet-500" />
-          </div>
-          <div className="mt-2 font-mono text-2xl font-bold tabular-nums">{formatNumber(total?.totalTokens ?? 0)}</div>
-          <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-mono tabular-nums">${(total?.costUsd ?? 0).toFixed(4)}</span>
-            <span>共 {total?.messages ?? 0} 条</span>
-          </div>
+        {/* Native Material Design 3 modal datepickers (single date + date range) */}
+        <div className="sr-only">
+          <Datepicker
+            ref={(el) => {
+              singlePickerRef.current = el as DatepickerHost | null;
+            }}
+            variant="modal"
+            selectionMode="single"
+            locale="zh-CN"
+            dateFormat="YYYY-MM-DD"
+            label="选择单日"
+            ariaLabel="选择统计日期"
+            min={minSelectableDate}
+            max={today}
+            value={range.end}
+            onChange={(e) => handlePickerChange(e.detail.value)}
+          />
+          <Datepicker
+            ref={(el) => {
+              rangePickerRef.current = el as DatepickerHost | null;
+            }}
+            variant="modal"
+            selectionMode="range"
+            locale="zh-CN"
+            dateFormat="YYYY-MM-DD"
+            label="选择日期区间"
+            ariaLabel="选择统计日期区间"
+            min={minSelectableDate}
+            max={today}
+            value={`${range.start}/${range.end}`}
+            onChange={(e) => handlePickerChange(e.detail.value)}
+          />
         </div>
+      </TonalCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>当前模型与思考等级</span>
-            <Cpu className="h-4 w-4 text-emerald-500" />
+      {/* Material 3 Expressive Bento Hero Grid */}
+      <div className={`grid grid-cols-1 gap-4 transition-opacity md:grid-cols-12 ${refreshing ? "opacity-80" : "opacity-100"}`}>
+        {/* Hero 1: Selected Period Token & Cost (~2/3 giant colored display metric) */}
+        <TonalCard
+          tone="primary"
+          padding="lg"
+          className="flex min-h-[228px] flex-col justify-between overflow-hidden rounded-[28px]! md:col-span-6 xl:col-span-5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-primary text-md-on-primary">
+                <Coins className="h-4 w-4" />
+              </span>
+              <span className="truncate text-sm font-semibold tracking-tight text-md-on-primary-container">
+                {rangeCopy.heroTitle}
+              </span>
+            </div>
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-md-surface/70 px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums text-md-on-surface">
+              {rangeCopy.shortLabel}
+            </span>
           </div>
-          <div className="mt-2 truncate font-mono text-base font-bold" title={data?.live?.modelId || "—"}>
-            {data?.live?.modelId || "尚未上报"}
-          </div>
-          <div className="mt-1.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>提供方：{data?.live?.provider || "—"}</span>
-            <span>思考：{data?.live?.thinkingLevel || "off"}</span>
-          </div>
-        </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>讨论串与消息统计</span>
-            <MessageSquare className="h-4 w-4 text-amber-500" />
+          <div className="my-4 flex flex-1 flex-col justify-center">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              <span className="text-[4rem] font-extrabold leading-[0.9] tracking-[-0.04em] tabular-nums text-md-on-primary-container sm:text-[4.75rem] md:text-[3.75rem] lg:text-[4.75rem] xl:text-[5.25rem]">
+                {formatNumber(selectedTotalTokens)}
+              </span>
+              <span className="text-sm font-semibold uppercase tracking-wider text-md-on-primary-container/70 sm:text-base">
+                tokens
+              </span>
+            </div>
           </div>
-          <div className="mt-2 font-mono text-2xl font-bold tabular-nums">{data?.threads?.totalThreads ?? 0}</div>
-          <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>入站 {data?.threads?.totalInbound ?? 0}</span>
-            <span>出站 {data?.threads?.totalOutbound ?? 0}</span>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-full bg-md-primary px-3 py-1 font-mono font-semibold tabular-nums text-md-on-primary">
+              ${(selected?.costUsd ?? 0).toFixed(4)}
+            </span>
+            <span className="rounded-full bg-md-surface/70 px-3 py-1 font-medium text-md-on-surface">
+              {selected?.messages ?? 0} 条助手消息
+            </span>
+            {selectedTotalTokens > 0 && (
+              <span className="rounded-full bg-md-surface/55 px-3 py-1 font-mono tabular-nums text-md-on-primary-container">
+                缓存命中 {cacheHitPct}%
+              </span>
+            )}
           </div>
+        </TonalCard>
+
+        {/* Hero 2: Cumulative Token & Cost (~2/3 giant colored display metric) */}
+        <TonalCard
+          tone="tertiary"
+          padding="lg"
+          className="flex min-h-[228px] flex-col justify-between overflow-hidden rounded-[28px]! md:col-span-6 xl:col-span-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-tertiary text-md-on-tertiary">
+                <Layers className="h-4 w-4" />
+              </span>
+              <span className="truncate text-sm font-semibold tracking-tight text-md-on-tertiary-container">
+                累计 Token 与费用
+              </span>
+            </div>
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-md-surface/70 px-2.5 py-1 text-[11px] font-medium text-md-on-surface">
+              近 90 天留存
+            </span>
+          </div>
+
+          <div className="my-4 flex flex-1 flex-col justify-center">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="text-[3.5rem] font-extrabold leading-[0.9] tracking-[-0.04em] tabular-nums text-md-on-tertiary-container sm:text-[4.25rem] md:text-[3.5rem] lg:text-[4.25rem] xl:text-[4.75rem]">
+                {formatNumber(cumulativeTotalTokens)}
+              </span>
+              <span className="text-xs font-semibold uppercase tracking-wider text-md-on-tertiary-container/70 sm:text-sm">
+                tokens
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-full bg-md-tertiary px-3 py-1 font-mono font-semibold tabular-nums text-md-on-tertiary">
+              ${(total?.costUsd ?? 0).toFixed(4)}
+            </span>
+            <span className="rounded-full bg-md-surface/70 px-3 py-1 font-medium text-md-on-surface">
+              共 {total?.messages ?? 0} 条
+            </span>
+            {cumulativeTotalTokens > 0 && (
+              <span className="rounded-full bg-md-surface/55 px-3 py-1 font-mono tabular-nums text-md-on-tertiary-container">
+                当前占 {periodSharePct}%
+              </span>
+            )}
+          </div>
+        </TonalCard>
+
+        {/* Side Expressive Stack: Threads + Active Model */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-12 xl:col-span-3 xl:grid-cols-1">
+          <TonalCard
+            tone="secondary"
+            padding="md"
+            className="flex min-h-[106px] flex-col justify-between rounded-[28px]!"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-md-on-secondary-container/85">讨论串与消息</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-md-secondary text-md-on-secondary">
+                <MessageSquare className="h-3.5 w-3.5" />
+              </span>
+            </div>
+            <div className="mt-2 flex items-end justify-between gap-3">
+              <span className="text-4xl font-extrabold leading-none tracking-tight tabular-nums text-md-on-secondary-container">
+                {data?.threads?.totalThreads ?? 0}
+              </span>
+              <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
+                <span className="rounded-full bg-md-surface/70 px-2.5 py-0.5 font-mono tabular-nums text-md-on-surface">
+                  入站 {data?.threads?.totalInbound ?? 0}
+                </span>
+                <span className="rounded-full bg-md-surface/70 px-2.5 py-0.5 font-mono tabular-nums text-md-on-surface">
+                  出站 {data?.threads?.totalOutbound ?? 0}
+                </span>
+              </div>
+            </div>
+          </TonalCard>
+
+          <TonalCard
+            tone="container"
+            padding="md"
+            className="flex min-h-[106px] flex-col justify-between rounded-[28px]!"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-md-on-surface-variant">当前模型与思考等级</span>
+              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-md-success-container text-md-on-success-container">
+                <Cpu className="h-3.5 w-3.5" />
+              </span>
+            </div>
+            <div
+              className="mt-2 truncate font-mono text-base font-bold text-md-on-surface"
+              title={data?.live?.modelId || "尚未上报"}
+            >
+              {data?.live?.modelId || "尚未上报"}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="max-w-full truncate rounded-full bg-md-surface-container-highest px-2.5 py-0.5 text-md-on-surface">
+                {data?.live?.provider || "未上报提供方"}
+              </span>
+              <span className="rounded-full bg-md-primary-container px-2.5 py-0.5 font-medium text-md-on-primary-container">
+                思考：{data?.live?.thinkingLevel || "off"}
+              </span>
+            </div>
+          </TonalCard>
         </div>
       </div>
 
-      {/* 14-day Trend + Today Pie */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs xl:col-span-2 dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+      {/* Trend Chart + Token Composition */}
+      <div className="grid grid-cols-1 gap-4 sm:gap-5 xl:grid-cols-3">
+        <TonalCard tone="low" padding="lg" className="rounded-[28px]! xl:col-span-2">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold">近 14 天用量趋势</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">按本地日期汇总模型调用明细</p>
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">{rangeCopy.trendTitle}</h2>
+              <p className="mt-0.5 text-xs text-md-on-surface-variant">{rangeCopy.trendSubtitle}</p>
             </div>
-            <div className="flex rounded-lg border border-slate-200 p-0.5 text-xs dark:border-slate-700">
-              {(
-                [
-                  ["tokens", "Token"],
-                  ["cost", "费用"],
-                  ["messages", "消息数"],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setMetric(id)}
-                  className={`rounded-md px-2.5 py-1 font-medium ${
-                    metric === id ? "bg-sky-600 text-white" : "text-slate-600 dark:text-slate-400"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <ButtonGroup
+              kind="connected"
+              variant="tonal"
+              selection="single"
+              required
+              size="xs"
+              ariaLabel="趋势指标"
+              value={metric}
+              onChange={(e) => {
+                const next = e.detail.value;
+                if (next === "tokens" || next === "cost" || next === "messages") {
+                  setMetric(next);
+                }
+              }}
+            >
+              <ButtonGroupItem value="tokens" label="Token" />
+              <ButtonGroupItem value="cost" label="费用" />
+              <ButtonGroupItem value="messages" label="消息数" />
+            </ButtonGroup>
           </div>
-          <div className="h-64 w-full">
+          <div className="h-64 w-full sm:h-72">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={daily} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" strokeOpacity={0.2} />
-                <XAxis dataKey="date" tickFormatter={(v: string) => v.slice(5)} tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} />
-                <Tooltip />
-                <Legend wrapperStyle={{ fontSize: 12 }} />
-                {metric === "tokens" && <Bar dataKey="inputTokens" name="输入" stackId="a" fill="#0284c7" />}
-                {metric === "tokens" && <Bar dataKey="outputTokens" name="输出" stackId="a" fill="#8b5cf6" />}
-                {metric === "tokens" && <Bar dataKey="cacheReadTokens" name="缓存命中" stackId="a" fill="#10b981" />}
-                {metric === "tokens" && <Bar dataKey="cacheWriteTokens" name="缓存写入" stackId="a" fill="#f59e0b" />}
-                {metric === "cost" && <Bar dataKey="costUsd" name="费用 (USD)" fill="#0284c7" radius={[4, 4, 0, 0]} />}
-                {metric === "messages" && <Bar dataKey="messages" name="消息数" fill="#8b5cf6" radius={[4, 4, 0, 0]} />}
+              <BarChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartPalette.grid} strokeOpacity={0.35} vertical={false} />
+                <XAxis
+                  dataKey="date"
+                  tickFormatter={(v: string) => v.slice(5)}
+                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis tick={{ fontSize: 11, fill: chartPalette.axisText }} axisLine={false} tickLine={false} />
+                <Tooltip contentStyle={tooltipStyle} labelStyle={{ color: chartPalette.tooltipMuted, marginBottom: 4 }} />
+                <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
+                {metric === "tokens" && (
+                  <Bar dataKey="inputTokens" name="输入" stackId="a" fill={chartPalette.input} onClick={handleBarClick} className="cursor-pointer" />
+                )}
+                {metric === "tokens" && (
+                  <Bar dataKey="outputTokens" name="输出" stackId="a" fill={chartPalette.output} onClick={handleBarClick} className="cursor-pointer" />
+                )}
+                {metric === "tokens" && (
+                  <Bar dataKey="cacheReadTokens" name="缓存命中" stackId="a" fill={chartPalette.cacheRead} onClick={handleBarClick} className="cursor-pointer" />
+                )}
+                {metric === "tokens" && (
+                  <Bar
+                    dataKey="cacheWriteTokens"
+                    name="缓存写入"
+                    stackId="a"
+                    fill={chartPalette.cacheWrite}
+                    radius={[6, 6, 0, 0]}
+                    onClick={handleBarClick}
+                    className="cursor-pointer"
+                  />
+                )}
+                {metric === "cost" && (
+                  <Bar dataKey="costUsd" name="费用 (USD)" fill={chartPalette.cost} radius={[8, 8, 0, 0]} onClick={handleBarClick} className="cursor-pointer">
+                    {daily.map((d) => (
+                      <Cell
+                        key={d.date}
+                        fill={chartPalette.cost}
+                        fillOpacity={rangeCopy.isSingleDay && d.date !== range.end ? 0.45 : 1}
+                      />
+                    ))}
+                  </Bar>
+                )}
+                {metric === "messages" && (
+                  <Bar dataKey="messages" name="消息数" fill={chartPalette.messages} radius={[8, 8, 0, 0]} onClick={handleBarClick} className="cursor-pointer">
+                    {daily.map((d) => (
+                      <Cell
+                        key={d.date}
+                        fill={chartPalette.messages}
+                        fillOpacity={rangeCopy.isSingleDay && d.date !== range.end ? 0.45 : 1}
+                      />
+                    ))}
+                  </Bar>
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </TonalCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <h2 className="text-sm font-semibold">今日 Token 构成</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">输入 / 输出 / 缓存占比</p>
-          <div className="mt-3 h-60 w-full">
+        <TonalCard tone="low" padding="lg" className="flex flex-col justify-between rounded-[28px]!">
+          <div>
+            <h2 className="text-base font-semibold tracking-tight text-md-on-surface">{rangeCopy.pieTitle}</h2>
+            <p className="mt-0.5 text-xs text-md-on-surface-variant">输入 / 输出 / 缓存分量占比</p>
+          </div>
+
+          <div className="relative my-2 h-48 w-full sm:h-52">
             {pieData.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-xs text-slate-400">今日暂无 Token 消耗记录</div>
+              <div className="flex h-full items-center justify-center rounded-[22px] bg-md-surface-container text-xs text-md-on-surface-variant">
+                {rangeCopy.shortLabel}暂无 Token 消耗记录
+              </div>
             ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={52} outerRadius={80} paddingAngle={2}>
-                    {pieData.map((_, i) => (
-                      <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip formatter={(value: number) => formatNumber(value)} />
-                  <Legend wrapperStyle={{ fontSize: 12 }} />
-                </PieChart>
-              </ResponsiveContainer>
+              <>
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={pieData} dataKey="value" nameKey="name" innerRadius={56} outerRadius={82} paddingAngle={3} stroke="none">
+                      {pieData.map((entry) => (
+                        <Cell key={entry.key} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip contentStyle={tooltipStyle} formatter={(value: number) => formatNumber(value)} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                  <span className="text-xl font-extrabold tracking-tight tabular-nums text-md-on-surface">
+                    {formatNumber(selectedTotalTokens)}
+                  </span>
+                  <span className="text-[11px] text-md-on-surface-variant">总计</span>
+                </div>
+              </>
             )}
           </div>
-        </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            {pieCategories.map((item) => {
+              const pct = selectedTotalTokens > 0 ? Math.round((item.value / selectedTotalTokens) * 100) : 0;
+              return (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 rounded-2xl bg-md-surface-container px-3 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.color }} />
+                    <span className="truncate text-md-on-surface-variant">{item.name}</span>
+                  </div>
+                  <span className="shrink-0 font-mono font-semibold tabular-nums text-md-on-surface">
+                    {selectedTotalTokens > 0 ? `${pct}%` : "0%"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </TonalCard>
       </div>
 
       {/* Latency Distribution + Server Resources */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+      <div className="grid grid-cols-1 gap-4 sm:gap-5 xl:grid-cols-2">
+        <TonalCard tone="low" padding="lg" className="rounded-[28px]!">
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-semibold">响应耗时分布（p50 / p90）</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                最近 {latencies?.sampleCount ?? 0} 个回合的 7 项阶段耗时（毫秒）
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">响应耗时分布（p50 / p90）</h2>
+              <p className="mt-0.5 text-xs text-md-on-surface-variant">
+                {rangeCopy.shortLabel}内 {latencies?.sampleCount ?? 0} 个回合的 7 项阶段耗时（毫秒）
               </p>
             </div>
           </div>
           <div className="h-72 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={latencies?.phases ?? []} layout="vertical" margin={{ top: 4, right: 20, left: 20, bottom: 4 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" strokeOpacity={0.2} />
-                <XAxis type="number" tick={{ fontSize: 11 }} tickFormatter={(v: number) => formatMs(v)} />
-                <YAxis type="category" dataKey="label" width={72} tick={{ fontSize: 12 }} />
-                <Tooltip formatter={(value: number) => formatMs(value)} />
-                <Legend wrapperStyle={{ fontSize: 12 }} />
-                <Bar dataKey="p50Ms" name="p50" fill="#0284c7" radius={[0, 4, 4, 0]} />
-                <Bar dataKey="p90Ms" name="p90" fill="#f59e0b" radius={[0, 4, 4, 0]} />
+              <BarChart data={latencies?.phases ?? []} layout="vertical" margin={{ top: 4, right: 16, left: 4, bottom: 4 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartPalette.grid} strokeOpacity={0.35} horizontal={false} />
+                <XAxis
+                  type="number"
+                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                  tickFormatter={(v: number) => formatMs(v)}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="label"
+                  width={68}
+                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip contentStyle={tooltipStyle} formatter={(value: number) => formatMs(value)} />
+                <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
+                <Bar dataKey="p50Ms" name="p50" fill={chartPalette.p50} radius={[0, 8, 8, 0]} />
+                <Bar dataKey="p90Ms" name="p90" fill={chartPalette.p90} radius={[0, 8, 8, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </TonalCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-4 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-sky-500" />
-              <div>
-                <h2 className="text-sm font-semibold">服务器与进程资源</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  系统已运行 {formatDurationSec(sys?.uptimeSec ?? 0)} · 每 2 秒实时推送
-                </p>
-              </div>
+        <TonalCard tone="low" padding="lg" className="rounded-[28px]!">
+          <div className="mb-4 flex items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-md-primary-container text-md-on-primary-container">
+              <Server className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">服务器与进程资源</h2>
+              <p className="text-xs text-md-on-surface-variant">
+                系统已运行 {formatDurationSec(sys?.uptimeSec ?? 0)} · 每 2 秒实时推送
+              </p>
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-3">
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Gauge
               label="内存"
               percent={sys?.memory.percent ?? 0}
@@ -294,10 +690,31 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             />
           </div>
 
-          <div className="mt-4 overflow-x-auto">
+          {/* Mobile process cards */}
+          <div className="mt-4 space-y-2 md:hidden">
+            {(sys?.processes ?? []).map((p) => (
+              <div
+                key={p.name}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-md-surface-container px-3.5 py-2.5 text-xs"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-semibold text-md-on-surface">{p.name}</span>
+                  <StatusBadge value={p.status} />
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums text-md-on-surface-variant">
+                  <span>PID {p.pid ?? "—"}</span>
+                  <span>{p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—"}</span>
+                  <span>{p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—"}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop process table */}
+          <div className="mt-4 hidden overflow-x-auto rounded-2xl bg-md-surface-container px-4 py-2 md:block">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr className="text-md-on-surface-variant">
                   <th className="py-2 font-medium">进程</th>
                   <th className="py-2 font-medium">状态</th>
                   <th className="py-2 font-medium">PID</th>
@@ -305,50 +722,50 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   <th className="py-2 font-medium">运行时长</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              <tbody className="divide-y divide-md-outline-variant/25">
                 {(sys?.processes ?? []).map((p) => (
                   <tr key={p.name}>
-                    <td className="py-2 font-mono font-medium">{p.name}</td>
-                    <td className="py-2">
+                    <td className="py-2.5 font-mono font-medium text-md-on-surface">{p.name}</td>
+                    <td className="py-2.5">
                       <StatusBadge value={p.status} />
                     </td>
-                    <td className="py-2 font-mono tabular-nums">{p.pid ?? "—"}</td>
-                    <td className="py-2 font-mono tabular-nums">{p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—"}</td>
-                    <td className="py-2 font-mono tabular-nums">{p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—"}</td>
+                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">{p.pid ?? "—"}</td>
+                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">
+                      {p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—"}
+                    </td>
+                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">
+                      {p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—"}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-        </div>
+        </TonalCard>
       </div>
 
       {/* Platform status strip */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="mb-3 text-sm font-semibold">Gateway 与接入平台状态</h2>
-        <div className="flex flex-wrap gap-3">
+      <TonalCard tone="low" padding="lg" className="rounded-[28px]!">
+        <h2 className="mb-3 text-base font-semibold tracking-tight text-md-on-surface">Gateway 与接入平台状态</h2>
+        <div className="flex flex-wrap gap-2.5">
           {(data?.platforms ?? []).length === 0 ? (
-            <span className="text-xs text-slate-500">没有启用的平台</span>
+            <span className="text-xs text-md-on-surface-variant">没有启用的平台</span>
           ) : (
             (data?.platforms ?? []).map((p) => (
               <div
                 key={p.name}
-                className="flex max-w-full flex-col gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
+                className="flex max-w-full flex-col gap-1.5 rounded-2xl bg-md-surface-container px-4 py-2.5 text-xs"
               >
                 <div className="flex items-center gap-2">
-                  <span className="font-medium">{p.name}</span>
+                  <span className="font-medium text-md-on-surface">{p.name}</span>
                   <StatusBadge value={p.state} />
                 </div>
-                {p.lastError && (
-                  <div className="break-words text-rose-600 dark:text-rose-400">
-                    {p.lastError}
-                  </div>
-                )}
+                {p.lastError && <div className="break-words text-md-error">{p.lastError}</div>}
               </div>
             ))
           )}
         </div>
-      </div>
+      </TonalCard>
     </div>
   );
 };

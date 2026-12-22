@@ -1,15 +1,165 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --mtrl-ref-typeface-brand: "Roboto", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mtrl-ref-typeface-plain: "Roboto", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mtrl-search-min-width: 0px;
+
+  --md-ext-success-container: color-mix(in srgb, var(--mtrl-sys-color-success) 15%, var(--mtrl-sys-color-surface-container-low));
+  --md-ext-on-success-container: var(--mtrl-sys-color-success);
+  --md-ext-warning-container: color-mix(in srgb, var(--mtrl-sys-color-warning) 16%, var(--mtrl-sys-color-surface-container-low));
+  --md-ext-on-warning-container: var(--mtrl-sys-color-warning);
+  --md-ext-info-container: color-mix(in srgb, var(--mtrl-sys-color-info) 15%, var(--mtrl-sys-color-surface-container-low));
+  --md-ext-on-info-container: var(--mtrl-sys-color-info);
+
+  --md-ext-terminal-bg: #14171d;
+  --md-ext-terminal-fg: #e2e6f0;
+  --md-ext-terminal-header: #1d212a;
+}
+
+.dark {
+  --md-ext-terminal-bg: #0c0e13;
+  --md-ext-terminal-fg: #e2e6f0;
+  --md-ext-terminal-header: #191c20;
+}
+
+@theme inline {
+  --color-md-primary: var(--mtrl-sys-color-primary);
+  --color-md-on-primary: var(--mtrl-sys-color-on-primary);
+  --color-md-primary-container: var(--mtrl-sys-color-primary-container);
+  --color-md-on-primary-container: var(--mtrl-sys-color-on-primary-container);
+
+  --color-md-secondary: var(--mtrl-sys-color-secondary);
+  --color-md-on-secondary: var(--mtrl-sys-color-on-secondary);
+  --color-md-secondary-container: var(--mtrl-sys-color-secondary-container);
+  --color-md-on-secondary-container: var(--mtrl-sys-color-on-secondary-container);
+
+  --color-md-tertiary: var(--mtrl-sys-color-tertiary);
+  --color-md-on-tertiary: var(--mtrl-sys-color-on-tertiary);
+  --color-md-tertiary-container: var(--mtrl-sys-color-tertiary-container);
+  --color-md-on-tertiary-container: var(--mtrl-sys-color-on-tertiary-container);
+
+  --color-md-error: var(--mtrl-sys-color-error);
+  --color-md-on-error: var(--mtrl-sys-color-on-error);
+  --color-md-error-container: var(--mtrl-sys-color-error-container);
+  --color-md-on-error-container: var(--mtrl-sys-color-on-error-container);
+
+  --color-md-surface: var(--mtrl-sys-color-surface);
+  --color-md-surface-dim: var(--mtrl-sys-color-surface-dim);
+  --color-md-surface-bright: var(--mtrl-sys-color-surface-bright);
+  --color-md-surface-container-lowest: var(--mtrl-sys-color-surface-container-lowest);
+  --color-md-surface-container-low: var(--mtrl-sys-color-surface-container-low);
+  --color-md-surface-container: var(--mtrl-sys-color-surface-container);
+  --color-md-surface-container-high: var(--mtrl-sys-color-surface-container-high);
+  --color-md-surface-container-highest: var(--mtrl-sys-color-surface-container-highest);
+
+  --color-md-on-surface: var(--mtrl-sys-color-on-surface);
+  --color-md-on-surface-variant: var(--mtrl-sys-color-on-surface-variant);
+  --color-md-outline: var(--mtrl-sys-color-outline);
+  --color-md-outline-variant: var(--mtrl-sys-color-outline-variant);
+
+  --color-md-inverse-surface: var(--mtrl-sys-color-inverse-surface);
+  --color-md-inverse-on-surface: var(--mtrl-sys-color-inverse-on-surface);
+  --color-md-inverse-primary: var(--mtrl-sys-color-inverse-primary);
+  --color-md-scrim: var(--mtrl-sys-color-scrim);
+
+  --color-md-success: var(--mtrl-sys-color-success);
+  --color-md-on-success: var(--mtrl-sys-color-on-success);
+  --color-md-success-container: var(--md-ext-success-container);
+  --color-md-on-success-container: var(--md-ext-on-success-container);
+
+  --color-md-warning: var(--mtrl-sys-color-warning);
+  --color-md-on-warning: var(--mtrl-sys-color-on-warning);
+  --color-md-warning-container: var(--md-ext-warning-container);
+  --color-md-on-warning-container: var(--md-ext-on-warning-container);
+
+  --color-md-info: var(--mtrl-sys-color-info);
+  --color-md-on-info: var(--mtrl-sys-color-on-info);
+  --color-md-info-container: var(--md-ext-info-container);
+  --color-md-on-info-container: var(--md-ext-on-info-container);
+
+  --color-md-terminal-bg: var(--md-ext-terminal-bg);
+  --color-md-terminal-fg: var(--md-ext-terminal-fg);
+  --color-md-terminal-header: var(--md-ext-terminal-header);
+}
+
 @layer base {
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  html {
+    background-color: var(--mtrl-sys-color-surface);
+    color: var(--mtrl-sys-color-on-surface);
+    -webkit-tap-highlight-color: transparent;
   }
-  code, pre, .font-mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  body {
+    font-family: var(--mtrl-ref-typeface-plain);
+    background-color: var(--mtrl-sys-color-surface);
+    color: var(--mtrl-sys-color-on-surface);
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--mtrl-sys-color-outline-variant) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--mtrl-sys-color-outline-variant);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--mtrl-sys-color-outline);
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 兼容 mtrl-button 危险操作语义色 */
+.mtrl-danger-button {
+  --mtrl-sys-color-primary: var(--mtrl-sys-color-error);
+  --mtrl-sys-color-on-primary: var(--mtrl-sys-color-on-error);
+  --mtrl-sys-color-secondary-container: var(--mtrl-sys-color-error-container);
+  --mtrl-sys-color-on-secondary-container: var(--mtrl-sys-color-on-error-container);
+}
+
+/* 卡片内容撑满高宽时去除多余默认内边距约束 */
+m-card.card-flush::part(content),
+m-card.card-flush {
+  display: block;
 }

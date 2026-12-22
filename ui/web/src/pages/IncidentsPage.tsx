@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Loader2, Play, RefreshCw, RotateCcw, Wrench } from "lucide-react";
+import { ArrowLeft, Loader2, Play, RefreshCw, RotateCcw, Wrench } from "lucide-react";
+import { Button, Checkbox, TextField } from "material/react";
 import { apiRequest, formatTime } from "../api/client";
 import type { IncidentRecord, LiveSnapshot } from "../api/types";
 import { useWSTopic } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { iconHtml } from "../components/iconHtml";
+import { TonalCard } from "../components/TonalCard";
 import { SessionTimeline } from "../components/session/SessionTimeline";
 import { buildStreamingItems } from "../components/session/liveState";
 import { parseSessionEvents } from "../components/session/parseSession";
@@ -35,6 +38,7 @@ export const IncidentsPage: React.FC = () => {
   const nowMs = useNowTick(500);
   const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileView, setMobileView] = useState<"list" | "detail">("list");
   const [notice, setNotice] = useState<string | null>(null);
 
   const [modal, setModal] = useState<null | "repair" | "resume" | "rollback">(null);
@@ -141,10 +145,7 @@ export const IncidentsPage: React.FC = () => {
   const detail = session.data;
   const inc = detail?.meta.incident;
   const recoveryLog = detail?.meta.recoveryLog ?? [];
-  const parsedReplay = useMemo(
-    () => parseSessionEvents(detail?.events ?? []),
-    [detail?.events],
-  );
+  const parsedReplay = useMemo(() => parseSessionEvents(detail?.events ?? []), [detail?.events]);
   const live = detail?.live ?? null;
   const { items: timelineItems, isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
     () => buildStreamingItems(live, parsedReplay.items, "recovery-live"),
@@ -161,145 +162,173 @@ export const IncidentsPage: React.FC = () => {
     deps: [recoveryLog],
   });
 
+  const showMobileDetail = mobileView === "detail" && selectedId !== null;
+
   return (
     <div className="space-y-4">
       {/* Control bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="text-sm font-semibold">故障与恢复控制</div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={handleRefresh}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> 刷新
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal("repair")}
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700"
-          >
-            <Wrench className="h-3.5 w-3.5" /> 执行修复
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal("resume")}
-            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
-          >
-            <Play className="h-3.5 w-3.5" /> 恢复运行
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal("rollback")}
-            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
-          >
-            <RotateCcw className="h-3.5 w-3.5" /> 回滚快照
-          </button>
+      <TonalCard tone="low" className="w-full rounded-[24px]!">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="text-sm font-semibold text-md-on-surface">故障与恢复控制</div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 15)} onClick={handleRefresh}>
+              刷新
+            </Button>
+            <Button variant="tonal" size="s" icon={iconHtml(Wrench, 15)} onClick={() => setModal("repair")}>
+              执行修复
+            </Button>
+            <Button variant="filled" size="s" icon={iconHtml(Play, 15)} onClick={() => setModal("resume")}>
+              恢复运行
+            </Button>
+            <Button
+              variant="filled"
+              size="s"
+              icon={iconHtml(RotateCcw, 15)}
+              className="mtrl-danger-button"
+              onClick={() => setModal("rollback")}
+            >
+              回滚快照
+            </Button>
+          </div>
         </div>
-      </div>
+      </TonalCard>
 
       {notice && (
-        <div className="whitespace-pre-wrap rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+        <div className="whitespace-pre-wrap rounded-2xl bg-md-success-container p-3.5 text-xs text-md-on-success-container">
           {notice}
         </div>
       )}
       {session.error && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+        <div className="rounded-2xl bg-md-error-container p-3.5 text-xs text-md-on-error-container">
           {session.error}
         </div>
       )}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         {/* Left list */}
-        <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <div className="border-b border-slate-200 px-4 py-3 text-xs font-semibold text-slate-500 dark:border-slate-800">
+        <TonalCard tone="low" className={`${showMobileDetail ? "hidden lg:block" : "block"} w-full rounded-[24px]!`}>
+          <div className="pb-2.5 text-xs font-semibold text-md-on-surface-variant">
             故障记录（{incidents.length}）
           </div>
-          <div className="max-h-[calc(100vh-16rem)] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800/70">
+          <div className="max-h-[calc(100dvh-18rem)] space-y-1 overflow-y-auto">
             {incidents.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-400">暂无故障记录</div>
+              <div className="p-8 text-center text-xs text-md-on-surface-variant">暂无故障记录</div>
             ) : (
               incidents.map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSelectedId(item.id)}
-                  className={`block w-full px-4 py-3 text-left transition ${
-                    selectedId === item.id ? "bg-sky-50 dark:bg-sky-500/15" : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                  onClick={() => {
+                    setSelectedId(item.id);
+                    setMobileView("detail");
+                  }}
+                  className={`block w-full rounded-2xl px-3.5 py-3 text-left transition-colors ${
+                    selectedId === item.id
+                      ? "bg-md-secondary-container text-md-on-secondary-container"
+                      : "text-md-on-surface hover:bg-md-surface-container"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold">{item.id}</span>
+                    <span className="truncate font-mono text-xs font-semibold">{item.id}</span>
                     <StatusBadge value={item.status} />
                   </div>
-                  <div className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                  <div className="mt-1 text-xs opacity-80">
                     触发：{item.trigger} · 修复 {item.attempts?.length ?? 0} 次
                   </div>
-                  <div className="mt-0.5 font-mono text-[11px] text-slate-400">{formatTime(item.createdAt)}</div>
+                  <div className="mt-0.5 font-mono text-[11px] opacity-65">{formatTime(item.createdAt)}</div>
                 </button>
               ))
             )}
           </div>
-        </div>
+        </TonalCard>
 
         {/* Right detail */}
-        <div className="space-y-4 lg:col-span-2">
-          {!inc ? (
-            <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900">
-              选择左侧故障查看详情与 Recovery Session 回放
+        <div className={`${showMobileDetail ? "block" : "hidden lg:block"} space-y-4 lg:col-span-2`}>
+          {showMobileDetail && (
+            <div className="lg:hidden">
+              <Button variant="tonal" size="xs" icon={iconHtml(ArrowLeft, 14)} onClick={() => setMobileView("list")}>
+                返回故障列表
+              </Button>
             </div>
+          )}
+
+          {!inc ? (
+            <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <div className="py-8 text-center text-xs text-md-on-surface-variant">
+                选择左侧故障查看详情与 Recovery Session 回放
+              </div>
+            </TonalCard>
           ) : (
             <>
-              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-mono text-base font-bold">{inc.id}</h3>
+                  <h3 className="break-all font-mono text-base font-bold text-md-on-surface">{inc.id}</h3>
                   <StatusBadge value={inc.status} />
                 </div>
-                <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-                  <div>触发方式：{inc.trigger}</div>
-                  <div>建立时间：{formatTime(inc.createdAt)}</div>
-                  <div>故障快照：{inc.before || "—"}</div>
-                  <div>解决方式：{inc.resolution ? `${inc.resolution.kind} ${inc.resolution.detail}` : "尚未解决"}</div>
+                <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-md-on-surface-variant sm:grid-cols-2">
+                  <div>
+                    触发方式：<span className="text-md-on-surface">{inc.trigger}</span>
+                  </div>
+                  <div>
+                    建立时间：<span className="font-mono text-md-on-surface">{formatTime(inc.createdAt)}</span>
+                  </div>
+                  <div className="break-all">
+                    故障快照：<span className="font-mono text-md-on-surface">{inc.before || "—"}</span>
+                  </div>
+                  <div className="break-all">
+                    解决方式：
+                    <span className="text-md-on-surface">
+                      {inc.resolution ? `${inc.resolution.kind} ${inc.resolution.detail}` : "尚未解决"}
+                    </span>
+                  </div>
                 </div>
                 {inc.detail && (
-                  <pre className="mt-3 overflow-x-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 font-mono text-xs dark:bg-slate-950">
+                  <pre className="mt-3 overflow-x-auto whitespace-pre-wrap rounded-2xl bg-md-surface-container p-3.5 font-mono text-xs text-md-on-surface">
                     {inc.detail}
                   </pre>
                 )}
-              </div>
+              </TonalCard>
 
               {(inc.attempts ?? []).length > 0 && (
-                <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                  <h4 className="mb-3 text-sm font-semibold">修复尝试记录</h4>
+                <TonalCard tone="low" className="w-full rounded-[24px]!">
+                  <h4 className="mb-3 text-sm font-semibold text-md-on-surface">修复尝试记录</h4>
                   <div className="space-y-3">
                     {inc.attempts.map((a) => (
-                      <div key={a.n} className="rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold">
+                      <div key={a.n} className="rounded-2xl bg-md-surface-container p-3.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-md-on-surface">
                             第 {a.n} 次修复（{a.snapshot}）
                           </span>
-                          <span className="font-mono text-slate-400">{formatTime(a.reportedAt)}</span>
+                          <span className="font-mono text-md-on-surface-variant">{formatTime(a.reportedAt)}</span>
                         </div>
-                        <p className="mt-1.5 text-slate-700 dark:text-slate-300">{a.report.summary}</p>
+                        <p className="mt-1.5 leading-relaxed text-md-on-surface-variant">{a.report.summary}</p>
                         {a.report.changed_files?.length > 0 && (
-                          <div className="mt-1 font-mono text-[11px] text-slate-500">改动：{a.report.changed_files.join(", ")}</div>
+                          <div className="mt-1.5 break-all font-mono text-[11px] text-md-on-surface-variant">
+                            改动：{a.report.changed_files.join(", ")}
+                          </div>
                         )}
                         {a.check && (
-                          <div className="mt-1.5">
-                            检查：<StatusBadge value={a.check.passed ? "completed" : "error"} label={a.check.passed ? "通过" : "未通过"} />
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <span className="text-md-on-surface-variant">检查：</span>
+                            <StatusBadge
+                              value={a.check.passed ? "completed" : "error"}
+                              label={a.check.passed ? "通过" : "未通过"}
+                            />
                           </div>
                         )}
                       </div>
                     ))}
                   </div>
-                </div>
+                </TonalCard>
               )}
 
-              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold">Recovery Session 回放（{detail.events.length} 条）</h4>
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-semibold text-md-on-surface">
+                    Recovery Session 回放（{detail.events.length} 条）
+                  </h4>
                   {isLiveActive && (
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-md-primary-container px-2.5 py-0.5 text-[11px] font-medium text-md-on-primary-container">
                       <Loader2 className="h-3 w-3 animate-spin" />
                       实时更新中
                     </span>
@@ -312,7 +341,7 @@ export const IncidentsPage: React.FC = () => {
                 >
                   <div ref={eventsScroll.contentRef} className="space-y-4">
                     {timelineItems.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
-                      <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
+                      <div className="text-xs text-md-on-surface-variant">暂无 Recovery 会话记录</div>
                     ) : (
                       <SessionTimeline
                         items={timelineItems}
@@ -324,18 +353,18 @@ export const IncidentsPage: React.FC = () => {
                     )}
                   </div>
                 </div>
-              </div>
+              </TonalCard>
 
-              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                <h4 className="mb-3 text-sm font-semibold">Recovery 日志</h4>
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <h4 className="mb-3 text-sm font-semibold text-md-on-surface">Recovery 日志</h4>
                 <pre
                   ref={logScroll.scrollRef}
                   onScroll={logScroll.onScroll}
-                  className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200"
+                  className="max-h-60 overflow-auto rounded-2xl bg-md-terminal-bg p-3.5 font-mono text-[11px] text-md-terminal-fg"
                 >
                   {recoveryLog.length ? recoveryLog.join("\n") : "暂无恢复日志"}
                 </pre>
-              </div>
+              </TonalCard>
             </>
           )}
         </div>
@@ -358,26 +387,28 @@ export const IncidentsPage: React.FC = () => {
       >
         {modal === "repair" && (
           <div className="space-y-3 text-xs">
-            <textarea
+            <TextField
+              variant="filled"
+              label="修复说明（可选）"
               rows={3}
-              value={repairNote}
-              onChange={(e) => setRepairNote(e.target.value)}
               placeholder="可选：给 recovery 的修复说明..."
-              className="w-full rounded-lg border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950"
+              value={repairNote}
+              className="w-full"
+              onInput={(e) => setRepairNote(e.detail.value)}
             />
-            <label className="inline-flex items-center gap-2">
-              <input type="checkbox" checked={repairForce} onChange={(e) => setRepairForce(e.target.checked)} />
-              <span>强制修复（--force，停止运行中的 Agent 并建立故障）</span>
-            </label>
+            <Checkbox checked={repairForce} onChange={(e) => setRepairForce(e.detail.checked)}>
+              强制修复（--force，停止运行中的 Agent 并建立故障）
+            </Checkbox>
           </div>
         )}
         {modal === "rollback" && (
-          <input
-            type="text"
+          <TextField
+            variant="filled"
+            label="目标快照引用（可选）"
+            placeholder="例如 last-good 或 apply/1^"
             value={rollbackSnap}
-            onChange={(e) => setRollbackSnap(e.target.value)}
-            placeholder="可选快照引用，例如 last-good 或 apply/1^"
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+            className="w-full"
+            onInput={(e) => setRollbackSnap(e.detail.value)}
           />
         )}
       </ConfirmModal>

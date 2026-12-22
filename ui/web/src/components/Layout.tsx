@@ -1,35 +1,70 @@
-import React from "react";
+import React, { useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   Bot,
   Cpu,
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Menu,
   MessageSquare,
-  Moon,
+  MoreHorizontal,
   ScrollText,
-  Sun,
   Wifi,
   WifiOff,
   Wrench,
+  type LucideIcon,
 } from "lucide-react";
+import {
+  AppBar,
+  Button,
+  IconButton,
+  NavigationBar,
+  NavigationBarItem,
+  NavigationDrawer,
+  NavigationDrawerItem,
+  NavigationRail,
+  NavigationRailItem,
+} from "material/react";
 import { StatusBadge } from "./Badges";
+import { iconHtml } from "./iconHtml";
+import { ThemeCycleButton, ThemeSegmentedControl } from "./ThemeSelector";
 import type { WSStatus } from "../api/ws";
 
-export type PageId = "overview" | "threads" | "session" | "subagents" | "secrets" | "logs" | "incidents" | "diagnostics";
+export type PageId =
+  | "overview"
+  | "threads"
+  | "session"
+  | "subagents"
+  | "secrets"
+  | "logs"
+  | "incidents"
+  | "diagnostics";
 
-const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: "overview", label: "运行总览", icon: LayoutDashboard },
-  { id: "threads", label: "讨论串对话", icon: MessageSquare },
-  { id: "session", label: "Pi 主会话", icon: Cpu },
-  { id: "subagents", label: "子代理", icon: Bot },
-  { id: "secrets", label: "凭据库", icon: KeyRound },
-  { id: "logs", label: "日志", icon: ScrollText },
-  { id: "incidents", label: "故障与恢复", icon: AlertTriangle },
-  { id: "diagnostics", label: "诊断与快照", icon: Wrench },
+interface NavItem {
+  id: PageId;
+  label: string;
+  shortLabel: string;
+  icon: LucideIcon;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: "overview", label: "运行总览", shortLabel: "总览", icon: LayoutDashboard },
+  { id: "threads", label: "讨论串对话", shortLabel: "讨论串", icon: MessageSquare },
+  { id: "session", label: "Pi 主会话", shortLabel: "主会话", icon: Cpu },
+  { id: "subagents", label: "子代理", shortLabel: "子代理", icon: Bot },
+  { id: "secrets", label: "凭据库", shortLabel: "凭据库", icon: KeyRound },
+  { id: "logs", label: "日志", shortLabel: "日志", icon: ScrollText },
+  { id: "incidents", label: "故障与恢复", shortLabel: "故障", icon: AlertTriangle },
+  { id: "diagnostics", label: "诊断与快照", shortLabel: "诊断", icon: Wrench },
 ];
+
+const PRIMARY_MOBILE_PAGES: PageId[] = ["overview", "threads", "session", "subagents"];
+const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "logs"]);
+
+function isPageId(value: string | null | undefined): value is PageId {
+  return NAV_ITEMS.some((item) => item.id === value);
+}
 
 interface LayoutProps {
   page: PageId;
@@ -37,8 +72,6 @@ interface LayoutProps {
   wsStatus: WSStatus;
   agentState: string;
   deviceName?: string;
-  dark: boolean;
-  onToggleTheme: () => void;
   onLogout: () => void;
   children: React.ReactNode;
 }
@@ -49,103 +82,259 @@ export const Layout: React.FC<LayoutProps> = ({
   wsStatus,
   agentState,
   deviceName,
-  dark,
-  onToggleTheme,
   onLogout,
   children,
 }) => {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const handleNavChange = (value: string | null | undefined) => {
+    if (value === "__more__") {
+      setDrawerOpen(true);
+      return;
+    }
+    if (value === "__logout__") {
+      setDrawerOpen(false);
+      onLogout();
+      return;
+    }
+    if (isPageId(value)) {
+      onNavigate(value);
+      setDrawerOpen(false);
+    }
+  };
+
+  const currentNav = NAV_ITEMS.find((i) => i.id === page);
+  const isFullHeightPage = FULL_HEIGHT_PAGES.has(page);
+  const mobileBarValue = PRIMARY_MOBILE_PAGES.includes(page) ? page : "__more__";
+
+  const statusTrailing = (
+    <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+      <div className="flex items-center gap-1.5 text-xs text-md-on-surface-variant">
+        <span className="hidden sm:inline">Agent</span>
+        <StatusBadge value={agentState || "stopped"} />
+      </div>
+
+      <div
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium ${
+          wsStatus === "connected"
+            ? "bg-md-success-container text-md-on-success-container"
+            : wsStatus === "connecting"
+              ? "bg-md-warning-container text-md-on-warning-container"
+              : "bg-md-error-container text-md-on-error-container"
+        }`}
+        title={wsStatus === "connected" ? "实时已连接" : wsStatus === "connecting" ? "正在连接" : "连接断开"}
+      >
+        {wsStatus === "connected" ? (
+          <>
+            <Wifi className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">实时已连接</span>
+          </>
+        ) : wsStatus === "connecting" ? (
+          <>
+            <Wifi className="h-3.5 w-3.5 shrink-0 animate-pulse" />
+            <span className="hidden sm:inline">正在连接</span>
+          </>
+        ) : (
+          <>
+            <WifiOff className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">连接断开</span>
+          </>
+        )}
+      </div>
+
+      <ThemeCycleButton className="md:hidden" />
+    </div>
+  );
+
   return (
-    <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <aside className="flex w-56 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex h-14 items-center gap-2.5 border-b border-slate-200 px-4 dark:border-slate-800">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-600 text-white">
-            <Activity className="h-4 w-4" />
-          </div>
+    <div className="flex h-dvh overflow-hidden bg-md-surface text-md-on-surface">
+      {/* Desktop: Material Design 3 Expressive Expanded Navigation Rail */}
+      <aside
+        className="hidden w-[256px] shrink-0 flex-col bg-md-surface-container-low lg:flex"
+        style={{ "--mtrl-sys-color-surface": "var(--mtrl-sys-color-surface-container-low)" } as React.CSSProperties}
+      >
+        <div className="flex h-16 shrink-0 items-center gap-3 px-5">
+          <img
+            src="/ui/icons/icon-192.png"
+            alt="bearbot"
+            className="h-10 w-10 shrink-0 rounded-2xl object-cover"
+          />
           <div>
-            <div className="text-sm font-bold tracking-tight">bearbot</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">运维控制台</div>
+            <div className="text-base font-semibold tracking-tight text-md-on-surface">bearbot</div>
+            <div className="text-[11px] text-md-on-surface-variant">运维控制台</div>
           </div>
         </div>
-        <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = page === item.id;
-            return (
-              <button
+
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <NavigationRail
+            expanded
+            noToggle
+            expandedWidth={256}
+            value={page}
+            ariaLabel="主导航"
+            onChange={(e) => handleNavChange(e.detail.value)}
+            style={{ paddingBlock: "8px 12px" } as React.CSSProperties}
+          >
+            {NAV_ITEMS.map((item) => (
+              <NavigationRailItem
                 key={item.id}
-                type="button"
-                onClick={() => onNavigate(item.id)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  active
-                    ? "bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-        <div className="border-t border-slate-200 p-3 dark:border-slate-800">
+                value={item.id}
+                label={item.label}
+                icon={iconHtml(item.icon, 20)}
+              />
+            ))}
+          </NavigationRail>
+        </div>
+
+        <div className="shrink-0 space-y-2.5 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
           {deviceName && (
-            <div className="mb-2 truncate px-2 text-xs text-slate-500 dark:text-slate-400" title={deviceName}>
+            <div
+              className="truncate rounded-2xl bg-md-surface-container-low px-3.5 py-2 text-xs text-md-on-surface-variant"
+              title={deviceName}
+            >
               设备：{deviceName}
             </div>
           )}
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onToggleTheme}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-              {dark ? "浅色" : "深色"}
-            </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-rose-50 hover:text-rose-700 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
-              title="退出登录"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              退出
-            </button>
-          </div>
+          <ThemeSegmentedControl />
+          <Button
+            variant="text"
+            size="s"
+            icon={iconHtml(LogOut, 16)}
+            onClick={onLogout}
+            className="w-full"
+          >
+            退出登录
+          </Button>
         </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white/90 px-6 backdrop-blur-xs dark:border-slate-800 dark:bg-slate-900/90">
-          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {NAV_ITEMS.find((i) => i.id === page)?.label}
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-              <span>Agent</span>
-              <StatusBadge value={agentState || "stopped"} />
-            </div>
-            <div className="flex items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">
-              {wsStatus === "connected" ? (
-                <>
-                  <Wifi className="h-3.5 w-3.5 text-emerald-500" />
-                  <span className="text-emerald-700 dark:text-emerald-300">实时已连接</span>
-                </>
-              ) : wsStatus === "connecting" ? (
-                <>
-                  <Wifi className="h-3.5 w-3.5 animate-pulse text-amber-500" />
-                  <span className="text-amber-700 dark:text-amber-300">正在连接</span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5 text-rose-500" />
-                  <span className="text-rose-700 dark:text-rose-300">连接断开</span>
-                </>
-              )}
-            </div>
-          </div>
-        </header>
-        <main className="min-h-0 flex-1 overflow-y-auto p-6">{children}</main>
+      {/* Tablet: Material Design 3 Collapsed Navigation Rail */}
+      <aside
+        className="hidden w-24 shrink-0 flex-col items-center bg-md-surface-container-low py-2 md:flex lg:hidden"
+        style={{ "--mtrl-sys-color-surface": "var(--mtrl-sys-color-surface-container-low)" } as React.CSSProperties}
+      >
+        <div className="mb-1 flex h-12 items-center justify-center">
+          <IconButton
+            variant="standard"
+            icon={iconHtml(Menu, 22)}
+            ariaLabel="展开导航抽屉"
+            title="展开导航抽屉"
+            onClick={() => setDrawerOpen(true)}
+          />
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <NavigationRail
+            noToggle
+            collapsedWidth={96}
+            value={page}
+            ariaLabel="侧边导航栏"
+            onChange={(e) => handleNavChange(e.detail.value)}
+            style={{ paddingBlock: "4px 8px" } as React.CSSProperties}
+          >
+            {NAV_ITEMS.map((item) => (
+              <NavigationRailItem
+                key={item.id}
+                value={item.id}
+                label={item.shortLabel}
+                icon={iconHtml(item.icon, 20)}
+              />
+            ))}
+          </NavigationRail>
+        </div>
+        <div className="flex shrink-0 flex-col items-center gap-1.5 pt-2 pb-2">
+          <ThemeCycleButton />
+          <IconButton
+            variant="standard"
+            size="s"
+            icon={iconHtml(LogOut, 18)}
+            ariaLabel="退出登录"
+            title="退出登录"
+            onClick={onLogout}
+          />
+        </div>
+      </aside>
+
+      {/* Mobile & Tablet Modal Navigation Drawer */}
+      <NavigationDrawer
+        modal
+        open={drawerOpen}
+        value={page}
+        headline={deviceName ? `bearbot · ${deviceName}` : "bearbot 控制台"}
+        ariaLabel="导航菜单"
+        onClose={() => setDrawerOpen(false)}
+        onChange={(e) => handleNavChange(e.detail.value)}
+      >
+        {NAV_ITEMS.map((item) => (
+          <NavigationDrawerItem
+            key={item.id}
+            value={item.id}
+            label={item.label}
+            icon={iconHtml(item.icon, 20)}
+          />
+        ))}
+        <NavigationDrawerItem type="divider" />
+        <NavigationDrawerItem value="__logout__" label="退出登录" icon={iconHtml(LogOut, 20)} />
+      </NavigationDrawer>
+
+      {/* Main Content Shell */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-md-surface pt-[env(safe-area-inset-top)]">
+        {/* Material Design 3 App Bar */}
+        <div className="relative h-16 shrink-0">
+          <AppBar
+            type="small"
+            noScroll
+            headline={currentNav?.label ?? "bearbot"}
+            ariaLabel="顶部应用栏"
+            leading={
+              <span className="md:hidden">
+                <IconButton
+                  variant="standard"
+                  icon={iconHtml(Menu, 22)}
+                  ariaLabel="打开导航菜单"
+                  onClick={() => setDrawerOpen(true)}
+                />
+              </span>
+            }
+            trailing={statusTrailing}
+          />
+        </div>
+
+        {/* Main View Area */}
+        <main
+          className={
+            isFullHeightPage
+              ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-md-surface p-2 sm:p-4 lg:p-5"
+              : "min-h-0 flex-1 overflow-y-auto bg-md-surface p-3 sm:p-5 lg:p-6"
+          }
+        >
+          {children}
+        </main>
+
+        {/* Mobile: Material Design 3 Navigation Bar */}
+        <div className="shrink-0 bg-md-surface-container pb-[env(safe-area-inset-bottom)] md:hidden">
+          <NavigationBar
+            value={mobileBarValue}
+            ariaLabel="底部导航"
+            onChange={(e) => handleNavChange(e.detail.value)}
+          >
+            {PRIMARY_MOBILE_PAGES.map((id) => {
+              const item = NAV_ITEMS.find((x) => x.id === id)!;
+              return (
+                <NavigationBarItem
+                  key={id}
+                  value={id}
+                  label={item.shortLabel}
+                  icon={iconHtml(item.icon, 20)}
+                />
+              );
+            })}
+            <NavigationBarItem
+              value="__more__"
+              label="更多"
+              icon={iconHtml(MoreHorizontal, 20)}
+            />
+          </NavigationBar>
+        </div>
       </div>
     </div>
   );

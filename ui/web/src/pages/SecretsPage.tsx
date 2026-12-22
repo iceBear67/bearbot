@@ -1,10 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, Copy, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  Button,
+  ButtonGroup,
+  ButtonGroupItem,
+  Checkbox,
+  IconButton,
+  Search,
+  SideSheet,
+  Switch,
+  TextField,
+} from "material/react";
 import { apiRequest, formatTime } from "../api/client";
 import type { VaultAuditStatus, VaultCredential, VaultHostEntry, VaultRuntimeInfo, VaultStatus } from "../api/types";
 import { useWSTopic, type WSEvent } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { iconHtml } from "../components/iconHtml";
+import { TonalCard } from "../components/TonalCard";
 
 const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
   { value: "header:*", label: "全部请求头（header:*）" },
@@ -35,7 +48,7 @@ export const SecretsPage: React.FC = () => {
   const [clearAuditModal, setClearAuditModal] = useState(false);
   const [clearingAudit, setClearingAudit] = useState(false);
 
-  // Drawer for add/edit
+  // SideSheet for add/edit
   const [drawerMode, setDrawerMode] = useState<null | "add" | "edit">(null);
   const [formName, setFormName] = useState("");
   const [formSecret, setFormSecret] = useState("");
@@ -57,7 +70,9 @@ export const SecretsPage: React.FC = () => {
 
   const load = useCallback(async () => {
     try {
-      const st = await apiRequest<{ enabled: boolean; runtime?: VaultRuntimeInfo; status?: VaultStatus | null }>("/vault/status");
+      const st = await apiRequest<{ enabled: boolean; runtime?: VaultRuntimeInfo; status?: VaultStatus | null }>(
+        "/vault/status",
+      );
       setVaultEnabled(st.enabled);
       setRuntime(st.runtime ?? null);
       setStatus(st.status ?? null);
@@ -213,9 +228,12 @@ export const SecretsPage: React.FC = () => {
   const handleReveal = async (name: string) => {
     setError(null);
     try {
-      const res = await apiRequest<{ name: string; secret: string }>(`/vault/credentials/${encodeURIComponent(name)}/reveal`, {
-        method: "POST",
-      });
+      const res = await apiRequest<{ name: string; secret: string }>(
+        `/vault/credentials/${encodeURIComponent(name)}/reveal`,
+        {
+          method: "POST",
+        },
+      );
       setNowMs(Date.now());
       setRevealed({ name: res.name, secret: res.secret, hideAt: Date.now() + 15_000 });
     } catch (err) {
@@ -273,14 +291,21 @@ export const SecretsPage: React.FC = () => {
     const list = q
       ? auditEntries.filter((e) => e.credential.toLowerCase().includes(q) || e.host.toLowerCase().includes(q))
       : [...auditEntries];
-    list.sort((a, b) => b.lastSeenAt - a.lastSeenAt || a.credential.localeCompare(b.credential) || a.host.localeCompare(b.host));
+    list.sort(
+      (a, b) => b.lastSeenAt - a.lastSeenAt || a.credential.localeCompare(b.credential) || a.host.localeCompare(b.host),
+    );
     return list;
   }, [auditEntries, auditSearch]);
 
   const groupedAudit = useMemo(() => {
     const map = new Map<
       string,
-      { credential: string; latestAt: number; totalCount: number; hostsMap: Map<string, { host: string; lastSeenAt: number; count: number }> }
+      {
+        credential: string;
+        latestAt: number;
+        totalCount: number;
+        hostsMap: Map<string, { host: string; lastSeenAt: number; count: number }>;
+      }
     >();
     for (const entry of filteredAudit) {
       let group = map.get(entry.credential);
@@ -303,7 +328,9 @@ export const SecretsPage: React.FC = () => {
         credential: g.credential,
         latestAt: g.latestAt,
         totalCount: g.totalCount,
-        hosts: Array.from(g.hostsMap.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt || a.host.localeCompare(b.host)),
+        hosts: Array.from(g.hostsMap.values()).sort(
+          (a, b) => b.lastSeenAt - a.lastSeenAt || a.host.localeCompare(b.host),
+        ),
       }))
       .sort((a, b) => b.latestAt - a.latestAt || a.credential.localeCompare(b.credential));
   }, [filteredAudit]);
@@ -314,190 +341,225 @@ export const SecretsPage: React.FC = () => {
   const filtered = creds.filter((c) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
-    return c.name.toLowerCase().includes(q) || c.dummy.toLowerCase().includes(q) || (c.hosts ?? []).some((h) => h.toLowerCase().includes(q));
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.dummy.toLowerCase().includes(q) ||
+      (c.hosts ?? []).some((h) => h.toLowerCase().includes(q))
+    );
   });
 
   if (!vaultEnabled) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
-        <KeyRound className="mx-auto h-10 w-10 text-slate-400" />
-        <h2 className="mt-3 text-base font-semibold">凭据库（Vault）未启用</h2>
-        <p className="mt-1 text-xs text-slate-500">在 bearbot.toml 中配置 [vault] enabled = true 并以 root 容器模式启动后可管理透明注入凭据。</p>
-      </div>
+      <TonalCard tone="low" padding="lg" className="w-full rounded-[28px]!">
+        <div className="py-8 text-center">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-3xl bg-md-surface-container-high text-md-on-surface-variant">
+            <KeyRound className="h-7 w-7" />
+          </div>
+          <h2 className="mt-4 text-base font-semibold text-md-on-surface">凭据库（Vault）未启用</h2>
+          <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-md-on-surface-variant">
+            在 bearbot.toml 中配置 [vault] enabled = true 并以 root 容器模式启动后可管理透明注入凭据。
+          </p>
+        </div>
+      </TonalCard>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
-        <button
-          type="button"
-          onClick={() => setTab("credentials")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium ${
-            tab === "credentials"
-              ? "bg-sky-600 text-white"
-              : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-          }`}
-        >
-          <KeyRound className="h-4 w-4" />
-          凭据列表
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("audit")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium ${
-            tab === "audit"
-              ? "bg-sky-600 text-white"
-              : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-          }`}
-        >
-          <ShieldCheck className="h-4 w-4" />
-          使用审计
-        </button>
-      </div>
+      <ButtonGroup
+        kind="connected"
+        variant="tonal"
+        selection="single"
+        required
+        size="s"
+        ariaLabel="凭据库视图"
+        value={tab}
+        onChange={(e) => {
+          const next = e.detail.value;
+          if (next === "credentials" || next === "audit") setTab(next);
+        }}
+      >
+        <ButtonGroupItem value="credentials" label="凭据列表" icon={iconHtml(KeyRound, 16)} />
+        <ButtonGroupItem value="audit" label="使用审计" icon={iconHtml(ShieldCheck, 16)} />
+      </ButtonGroup>
 
       {tab === "audit" ? (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
-              <StatusBadge
-                value={auditStatus?.Accepting ? "connected" : "maintenance"}
-                label={auditStatus?.Accepting ? "接受上报" : "已暂停上报"}
-              />
-              <span>
-                共 {auditEntries.length} 条日志（{distinctCredCount} 个凭据、{distinctHostCount} 个域名）
-              </span>
-              {auditStatus?.LastCleanupError && <span className="text-rose-500">{auditStatus.LastCleanupError}</span>}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-                <input
-                  type="text"
-                  value={auditSearch}
-                  onChange={(e) => setAuditSearch(e.target.value)}
-                  placeholder="搜索凭据或域名..."
-                  className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950"
+          <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
+                <StatusBadge
+                  value={auditStatus?.Accepting ? "connected" : "maintenance"}
+                  label={auditStatus?.Accepting ? "接受上报" : "已暂停上报"}
                 />
+                <span>
+                  共 {auditEntries.length} 条日志（{distinctCredCount} 个凭据、{distinctHostCount} 个域名）
+                </span>
+                {auditStatus?.LastCleanupError && <span className="text-md-error">{auditStatus.LastCleanupError}</span>}
               </div>
-              <div className="inline-flex overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700">
-                <button
-                  type="button"
-                  onClick={() => setAuditView("grouped")}
-                  className={`px-2.5 py-1.5 text-xs font-medium ${
-                    auditView === "grouped"
-                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                      : "bg-white text-slate-600 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800"
-                  }`}
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <div className="min-w-0 flex-1 sm:w-52 sm:flex-none">
+                  <Search
+                    placeholder="搜索凭据或域名..."
+                    value={auditSearch}
+                    className="w-full"
+                    onInput={(e) => setAuditSearch((e.detail as { value?: string })?.value ?? "")}
+                  />
+                </div>
+                <ButtonGroup
+                  kind="connected"
+                  variant="tonal"
+                  selection="single"
+                  required
+                  size="xs"
+                  ariaLabel="审计视图"
+                  value={auditView}
+                  onChange={(e) => {
+                    const next = e.detail.value;
+                    if (next === "grouped" || next === "flat") setAuditView(next);
+                  }}
                 >
-                  按凭据分组
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAuditView("flat")}
-                  className={`px-2.5 py-1.5 text-xs font-medium ${
-                    auditView === "flat"
-                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                      : "bg-white text-slate-600 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800"
-                  }`}
+                  <ButtonGroupItem value="grouped" label="按凭据分组" />
+                  <ButtonGroupItem value="flat" label="时间明细" />
+                </ButtonGroup>
+                <IconButton
+                  variant="tonal"
+                  size="xs"
+                  icon={iconHtml(RefreshCw, 16)}
+                  ariaLabel="刷新"
+                  title="刷新"
+                  onClick={() => void loadAudit()}
+                />
+                <Button
+                  variant="tonal"
+                  size="xs"
+                  icon={iconHtml(Trash2, 14)}
+                  className="mtrl-danger-button"
+                  onClick={() => setClearAuditModal(true)}
                 >
-                  时间明细
-                </button>
+                  清空记录
+                </Button>
               </div>
-              <button
-                type="button"
-                onClick={loadAudit}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                title="刷新"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setClearAuditModal(true)}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
-              >
-                <Trash2 className="h-3.5 w-3.5" /> 清空记录
-              </button>
             </div>
-          </div>
+          </TonalCard>
 
           {auditErr && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+            <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
               {auditErr}
             </div>
           )}
 
           {auditView === "grouped" ? (
             groupedAudit.length === 0 ? (
-              <div className="rounded-xl border border-slate-200 bg-white px-4 py-10 text-center text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900">
-                暂无凭据使用记录（仅记录实际替换了凭据的域名）
-              </div>
+              <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <div className="py-8 text-center text-xs text-md-on-surface-variant">
+                  暂无凭据使用记录（仅记录实际替换了凭据的域名）
+                </div>
+              </TonalCard>
             ) : (
               <div className="space-y-3">
                 {groupedAudit.map((group) => (
-                  <div
-                    key={group.credential}
-                    className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900/80">
+                  <TonalCard key={group.credential} tone="low" className="w-full rounded-[24px]!">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
                       <div className="flex items-center gap-2">
-                        <KeyRound className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                        <span className="font-mono text-xs font-semibold">{group.credential}</span>
-                        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        <KeyRound className="h-3.5 w-3.5 text-md-primary" />
+                        <span className="font-mono text-xs font-semibold text-md-on-surface">{group.credential}</span>
+                        <span className="rounded-full bg-md-surface-container-highest px-2 py-0.5 text-[11px] text-md-on-surface-variant">
                           {group.hosts.length} 个域名
                         </span>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500">最近：{formatTime(group.latestAt * 1000)}</span>
+                      <span className="font-mono text-[11px] text-md-on-surface-variant">
+                        最近：{formatTime(group.latestAt * 1000)}
+                      </span>
                     </div>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    <div className="space-y-1.5">
                       {group.hosts.map((item) => (
-                        <div key={`${group.credential}:${item.host}`} className="flex items-center justify-between px-4 py-2 text-xs">
+                        <div
+                          key={`${group.credential}:${item.host}`}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-md-surface-container px-3.5 py-2 text-xs"
+                        >
                           <div className="flex items-center gap-2">
-                            <span className="font-mono text-slate-800 dark:text-slate-200">{item.host}</span>
+                            <span className="break-all font-mono text-md-on-surface">{item.host}</span>
                             {item.count > 1 && (
-                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                              <span className="rounded-full bg-md-surface-container-high px-2 py-0.5 font-mono text-[10px] text-md-on-surface-variant">
                                 {item.count} 次
                               </span>
                             )}
                           </div>
-                          <span className="font-mono text-[11px] text-slate-500">{formatTime(item.lastSeenAt * 1000)}</span>
+                          <span className="font-mono text-[11px] text-md-on-surface-variant">
+                            {formatTime(item.lastSeenAt * 1000)}
+                          </span>
                         </div>
                       ))}
                     </div>
-                  </div>
+                  </TonalCard>
                 ))}
               </div>
             )
           ) : (
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                    <th className="px-4 py-2.5 font-medium">凭据名称</th>
-                    <th className="px-4 py-2.5 font-medium">访问域名</th>
-                    <th className="px-4 py-2.5 font-medium">最近使用时间</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {filteredAudit.length === 0 ? (
-                    <tr>
-                      <td colSpan={3} className="px-4 py-8 text-center text-slate-400">
-                        暂无凭据使用记录（仅记录实际替换了凭据的域名）
-                      </td>
+            <>
+              {/* Mobile flat audit cards */}
+              <div className="space-y-2.5 md:hidden">
+                {filteredAudit.length === 0 ? (
+                  <TonalCard tone="low" className="w-full rounded-[24px]!">
+                    <div className="py-6 text-center text-xs text-md-on-surface-variant">
+                      暂无凭据使用记录（仅记录实际替换了凭据的域名）
+                    </div>
+                  </TonalCard>
+                ) : (
+                  filteredAudit.map((entry, idx) => (
+                    <TonalCard
+                      key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
+                      tone="low"
+                      className="w-full rounded-[24px]!"
+                    >
+                      <div className="space-y-1 text-xs">
+                        <div className="font-mono font-semibold text-md-on-surface">{entry.credential}</div>
+                        <div className="break-all font-mono text-md-on-surface-variant">{entry.host}</div>
+                        <div className="font-mono text-[11px] text-md-on-surface-variant/80">
+                          {formatTime(entry.lastSeenAt * 1000)}
+                        </div>
+                      </div>
+                    </TonalCard>
+                  ))
+                )}
+              </div>
+
+              {/* Desktop flat audit table */}
+              <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="text-md-on-surface-variant">
+                      <th className="px-3 py-2.5 font-medium">凭据名称</th>
+                      <th className="px-3 py-2.5 font-medium">访问域名</th>
+                      <th className="px-3 py-2.5 font-medium">最近使用时间</th>
                     </tr>
-                  ) : (
-                    filteredAudit.map((entry, idx) => (
-                      <tr key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="px-4 py-2.5 font-mono font-semibold">{entry.credential}</td>
-                        <td className="px-4 py-2.5 font-mono">{entry.host}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(entry.lastSeenAt * 1000)}</td>
+                  </thead>
+                  <tbody className="divide-y divide-md-outline-variant/30">
+                    {filteredAudit.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="px-3 py-8 text-center text-md-on-surface-variant">
+                          暂无凭据使用记录（仅记录实际替换了凭据的域名）
+                        </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    ) : (
+                      filteredAudit.map((entry, idx) => (
+                        <tr
+                          key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
+                          className="transition-colors hover:bg-md-surface-container/70"
+                        >
+                          <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{entry.credential}</td>
+                          <td className="px-3 py-3 font-mono text-md-on-surface">{entry.host}</td>
+                          <td className="px-3 py-3 font-mono text-md-on-surface-variant">
+                            {formatTime(entry.lastSeenAt * 1000)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </TonalCard>
+            </>
           )}
 
           <ConfirmModal
@@ -512,333 +574,387 @@ export const SecretsPage: React.FC = () => {
           />
         </div>
       ) : (
-        <div className="space-y-5">
-      {/* Status Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <StatusBadge value={runtime?.ready ? "ready" : runtime?.running ? "starting" : "stopped"} />
-          <span className="font-mono">
-            快照版本：v{status?.version ?? 0}（Vault 已确认 v{status?.vaultVersion ?? 0}）
-          </span>
-          <StatusBadge value={status?.synced ? "connected" : "draining"} label={status?.synced ? "已同步" : "待同步"} />
-          {status?.lastSyncError && <span className="text-rose-600 dark:text-rose-400">{status.lastSyncError}</span>}
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={load}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> 刷新
-          </button>
-          <button
-            type="button"
-            onClick={openAdd}
-            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-700"
-          >
-            <Plus className="h-3.5 w-3.5" /> 新增凭据
-          </button>
-        </div>
-      </div>
-
-      {error && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-          {error}
-        </div>
-      )}
-
-      {revealed && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950/40">
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
-              明文凭据：{revealed.name}（{Math.max(0, Math.ceil((revealed.hideAt - nowMs) / 1000))} 秒后自动隐藏，本次查看已记入审计日志）
+        <div className="space-y-4">
+          {/* Status Banner */}
+          <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
+                <StatusBadge value={runtime?.ready ? "ready" : runtime?.running ? "starting" : "stopped"} />
+                <span className="font-mono text-md-on-surface">
+                  快照版本：v{status?.version ?? 0}（Vault 已确认 v{status?.vaultVersion ?? 0}）
+                </span>
+                <StatusBadge
+                  value={status?.synced ? "connected" : "draining"}
+                  label={status?.synced ? "已同步" : "待同步"}
+                />
+                {status?.lastSyncError && <span className="text-md-error">{status.lastSyncError}</span>}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 15)} onClick={() => void load()}>
+                  刷新
+                </Button>
+                <Button variant="filled" size="s" icon={iconHtml(Plus, 15)} onClick={openAdd}>
+                  新增凭据
+                </Button>
+              </div>
             </div>
-            <code className="mt-1 block break-all font-mono text-xs text-slate-900 dark:text-slate-100">{revealed.secret}</code>
-          </div>
-          <button
-            type="button"
-            onClick={() => setRevealed(null)}
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
-          >
-            <EyeOff className="h-3.5 w-3.5" /> 立即隐藏
-          </button>
-        </div>
-      )}
+          </TonalCard>
 
-      {/* Search + table */}
-      <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="border-b border-slate-200 p-3 dark:border-slate-800">
-          <div className="relative max-w-sm">
-            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索凭据名称、占位令牌或主机..."
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950"
-            />
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-                <th className="px-4 py-2.5 font-medium">名称</th>
-                <th className="px-4 py-2.5 font-medium">占位令牌</th>
-                <th className="px-4 py-2.5 font-medium">主机限制</th>
-                <th className="px-4 py-2.5 font-medium">路径 / 位置</th>
-                <th className="px-4 py-2.5 font-medium">更新时间</th>
-                <th className="px-4 py-2.5 text-right font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+          {error && (
+            <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
+              {error}
+            </div>
+          )}
+
+          {revealed && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-md-warning-container p-4 text-md-on-warning-container">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold">
+                  明文凭据：{revealed.name}（{Math.max(0, Math.ceil((revealed.hideAt - nowMs) / 1000))} 秒后自动隐藏，本次查看已记入审计日志）
+                </div>
+                <code className="mt-1.5 block break-all rounded-xl bg-md-surface-container-lowest/80 px-3 py-2 font-mono text-xs text-md-on-surface dark:bg-md-surface-container-low">
+                  {revealed.secret}
+                </code>
+              </div>
+              <Button variant="tonal" size="xs" icon={iconHtml(EyeOff, 14)} onClick={() => setRevealed(null)}>
+                立即隐藏
+              </Button>
+            </div>
+          )}
+
+          {/* Search + Credentials */}
+          <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <div className="mb-3 w-full sm:max-w-sm">
+              <Search
+                placeholder="搜索凭据名称、占位令牌或主机..."
+                value={search}
+                className="w-full"
+                onInput={(e) => setSearch((e.detail as { value?: string })?.value ?? "")}
+              />
+            </div>
+
+            {/* Mobile credential cards */}
+            <div className="space-y-3 md:hidden">
               {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
-                    暂无凭据记录
-                  </td>
-                </tr>
+                <div className="py-8 text-center text-xs text-md-on-surface-variant">暂无凭据记录</div>
               ) : (
                 filtered.map((c) => (
-                  <tr key={c.name} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-3 font-mono font-semibold">{c.name}</td>
-                    <td className="px-4 py-3">
-                      <div className="inline-flex items-center gap-1.5">
-                        <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] dark:bg-slate-800">{c.dummy}</code>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await navigator.clipboard.writeText(c.dummy);
-                            setCopiedDummy(c.name);
-                            window.setTimeout(() => setCopiedDummy(null), 1500);
-                          }}
-                          className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                          title="复制占位令牌"
-                        >
-                          {copiedDummy === c.name ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                        </button>
+                  <div key={c.name} className="space-y-2.5 rounded-2xl bg-md-surface-container p-3.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-sm font-semibold text-md-on-surface">{c.name}</div>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <code className="truncate rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
+                            {c.dummy}
+                          </code>
+                          <IconButton
+                            variant="standard"
+                            size="xs"
+                            icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
+                            ariaLabel="复制占位令牌"
+                            title="复制占位令牌"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(c.dummy);
+                              setCopiedDummy(c.name);
+                              window.setTimeout(() => setCopiedDummy(null), 1500);
+                            }}
+                          />
+                        </div>
                       </div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                      {c.hosts?.length ? c.hosts.join(", ") : "所有主机"}
-                    </td>
-                    <td className="px-4 py-3 text-[11px] text-slate-600 dark:text-slate-400">
-                      <div>路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                      <span className="shrink-0 font-mono text-[10px] text-md-on-surface-variant">
+                        {formatTime(c.updatedAt)}
+                      </span>
+                    </div>
+                    <div className="space-y-1 text-[11px] text-md-on-surface-variant">
+                      <div className="break-all">
+                        主机：<span className="font-mono text-md-on-surface">{c.hosts?.length ? c.hosts.join(", ") : "所有主机"}</span>
+                      </div>
+                      <div className="break-all">路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
                       <div>
                         位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
                       </div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] text-slate-500">{formatTime(c.updatedAt)}</td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleReveal(c.name)}
-                          className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-amber-600 dark:hover:bg-slate-800"
-                          title="查看明文"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEdit(c)}
-                          className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-sky-600 dark:hover:bg-slate-800"
-                          title="编辑规则"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRotateTarget(c.name);
-                            setRotateSecret("");
-                          }}
-                          className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-violet-600 dark:hover:bg-slate-800"
-                          title="轮换密钥"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(c.name)}
-                          className="rounded p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
-                          title="删除"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <Button variant="tonal" size="xs" icon={iconHtml(Eye, 14)} onClick={() => void handleReveal(c.name)}>
+                        明文
+                      </Button>
+                      <Button variant="tonal" size="xs" icon={iconHtml(Pencil, 14)} onClick={() => openEdit(c)}>
+                        编辑
+                      </Button>
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(RefreshCw, 14)}
+                        onClick={() => {
+                          setRotateTarget(c.name);
+                          setRotateSecret("");
+                        }}
+                      >
+                        轮换
+                      </Button>
+                      <Button
+                        variant="tonal"
+                        size="xs"
+                        icon={iconHtml(Trash2, 14)}
+                        className="mtrl-danger-button"
+                        onClick={() => setDeleteTarget(c.name)}
+                      >
+                        删除
+                      </Button>
+                    </div>
+                  </div>
                 ))
               )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Add/Edit Drawer */}
-      {drawerMode && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/50 backdrop-blur-xs">
-          <form
-            onSubmit={saveDrawer}
-            className="flex h-full w-full max-w-md flex-col border-l border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold">{drawerMode === "add" ? "新增凭据" : `编辑规则：${formName}`}</h3>
-              <button type="button" onClick={() => setDrawerMode(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
-                <X className="h-4 w-4" />
-              </button>
             </div>
-            <div className="mt-5 flex-1 space-y-4 overflow-y-auto text-xs">
+
+            {/* Desktop credentials table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="text-md-on-surface-variant">
+                    <th className="px-3 py-2.5 font-medium">名称</th>
+                    <th className="px-3 py-2.5 font-medium">占位令牌</th>
+                    <th className="px-3 py-2.5 font-medium">主机限制</th>
+                    <th className="px-3 py-2.5 font-medium">路径 / 位置</th>
+                    <th className="px-3 py-2.5 font-medium">更新时间</th>
+                    <th className="px-3 py-2.5 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-md-outline-variant/30">
+                  {filtered.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-8 text-center text-md-on-surface-variant">
+                        暂无凭据记录
+                      </td>
+                    </tr>
+                  ) : (
+                    filtered.map((c) => (
+                      <tr key={c.name} className="transition-colors hover:bg-md-surface-container/70">
+                        <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{c.name}</td>
+                        <td className="px-3 py-3">
+                          <div className="inline-flex items-center gap-1">
+                            <code className="rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
+                              {c.dummy}
+                            </code>
+                            <IconButton
+                              variant="standard"
+                              size="xs"
+                              icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
+                              ariaLabel="复制占位令牌"
+                              title="复制占位令牌"
+                              onClick={async () => {
+                                await navigator.clipboard.writeText(c.dummy);
+                                setCopiedDummy(c.name);
+                                window.setTimeout(() => setCopiedDummy(null), 1500);
+                              }}
+                            />
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px] text-md-on-surface-variant">
+                          {c.hosts?.length ? c.hosts.join(", ") : "所有主机"}
+                        </td>
+                        <td className="px-3 py-3 text-[11px] text-md-on-surface-variant">
+                          <div>路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                          <div>
+                            位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px] text-md-on-surface-variant">
+                          {formatTime(c.updatedAt)}
+                        </td>
+                        <td className="px-3 py-3 text-right">
+                          <div className="inline-flex items-center gap-0.5">
+                            <IconButton
+                              variant="standard"
+                              size="xs"
+                              icon={iconHtml(Eye, 15)}
+                              ariaLabel="查看明文"
+                              title="查看明文"
+                              onClick={() => void handleReveal(c.name)}
+                            />
+                            <IconButton
+                              variant="standard"
+                              size="xs"
+                              icon={iconHtml(Pencil, 15)}
+                              ariaLabel="编辑规则"
+                              title="编辑规则"
+                              onClick={() => openEdit(c)}
+                            />
+                            <IconButton
+                              variant="standard"
+                              size="xs"
+                              icon={iconHtml(RefreshCw, 15)}
+                              ariaLabel="轮换密钥"
+                              title="轮换密钥"
+                              onClick={() => {
+                                setRotateTarget(c.name);
+                                setRotateSecret("");
+                              }}
+                            />
+                            <IconButton
+                              variant="standard"
+                              size="xs"
+                              icon={iconHtml(Trash2, 15)}
+                              ariaLabel="删除"
+                              title="删除"
+                              className="mtrl-danger-button"
+                              onClick={() => setDeleteTarget(c.name)}
+                            />
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </TonalCard>
+
+          {/* Add/Edit Material SideSheet */}
+          <SideSheet
+            modal
+            open={drawerMode !== null}
+            headline={drawerMode === "add" ? "新增凭据" : `编辑规则：${formName}`}
+            width={448}
+            onClose={() => setDrawerMode(null)}
+          >
+            <form onSubmit={saveDrawer} className="flex flex-col gap-4 pb-2 text-xs">
               {drawerMode === "add" && (
                 <>
-                  <div>
-                    <label className="block font-medium">凭据名称</label>
-                    <input
-                      required
-                      value={formName}
-                      onChange={(e) => setFormName(e.target.value)}
-                      placeholder="例如 openai_api_key"
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium">真实密钥</label>
-                    <input
-                      required
-                      type="password"
-                      value={formSecret}
-                      onChange={(e) => setFormSecret(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </div>
+                  <TextField
+                    variant="filled"
+                    required
+                    label="凭据名称"
+                    placeholder="例如 openai_api_key"
+                    value={formName}
+                    className="w-full"
+                    onInput={(e) => setFormName(e.detail.value)}
+                  />
+                  <TextField
+                    variant="filled"
+                    required
+                    type="password"
+                    label="真实密钥"
+                    value={formSecret}
+                    className="w-full"
+                    onInput={(e) => setFormSecret(e.detail.value)}
+                  />
                 </>
               )}
-              <div>
-                <label className="block font-medium">允许的主机后缀（每行一个，留空表示所有主机）</label>
-                <textarea
-                  rows={3}
-                  value={formHosts}
-                  onChange={(e) => setFormHosts(e.target.value)}
-                  placeholder="api.openai.com"
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2.5 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div>
-                <label className="block font-medium">路径前缀（每行一个，留空表示所有路径）</label>
-                <textarea
-                  rows={2}
-                  value={formPaths}
-                  onChange={(e) => setFormPaths(e.target.value)}
-                  placeholder="/v1/"
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2.5 font-mono dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div>
-                <label className="block font-medium">允许替换的位置（全部留空表示全部位置）</label>
-                <div className="mt-1.5 grid grid-cols-1 gap-1.5">
+              <TextField
+                variant="filled"
+                label="允许的主机后缀（每行一个，留空表示所有主机）"
+                rows={3}
+                placeholder="api.openai.com"
+                value={formHosts}
+                className="w-full"
+                onInput={(e) => setFormHosts(e.detail.value)}
+              />
+              <TextField
+                variant="filled"
+                label="路径前缀（每行一个，留空表示所有路径）"
+                rows={2}
+                placeholder="/v1/"
+                value={formPaths}
+                className="w-full"
+                onInput={(e) => setFormPaths(e.detail.value)}
+              />
+
+              <div className="space-y-2">
+                <div className="font-medium text-md-on-surface-variant">允许替换的位置（全部留空表示全部位置）</div>
+                <div className="grid grid-cols-1 gap-1.5">
                   {PRESET_PLACEMENTS.map((p) => (
-                    <label key={p.value} className="inline-flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={formPlacements.includes(p.value)}
-                        onChange={(e) =>
-                          setFormPlacements((prev) =>
-                            e.target.checked ? [...prev, p.value] : prev.filter((x) => x !== p.value),
-                          )
-                        }
-                      />
-                      <span className="font-mono">{p.label}</span>
-                    </label>
+                    <Checkbox
+                      key={p.value}
+                      checked={formPlacements.includes(p.value)}
+                      onChange={(e) => {
+                        const checked = e.detail.checked;
+                        setFormPlacements((prev) =>
+                          checked ? Array.from(new Set([...prev, p.value])) : prev.filter((x) => x !== p.value),
+                        );
+                      }}
+                    >
+                      <span className="font-mono text-xs">{p.label}</span>
+                    </Checkbox>
                   ))}
                 </div>
-                <div className="mt-2.5 grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400">指定请求头（每行一个）</label>
-                    <textarea
-                      rows={2}
-                      value={formHeaderNames}
-                      onChange={(e) => setFormHeaderNames(e.target.value)}
-                      placeholder="Authorization&#10;X-API-Key"
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 font-mono dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-500 dark:text-slate-400">指定查询参数（每行一个）</label>
-                    <textarea
-                      rows={2}
-                      value={formQueryNames}
-                      onChange={(e) => setFormQueryNames(e.target.value)}
-                      placeholder="api_key&#10;token"
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 font-mono dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </div>
+                <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <TextField
+                    variant="filled"
+                    label="指定请求头（每行一个）"
+                    rows={2}
+                    placeholder="Authorization"
+                    value={formHeaderNames}
+                    className="w-full"
+                    onInput={(e) => setFormHeaderNames(e.detail.value)}
+                  />
+                  <TextField
+                    variant="filled"
+                    label="指定查询参数（每行一个）"
+                    rows={2}
+                    placeholder="api_key"
+                    value={formQueryNames}
+                    className="w-full"
+                    onInput={(e) => setFormQueryNames(e.detail.value)}
+                  />
                 </div>
               </div>
-              <div className="space-y-2.5">
-                <label className="inline-flex items-center gap-2">
-                  <input type="checkbox" checked={formApplyHTTP} onChange={(e) => setFormApplyHTTP(e.target.checked)} />
-                  <span>允许在明文 HTTP 请求中替换</span>
-                </label>
-                <label className="block">
-                  <span className="inline-flex items-center gap-2">
-                    <input type="checkbox" checked={formCleanResponse} onChange={(e) => setFormCleanResponse(e.target.checked)} />
-                    <span>清洗 HTTP 响应中回显的真实凭据</span>
-                  </span>
-                  <span className="mt-0.5 block pl-6 text-[11px] text-slate-500 dark:text-slate-400">
+
+              <div className="space-y-3 rounded-2xl bg-md-surface-container p-3.5">
+                <Switch checked={formApplyHTTP} onChange={(e) => setFormApplyHTTP(e.detail.checked)}>
+                  允许在明文 HTTP 请求中替换
+                </Switch>
+                <div>
+                  <Switch checked={formCleanResponse} onChange={(e) => setFormCleanResponse(e.detail.checked)}>
+                    清洗 HTTP 响应中回显的真实凭据
+                  </Switch>
+                  <p className="mt-1 text-[11px] leading-relaxed text-md-on-surface-variant">
                     开启后会对命中该凭据的响应执行解压、多编码扫描和重新编码，并收敛上游 Accept-Encoding。
-                  </span>
-                </label>
+                  </p>
+                </div>
               </div>
-            </div>
-            <div className="mt-4 flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setDrawerMode(null)}
-                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium dark:border-slate-700"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-700 disabled:opacity-50"
-              >
-                {saving ? "保存中..." : "保存"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
 
-      <ConfirmModal
-        open={rotateTarget !== null}
-        title={`轮换凭据：${rotateTarget}`}
-        description="输入新的真实密钥值，保存后将立即同步至 bearbot-vault。"
-        confirmLabel="确认轮换"
-        busy={saving}
-        onConfirm={handleRotate}
-        onCancel={() => setRotateTarget(null)}
-      >
-        <input
-          type="password"
-          value={rotateSecret}
-          onChange={(e) => setRotateSecret(e.target.value)}
-          placeholder="输入新密钥..."
-          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-        />
-      </ConfirmModal>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button variant="text" onClick={() => setDrawerMode(null)}>
+                  取消
+                </Button>
+                <Button variant="filled" type="submit" disabled={saving} loading={saving}>
+                  {saving ? "保存中..." : "保存"}
+                </Button>
+              </div>
+            </form>
+          </SideSheet>
 
-      <ConfirmModal
-        open={deleteTarget !== null}
-        title={`删除凭据：${deleteTarget}`}
-        description="删除后该占位令牌将立即失效并从凭据库中移除。"
-        confirmLabel="确认删除"
-        danger
-        busy={saving}
-        onConfirm={handleDelete}
-        onCancel={() => setDeleteTarget(null)}
-      />
+          <ConfirmModal
+            open={rotateTarget !== null}
+            title={`轮换凭据：${rotateTarget}`}
+            description="输入新的真实密钥值，保存后将立即同步至 bearbot-vault。"
+            confirmLabel="确认轮换"
+            busy={saving}
+            onConfirm={handleRotate}
+            onCancel={() => setRotateTarget(null)}
+          >
+            <TextField
+              variant="filled"
+              type="password"
+              label="新密钥"
+              placeholder="输入新密钥..."
+              value={rotateSecret}
+              className="w-full"
+              onInput={(e) => setRotateSecret(e.detail.value)}
+            />
+          </ConfirmModal>
+
+          <ConfirmModal
+            open={deleteTarget !== null}
+            title={`删除凭据：${deleteTarget}`}
+            description="删除后该占位令牌将立即失效并从凭据库中移除。"
+            confirmLabel="确认删除"
+            danger
+            busy={saving}
+            onConfirm={handleDelete}
+            onCancel={() => setDeleteTarget(null)}
+          />
         </div>
       )}
     </div>

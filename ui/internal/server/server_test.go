@@ -330,3 +330,49 @@ func TestProxyGzipCompression(t *testing.T) {
 		t.Fatalf("reveal body missing expected text")
 	}
 }
+
+func TestPWAStaticAssetsHeaders(t *testing.T) {
+	if _, err := fs.Stat(embeddedDist, "dist/manifest.webmanifest"); err != nil {
+		t.Skip("前端尚未构建，跳过 PWA 静态资源头校验")
+	}
+	srv := New(Options{
+		BaseURL:    "http://localhost:18080",
+		SessionTTL: time.Hour,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/ui/manifest.webmanifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest status = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/manifest+json") {
+		t.Fatalf("manifest Content-Type = %q", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("manifest Cache-Control = %q, want no-cache", cc)
+	}
+	if !strings.Contains(string(body), `"/ui/"`) {
+		t.Fatalf("manifest body missing /ui/ scope: %s", body)
+	}
+
+	resp, err = http.Get(ts.URL + "/ui/sw.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sw.js status = %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("sw.js Cache-Control = %q, want no-cache", cc)
+	}
+	if swa := resp.Header.Get("Service-Worker-Allowed"); swa != "/ui/" {
+		t.Fatalf("sw.js Service-Worker-Allowed = %q, want /ui/", swa)
+	}
+}

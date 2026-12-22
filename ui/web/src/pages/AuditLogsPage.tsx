@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Pause, Play, RefreshCw, Search } from "lucide-react";
+import { ArrowDown, Pause, Play, RefreshCw } from "lucide-react";
+import { Button, Search, Select, SelectOption, TextField } from "material/react";
 import { apiRequest } from "../api/client";
 import { useWSTopic, type WSEvent } from "../api/ws";
+import { iconHtml } from "../components/iconHtml";
+import { TonalCard } from "../components/TonalCard";
 
 export const AuditLogsPage: React.FC = () => {
   const [target, setTarget] = useState("daemon");
@@ -32,7 +35,9 @@ export const AuditLogsPage: React.FC = () => {
       setAtBottom(true);
     }
     try {
-      const res = await apiRequest<{ lines: string[] }>(`/logs?target=${encodeURIComponent(effectiveTarget)}&n=${lineLimit}`);
+      const res = await apiRequest<{ lines: string[] }>(
+        `/logs?target=${encodeURIComponent(effectiveTarget)}&n=${lineLimit}`,
+      );
       setLines(res.lines ?? []);
       setLogErr(null);
     } catch (e) {
@@ -106,90 +111,105 @@ export const AuditLogsPage: React.FC = () => {
   }, []);
 
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
-        <select
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-950"
-        >
-          <option value="daemon">daemon</option>
-          <option value="gateway">gateway</option>
-          <option value="agent">agent</option>
-          <option value="ui">ui</option>
-          <option value="vault">vault</option>
-          <option value="recovery">recovery:&lt;故障id&gt;</option>
-        </select>
-        {target === "recovery" && (
-          <input
-            type="text"
-            value={recoveryId}
-            onChange={(e) => setRecoveryId(e.target.value)}
-            placeholder="inc-2026..."
-            className="w-44 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-          />
-        )}
-        <select
-          value={lineLimit}
-          onChange={(e) => setLineLimit(Number(e.target.value))}
-          className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-        >
-          <option value={100}>100 行</option>
-          <option value={200}>200 行</option>
-          <option value={500}>500 行</option>
-          <option value={1000}>1000 行</option>
-        </select>
-        <div className="relative min-w-[200px] flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-          <input
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="关键字过滤与高亮..."
-            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950"
-          />
+    <div className="flex h-full min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+      <TonalCard tone="low" padding="sm" className="w-full shrink-0 rounded-[24px]!">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Select
+            variant="filled"
+            density="compact"
+            label="日志源"
+            value={target}
+            className="w-40"
+            onChange={(e) => {
+              if (e.detail.value) setTarget(e.detail.value);
+            }}
+          >
+            <SelectOption value="daemon" label="daemon" />
+            <SelectOption value="gateway" label="gateway" />
+            <SelectOption value="agent" label="agent" />
+            <SelectOption value="ui" label="ui" />
+            <SelectOption value="vault" label="vault" />
+            <SelectOption value="recovery" label="recovery:<故障id>" />
+          </Select>
+
+          {target === "recovery" && (
+            <TextField
+              variant="filled"
+              density="compact"
+              label="故障 ID"
+              placeholder="inc-2026..."
+              value={recoveryId}
+              className="w-44"
+              onInput={(e) => setRecoveryId(e.detail.value)}
+            />
+          )}
+
+          <Select
+            variant="filled"
+            density="compact"
+            label="行数"
+            value={String(lineLimit)}
+            className="w-36"
+            onChange={(e) => {
+              const n = Number(e.detail.value);
+              if (Number.isFinite(n) && n > 0) setLineLimit(n);
+            }}
+          >
+            <SelectOption value="100" label="100 行" />
+            <SelectOption value="200" label="200 行" />
+            <SelectOption value="500" label="500 行" />
+            <SelectOption value="1000" label="1000 行" />
+          </Select>
+
+          <div className="min-w-[180px] flex-1 basis-full sm:basis-auto">
+            <Search
+              placeholder="关键字过滤与高亮..."
+              value={filter}
+              className="w-full"
+              onInput={(e) => setFilter((e.detail as { value?: string })?.value ?? "")}
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant={paused ? "filled" : "tonal"}
+              size="s"
+              icon={iconHtml(paused ? Play : Pause, 16)}
+              onClick={() => {
+                if (paused) {
+                  scrollLogsToBottom("auto");
+                } else {
+                  setPaused(true);
+                }
+              }}
+            >
+              {paused ? "恢复滚动" : "暂停滚动"}
+            </Button>
+            <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 16)} onClick={() => void loadLogTail()}>
+              刷新
+            </Button>
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (paused) {
-              scrollLogsToBottom("auto");
-            } else {
-              setPaused(true);
-            }
-          }}
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-        >
-          {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-          {paused ? "恢复滚动" : "暂停滚动"}
-        </button>
-        <button
-          type="button"
-          onClick={loadLogTail}
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> 刷新
-        </button>
-      </div>
+      </TonalCard>
 
       {logErr && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+        <div className="shrink-0 rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
           {logErr}
         </div>
       )}
 
-      <div className="relative">
+      <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={logBoxRef}
           onScroll={handleLogScroll}
-          className="h-[calc(100vh-11rem)] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200 dark:border-slate-800"
+          className="min-h-0 flex-1 overflow-auto rounded-[24px] bg-md-terminal-bg p-3.5 font-mono text-xs leading-5 text-md-terminal-fg sm:p-4"
         >
           <div ref={logContentRef}>
             {filteredLines.length === 0 ? (
-              <div className="text-slate-500">暂无日志内容</div>
+              <div className="text-md-terminal-fg/55">暂无日志内容</div>
             ) : (
               filteredLines.map((line, i) => (
-                <div key={i} className="whitespace-pre-wrap break-all py-0.5 hover:bg-slate-900">
+                <div key={i} className="whitespace-pre-wrap break-all rounded px-1 py-0.5 hover:bg-white/5">
                   {filter.trim() ? highlightMatch(line, filter.trim()) : line}
                 </div>
               ))
@@ -197,15 +217,16 @@ export const AuditLogsPage: React.FC = () => {
           </div>
         </div>
         {!atBottom && filteredLines.length > 0 && (
-          <button
-            type="button"
-            onClick={() => scrollLogsToBottom("smooth")}
-            title="回到底部最新日志"
-            className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-md backdrop-blur-xs transition hover:bg-slate-800"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>回到底部</span>
-          </button>
+          <div className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2">
+            <Button
+              variant="elevated"
+              size="xs"
+              icon={iconHtml(ArrowDown, 15)}
+              onClick={() => scrollLogsToBottom("smooth")}
+            >
+              回到底部
+            </Button>
+          </div>
         )}
       </div>
     </div>
@@ -218,7 +239,7 @@ function highlightMatch(line: string, query: string): React.ReactNode {
   return (
     <>
       {line.slice(0, idx)}
-      <mark className="rounded bg-amber-400/30 px-0.5 text-amber-200">{line.slice(idx, idx + query.length)}</mark>
+      <mark className="rounded bg-[#ffb951]/30 px-0.5 text-[#ffdfb0]">{line.slice(idx, idx + query.length)}</mark>
       {line.slice(idx + query.length)}
     </>
   );

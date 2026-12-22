@@ -26,6 +26,7 @@ import (
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/rollback"
 	"bearbot/daemon/internal/subagent"
+	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
@@ -194,11 +195,19 @@ func (s *Server) UIHandler() http.Handler {
 
 	// --- Overview, Telemetry, Sysmon ---
 	mux.HandleFunc("GET /ctl/v1/overview", s.uiJSON(s.uiOverview))
-	mux.HandleFunc("GET /ctl/v1/telemetry/summary", s.uiJSON(func(*http.Request) (any, error) {
+	mux.HandleFunc("GET /ctl/v1/telemetry/summary", s.uiJSON(func(r *http.Request) (any, error) {
 		if s.Telemetry == nil {
 			return map[string]any{}, nil
 		}
-		return s.Telemetry.Summary(time.Now())
+		start, end := parseOverviewDateRange(r)
+		sum, err := s.Telemetry.SummaryRange(time.Now(), start, end)
+		if err != nil {
+			if errors.Is(err, telemetry.ErrInvalidDateRange) {
+				return nil, badRequest("%s", err.Error())
+			}
+			return nil, err
+		}
+		return sum, nil
 	}))
 	mux.HandleFunc("GET /ctl/v1/sysmon", s.uiJSON(func(*http.Request) (any, error) {
 		if s.Sysmon == nil {
@@ -793,7 +802,31 @@ func (s *Server) uiEventsStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) uiOverview(_ *http.Request) (any, error) {
+func parseOverviewDateRange(r *http.Request) (string, string) {
+	q := r.URL.Query()
+	start := strings.TrimSpace(q.Get("start"))
+	end := strings.TrimSpace(q.Get("end"))
+	if start == "" && end == "" {
+		if single := strings.TrimSpace(q.Get("date")); single != "" {
+			return single, single
+		}
+	}
+	return start, end
+}
+
+func (s *Server) uiOverview(r *http.Request) (any, error) {
+	start, end := parseOverviewDateRange(r)
+	var telSummary any
+	if s.Telemetry != nil {
+		sum, err := s.Telemetry.SummaryRange(time.Now(), start, end)
+		if err != nil {
+			if errors.Is(err, telemetry.ErrInvalidDateRange) {
+				return nil, badRequest("%s", err.Error())
+			}
+			return nil, err
+		}
+		telSummary = sum
+	}
 	agentStatus, err := s.Sup.Status(s.Ctx)
 	if err != nil {
 		return nil, err
@@ -838,12 +871,6 @@ func (s *Server) uiOverview(_ *http.Request) (any, error) {
 	var uiInfo any
 	if s.UIRuntime != nil {
 		uiInfo = s.UIRuntime.Info()
-	}
-	var telSummary any
-	if s.Telemetry != nil {
-		if sum, err := s.Telemetry.Summary(time.Now()); err == nil {
-			telSummary = sum
-		}
 	}
 	var liveSnap any
 	if s.Live != nil {

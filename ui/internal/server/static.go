@@ -28,8 +28,21 @@ func newStaticHandler() http.Handler {
 		cleaned = strings.TrimPrefix(cleaned, "/")
 		if cleaned != "" && cleaned != "." {
 			if info, err := fs.Stat(sub, cleaned); err == nil && !info.IsDir() {
-				if strings.HasPrefix(cleaned, "assets/") {
+				switch {
+				case strings.HasPrefix(cleaned, "assets/"):
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				case cleaned == "sw.js":
+					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Service-Worker-Allowed", "/ui/")
+				case cleaned == "manifest.webmanifest":
+					w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-cache")
+				case cleaned == "theme-init.js":
+					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-cache")
+				case strings.HasPrefix(cleaned, "icons/"):
+					w.Header().Set("Cache-Control", "public, max-age=604800")
 				}
 				r2 := r.Clone(r.Context())
 				r2.URL.Path = "/" + cleaned

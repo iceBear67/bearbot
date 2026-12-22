@@ -1,4 +1,5 @@
 import React from "react";
+import { Progress } from "material/react";
 
 interface GaugeProps {
   label: string;
@@ -9,34 +10,24 @@ interface GaugeProps {
 
 export const Gauge: React.FC<GaugeProps> = ({ label, percent, detail, subDetail }) => {
   const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
-  const r = 38;
-  const circ = 2 * Math.PI * r;
-  const offset = circ - (clamped / 100) * circ;
-  const color = clamped >= 85 ? "stroke-rose-500" : clamped >= 65 ? "stroke-amber-500" : "stroke-sky-500";
+  const toneStyle: React.CSSProperties | undefined =
+    clamped >= 85
+      ? ({ "--mtrl-sys-color-primary": "var(--mtrl-sys-color-error)" } as React.CSSProperties)
+      : clamped >= 65
+        ? ({ "--mtrl-sys-color-primary": "var(--mtrl-sys-color-warning)" } as React.CSSProperties)
+        : undefined;
+
   return (
-    <div className="flex flex-col items-center rounded-xl border border-slate-200/80 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/50">
-      <div className="relative flex h-24 w-24 items-center justify-center">
-        <svg className="h-24 w-24 -rotate-90" viewBox="0 0 96 96">
-          <circle cx="48" cy="48" r={r} fill="none" strokeWidth="8" className="stroke-slate-200 dark:stroke-slate-800" />
-          <circle
-            cx="48"
-            cy="48"
-            r={r}
-            fill="none"
-            strokeWidth="8"
-            strokeLinecap="round"
-            strokeDasharray={circ}
-            strokeDashoffset={offset}
-            className={`${color} transition-all duration-500`}
-          />
-        </svg>
-        <span className="absolute font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+    <div className="flex flex-col items-center rounded-[22px] bg-md-surface-container px-3 py-4 text-center">
+      <div className="relative flex h-24 w-24 items-center justify-center" style={toneStyle}>
+        <Progress variant="circular" value={clamped} max={100} size={88} thickness="thick" />
+        <span className="pointer-events-none absolute font-mono text-base font-semibold tabular-nums text-md-on-surface">
           {clamped.toFixed(0)}%
         </span>
       </div>
-      <div className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">{label}</div>
-      <div className="mt-0.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">{detail}</div>
-      {subDetail && <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-500">{subDetail}</div>}
+      <div className="mt-2.5 text-sm font-medium text-md-on-surface">{label}</div>
+      <div className="mt-0.5 font-mono text-[11px] tabular-nums text-md-on-surface-variant">{detail}</div>
+      {subDetail && <div className="mt-0.5 text-[11px] text-md-on-surface-variant/80">{subDetail}</div>}
     </div>
   );
 };
