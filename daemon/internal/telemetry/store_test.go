@@ -111,6 +111,26 @@ func TestLiveStateRingAndTransitions(t *testing.T) {
 	for range 120 {
 		live.Apply(LiveEvent{Kind: "thinking", Text: "step"})
 	}
+	snap = live.Snapshot()
+	if got := len(snap.Events); got != 5 {
+		t.Fatalf("coalesced thinking events len = %d, want 5", got)
+	}
+	live.Apply(LiveEvent{Kind: "thinking", Text: "step final"})
+	live.Apply(LiveEvent{Kind: "text_delta", Text: "hi"})
+	live.Apply(LiveEvent{Kind: "text_delta", Text: "hi there"})
+	snap = live.Snapshot()
+	if got := len(snap.Events); got != 6 {
+		t.Fatalf("coalesced thinking + text_delta len = %d, want 6", got)
+	}
+	if snap.Events[4].Kind != "thinking" || snap.Events[4].Text != "step final" {
+		t.Fatalf("last thinking event = %+v", snap.Events[4])
+	}
+	if snap.Events[5].Kind != "text_delta" || snap.Events[5].Text != "hi there" {
+		t.Fatalf("last text_delta event = %+v", snap.Events[5])
+	}
+	for i := range 120 {
+		live.Apply(LiveEvent{Kind: "tool_start", ToolCallID: "tc-ring", ToolName: "bash", ArgsSummary: string(rune('a' + (i % 26)))})
+	}
 	if got := len(live.Snapshot().Events); got != liveEventRingSize {
 		t.Fatalf("ring size = %d, want %d", got, liveEventRingSize)
 	}

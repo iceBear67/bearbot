@@ -154,7 +154,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
    - 同时关联当前回合触发来源 `threadId` 与 `channelId`，在回合结束时上报至 `POST /v1/telemetry/turn`。
 3. **Pi 主会话实时运行态**：
    - 订阅 `agent_start`、`turn_start`、`message_start`、`message_update`、`message_end`、`tool_execution_start`、`tool_execution_update`、`tool_execution_end`、`session_before_compact`、`session_compact`、`agent_settled`：
-   - 实时维护当前状态（`phase`: `idle` | `thinking` | `responding` | `tool_running` | `compacting`）、当前活动工具名称与参数摘要及已执行时长、思考文本流节流预览（最长 500 字符，每 200ms 节流合并一次避免高频刷写）、当前活跃 `threadId`、最近 100 条实时事件环形缓存。
+   - 实时维护当前状态（`phase`: `idle` | `thinking` | `responding` | `tool_running` | `compacting`）、当前活动工具名称与参数摘要及已执行时长、思考文本流节流预览（最长 500 字符，每 200ms 节流合并一次避免高频刷写）、当前活跃 `threadId`、最近 100 条实时事件环形缓存（连续同类型且同 `threadId` 的 `thinking` / `text_delta` 事件直接覆盖上一条，不重复占用缓存名额）。
    - 状态变化时异步推送至 `POST /v1/telemetry/live`，上报失败时记录告警且绝不阻塞或影响 agent 正常回合执行。
 
 #### 4.2 守护进程侧持久化与聚合（`daemon/internal/telemetry/`）

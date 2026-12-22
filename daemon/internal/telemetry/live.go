@@ -241,7 +241,12 @@ func (l *LiveState) Apply(ev LiveEvent) LiveEvent {
 
 	ringEv := ev
 	ringEv.Text = truncateRunes(ringEv.Text, ringEventTextMaxLen)
-	if len(l.events) >= liveEventRingSize {
+	if (ringEv.Kind == "thinking" || ringEv.Kind == "text_delta") &&
+		len(l.events) > 0 &&
+		l.events[len(l.events)-1].Kind == ringEv.Kind &&
+		l.events[len(l.events)-1].ThreadID == ringEv.ThreadID {
+		l.events[len(l.events)-1] = ringEv
+	} else if len(l.events) >= liveEventRingSize {
 		copy(l.events, l.events[1:])
 		l.events[len(l.events)-1] = ringEv
 	} else {

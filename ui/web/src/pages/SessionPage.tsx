@@ -61,12 +61,25 @@ interface SessionState {
 const INITIAL_LIMIT = 20;
 const INCREMENTAL_LIMIT = 40;
 
+function appendLiveEvent(prevEvents: LiveEvent[], item: LiveEvent): LiveEvent[] {
+  const last = prevEvents[prevEvents.length - 1];
+  if (
+    last &&
+    (item.kind === "thinking" || item.kind === "text_delta") &&
+    last.kind === item.kind &&
+    (last.threadId ?? "") === (item.threadId ?? "")
+  ) {
+    return [...prevEvents.slice(0, -1), item];
+  }
+  return [...prevEvents.slice(-99), item];
+}
+
 function applyLiveEvent(prev: LiveSnapshot | null, item: LiveEvent): LiveSnapshot {
   const base: LiveSnapshot = prev
     ? {
         ...prev,
         turnTools: [...(prev.turnTools ?? [])],
-        events: [...prev.events.slice(-99), item],
+        events: appendLiveEvent(prev.events, item),
       }
     : {
         phase: item.phase || "idle",
