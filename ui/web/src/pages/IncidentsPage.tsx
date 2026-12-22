@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Play, RefreshCw, RotateCcw, Wrench } from "lucide-react";
 import { apiRequest, formatTime } from "../api/client";
 import type { IncidentRecord } from "../api/types";
@@ -23,6 +23,8 @@ export const IncidentsPage: React.FC = () => {
   const [repairForce, setRepairForce] = useState(false);
   const [rollbackSnap, setRollbackSnap] = useState("");
   const [busy, setBusy] = useState(false);
+  const recoveryEventsRef = useRef<HTMLDivElement | null>(null);
+  const recoveryLogRef = useRef<HTMLPreElement | null>(null);
 
   const loadList = useCallback(async () => {
     try {
@@ -51,6 +53,16 @@ export const IncidentsPage: React.FC = () => {
   useEffect(() => {
     if (selectedId) void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
+
+  useLayoutEffect(() => {
+    if (!detail) return;
+    if (recoveryEventsRef.current) {
+      recoveryEventsRef.current.scrollTop = recoveryEventsRef.current.scrollHeight;
+    }
+    if (recoveryLogRef.current) {
+      recoveryLogRef.current.scrollTop = recoveryLogRef.current.scrollHeight;
+    }
+  }, [detail]);
 
   const executeAction = async () => {
     if (!modal) return;
@@ -223,7 +235,7 @@ export const IncidentsPage: React.FC = () => {
 
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <h4 className="mb-3 text-sm font-semibold">Recovery Session 回放（{detail.recoveryEvents.length} 条）</h4>
-                <div className="max-h-72 space-y-2 overflow-y-auto">
+                <div ref={recoveryEventsRef} className="max-h-72 space-y-2 overflow-y-auto">
                   {detail.recoveryEvents.length === 0 ? (
                     <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
                   ) : (
@@ -238,7 +250,7 @@ export const IncidentsPage: React.FC = () => {
 
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <h4 className="mb-3 text-sm font-semibold">Recovery 日志</h4>
-                <pre className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                <pre ref={recoveryLogRef} className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
                   {detail.recoveryLog.length ? detail.recoveryLog.join("\n") : "暂无恢复日志"}
                 </pre>
               </div>

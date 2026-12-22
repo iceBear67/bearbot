@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   Bot,
@@ -199,7 +199,9 @@ export const SessionPage: React.FC = () => {
   const [atBottom, setAtBottom] = useState(true);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
+  const preserveScrollRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const sessionIdRef = useRef("");
   const startOffsetRef = useRef(0);
   const nextOffsetRef = useRef(0);
@@ -224,6 +226,8 @@ export const SessionPage: React.FC = () => {
       sessionIdRef.current = res.status.sessionId ?? "";
       startOffsetRef.current = res.startOffset;
       nextOffsetRef.current = res.nextOffset;
+      autoFollowRef.current = true;
+      setAtBottom(true);
       setData({
         status: res.status,
         live: res.live ?? null,
@@ -281,6 +285,8 @@ export const SessionPage: React.FC = () => {
           sessionIdRef.current = res.status.sessionId ?? "";
           startOffsetRef.current = res.startOffset;
           nextOffsetRef.current = res.nextOffset;
+          autoFollowRef.current = true;
+          setAtBottom(true);
           setData((prev) => ({
             status: res.status,
             live: res.live !== undefined ? res.live : (prev?.live ?? null),
@@ -478,27 +484,42 @@ export const SessionPage: React.FC = () => {
     setAtBottom(nearBottom);
   }, []);
 
-  useEffect(() => {
-    if (!autoFollowRef.current) return;
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    if (preserveScrollRef.current) {
+      const delta = Math.max(0, el.scrollHeight - preserveScrollRef.current.scrollHeight);
+      el.scrollTop = preserveScrollRef.current.scrollTop + delta;
+      preserveScrollRef.current = null;
+      return;
+    }
+    if (!autoFollowRef.current) return;
     el.scrollTop = el.scrollHeight;
+    setAtBottom(true);
   }, [
-    visibleItems.length,
-    streamingUserItem?.rawText,
-    live?.phase,
-    live?.thinkingPreview,
-    live?.responsePreview,
-    live?.turnTools?.length,
+    visibleItems,
+    streamingUserItem,
+    streamingAssistantItem,
+    live?.updatedAt,
   ]);
+
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!autoFollowRef.current || preserveScrollRef.current !== null) return;
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
 
   const handleLoadEarlier = async () => {
     const reqBefore = startOffsetRef.current;
     if (!data?.hasMore || loadingMore || reqBefore <= 0) return;
     const epoch = epochRef.current;
     const reqSessionId = sessionIdRef.current;
-    const el = scrollRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
     setLoadingMore(true);
     autoFollowRef.current = false;
     try {
@@ -519,6 +540,8 @@ export const SessionPage: React.FC = () => {
         sessionIdRef.current = res.status.sessionId ?? "";
         startOffsetRef.current = res.startOffset;
         nextOffsetRef.current = res.nextOffset;
+        autoFollowRef.current = true;
+        setAtBottom(true);
         setData((prev) => ({
           status: res.status,
           live: res.live !== undefined ? res.live : (prev?.live ?? null),
@@ -530,6 +553,10 @@ export const SessionPage: React.FC = () => {
       } else if (reqBefore === startOffsetRef.current && reqSessionId === sessionIdRef.current) {
         startOffsetRef.current = res.startOffset;
         const older = res.events ?? [];
+        const el = scrollRef.current;
+        if (el) {
+          preserveScrollRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+        }
         setData((prev) => {
           if (!prev) return prev;
           return {
@@ -539,11 +566,6 @@ export const SessionPage: React.FC = () => {
             startOffset: res.startOffset,
             hasMore: res.hasMore,
           };
-        });
-        window.requestAnimationFrame(() => {
-          if (el) {
-            el.scrollTop = Math.max(0, el.scrollHeight - prevHeight);
-          }
         });
       }
       setError(null);
@@ -748,7 +770,7 @@ export const SessionPage: React.FC = () => {
         <div className="relative flex min-w-0 flex-1 flex-col bg-slate-50/40 dark:bg-slate-950/40">
           {/* Scrollable centered conversation stream */}
           <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-            <div className="mx-auto max-w-3xl space-y-6 pb-8">
+            <div ref={contentRef} className="mx-auto max-w-3xl space-y-6 pb-8">
               {canLoadEarlier && (
                 <div className="text-center">
                   <button

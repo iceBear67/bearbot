@@ -592,3 +592,182 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("QQ channel names resolve via group/user info APIs, persist to binding, and support threads.rename", async () => {
+  const GROUP_OK = "0DF780A20E77E1852D35CD7414C16105";
+  const GROUP_DENIED = "11111111111111111111111111111111";
+  const USER_OK = "22222222222222222222222222222222";
+  let groupInfoCalls = 0;
+  let deniedCalls = 0;
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === "/app/getAppAccessToken") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
+      return;
+    }
+    if (req.url === `/v2/groups/${GROUP_OK}/info`) {
+      groupInfoCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ group_openid: GROUP_OK, group_name: "核心开发群" }));
+      return;
+    }
+    if (req.url === `/v2/groups/${GROUP_DENIED}/info`) {
+      deniedCalls += 1;
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 40184001, message: "permission denied" }));
+      return;
+    }
+    if (req.url === `/v2/users/${USER_OK}/info`) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ username: "张三", avatar: "", allow_proactive_msg: true }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const subRoot = mkdtempSync("/tmp/bbqqname");
+  mkdirSync(join(subRoot, "ws"));
+  const logger = createLogger("silent");
+  const chatLogger = toChatLogger(logger);
+  const subCfg = parseConfig(
+    "qq-names",
+    JSON.stringify({
+      logLevel: "error",
+      userName: "bearbot",
+      gatewaySocket: join(subRoot, "gw.sock"),
+      ctlSocket: join(subRoot, "ctl.sock"),
+      socketGroupGid: process.getgid!(),
+      database: join(subRoot, "gateway.db"),
+      consoleFilesDir: join(subRoot, "console-files"),
+      workspaceDir: join(subRoot, "ws"),
+      tokenTtlMs: 600000,
+      replayWindowMs: 600000,
+      messageRetentionMs: 2592000000,
+      attachmentTimeoutMs: 60000,
+      imageMaxBytes: 5242880,
+      maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
+      classifierEnabledDefault: true,
+      http: { listen: "" },
+      platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } },
+    }),
+  );
+  const subDb = openDb(subCfg.database);
+  const subLog = new MessageLog(subDb);
+  const subPlatforms = new Platforms(subCfg, logger, chatLogger);
+  const qqEndpoints = subPlatforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
+  qqEndpoints.apiBaseUrl = baseUrl;
+  qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
+  const subRepo = new Repo(subDb, { consoleEnabled: false, classifierEnabledDefault: true, platforms: subPlatforms.names() });
+  const subTokens = new Tokens(subDb);
+  const subAgentState = new AgentState(subRepo);
+  const subOutbound = new Outbound(subPlatforms, subLog, subRepo, logger, subCfg.workspaceDir);
+  const subProfiles = new UserProfiles({ cfg: subCfg, platforms: subPlatforms, log: subLog, logger });
+  const subBridge = new BridgeServer({
+    cfg: subCfg,
+    repo: subRepo,
+    log: subLog,
+    outbound: subOutbound,
+    platforms: subPlatforms,
+    profiles: subProfiles,
+    agentState: subAgentState,
+    logger,
+  });
+  const subCtl = new CtlServer({
+    cfg: subCfg,
+    repo: subRepo,
+    log: subLog,
+    tokens: subTokens,
+    outbound: subOutbound,
+    platforms: subPlatforms,
+    agentState: subAgentState,
+    notifier: subBridge,
+    drain: () => subPlatforms.stopReceiving(),
+    logger,
+  });
+  let ctlPeer: RpcPeer | null = null;
+  try {
+    await subCtl.listen();
+    ctlPeer = await RpcPeer.connect(subCfg.ctlSocket);
+
+    const groupOkId = `qq:group/${GROUP_OK}`;
+    const groupDeniedId = `qq:group/${GROUP_DENIED}`;
+    const userOkId = `qq:c2c/${USER_OK}`;
+    for (const channelId of [groupOkId, groupDeniedId, userOkId]) {
+      subRepo.putBinding({
+        channelId,
+        platform: "qq",
+        channelName: null,
+        trigger: "all",
+        prefix: null,
+        replyMode: "final",
+        interrupt: "queue",
+        createdBy: "test",
+      });
+      subLog.insertInbound({
+        kind: "message",
+        threadId: channelId,
+        channelId,
+        messageId: `M_${channelId}`,
+        payload: {
+          kind: "message",
+          id: `M_${channelId}`,
+          platform: "qq",
+          channel: { id: channelId, isDM: channelId.startsWith("qq:c2c/") },
+          thread: channelId,
+          sender: { id: `qq:${USER_OK}`, name: USER_OK, role: "member", isBot: false },
+          time: new Date().toISOString(),
+          text: "你好",
+          mentionsBot: false,
+          edited: false,
+          attachments: [],
+          trigger: true,
+        },
+        createdAt: Date.now(),
+        quoteId: null,
+      });
+    }
+
+    const list1 = (await ctlPeer.request("threads.list", { limit: 20 })) as {
+      threads: Array<{ threadId: string; channelName: string | null }>;
+    };
+    const byId = new Map(list1.threads.map((t) => [t.threadId, t.channelName]));
+    expect(byId.get(groupOkId)).toBe("核心开发群");
+    expect(byId.get(userOkId)).toBe("张三");
+    expect(byId.get(groupDeniedId)).toBeNull();
+    expect(subRepo.binding(groupOkId)?.channelName).toBe("核心开发群");
+    expect(subRepo.binding(userOkId)?.channelName).toBe("张三");
+    expect(groupInfoCalls).toBe(1);
+    expect(deniedCalls).toBe(1);
+
+    // Second threads.list hits cache & negative cooldown without redundant API requests.
+    await ctlPeer.request("threads.list", { limit: 20 });
+    expect(groupInfoCalls).toBe(1);
+    expect(deniedCalls).toBe(1);
+
+    // Manual rename persists for a group whose API returned 403.
+    const renamed = (await ctlPeer.request("threads.rename", { threadId: groupDeniedId, channelName: "运维告警群" })) as {
+      thread: { threadId: string; channelName: string | null };
+    };
+    expect(renamed.thread).toMatchObject({ threadId: groupDeniedId, channelName: "运维告警群" });
+    expect(subRepo.binding(groupDeniedId)?.channelName).toBe("运维告警群");
+
+    // Clearing the custom name resets binding.channelName and allows re-resolution.
+    const cleared = (await ctlPeer.request("threads.rename", { threadId: groupOkId, channelName: null })) as {
+      thread: { threadId: string; channelName: string | null };
+    };
+    expect(cleared.thread.channelName).toBe("核心开发群");
+    expect(subRepo.binding(groupOkId)?.channelName).toBe("核心开发群");
+  } finally {
+    await ctlPeer?.close();
+    await subCtl.close();
+    await subPlatforms.stopReceiving();
+    subDb.$client.close();
+    rmSync(subRoot, { recursive: true, force: true });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

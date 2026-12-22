@@ -1,4 +1,4 @@
-import { asc, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte } from "drizzle-orm";
 import type { Db } from "./db/index.ts";
 import { admin, binding, bridgeCursor, bridgeDone, classifierRule, classifierSetting, maintenanceNotice } from "./db/schema.ts";
 import { isoLocal } from "./time.ts";
@@ -119,6 +119,16 @@ export class Repo {
       .values({ ...row, createdAt: Date.now() })
       .onConflictDoUpdate({ target: binding.channelId, set: { channelName, trigger, prefix, replyMode, interrupt } })
       .run();
+  }
+
+  setBindingChannelNameIfNull(channelId: string, channelName: string): boolean {
+    if (!this.db.$client.open) return false;
+    return this.db.update(binding).set({ channelName }).where(and(eq(binding.channelId, channelId), isNull(binding.channelName))).run().changes > 0;
+  }
+
+  updateBindingChannelName(channelId: string, channelName: string | null): boolean {
+    if (!this.db.$client.open) return false;
+    return this.db.update(binding).set({ channelName }).where(eq(binding.channelId, channelId)).run().changes > 0;
   }
 
   deleteBinding(channelId: string): boolean {

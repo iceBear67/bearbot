@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import { apiRequest, formatTime } from "../api/client";
 import type { VaultAuditStatus, VaultHostEntry } from "../api/types";
 import { useWSTopic, type WSEvent } from "../api/ws";
@@ -16,8 +16,11 @@ export const AuditLogsPage: React.FC = () => {
   const [lines, setLines] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
   const [paused, setPaused] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
   const [logErr, setLogErr] = useState<string | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const logContentRef = useRef<HTMLDivElement | null>(null);
+  const autoFollowRef = useRef(true);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const lineLimitRef = useRef(lineLimit);
@@ -38,6 +41,10 @@ export const AuditLogsPage: React.FC = () => {
     if (!effectiveTarget) {
       setLines([]);
       return;
+    }
+    if (!pausedRef.current) {
+      autoFollowRef.current = true;
+      setAtBottom(true);
     }
     try {
       const res = await apiRequest<{ lines: string[] }>(`/logs?target=${encodeURIComponent(effectiveTarget)}&n=${lineLimit}`);
@@ -62,13 +69,6 @@ export const AuditLogsPage: React.FC = () => {
         const limit = lineLimitRef.current;
         return next.length > Math.max(limit * 2, 1000) ? next.slice(-limit) : next;
       });
-      if (!pausedRef.current) {
-        window.requestAnimationFrame(() => {
-          if (logBoxRef.current) {
-            logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
-          }
-        });
-      }
     },
     [],
   );
@@ -118,6 +118,49 @@ export const AuditLogsPage: React.FC = () => {
     if (!q) return lines;
     return lines.filter((l) => l.toLowerCase().includes(q));
   }, [lines, filter]);
+
+  const scrollLogsToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    autoFollowRef.current = true;
+    setAtBottom(true);
+    setPaused(false);
+    if (behavior === "smooth") {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleLogScroll = useCallback(() => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance < 48;
+    autoFollowRef.current = nearBottom;
+    setAtBottom(nearBottom);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (tab !== "logs" || paused || !autoFollowRef.current) return;
+    const el = logBoxRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setAtBottom(true);
+  }, [tab, filteredLines, paused]);
+
+  useEffect(() => {
+    if (tab !== "logs") return;
+    const content = logContentRef.current;
+    if (!content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (pausedRef.current || !autoFollowRef.current) return;
+      const el = logBoxRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [tab]);
 
   const filteredHosts = useMemo(() => {
     const q = hostSearch.trim().toLowerCase();
@@ -196,7 +239,13 @@ export const AuditLogsPage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setPaused((p) => !p)}
+              onClick={() => {
+                if (paused) {
+                  scrollLogsToBottom("auto");
+                } else {
+                  setPaused(true);
+                }
+              }}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
             >
               {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -217,18 +266,34 @@ export const AuditLogsPage: React.FC = () => {
             </div>
           )}
 
-          <div
-            ref={logBoxRef}
-            className="h-[calc(100vh-15rem)] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200 dark:border-slate-800"
-          >
-            {filteredLines.length === 0 ? (
-              <div className="text-slate-500">暂无日志内容</div>
-            ) : (
-              filteredLines.map((line, i) => (
-                <div key={i} className="whitespace-pre-wrap break-all py-0.5 hover:bg-slate-900">
-                  {filter.trim() ? highlightMatch(line, filter.trim()) : line}
-                </div>
-              ))
+          <div className="relative">
+            <div
+              ref={logBoxRef}
+              onScroll={handleLogScroll}
+              className="h-[calc(100vh-15rem)] overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-5 text-slate-200 dark:border-slate-800"
+            >
+              <div ref={logContentRef}>
+                {filteredLines.length === 0 ? (
+                  <div className="text-slate-500">暂无日志内容</div>
+                ) : (
+                  filteredLines.map((line, i) => (
+                    <div key={i} className="whitespace-pre-wrap break-all py-0.5 hover:bg-slate-900">
+                      {filter.trim() ? highlightMatch(line, filter.trim()) : line}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+            {!atBottom && filteredLines.length > 0 && (
+              <button
+                type="button"
+                onClick={() => scrollLogsToBottom("smooth")}
+                title="回到底部最新日志"
+                className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs font-medium text-slate-200 shadow-md backdrop-blur-xs transition hover:bg-slate-800"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                <span>回到底部</span>
+              </button>
             )}
           </div>
         </div>

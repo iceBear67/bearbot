@@ -306,6 +306,28 @@ func (s *Server) UIHandler() http.Handler {
 		}
 		return gwRes, nil
 	}))
+	mux.HandleFunc("PUT /ctl/v1/threads/{id}/name", uiDecode(s, func(r *http.Request, b struct {
+		ChannelName *string `json:"channelName"`
+	}) (any, error) {
+		threadID := r.PathValue("id")
+		params := map[string]any{"threadId": threadID, "channelName": b.ChannelName}
+		var gwRes struct {
+			Thread any `json:"thread"`
+		}
+		if err := s.Gateway.Call(s.Ctx, "threads.rename", params, &gwRes); err != nil {
+			if ce, ok := errors.AsType[*gateway.CtlError](err); ok {
+				return nil, &agent.UserError{Err: errors.New(ce.Message)}
+			}
+			return nil, err
+		}
+		if s.UIHub != nil && gwRes.Thread != nil {
+			s.UIHub.Publish("threads", map[string]any{
+				"kind":   "thread_updated",
+				"thread": gwRes.Thread,
+			})
+		}
+		return gwRes, nil
+	}))
 
 	// --- Vault ---
 	mux.HandleFunc("GET /ctl/v1/vault/status", s.uiJSON(func(*http.Request) (any, error) {

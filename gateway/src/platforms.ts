@@ -1,12 +1,12 @@
 import { SlackAdapter, type SlackAdapterConfig } from "@chat-adapter/slack";
 import { type TelegramChat, TelegramAdapter, type TelegramAdapterConfig } from "@chat-adapter/telegram";
 import { QQAdapter, type QQRawMessage, type QQSocketModeAdapterConfig } from "@amatsuka/chat-adapter-qq";
-import { AuthenticationError, NetworkError, ResourceNotFoundError, ValidationError } from "@chat-adapter/shared";
+import { AuthenticationError, NetworkError, PermissionError, ResourceNotFoundError, ValidationError } from "@chat-adapter/shared";
 import { SocketModeClient } from "@slack/socket-mode";
 import type { Adapter, ChatInstance, Logger as ChatLogger, Message, UserInfo } from "chat";
 import type { GatewayConfig } from "./config.ts";
 import { ConsoleAdapter } from "./console-adapter.ts";
-import { observedLogger, type LogObserver, type PinoLogger } from "./log.ts";
+import { errorText, observedLogger, type LogObserver, type PinoLogger } from "./log.ts";
 import { StatusRecorder } from "./platform-status.ts";
 import { platformOf } from "./repo.ts";
 import type { PlatformStatus, ProfileInfo } from "./types.ts";
@@ -16,6 +16,8 @@ const MAX_RETRY_MS = 60_000;
 const SLACK_REQUEST_TIMEOUT_MS = 30_000;
 const SLACK_RETRY_CONFIG = { retries: 2, minTimeout: 500, maxTimeout: 2000, randomize: true };
 const QQ_USER_CACHE_MAX = 10_000;
+const QQ_CHANNEL_NAME_RETRY_MS = 60_000;
+const QQ_CHANNEL_NAME_DENIED_RETRY_MS = 5 * 60_000;
 const QQ_ERROR_LOGS = new Set([
   "QQ gateway socket error",
   "QQ gateway reconnect failed",
@@ -157,12 +159,18 @@ export class GatewayQQAdapter extends QQAdapter {
   readonly status: StatusRecorder;
   readonly markdown: boolean;
   private readonly loop: ConnectLoop;
+  private readonly gwLogger: PinoLogger;
   private readonly userNames = new Map<string, string | null>();
+  private readonly channelNames = new Map<string, string>();
+  private readonly channelNameLoads = new Map<string, Promise<string | null>>();
+  private readonly channelNameRetryAfter = new Map<string, number>();
+  private stopping = false;
 
   constructor(config: QQSocketModeAdapterConfig, markdown: boolean, status: StatusRecorder, logger: PinoLogger) {
     super(config);
     this.markdown = markdown;
     this.status = status;
+    this.gwLogger = logger;
     this.loop = new ConnectLoop(status, logger);
   }
 
@@ -171,6 +179,7 @@ export class GatewayQQAdapter extends QQAdapter {
   }
 
   stopReceiving(): Promise<void> {
+    this.stopping = true;
     return this.loop.stop(() => this.stopSocketMode());
   }
 
@@ -202,6 +211,75 @@ export class GatewayQQAdapter extends QQAdapter {
   hasUser(openId: string): boolean {
     return this.userNames.has(openId);
   }
+
+  cachedChannelName(channelId: string): string | null {
+    const key = this.channelIdFromThreadId(channelId);
+    const cached = this.channelNames.get(key);
+    if (cached !== undefined) return cached;
+    try {
+      const decoded = this.decodeThreadId(key);
+      if (decoded.type === "c2c") return this.cachedUserName(decoded.userOpenId);
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  clearChannelNameFailure(channelId: string): void {
+    this.channelNameRetryAfter.delete(this.channelIdFromThreadId(channelId));
+  }
+
+  async refreshChannelName(channelId: string): Promise<string | null> {
+    const key = this.channelIdFromThreadId(channelId);
+    const cached = this.cachedChannelName(key);
+    if (cached !== null) return cached;
+    if (this.stopping) return null;
+    const retryAt = this.channelNameRetryAfter.get(key);
+    if (retryAt !== undefined && Date.now() < retryAt) return null;
+    const existing = this.channelNameLoads.get(key);
+    if (existing) return existing;
+
+    let decoded: ReturnType<QQAdapter["decodeThreadId"]>;
+    try {
+      decoded = this.decodeThreadId(key);
+    } catch {
+      return null;
+    }
+    if (decoded.type !== "group" && decoded.type !== "c2c") return null;
+
+    const load = (async (): Promise<string | null> => {
+      try {
+        let name: string | null = null;
+        if (decoded.type === "group") {
+          const info = await this.getQQGroupInfo(decoded.groupOpenId);
+          name = info.group_name?.trim() || null;
+        } else {
+          const info = await this.getQQUserInfo(decoded.userOpenId);
+          const candidate = info.username?.trim() || null;
+          if (candidate !== null && candidate !== decoded.userOpenId) {
+            this.rememberUser(decoded.userOpenId, candidate);
+            name = candidate;
+          }
+        }
+        if (name !== null) {
+          this.channelNames.set(key, name);
+          this.channelNameRetryAfter.delete(key);
+          return name;
+        }
+        this.channelNameRetryAfter.set(key, Date.now() + QQ_CHANNEL_NAME_RETRY_MS);
+        return null;
+      } catch (e) {
+        const cooldown = e instanceof PermissionError || e instanceof ResourceNotFoundError ? QQ_CHANNEL_NAME_DENIED_RETRY_MS : QQ_CHANNEL_NAME_RETRY_MS;
+        this.channelNameRetryAfter.set(key, Date.now() + cooldown);
+        this.gwLogger.warn({ channelId: key, err: errorText(e) }, "qq channel name lookup failed");
+        return null;
+      } finally {
+        this.channelNameLoads.delete(key);
+      }
+    })();
+    this.channelNameLoads.set(key, load);
+    return load;
+  }
 }
 
 type CachedSlackUser = { avatarUrl?: string; displayName: string; email?: string; isBot?: boolean; realName: string };
@@ -225,7 +303,7 @@ export class GatewaySlackAdapter extends SlackAdapter {
   readonly status: StatusRecorder;
   private readonly loop: ConnectLoop;
   private readonly channelNames = new Map<string, string>();
-  private readonly channelNameLoads = new Map<string, Promise<void>>();
+  private readonly channelNameLoads = new Map<string, Promise<string | null>>();
   private socketClientForStop: SocketModeClient | null = null;
   private lastSlashSec = 0;
   private slashMicro = 0;
@@ -322,13 +400,14 @@ export class GatewaySlackAdapter extends SlackAdapter {
     return this.channelNames.get(this.channelKey(channelId)) ?? null;
   }
 
-  async refreshChannelName(channelId: string): Promise<void> {
+  async refreshChannelName(channelId: string): Promise<string | null> {
     const key = this.channelKey(channelId);
-    if (this.channelNames.has(key)) return;
+    const cached = this.channelNames.get(key);
+    if (cached !== undefined) return cached;
     const existing = this.channelNameLoads.get(key);
     if (existing) return existing;
     const { channel } = this.decodeThreadId(channelId);
-    const load = (async () => {
+    const load = (async (): Promise<string | null> => {
       try {
         const info = (await this.webClient.conversations.info({ channel })).channel as { name?: string; is_im?: boolean; user?: string } | undefined;
         const name =
@@ -338,8 +417,10 @@ export class GatewaySlackAdapter extends SlackAdapter {
               ? `#${info.name}`
               : null;
         if (name !== null) this.channelNames.set(key, name);
+        return name;
       } catch (e) {
         this.status.recordError(e);
+        return null;
       } finally {
         this.channelNameLoads.delete(key);
       }

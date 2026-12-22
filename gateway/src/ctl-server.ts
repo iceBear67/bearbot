@@ -64,7 +64,81 @@ function formatThreadMessage(row: MessageRow) {
   };
 }
 
-function formatThreadSummary(agg: ThreadAggregate, repo: Repo) {
+const CHANNEL_NAME_RESOLVE_TIMEOUT_MS = 3000;
+
+function qqC2cNameFromLog(channelId: string, log: MessageLog): string | null {
+  if (!channelId.startsWith("qq:c2c/")) return null;
+  const openId = channelId.slice("qq:c2c/".length);
+  if (openId === "") return null;
+  const sender = log.lastSender(`qq:${openId}`);
+  return sender && sender.name !== "" && sender.name !== openId ? sender.name : null;
+}
+
+function cachedPlatformChannelName(platform: string, channelId: string, platforms: Platforms, log: MessageLog): string | null {
+  if (platform === "qq") return platforms.qq?.cachedChannelName(channelId) ?? qqC2cNameFromLog(channelId, log);
+  if (platform === "slack") return platforms.slack?.cachedChannelName(channelId) ?? null;
+  return null;
+}
+
+async function resolveMissingChannelNames(
+  aggs: readonly ThreadAggregate[],
+  repo: Repo,
+  platforms: Platforms,
+  log: MessageLog,
+  notifier: ChangeNotifier,
+): Promise<void> {
+  let bindingsUpdated = false;
+  const tasks = new Map<string, Promise<void>>();
+
+  for (const agg of aggs) {
+    const b = repo.binding(agg.channelId);
+    const platform = b?.platform ?? platformOf(agg.channelId);
+    const lastPayloadName =
+      agg.lastRow === null
+        ? null
+        : agg.lastRow.direction === "in"
+          ? ((agg.lastRow.payload as InboundPayload).channel.name ?? null)
+          : ((agg.lastRow.payload as OutboundPayload).channel.name ?? null);
+
+    if (b?.channelName) continue;
+    if (lastPayloadName) continue;
+
+    const cached = cachedPlatformChannelName(platform, agg.channelId, platforms, log);
+    if (cached !== null) {
+      if (repo.setBindingChannelNameIfNull(agg.channelId, cached)) bindingsUpdated = true;
+      continue;
+    }
+
+    if (tasks.has(agg.channelId)) continue;
+    const adapter = platform === "qq" ? platforms.qq : platform === "slack" ? platforms.slack : null;
+    if (!adapter) continue;
+
+    const channelId = agg.channelId;
+    tasks.set(
+      channelId,
+      adapter.refreshChannelName(channelId).then((resolved) => {
+        if (resolved !== null && repo.setBindingChannelNameIfNull(channelId, resolved)) {
+          bindingsUpdated = true;
+        }
+      }),
+    );
+  }
+
+  if (tasks.size > 0) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all(tasks.values()),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, CHANNEL_NAME_RESOLVE_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  if (bindingsUpdated) notifier.bindingsChanged();
+}
+
+function formatThreadSummary(agg: ThreadAggregate, repo: Repo, platforms: Platforms, log: MessageLog) {
   const b = repo.binding(agg.channelId);
   const lastRow = agg.lastRow;
   let platform = b?.platform ?? platformOf(agg.channelId);
@@ -91,6 +165,7 @@ function formatThreadSummary(agg: ThreadAggregate, repo: Repo) {
       lastSenderName = "bearbot";
     }
   }
+  channelName ??= cachedPlatformChannelName(platform, agg.channelId, platforms, log);
   return {
     threadId: agg.threadId,
     channelId: agg.channelId,
@@ -155,7 +230,7 @@ export class CtlServer implements DaemonClient {
   notifyThreadEvent(row: MessageRow): void {
     if (!this.conn || this.conn.closed) return;
     const agg = this.deps.log.threadSummary(row.threadId);
-    const thread = agg ? formatThreadSummary(agg, this.deps.repo) : null;
+    const thread = agg ? formatThreadSummary(agg, this.deps.repo, this.deps.platforms, this.deps.log) : null;
     this.notify("ui.threadEvent", { thread, message: formatThreadMessage(row) });
   }
 
@@ -226,11 +301,13 @@ export class CtlServer implements DaemonClient {
 
       "threads.stats": rpc(z.object({}), () => log.threadStats()),
 
-      "threads.list": rpc(z.object({ limit: z.int().min(1).max(500).optional(), search: z.string().optional() }), ({ limit, search }) => {
+      "threads.list": rpc(z.object({ limit: z.int().min(1).max(500).optional(), search: z.string().optional() }), async ({ limit, search }) => {
         const stats = log.threadStats();
         const q = search?.trim().toLowerCase() ?? "";
         const fetchLimit = q ? 500 : (limit ?? 100);
-        let threads = log.listThreads(fetchLimit).map((agg) => formatThreadSummary(agg, repo));
+        const aggs = log.listThreads(fetchLimit);
+        await resolveMissingChannelNames(aggs, repo, platforms, log, notifier);
+        let threads = aggs.map((agg) => formatThreadSummary(agg, repo, platforms, log));
         if (q) {
           threads = threads
             .filter(
@@ -252,13 +329,40 @@ export class CtlServer implements DaemonClient {
           before: z.int().min(1).optional(),
           search: z.string().optional(),
         }),
-        ({ threadId, limit, before, search }) => {
+        async ({ threadId, limit, before, search }) => {
           const agg = log.threadSummary(threadId);
+          if (agg) await resolveMissingChannelNames([agg], repo, platforms, log, notifier);
           const { rows, hasMore } = log.threadMessages(threadId, limit ?? 50, before, search);
           return {
-            thread: agg ? formatThreadSummary(agg, repo) : null,
+            thread: agg ? formatThreadSummary(agg, repo, platforms, log) : null,
             messages: rows.map(formatThreadMessage),
             hasMore,
+          };
+        },
+      ),
+
+      "threads.rename": rpc(
+        z.object({
+          threadId: nonEmptyString,
+          channelName: z.string().nullable(),
+        }),
+        async ({ threadId, channelName }) => {
+          const agg = log.threadSummary(threadId);
+          const channelId = agg?.channelId ?? platforms.adapterFor(threadId)?.channelIdFromThreadId(threadId) ?? threadId;
+          if (!repo.binding(channelId)) {
+            throw new RpcError(APP_ERROR, "该频道当前未绑定，无法修改名称");
+          }
+          const nextName = channelName?.trim() || null;
+          repo.updateBindingChannelName(channelId, nextName);
+          if (nextName === null && platformOf(channelId) === "qq") {
+            platforms.qq?.clearChannelNameFailure(channelId);
+          }
+          notifier.bindingsChanged();
+          if (agg && nextName === null) {
+            await resolveMissingChannelNames([agg], repo, platforms, log, notifier);
+          }
+          return {
+            thread: agg ? formatThreadSummary(agg, repo, platforms, log) : null,
           };
         },
       ),

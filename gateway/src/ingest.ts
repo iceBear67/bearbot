@@ -16,7 +16,7 @@ import { safeFileName, type ConsoleRaw } from "./console-adapter.ts";
 import { errorText, type PinoLogger } from "./log.ts";
 import type { MessageLog } from "./message-log.ts";
 import type { Outbound } from "./outbound.ts";
-import { GatewayQQAdapter, type GatewaySlackAdapter } from "./platforms.ts";
+import { GatewayQQAdapter, GatewaySlackAdapter } from "./platforms.ts";
 import { expandQQInboundMentions, qqMentionLookup, rememberQQUsers } from "./qq-mentions.ts";
 import { CONSOLE_CHANNEL_NAME, CONSOLE_OPERATOR, type Repo } from "./repo.ts";
 import { openNoFollow } from "./safe-open.ts";
@@ -195,10 +195,14 @@ export class Ingest {
   }
 
   private channelNameFor(adapter: Adapter, threadId: string, raw: unknown): string | null {
-    if (adapter.name === "slack") {
-      const slack = adapter as GatewaySlackAdapter;
-      const name = slack.cachedChannelName(threadId);
-      if (name === null) void slack.refreshChannelName(threadId);
+    if (adapter instanceof GatewaySlackAdapter || adapter instanceof GatewayQQAdapter) {
+      const name = adapter.cachedChannelName(threadId);
+      if (name === null) {
+        const channelId = adapter.channelIdFromThreadId(threadId);
+        void adapter.refreshChannelName(threadId).then((resolved) => {
+          if (resolved !== null) this.deps.repo.setBindingChannelNameIfNull(channelId, resolved);
+        });
+      }
       return name;
     }
     return channelNameOf(adapter.name, raw);

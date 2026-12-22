@@ -112,5 +112,18 @@ describe("threads RPC and ui.threadEvent push", () => {
       messages: Array<{ text: string }>;
     };
     expect(searched.messages.map((m) => m.text)).toEqual(["bot reply"]);
+
+    const renamed = (await ctl.request("threads.rename", {
+      threadId: "console:main",
+      channelName: "本地测试终端",
+    })) as {
+      thread: { threadId: string; channelName: string | null };
+    };
+    expect(renamed.thread).toMatchObject({ threadId: "console:main", channelName: "本地测试终端" });
+
+    const listAfter = (await ctl.request("threads.list", { limit: 20 })) as {
+      threads: Array<{ threadId: string; channelName: string | null }>;
+    };
+    expect(listAfter.threads[0]).toMatchObject({ threadId: "console:main", channelName: "本地测试终端" });
   });
 });

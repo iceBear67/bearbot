@@ -1032,7 +1032,7 @@ await bot.initialize();
 - 引用：QQ 用引用索引（`REFIDX_…`）标识可以被引用的消息。入站消息自己的索引在 `message_scene.ext` 的 `msg_idx=` 项中，gateway 把它写入 `message_log.quote_id`（`kind` 为 `message` 与 `command` 的行）；QQ 没有给出时为空。机器人发出的消息的索引在发送响应的 `ext_info.ref_idx` 中，同样写入这一列。
 - 回复其他消息时，QQ 只给出被引用消息的引用索引（`ref_msg_idx`）与文本，没有发送者。gateway 在同一会话串中按 `quote_id` 查找这条消息：找到入站消息时 `replyTo` 为 `{id: <它的消息 id>, sender: <它的发送者身份>, name: <它的发送者名字>, text}`；找到机器人发出的消息时 `sender` 为 `qq:bot`、`name` 为机器人用户名；找不到时（绑定之前的消息、超过保留期被清理的消息）`id`、`sender`、`name` 都为空字符串。`text` 总是取 QQ 给出的文本。QQ 适配器 0.3.1 会把 `msg_elements` 的文本追加到 `message.text`，其中包含被引用消息；`GatewayQQAdapter.parseMessage` 从用于计算正文的 `msg_elements` 中删除 `msg_idx` 等于这个引用索引的元素，`message.text` 只保留外层消息的正文，引用文本只通过 `replyTo.text` 提供，附件与 `raw` 仍取完整消息。
 - 发送时带 `replyTo`：见第 6.8 节。发送请求中的 `message_reference` 与被动回复用的 `msg_id` 互不影响，两者同时带上。
-- QQ 事件中没有频道名称。
+- 频道名称：QQ 入站事件本身不带群名。`GatewayQQAdapter` 对群聊通过 `getQQGroupInfo`（`GET /v2/groups/{group_openid}/info`）查询 `group_name`，对私聊优先使用入站消息缓存的发送者昵称并通过 `getQQUserInfo`（`GET /v2/users/{user_openid}/info`）查询 `username`，按频道键缓存（并发请求复用，失败带冷却时间以免平台权限限制下反复请求）；查询成功后写回尚未命名的 `binding.channel_name`。`/bb attach` 与 Web UI 查询讨论串列表或消息时会补查缺失的 QQ/Slack 频道名称，管理员也可以在 Web UI 讨论串页面通过 `threads.rename`（`PUT /ui/api/v1/threads/{id}/name`）手动修改绑定频道的名称。
 - 用户资料与头像（第 6.8 节的 `user`、`avatar`）：QQ 开放平台没有查询用户资料的接口，事件中的 author 也没有头像。资料取 `message_log` 中这个身份最新一条入站消息的名字与是否机器人。头像用腾讯的头像地址 `https://q.qlogo.cn/qqapp/<AppID>/<openid>/640`，下载后按文件头确认是 PNG、JPEG、GIF 或 WebP。这个地址在没有头像或 openid 无效时也返回 200，正文是固定的 40×40 占位图，真实内容由响应头 `X-Info` 说明：以 `notexist` 开头时按没有头像处理，占位图不读取、不保存。
 
 #### 6.2.3 Slack

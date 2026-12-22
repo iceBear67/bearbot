@@ -141,6 +141,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	apiMux.HandleFunc("GET /ui/api/v1/threads", protected(s.proxySimple("/ctl/v1/threads", false)))
 	apiMux.HandleFunc("GET /ui/api/v1/threads/{id}/messages", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/messages", false)))
+	apiMux.HandleFunc("PUT /ui/api/v1/threads/{id}/name", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/name", false)))
 
 	apiMux.HandleFunc("GET /ui/api/v1/vault/status", protected(s.proxySimple("/ctl/v1/vault/status", false)))
 	apiMux.HandleFunc("GET /ui/api/v1/vault/credentials", protected(s.proxySimple("/ctl/v1/vault/credentials", false)))

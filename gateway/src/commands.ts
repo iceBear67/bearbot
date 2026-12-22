@@ -7,7 +7,7 @@ import type { AgentState } from "./agent-state.ts";
 import type { GatewayConfig } from "./config.ts";
 import { errorText, type PinoLogger } from "./log.ts";
 import type { Outbound } from "./outbound.ts";
-import type { Platforms } from "./platforms.ts";
+import { GatewayQQAdapter, GatewaySlackAdapter, type Platforms } from "./platforms.ts";
 import { CONSOLE_CHANNEL, CONSOLE_OPERATOR, type BindingRow, type Repo } from "./repo.ts";
 import { RpcError } from "./rpc.ts";
 import { localDateTime } from "./time.ts";
@@ -275,7 +275,7 @@ export class Commands {
     ].join("\n");
   }
 
-  private attach(ctx: CommandContext, options: Parsed["options"], missing: OptionKey | null): string {
+  private async attach(ctx: CommandContext, options: Parsed["options"], missing: OptionKey | null): Promise<string> {
     const { repo, notifier } = this.deps;
     if (missing !== null) throw new CommandError(`参数 --${missing} 需要一个值`);
     for (const [key, value] of Object.entries(options)) {
@@ -287,10 +287,21 @@ export class Commands {
     const interrupt = options.interrupt !== undefined ? oneOf("interrupt", options.interrupt, INTERRUPTS) : (existing?.interrupt ?? "queue");
     const prefix = options.prefix ?? existing?.prefix ?? null;
     if (trigger === "prefix" && !prefix) throw new CommandError("trigger 为 prefix 时需要用 --prefix 指定前缀");
+    let channelName = ctx.channelName ?? existing?.channelName ?? null;
+    if (channelName === null && (ctx.adapter instanceof GatewayQQAdapter || ctx.adapter instanceof GatewaySlackAdapter)) {
+      let timer: NodeJS.Timeout | undefined;
+      channelName = await Promise.race([
+        ctx.adapter.refreshChannelName(ctx.threadId),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 3000);
+          timer.unref();
+        }),
+      ]).finally(() => clearTimeout(timer));
+    }
     repo.putBinding({
       channelId: ctx.channelId,
       platform: ctx.platform,
-      channelName: ctx.channelName ?? existing?.channelName ?? null,
+      channelName,
       trigger,
       prefix,
       replyMode,
