@@ -1,12 +1,16 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { CONTACT_SUPERVISOR_TOOL, type SubagentDefinition } from "./definitions.ts";
-import { AcpRpcError } from "./acp.ts";
+import type { AcpMcpServerDeclaration } from "./acp.ts";
 
 const BRIDGE_SCRIPT_PATH = fileURLToPath(new URL("./acp-mcp-bridge.mjs", import.meta.url));
-const HOST_SERVER_NAME = "bearbot-host";
+const BRIDGE_SCRIPT_SOURCE = readFileSync(BRIDGE_SCRIPT_PATH, "utf8").replace(/^#![^\n]*\n/, "");
+export const HOST_SERVER_NAME = "bearbot-host";
+export const HOST_MCP_HTTP_PATH = "/mcp";
+export const HOST_BRIDGE_RPC_PATH = "/rpc";
 const MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024;
 
 export interface McpContent {
@@ -44,6 +48,15 @@ export interface AcpHostTool {
 export interface AcpHostToolCallbacks {
   /** contact_supervisor 的实现：向父会话发一条非阻塞消息。 */
   contactSupervisor?: (message: string) => Promise<void> | void;
+}
+
+export interface AcpMcpServerSelectionOptions {
+  /** ACP agent 是否声明 mcpCapabilities.http；未声明时按规范回退到所有 agent 必须支持的 stdio。 */
+  supportsHttp: boolean;
+  /** 外部命令是否经 ssh 在远端执行，需要通过 SSH 反向转发访问宿主回环服务。 */
+  remote: boolean;
+  /** remote 为 true 时 ssh 在远端监听的端口（映射到宿主本地端口）。 */
+  remotePort?: number;
 }
 
 const toolError = (message: string): McpToolResult => ({
@@ -153,16 +166,27 @@ export function createAcpHostTools(
   return tools;
 }
 
+function authorizationMatches(header: string | string[] | undefined, token: string): boolean {
+  const auth = Array.isArray(header) ? header[0] ?? "" : header ?? "";
+  const expected = `Bearer ${token}`;
+  if (auth.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(auth), Buffer.from(expected));
+}
+
 export class AcpHostToolset {
   readonly serverName = HOST_SERVER_NAME;
-  readonly serverId: string;
   private readonly tools: AcpHostTool[];
-  private bridgeServer: Server | null = null;
-  private bridgeClose: (() => void) | null = null;
+  private server: Server | null = null;
+  private abortController: AbortController | null = null;
+  private token = "";
+  private localPort = 0;
 
   constructor(tools: AcpHostTool[], private readonly runId: string) {
     this.tools = tools;
-    this.serverId = `bearbot-host:${randomBytes(6).toString("hex")}`;
+  }
+
+  get port(): number {
+    return this.localPort;
   }
 
   descriptors(): McpToolDescriptor[] {
@@ -202,6 +226,16 @@ export class AcpHostToolset {
   ): Promise<{ result?: unknown; error?: McpError }> {
     const p = typeof params === "object" && params !== null ? params as Record<string, unknown> : {};
     switch (method) {
+      case "initialize": {
+        const requested = typeof p.protocolVersion === "string" && p.protocolVersion !== "" ? p.protocolVersion : "2025-06-18";
+        return {
+          result: {
+            protocolVersion: requested,
+            capabilities: { tools: {} },
+            serverInfo: { name: HOST_SERVER_NAME, version: "1.0.0" },
+          },
+        };
+      }
       case "tools/list":
         return { result: { tools: this.descriptors() } };
       case "tools/call": {
@@ -212,7 +246,7 @@ export class AcpHostToolset {
         return { result: outcome.result };
       }
       case "server/discover":
-        return { result: { supportedVersions: ["2026-07-28"], serverInfo: { name: HOST_SERVER_NAME, version: "1.0.0" } } };
+        return { result: { supportedVersions: ["2025-06-18", "2025-03-26", "2024-11-05"], serverInfo: { name: HOST_SERVER_NAME, version: "1.0.0" } } };
       case "ping":
         return { result: {} };
       default:
@@ -220,25 +254,19 @@ export class AcpHostToolset {
     }
   }
 
-  /** 处理 agent 经 ACP `mcp/message` 发来的宿主工具调用（MCP-over-ACP 草案）。 */
-  async handleAcpMcpMessage(params: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
-    const serverId = typeof params.serverId === "string" ? params.serverId : "";
-    if (serverId !== this.serverId) throw new AcpRpcError(-33001, "宿主 MCP 服务器未注册");
-    const method = typeof params.method === "string" ? params.method : "";
-    if (method === "") throw new AcpRpcError(-32602, "mcp/message 需要 method");
-    const outcome = await this.handleMcpMethod(method, params.params, signal);
-    if (outcome.error) return { error: outcome.error };
-    const inner = typeof outcome.result === "object" && outcome.result !== null ? outcome.result as Record<string, unknown> : {};
-    return { result: { resultType: "complete", ...inner } };
-  }
-
-  /** 启动本地回环 HTTP 服务并生成 stdio MCP bridge 声明，供只支持 stdio MCP 的 ACP agent 使用。 */
-  async startStdioBridge(): Promise<{ declaration: Record<string, unknown>; close: () => void }> {
-    if (this.bridgeServer) throw new Error("ACP 宿主 MCP stdio bridge 已经启动");
+  /**
+   * 启动本地回环 HTTP 服务：
+   * - `/mcp`：标准 MCP Streamable HTTP JSON-RPC 端点，供声明 mcpCapabilities.http 的 agent 原生连接；
+   * - `/rpc`：内部 JSON 端点，供本地或命令侧注入的 stdio bridge 转发工具调用。
+   */
+  async start(): Promise<{ port: number; close: () => void }> {
+    if (this.server) throw new Error("ACP 宿主 MCP 服务已经启动");
     const token = randomBytes(24).toString("hex");
+    this.token = token;
     const signalController = new AbortController();
+    this.abortController = signalController;
     const server = createServer((req, res) => {
-      void this.handleBridgeRequest(req, res, token, signalController.signal);
+      void this.handleHttpRequest(req, res, token, signalController.signal);
     });
     server.requestTimeout = 0;
     server.headersTimeout = 0;
@@ -252,9 +280,10 @@ export class AcpHostToolset {
     const address = server.address();
     if (!address || typeof address === "string") {
       server.close();
-      throw new Error("无法取得 ACP 宿主 MCP bridge 监听地址");
+      throw new Error("无法取得 ACP 宿主 MCP 服务监听地址");
     }
-    this.bridgeServer = server;
+    this.server = server;
+    this.localPort = address.port;
     let closed = false;
     const close = (): void => {
       if (closed) return;
@@ -262,68 +291,201 @@ export class AcpHostToolset {
       signalController.abort();
       try { server.closeAllConnections?.(); } catch { /* ignore */ }
       server.close();
-      this.bridgeServer = null;
-      this.bridgeClose = null;
+      if (this.server === server) {
+        this.server = null;
+        this.localPort = 0;
+      }
+      if (this.abortController === signalController) this.abortController = null;
     };
-    this.bridgeClose = close;
-    const url = `http://127.0.0.1:${address.port}/rpc`;
-    return {
-      declaration: {
-        name: HOST_SERVER_NAME,
-        command: process.execPath,
-        args: [BRIDGE_SCRIPT_PATH],
-        env: [
-          { name: "BEARBOT_ACP_MCP_URL", value: url },
-          { name: "BEARBOT_ACP_MCP_TOKEN", value: token },
-        ],
-      },
-      close,
-    };
+    return { port: this.localPort, close };
   }
 
-  private async handleBridgeRequest(req: IncomingMessage, res: ServerResponse, token: string, signal: AbortSignal): Promise<void> {
-    const send = (status: number, body: unknown): void => {
+  private remoteLoopbackBase(options: AcpMcpServerSelectionOptions): string {
+    const port = options.remote ? options.remotePort : this.localPort;
+    if (!port || port <= 0) {
+      throw new Error(options.remote ? "SSH 反向转发端口未配置，无法暴露宿主 MCP 服务" : "ACP 宿主 MCP 服务尚未启动");
+    }
+    return `http://127.0.0.1:${port}`;
+  }
+
+  /** 按 ACP v1 规范与 agent 能力生成 session/new·load·resume 的 mcpServers 声明。 */
+  mcpServers(options: AcpMcpServerSelectionOptions): AcpMcpServerDeclaration[] {
+    const base = this.remoteLoopbackBase(options);
+    if (options.supportsHttp) {
+      return [{
+        type: "http",
+        name: HOST_SERVER_NAME,
+        url: `${base}${HOST_MCP_HTTP_PATH}`,
+        headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
+      }];
+    }
+    const env = [
+      { name: "BEARBOT_ACP_MCP_URL", value: `${base}${HOST_BRIDGE_RPC_PATH}` },
+      { name: "BEARBOT_ACP_MCP_TOKEN", value: this.token },
+    ];
+    if (options.remote) {
+      // 远端主机看不到宿主的脚本路径与本机回环，改为命令侧注入可执行的 node MCP bridge，
+      // 通过 SSH 反向转发访问宿主回环 HTTP 服务。
+      return [{
+        name: HOST_SERVER_NAME,
+        command: "node",
+        args: ["--input-type=module", "-e", BRIDGE_SCRIPT_SOURCE],
+        env,
+      }];
+    }
+    return [{
+      name: HOST_SERVER_NAME,
+      command: process.execPath,
+      args: [BRIDGE_SCRIPT_PATH],
+      env,
+    }];
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse, token: string, signal: AbortSignal): Promise<void> {
+    const send = (status: number, body: unknown, headers: Record<string, string> = {}): void => {
       if (res.writableEnded) return;
       const payload = JSON.stringify(body);
-      res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(payload) });
+      res.writeHead(status, {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+        ...headers,
+      });
       res.end(payload);
     };
-    if (req.method !== "POST" || req.url !== "/rpc") {
-      send(405, { error: { code: -32600, message: "Method not allowed" } });
+    const sendEmpty = (status: number, headers: Record<string, string> = {}): void => {
+      if (res.writableEnded) return;
+      res.writeHead(status, headers);
+      res.end();
+    };
+    if (!authorizationMatches(req.headers.authorization, token)) {
+      send(401, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } });
       return;
     }
-    const auth = req.headers.authorization ?? "";
-    const expected = `Bearer ${token}`;
-    if (auth.length !== expected.length || !timingSafeEqual(Buffer.from(auth), Buffer.from(expected))) {
-      send(403, { error: { code: -32600, message: "Forbidden" } });
+    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (path === HOST_MCP_HTTP_PATH) {
+      await this.handleMcpHttpRequest(req, res, signal, send, sendEmpty);
       return;
     }
+    if (path === HOST_BRIDGE_RPC_PATH) {
+      await this.handleBridgeRpcRequest(req, res, signal, send);
+      return;
+    }
+    sendEmpty(404);
+  }
+
+  private async readJsonBody(req: IncomingMessage, res: ServerResponse, send: (status: number, body: unknown) => void): Promise<{ ok: true; value: unknown } | { ok: false }> {
     const chunks: Buffer[] = [];
     let total = 0;
-    try {
-      for await (const chunk of req) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buf.length;
-        if (total > MAX_BRIDGE_BODY_BYTES) {
-          send(413, { error: { code: -32600, message: "Payload too large" } });
-          return;
-        }
-        chunks.push(buf);
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_BRIDGE_BODY_BYTES) {
+        send(413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Payload too large" } });
+        return { ok: false };
       }
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { method?: unknown; params?: unknown };
+      chunks.push(buf);
+    }
+    try {
+      return { ok: true, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) };
+    } catch {
+      send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } });
+      return { ok: false };
+    }
+  }
+
+  private async handleBridgeRpcRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    signal: AbortSignal,
+    send: (status: number, body: unknown) => void,
+  ): Promise<void> {
+    if (req.method !== "POST") {
+      send(405, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Method not allowed" } });
+      return;
+    }
+    try {
+      const parsed = await this.readJsonBody(req, res, send);
+      if (!parsed.ok) return;
+      const body = typeof parsed.value === "object" && parsed.value !== null ? parsed.value as { method?: unknown; params?: unknown } : {};
       const method = typeof body.method === "string" ? body.method : "";
       if (method === "") {
-        send(400, { error: { code: -32600, message: "缺少 method" } });
+        send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "缺少 method" } });
         return;
       }
       const outcome = await this.handleMcpMethod(method, body.params, signal);
       send(200, outcome);
     } catch (error) {
-      send(500, { error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
+      send(500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
+    }
+  }
+
+  private async handleMcpHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    signal: AbortSignal,
+    send: (status: number, body: unknown, headers?: Record<string, string>) => void,
+    sendEmpty: (status: number, headers?: Record<string, string>) => void,
+  ): Promise<void> {
+    if (req.method === "DELETE") {
+      sendEmpty(204);
+      return;
+    }
+    if (req.method !== "POST") {
+      sendEmpty(405, { allow: "POST, DELETE" });
+      return;
+    }
+    try {
+      const parsed = await this.readJsonBody(req, res, send);
+      if (!parsed.ok) return;
+      const message = parsed.value;
+      if (typeof message !== "object" || message === null || Array.isArray(message)) {
+        send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
+      const body = message as Record<string, unknown>;
+      const method = typeof body.method === "string" ? body.method : "";
+      if (method === "") {
+        send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "缺少 method" } });
+        return;
+      }
+      const hasId = Object.prototype.hasOwnProperty.call(body, "id") && body.id !== undefined;
+      if (!hasId) {
+        // notifications/initialized 等通知无需响应，按 MCP Streamable HTTP 返回 202。
+        sendEmpty(202);
+        return;
+      }
+      const id = body.id;
+      if (method === "notifications/initialized") {
+        sendEmpty(202);
+        return;
+      }
+      const outcome = await this.handleMcpMethod(method, body.params, signal);
+      if (outcome.error) {
+        send(200, { jsonrpc: "2.0", id, error: outcome.error });
+        return;
+      }
+      send(200, { jsonrpc: "2.0", id, result: outcome.result ?? {} });
+    } catch (error) {
+      send(500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
     }
   }
 
   async stop(): Promise<void> {
-    this.bridgeClose?.();
+    const server = this.server;
+    if (!server) return;
+    this.abortController?.abort();
+    this.abortController = null;
+    try { server.closeAllConnections?.(); } catch { /* ignore */ }
+    await new Promise<void>((resolveClose) => {
+      try {
+        server.close(() => resolveClose());
+      } catch {
+        resolveClose();
+      }
+    });
+    if (this.server === server) {
+      this.server = null;
+      this.localPort = 0;
+    }
   }
 }

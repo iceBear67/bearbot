@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 测试用 ACP agent：stdio JSON-RPC，支持 session/new、session/load、session/resume、
-// session/cancel、系统提示、MCP-over-ACP 与 stdio MCP bridge 调用宿主工具，并把状态落到 MOCK_ACP_STATE_DIR。
+// session/cancel、系统提示，并通过 ACP 原生 mcpServers（stdio 或 http）调用宿主工具；
+// 状态落到 MOCK_ACP_STATE_DIR。
 import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -11,7 +12,7 @@ const tracePath = process.env.MOCK_ACP_TRACE ?? "";
 const flags = {
   loadSession: process.env.MOCK_ACP_LOAD_SESSION === "1",
   resume: process.env.MOCK_ACP_RESUME === "1",
-  acpMcp: process.env.MOCK_ACP_ACP_MCP === "1",
+  httpMcp: process.env.MOCK_ACP_HTTP_MCP === "1",
   systemPrompt: process.env.MOCK_ACP_SYSTEM_PROMPT === "1",
   callHostTools: process.env.MOCK_ACP_CALL_HOST_TOOLS === "1",
 };
@@ -60,43 +61,76 @@ const makeSessionId = () => `mock-${process.pid}-${Date.now().toString(36)}-${++
 const normalizeServersForTrace = (mcpServers) => (Array.isArray(mcpServers) ? mcpServers : []).map((server) => ({
   type: typeof server?.type === "string" ? server.type : "stdio",
   name: server?.name,
-  serverId: server?.serverId,
+  command: typeof server?.command === "string" ? server.command : undefined,
   hasCommand: typeof server?.command === "string",
+  argCount: Array.isArray(server?.args) ? server.args.length : 0,
+  hasInlineScript: Array.isArray(server?.args) && server.args.includes("-e"),
+  url: typeof server?.url === "string" ? server.url : undefined,
+  headerNames: Array.isArray(server?.headers) ? server.headers.map((entry) => entry?.name) : [],
+  hasBearerToken: Array.isArray(server?.headers) && server.headers.some((entry) =>
+    entry?.name === "Authorization" && typeof entry?.value === "string" && entry.value.startsWith("Bearer ")),
   envNames: Array.isArray(server?.env) ? server.env.map((entry) => entry?.name) : [],
 }));
 
 const activePrompts = new Map();
 
-const callHostToolsViaAcp = async (server) => {
-  const listed = await requestClient("mcp/message", {
-    serverId: server.serverId,
-    requestId: `req-${++nextId}`,
-    method: "tools/list",
-    params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+const serverHeaders = (server) => {
+  const headers = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  for (const entry of Array.isArray(server.headers) ? server.headers : []) {
+    if (typeof entry?.name === "string" && typeof entry?.value === "string") headers[entry.name] = entry.value;
+  }
+  return headers;
+};
+
+const mcpHttpRpc = async (server, id, method, params) => {
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: serverHeaders(server),
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
   });
-  const tools = listed?.result?.result?.tools ?? listed?.result?.tools ?? [];
-  trace({ event: "host-tools-acp-list", tools: tools.map((tool) => tool.name) });
+  if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
+  const payload = await response.json();
+  if (payload.error) throw new Error(payload.error.message ?? "MCP error");
+  return payload.result;
+};
+
+const mcpHttpNotify = async (server, method, params) => {
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: serverHeaders(server),
+    body: JSON.stringify({ jsonrpc: "2.0", method, params }),
+  });
+  if (response.status !== 202 && !response.ok) throw new Error(`MCP HTTP notify ${response.status}`);
+};
+
+const mcpHttpInit = async (server) => {
+  const result = await mcpHttpRpc(server, 1, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "mock-acp-agent", version: "1.0" },
+  });
+  if (!result || !result.capabilities) throw new Error("bad MCP initialize");
+  await mcpHttpNotify(server, "notifications/initialized", {});
+};
+
+const callHostToolsViaHttp = async (server) => {
+  await mcpHttpInit(server);
+  const listed = await mcpHttpRpc(server, 2, "tools/list", {});
+  const tools = Array.isArray(listed?.tools) ? listed.tools : [];
+  trace({ event: "host-tools-http-list", tools: tools.map((tool) => tool.name) });
   return tools;
 };
 
-const callHostToolViaAcp = async (server, name, args) => {
-  const response = await requestClient("mcp/message", {
-    serverId: server.serverId,
-    requestId: `req-${++nextId}`,
-    method: "tools/call",
-    params: {
-      name,
-      arguments: args,
-      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
-    },
-  });
-  const outcome = response?.result ?? {};
-  if (outcome.error) return `ERROR:${outcome.error.message}`;
-  const inner = outcome.result ?? {};
-  const text = Array.isArray(inner.content)
-    ? inner.content.map((part) => part.type === "text" ? part.text : "").join("")
+const callHostToolViaHttp = async (server, name, args) => {
+  await mcpHttpInit(server);
+  const result = await mcpHttpRpc(server, 2, "tools/call", { name, arguments: args });
+  const text = Array.isArray(result?.content)
+    ? result.content.map((part) => part.type === "text" ? part.text : "").join("")
     : "";
-  return inner.isError ? `ERROR:${text}` : text;
+  return result?.isError ? `ERROR:${text}` : text;
 };
 
 const bridgeRpc = (child, id, method, params) => new Promise((resolve, reject) => {
@@ -127,11 +161,16 @@ const bridgeRpc = (child, id, method, params) => new Promise((resolve, reject) =
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
 });
 
-const callHostToolsViaStdio = async (server) => {
-  const env = {};
+const stdioEnv = (server) => {
+  const env = { PATH: process.env.PATH ?? "" };
   for (const entry of Array.isArray(server.env) ? server.env : []) {
     if (typeof entry?.name === "string" && typeof entry?.value === "string") env[entry.name] = entry.value;
   }
+  return env;
+};
+
+const callHostToolsViaStdio = async (server) => {
+  const env = stdioEnv(server);
   const child = spawn(server.command, Array.isArray(server.args) ? server.args : [], {
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -156,10 +195,7 @@ const callHostToolsViaStdio = async (server) => {
 };
 
 const callHostToolViaStdio = async (server, name, args) => {
-  const env = {};
-  for (const entry of Array.isArray(server.env) ? server.env : []) {
-    if (typeof entry?.name === "string" && typeof entry?.value === "string") env[entry.name] = entry.value;
-  }
+  const env = stdioEnv(server);
   const child = spawn(server.command, Array.isArray(server.args) ? server.args : [], {
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -205,10 +241,11 @@ const executePrompt = async (session, promptText, requestId) => {
   let hostInfo = "";
   const server = Array.isArray(session.mcpServers) ? session.mcpServers[0] : null;
   if (flags.callHostTools && server) {
-    const tools = server.type === "acp" ? await callHostToolsViaAcp(server) : await callHostToolsViaStdio(server);
+    const isHttp = server.type === "http";
+    const tools = isHttp ? await callHostToolsViaHttp(server) : await callHostToolsViaStdio(server);
     const names = tools.map((tool) => tool.name);
-    const call = async (name, args) => server.type === "acp"
-      ? await callHostToolViaAcp(server, name, args)
+    const call = async (name, args) => isHttp
+      ? await callHostToolViaHttp(server, name, args)
       : await callHostToolViaStdio(server, name, args);
     let supervisorResult = "";
     if (names.includes("contact_supervisor")) {
@@ -295,13 +332,18 @@ const handleMessage = async (message) => {
   try {
     switch (method) {
       case "initialize":
-        trace({ event: "initialize", clientCapabilities: params.clientCapabilities, clientInfo: params.clientInfo });
+        trace({
+          event: "initialize",
+          clientCapabilities: params.clientCapabilities,
+          clientInfo: params.clientInfo,
+          mcpCapabilities: flags.httpMcp ? { http: true } : {},
+        });
         respond(id, {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession: flags.loadSession,
             promptCapabilities: { image: false, audio: false, embeddedContext: false },
-            mcpCapabilities: flags.acpMcp ? { acp: true } : {},
+            mcpCapabilities: flags.httpMcp ? { http: true } : {},
             sessionCapabilities: {
               ...(flags.resume ? { resume: {} } : {}),
               ...(flags.systemPrompt ? { systemPrompt: { mode: { append: {}, override: {} } } } : {}),
@@ -343,7 +385,7 @@ const handleMessage = async (message) => {
         session.mcpServers = params.mcpServers ?? session.mcpServers;
         if (params.systemPrompt !== undefined) session.systemPrompt = params.systemPrompt;
         saveSession(session);
-        trace({ event: "session/load", sessionId: params.sessionId, cwd: params.cwd, pid: process.pid });
+        trace({ event: "session/load", sessionId: params.sessionId, cwd: params.cwd, pid: process.pid, mcpServers: normalizeServersForTrace(params.mcpServers) });
         for (const entry of session.history) {
           notifyClient("session/update", {
             sessionId: session.sessionId,
@@ -371,7 +413,7 @@ const handleMessage = async (message) => {
         session.mcpServers = params.mcpServers ?? session.mcpServers;
         if (params.systemPrompt !== undefined) session.systemPrompt = params.systemPrompt;
         saveSession(session);
-        trace({ event: "session/resume", sessionId: params.sessionId, cwd: params.cwd, pid: process.pid });
+        trace({ event: "session/resume", sessionId: params.sessionId, cwd: params.cwd, pid: process.pid, mcpServers: normalizeServersForTrace(params.mcpServers) });
         respond(id, {});
         return;
       }

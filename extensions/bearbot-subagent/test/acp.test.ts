@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +10,8 @@ import {
   resolveAcpHostToolsDetailed,
   type SubagentDefinition,
 } from "../src/definitions.ts";
+import { AcpHostToolset, createAcpHostTools } from "../src/acp-tools.ts";
+import { buildSshReverseForwardArgs, isSshCommand } from "../src/acp.ts";
 import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
 import { buildAcpFreshResumePrompt, buildResumePrompt, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
 import { SubagentRun, type SubagentCompletion, type SubagentRunDeps } from "../src/runner.ts";
@@ -43,17 +45,114 @@ class CaptureReporter extends SubagentReporter {
   }
 }
 
+interface TraceServer {
+  type?: string;
+  name?: string;
+  command?: string;
+  hasCommand?: boolean;
+  argCount?: number;
+  hasInlineScript?: boolean;
+  url?: string;
+  headerNames?: string[];
+  hasBearerToken?: boolean;
+  envNames?: string[];
+}
+
 interface TraceEvent {
   event?: string;
   text?: string;
   sessionId?: string;
   tools?: string[];
   cwd?: string;
-  mcpServers?: Array<{ type?: string; name?: string; serverId?: string; envNames?: string[] }>;
+  mcpServers?: TraceServer[];
+  mcpCapabilities?: { http?: boolean };
   systemPrompt?: unknown;
   envHasParentSecret?: boolean;
   envHasDefinitionSecret?: boolean;
 }
+
+
+const fakeSshSource = `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import net from "node:net";
+import { spawn } from "node:child_process";
+
+const args = process.argv.slice(2);
+let forward = "";
+let destination = null;
+let commandStart = -1;
+for (let i = 0; i < args.length; i += 1) {
+  const arg = args[i];
+  if (arg === "-R" || arg === "-o") {
+    if (arg === "-R") forward = args[i + 1] ?? "";
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith("-")) {
+    if (arg === "-p" || arg === "-i" || arg === "-l" || arg === "-F") i += 1;
+    continue;
+  }
+  destination = arg;
+  commandStart = i + 1;
+  break;
+}
+const parts = forward.split(":");
+const remotePort = Number(parts[1] ?? "0");
+const localPort = Number(parts[3] ?? "0");
+const logPath = process.env.FAKE_SSH_LOG ?? "";
+if (logPath !== "") {
+  try {
+    appendFileSync(logPath, JSON.stringify({ ts: Date.now(), args, destination, remotePort, localPort }) + "\\n");
+  } catch {}
+}
+if (process.env.FAKE_SSH_FAIL_FORWARD === "1") {
+  process.stderr.write("Error: remote port forwarding failed for listen port " + remotePort + "\\n");
+  process.exit(255);
+}
+if (destination === null || commandStart < 0) {
+  process.stderr.write("fake ssh: missing destination\\n");
+  process.exit(2);
+}
+const server = net.createServer((socket) => {
+  const upstream = net.connect(localPort, "127.0.0.1");
+  socket.pipe(upstream);
+  upstream.pipe(socket);
+  socket.on("error", () => upstream.destroy());
+  upstream.on("error", () => socket.destroy());
+});
+server.on("error", (error) => {
+  process.stderr.write("Error: remote port forwarding failed for listen port " + remotePort + ": " + error.message + "\\n");
+  process.exit(255);
+});
+server.listen(remotePort, "127.0.0.1", () => {
+  const command = args.slice(commandStart);
+  if (command.length === 0) {
+    process.stderr.write("fake ssh: missing remote command\\n");
+    process.exit(2);
+  }
+  const child = spawn(command[0], command.slice(1), { stdio: "inherit", env: process.env, shell: false });
+  child.on("error", (error) => {
+    process.stderr.write("fake ssh spawn error: " + error.message + "\\n");
+    server.close();
+    process.exit(127);
+  });
+  child.on("exit", (code, signal) => {
+    server.close();
+    if (signal) process.kill(process.pid, signal);
+    process.exit(code ?? 0);
+  });
+  process.on("SIGTERM", () => child.kill("SIGTERM"));
+});
+`;
+
+const writeFakeSsh = (root: string): string => {
+  const bin = join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, "ssh");
+  writeFileSync(path, fakeSshSource, { mode: 0o755 });
+  chmodSync(path, 0o755);
+  return path;
+};
 
 const readTrace = (path: string): TraceEvent[] => {
   if (!existsSync(path)) return [];
@@ -301,14 +400,163 @@ describe("ACP host tool exposure", () => {
     expect(denied.tools).toEqual(["deepseek_search", CONTACT_SUPERVISOR_TOOL]);
     const missing = resolveAcpHostToolsDetailed({ ...base, tools: ["mcp:missing"] }, available);
     expect(missing).toEqual({ tools: [CONTACT_SUPERVISOR_TOOL], unresolved: ["mcp:missing"] });
+
+    const withExtra = resolveAcpHostToolsDetailed(base, available, [
+      "deepseek_search",
+      "mcp:chrome",
+      "read",
+      "bash",
+      "subagent_resume",
+      "codemode",
+      "tool_search",
+    ]);
+    expect(withExtra).toEqual({
+      tools: ["deepseek_search", "mcp__chrome__navigate", CONTACT_SUPERVISOR_TOOL],
+      unresolved: [],
+    });
+    const extraDenied = resolveAcpHostToolsDetailed({ ...base, denyTools: ["mcp:chrome"] }, available, ["deepseek_search", "mcp:chrome"]);
+    expect(extraDenied).toEqual({ tools: ["deepseek_search", CONTACT_SUPERVISOR_TOOL], unresolved: [] });
+    const extraMissing = resolveAcpHostToolsDetailed(base, available, ["not-a-host-tool", "mcp:missing"]);
+    expect(extraMissing).toEqual({ tools: [CONTACT_SUPERVISOR_TOOL], unresolved: ["not-a-host-tool", "mcp:missing"] });
+  });
+
+  test("ssh reverse-forward helpers preserve argv and detect ssh commands", () => {
+    expect(isSshCommand("ssh")).toBe(true);
+    expect(isSshCommand("/usr/bin/ssh")).toBe(true);
+    expect(isSshCommand("SSH.EXE")).toBe(true);
+    expect(isSshCommand("sshpass")).toBe(false);
+    expect(buildSshReverseForwardArgs(["dev@example.com", "agent", "--stdio"], 41000, 42000)).toEqual([
+      "-R", "127.0.0.1:42000:127.0.0.1:41000",
+      "-o", "ExitOnForwardFailure=yes",
+      "dev@example.com", "agent", "--stdio",
+    ]);
+  });
+});
+
+describe("ACP native mcpServers declarations", () => {
+  const startToolset = async (harness: Harness): Promise<AcpHostToolset> => {
+    const def = acpDefinition("remote", {});
+    const tools = createAcpHostTools(def, harness.deps.parentTools, ["deepseek_search", CONTACT_SUPERVISOR_TOOL], {
+      contactSupervisor: (message) => { harness.supervisorMessages.push(message); },
+    });
+    const toolset = new AcpHostToolset(tools, "sa-native");
+    await toolset.start();
+    return toolset;
+  };
+
+  test("uses native HTTP only when mcpCapabilities.http is true, otherwise stdio; supports remote port mapping", async () => {
+    const harness = makeHarness();
+    const toolset = await startToolset(harness);
+    try {
+      const http = toolset.mcpServers({ supportsHttp: true, remote: false });
+      expect(http).toHaveLength(1);
+      expect(http[0]).toMatchObject({ type: "http", name: "bearbot-host" });
+      const httpDecl = http[0] as { type: string; url: string; headers: Array<{ name: string; value: string }> };
+      expect(httpDecl.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+      expect(httpDecl.headers[0]?.name).toBe("Authorization");
+      expect(httpDecl.headers[0]?.value).toMatch(/^Bearer [0-9a-f]{48}$/);
+
+      const localStdio = toolset.mcpServers({ supportsHttp: false, remote: false });
+      expect(localStdio[0]).toMatchObject({ name: "bearbot-host", command: process.execPath });
+      const localDecl = localStdio[0] as { command: string; args: string[]; env: Array<{ name: string; value: string }> };
+      expect(localDecl.args[0]).toMatch(/acp-mcp-bridge\.mjs$/);
+      expect(localDecl.env.map((entry) => entry.name)).toEqual(["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"]);
+
+      const remoteStdio = toolset.mcpServers({ supportsHttp: false, remote: true, remotePort: 34567 });
+      expect(remoteStdio[0]).toMatchObject({ name: "bearbot-host", command: "node" });
+      const remoteDecl = remoteStdio[0] as { command: string; args: string[]; env: Array<{ name: string; value: string }> };
+      expect(remoteDecl.args.slice(0, 2)).toEqual(["--input-type=module", "-e"]);
+      expect(remoteDecl.args[2]).toContain("BEARBOT_ACP_MCP_URL");
+      expect(remoteDecl.env[0]?.value).toBe("http://127.0.0.1:34567/rpc");
+
+      const remoteHttp = toolset.mcpServers({ supportsHttp: true, remote: true, remotePort: 34567 });
+      expect(remoteHttp[0]).toMatchObject({ type: "http", name: "bearbot-host", url: "http://127.0.0.1:34567/mcp" });
+      expect(() => toolset.mcpServers({ supportsHttp: true, remote: true })).toThrow(/端口/);
+    } finally {
+      await toolset.stop();
+    }
+  });
+
+  test("serves standard MCP Streamable HTTP on /mcp with bearer auth and reports errors clearly", async () => {
+    const harness = makeHarness();
+    const toolset = await startToolset(harness);
+    try {
+      const declaration = toolset.mcpServers({ supportsHttp: true, remote: false })[0] as {
+        url: string;
+        headers: Array<{ name: string; value: string }>;
+      };
+      const auth = declaration.headers[0]!.value;
+      const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: auth };
+
+      const unauthorized = await fetch(declaration.url, { method: "POST", body: "{}" });
+      expect(unauthorized.status).toBe(401);
+      const wrongToken = await fetch(declaration.url, {
+        method: "POST",
+        headers: { authorization: "Bearer wrong" },
+        body: "{}",
+      });
+      expect(wrongToken.status).toBe(401);
+
+      const init = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "initialize",
+          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        }),
+      });
+      expect(init.status).toBe(200);
+      expect(await init.json()).toMatchObject({
+        jsonrpc: "2.0", id: 1,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "bearbot-host" } },
+      });
+
+      const notification = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
+      });
+      expect(notification.status).toBe(202);
+
+      const listed = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      });
+      const listedBody = await listed.json() as { result: { tools: Array<{ name: string }> } };
+      expect(listedBody.result.tools.map((tool) => tool.name)).toEqual(["deepseek_search", CONTACT_SUPERVISOR_TOOL]);
+
+      const unknown = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "missing_tool", arguments: {} } }),
+      });
+      const unknownBody = await unknown.json() as { error: { code: number; message: string } };
+      expect(unknownBody.error).toMatchObject({ code: -32602 });
+      expect(unknownBody.error.message).toContain("未知宿主工具");
+
+      const called = await fetch(declaration.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 4, method: "tools/call",
+          params: { name: "contact_supervisor", arguments: { message: "native mcp ping" } },
+        }),
+      });
+      const calledBody = await called.json() as { result: { content: Array<{ text: string }> } };
+      expect(calledBody.result.content[0]?.text).toContain("非阻塞");
+      expect(harness.supervisorMessages).toEqual(["native mcp ping"]);
+    } finally {
+      await toolset.stop();
+    }
   });
 });
 
 describe("ACP subagent runs with mock agent", () => {
-  test("uses MCP-over-ACP to expose declared host tools and contact_supervisor, and completes non-blockingly", async () => {
+  test("exposes declared host tools and contact_supervisor via native HTTP MCP and completes non-blockingly", async () => {
     const harness = makeHarness();
     const env = baseEnv(harness, {
-      MOCK_ACP_ACP_MCP: "1",
+      MOCK_ACP_HTTP_MCP: "1",
       MOCK_ACP_SYSTEM_PROMPT: "1",
       MOCK_ACP_CALL_HOST_TOOLS: "1",
       MOCK_ACP_CALL_TOOL: "deepseek_search",
@@ -330,10 +578,16 @@ describe("ACP subagent runs with mock agent", () => {
     expect(harness.supervisorMessages).toEqual([expect.stringContaining("mock supervisor message")]);
 
     const trace = readTrace(harness.tracePath);
+    expect(trace.find((entry) => entry.event === "initialize")?.mcpCapabilities).toEqual({ http: true });
     const newSession = trace.find((entry) => entry.event === "session/new");
     expect(newSession?.cwd).toBe(harness.deps.cwd);
-    expect(newSession?.mcpServers?.[0]).toMatchObject({ type: "acp", name: "bearbot-host" });
-    expect(newSession?.mcpServers?.[0]?.serverId).toMatch(/^bearbot-host:/);
+    expect(newSession?.mcpServers?.[0]).toMatchObject({
+      type: "http",
+      name: "bearbot-host",
+      headerNames: ["Authorization"],
+      hasBearerToken: true,
+    });
+    expect(newSession?.mcpServers?.[0]?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
     expect(JSON.stringify(newSession?.systemPrompt)).toContain("你是远程 ACP 开发代理");
     const toolEvents = harness.reporter.events.filter((event) => event.kind === "tool_start" || event.kind === "tool_end");
     expect(toolEvents.map((event) => event.kind)).toEqual(["tool_start", "tool_end"]);
@@ -348,7 +602,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(artifact).toContain(`- ACP 会话：${record?.acpSessionId}`);
   });
 
-  test("falls back to a stdio MCP bridge for agents without mcpCapabilities.acp", async () => {
+  test("uses native stdio MCP bridge for local agents without mcpCapabilities.http", async () => {
     const harness = makeHarness();
     const env = baseEnv(harness, {
       MOCK_ACP_CALL_HOST_TOOLS: "1",
@@ -363,8 +617,129 @@ describe("ACP subagent runs with mock agent", () => {
     expect(completion?.summary).toContain("tools=[deepseek_search,mcp__chrome__navigate,contact_supervisor]");
     expect(completion?.summary).toContain("declared=[搜索结果:stdio]");
     expect(completion?.summary).toContain("supervisor=[消息已发送给父会话（非阻塞）]");
-    const newSession = readTrace(harness.tracePath).find((entry) => entry.event === "session/new");
-    expect(newSession?.mcpServers?.[0]).toMatchObject({ name: "bearbot-host", hasCommand: true, envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"] });
+    const trace = readTrace(harness.tracePath);
+    expect(trace.find((entry) => entry.event === "initialize")?.mcpCapabilities).toEqual({});
+    const newSession = trace.find((entry) => entry.event === "session/new");
+    expect(newSession?.mcpServers?.[0]).toMatchObject({
+      type: "stdio",
+      name: "bearbot-host",
+      command: process.execPath,
+      hasCommand: true,
+      envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"],
+    });
+    expect(newSession?.mcpServers?.[0]?.url).toBeUndefined();
+  });
+
+  test("uses SSH reverse forwarding with native HTTP MCP for remote agents advertising mcpCapabilities.http", async () => {
+    const harness = makeHarness();
+    const sshPath = writeFakeSsh(join(harness.workspace, ".."));
+    const sshLog = join(harness.workspace, "..", "ssh-log.ndjson");
+    const env = baseEnv(harness, {
+      MOCK_ACP_HTTP_MCP: "1",
+      MOCK_ACP_CALL_HOST_TOOLS: "1",
+      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "remote-http" }),
+      FAKE_SSH_LOG: sshLog,
+    });
+    const def = acpDefinition("remote-ssh-http", env, {
+      tools: ["deepseek_search"],
+      acp: {
+        command: sshPath,
+        args: ["dev@example.com", process.execPath, MOCK_AGENT],
+        cwd: null,
+        env,
+      },
+    });
+    const handle = beginRun(harness, def, "远程 SSH HTTP MCP 调用宿主工具");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("completed");
+    expect(completion?.summary).toContain("tools=[deepseek_search,contact_supervisor]");
+    expect(completion?.summary).toContain("declared=[搜索结果:remote-http]");
+    expect(completion?.summary).toContain("supervisor=[消息已发送给父会话（非阻塞）]");
+    expect(harness.toolCalls).toEqual([{ name: "deepseek_search", query: "remote-http" }]);
+
+    const trace = readTrace(harness.tracePath);
+    const newSession = trace.find((entry) => entry.event === "session/new");
+    expect(newSession?.mcpServers?.[0]).toMatchObject({ type: "http", name: "bearbot-host", hasBearerToken: true });
+    const remoteUrl = newSession?.mcpServers?.[0]?.url ?? "";
+    expect(remoteUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    const remotePort = Number(new URL(remoteUrl).port);
+    const sshLogs = readFileSync(sshLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { args: string[]; remotePort: number; localPort: number });
+    expect(sshLogs).toHaveLength(1);
+    expect(sshLogs[0]?.remotePort).toBe(remotePort);
+    expect(sshLogs[0]?.args.slice(0, 4)).toEqual([
+      "-R", `127.0.0.1:${remotePort}:127.0.0.1:${sshLogs[0]?.localPort}`,
+      "-o", "ExitOnForwardFailure=yes",
+    ]);
+  });
+
+  test("injects an executable node stdio MCP bridge over SSH when remote agent lacks HTTP MCP capability", async () => {
+    const harness = makeHarness();
+    const sshPath = writeFakeSsh(join(harness.workspace, ".."));
+    const sshLog = join(harness.workspace, "..", "ssh-log.ndjson");
+    const env = baseEnv(harness, {
+      MOCK_ACP_CALL_HOST_TOOLS: "1",
+      MOCK_ACP_CALL_TOOL: "deepseek_search",
+      MOCK_ACP_CALL_ARGS: JSON.stringify({ query: "remote-stdio" }),
+      FAKE_SSH_LOG: sshLog,
+    });
+    const def = acpDefinition("remote-ssh-stdio", env, {
+      tools: ["deepseek_search"],
+      acp: {
+        command: sshPath,
+        args: ["dev@example.com", process.execPath, MOCK_AGENT],
+        cwd: null,
+        env,
+      },
+    });
+    const handle = beginRun(harness, def, "远程 SSH stdio MCP 调用宿主工具");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("completed");
+    expect(completion?.summary).toContain("tools=[deepseek_search,contact_supervisor]");
+    expect(completion?.summary).toContain("declared=[搜索结果:remote-stdio]");
+    expect(completion?.summary).toContain("supervisor=[消息已发送给父会话（非阻塞）]");
+    expect(harness.toolCalls).toEqual([{ name: "deepseek_search", query: "remote-stdio" }]);
+
+    const trace = readTrace(harness.tracePath);
+    const newSession = trace.find((entry) => entry.event === "session/new");
+    expect(newSession?.mcpServers?.[0]).toMatchObject({
+      type: "stdio",
+      name: "bearbot-host",
+      command: "node",
+      hasInlineScript: true,
+      envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"],
+    });
+    const remoteUrl = newSession?.mcpServers?.[0]?.url;
+    expect(remoteUrl).toBeUndefined();
+    const sshLogs = readFileSync(sshLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { remotePort: number; localPort: number });
+    expect(sshLogs[0]?.remotePort).toBeGreaterThan(0);
+    expect(sshLogs[0]?.localPort).toBeGreaterThan(0);
+  });
+
+  test("fails clearly when SSH reverse forwarding cannot be established", async () => {
+    const harness = makeHarness();
+    const sshPath = writeFakeSsh(join(harness.workspace, ".."));
+    const env = baseEnv(harness, {
+      FAKE_SSH_FAIL_FORWARD: "1",
+    });
+    const def = acpDefinition("remote-ssh-fail", env, {
+      tools: ["deepseek_search"],
+      acp: {
+        command: sshPath,
+        args: ["dev@example.com", process.execPath, MOCK_AGENT],
+        cwd: null,
+        env,
+      },
+    });
+    const handle = beginRun(harness, def, "远程 SSH 反向转发失败测试");
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("failed");
+    expect(completion?.error).toContain("ACP 进程已退出");
+    expect(completion?.error).toContain("remote port forwarding failed");
+    expect(completion?.error).toContain("SSH 反向转发失败");
   });
 
   test("does not leak parent or definition env secrets and redacts stderr on failure", async () => {
@@ -463,7 +838,14 @@ describe("ACP subagent runs with mock agent", () => {
     expect(resumedRecord?.acpSessionId).toBe(timeoutRecord?.acpSessionId);
     expect(resumedRecord?.status).toBe("completed");
     const trace = readTrace(harness.tracePath);
-    expect(trace.some((entry) => entry.event === "session/resume")).toBe(true);
+    const resumeSession = trace.find((entry) => entry.event === "session/resume");
+    expect(resumeSession).toBeDefined();
+    expect(resumeSession?.mcpServers?.[0]).toMatchObject({
+      type: "stdio",
+      name: "bearbot-host",
+      hasCommand: true,
+      envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"],
+    });
     const resumePrompt = trace.filter((entry) => entry.event === "session/prompt").at(-1)?.text ?? "";
     expect(resumePrompt).toContain("<subagent-resume");
     expect(resumePrompt).toContain("原任务：HANG 等待超时的任务");
@@ -497,7 +879,9 @@ describe("ACP subagent runs with mock agent", () => {
     expect(loadedCompletion?.summary).not.toContain("REPLAY_SHOULD_BE_IGNORED");
     expect(loadedCompletion?.turns).toBeLessThanOrEqual(2);
     const traceAfterLoad = readTrace(harness.tracePath);
-    expect(traceAfterLoad.some((entry) => entry.event === "session/load")).toBe(true);
+    const loadSession = traceAfterLoad.find((entry) => entry.event === "session/load");
+    expect(loadSession).toBeDefined();
+    expect(loadSession?.mcpServers?.[0]).toMatchObject({ type: "stdio", name: "bearbot-host", hasCommand: true });
     expect(traceAfterLoad.filter((entry) => entry.event === "session/new").length).toBe(1);
 
     const freshEnv = baseEnv(harness);

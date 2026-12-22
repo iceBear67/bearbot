@@ -20,7 +20,16 @@ import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-se
 import { BUILTIN_TOOL_NAMES, FORBIDDEN_SUBAGENT_TOOLS, resolveSubagentTools, type SubagentDefinition } from "./definitions.ts";
 import { buildAcpFreshResumePrompt, statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
 import type { SubagentEvent, SubagentReporter } from "./report.ts";
-import { AcpClient, acpStopReasonError, resolveAcpSessionCwd, resolveAcpSpawnCwd, type AcpMcpServerDeclaration } from "./acp.ts";
+import {
+  AcpClient,
+  acpStopReasonError,
+  buildSshReverseForwardArgs,
+  isSshCommand,
+  pickRemoteForwardPort,
+  resolveAcpSessionCwd,
+  resolveAcpSpawnCwd,
+  type AcpMcpServerDeclaration,
+} from "./acp.ts";
 import { AcpHostToolset, createAcpHostTools } from "./acp-tools.ts";
 
 /** 与旧 bridge 的兜底一致：没有来源回合时把完成通知发到管理员 TG 私聊。 */
@@ -751,7 +760,7 @@ export class SubagentRun {
     }
     let client: AcpClient | null = null;
     let toolset: AcpHostToolset | null = null;
-    let bridgeClose: (() => void) | null = null;
+    let sshRemote = false;
     let finalText = "";
     let messageText = "";
     let currentMessageId: string | null = null;
@@ -889,27 +898,29 @@ export class SubagentRun {
       });
       toolset = new AcpHostToolset(hostTools, this.runId);
       this.acpHostToolset = toolset;
+      const hostServer = await toolset.start();
+      sshRemote = isSshCommand(acpConfig.command);
+      const remoteMcpPort = sshRemote ? pickRemoteForwardPort(hostServer.port) : null;
+      const spawnArgs = sshRemote && remoteMcpPort !== null
+        ? buildSshReverseForwardArgs(acpConfig.args, hostServer.port, remoteMcpPort)
+        : acpConfig.args;
       client = await AcpClient.connect({
         command: acpConfig.command,
-        args: acpConfig.args,
+        args: spawnArgs,
         cwd: spawnCwd,
         env: acpConfig.env,
         definitionEnv: acpConfig.env,
         onUpdate,
-        onMcpMessage: (params) => toolset!.handleAcpMcpMessage(params, this.abortController.signal),
       });
       this.acpClient = client;
       if (this.abortController.signal.aborted) throw new Error(this.stopError ?? "子代理已中止");
       const capabilities = await client.initialize(undefined, this.abortController.signal);
-      const useAcpMcp = capabilities.agentCapabilities?.mcpCapabilities?.acp === true;
-      let mcpServers: AcpMcpServerDeclaration[];
-      if (useAcpMcp) {
-        mcpServers = [{ type: "acp", name: toolset.serverName, serverId: toolset.serverId }];
-      } else {
-        const bridge = await toolset.startStdioBridge();
-        bridgeClose = bridge.close;
-        mcpServers = [bridge.declaration];
-      }
+      const supportsHttpMcp = capabilities.agentCapabilities?.mcpCapabilities?.http === true;
+      const mcpServers: AcpMcpServerDeclaration[] = toolset.mcpServers({
+        supportsHttp: supportsHttpMcp,
+        remote: sshRemote,
+        ...(remoteMcpPort === null ? {} : { remotePort: remoteMcpPort }),
+      });
       const systemPromptCap = capabilities.agentCapabilities?.sessionCapabilities?.systemPrompt;
       let systemPromptDecl: Record<string, unknown> | undefined;
       if (systemPromptCap && def.systemPrompt.trim() !== "") {
@@ -963,13 +974,15 @@ export class SubagentRun {
     } catch (error) {
       clearTimers();
       const status: Exclude<SubagentStatus, "running"> = this.stopKind ?? "failed";
-      const message = this.stopKind !== null
+      let message = this.stopKind !== null
         ? this.stopError ?? (error instanceof Error ? error.message : String(error))
         : error instanceof Error ? error.message : String(error);
+      if (sshRemote && /remote port forwarding failed/i.test(message)) {
+        message += "\n（SSH 反向转发失败：宿主 MCP 服务无法在远端监听；请确认远程 sshd 允许 TCP 转发且端口未被占用）";
+      }
       this.finish(status, { error: message, notify: !this.disposed && status !== "stopped" });
     } finally {
       clearTimers();
-      try { bridgeClose?.(); } catch { /* ignore */ }
       if (toolset) {
         try { await toolset.stop(); } catch { /* ignore */ }
       }

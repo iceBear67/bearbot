@@ -1,6 +1,6 @@
 # 远程 ACP 子代理开发、review 与反馈修复工作流
 
-`bearbot-subagent` 支持在子代理 markdown 定义里用 `transport: acp` 把任务交给外部 ACP agent。外部命令以 `spawn(argv)` 启动（不经过 shell），宿主通过 ACP 协议驱动会话，并用 MCP-over-ACP（agent 声明 `mcpCapabilities.acp`）或自动生成的 stdio MCP bridge 向远程 agent 暴露**仅限定义里 `tools` 明确声明的宿主侧工具**以及 `contact_supervisor`。
+`bearbot-subagent` 支持在子代理 markdown 定义里用 `transport: acp` 把任务交给外部 ACP agent。外部命令以 `spawn(argv)` 启动（不经过 shell），宿主通过 ACP 协议驱动会话，并按 ACP v1 原生的 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 声明向 agent 暴露**定义 `tools` 声明的宿主侧工具、按次 `extraTools` 追加的宿主侧工具**以及始终附带的 `contact_supervisor`。宿主工具只走 ACP 原生 `mcpServers`，不使用任何非标准旁路通道。
 
 ## 1. 定义远程开发与审查代理
 
@@ -42,8 +42,13 @@ timeoutMs: 3600000
 
 - `command` 与 `args` 分别作为 argv 传给 `spawn`，不拼 shell；`args` 必须是字符串数组。
 - `env` 只会在安全基线上追加（`PATH`、`HOME`、locale、`TMPDIR` 等），不会传递主进程里的其他环境变量，也不会出现在日志、通知或产物里；stderr/错误里的 `env` 值会自动脱敏。密钥不要写进 `command`/`args`，应放在 `env` 或外部命令自己的配置里。
-- ACP 子代理不会继承 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit` 等宿主内建工具（远程 agent 自带这些能力），也会强制剔除 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search`；`inheritTools: true` 与 `extraTools` 在 ACP 模式下被拒绝。
+- ACP 子代理不会继承 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit` 等宿主内建工具（远程 agent 自带这些能力），也会强制剔除 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search`；`inheritTools: true` 仍会被拒绝。`subagent` 工具的按次 `extraTools` 在 ACP 模式下与 pi 模式共用同一套选择器解析（精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>`），可追加宿主侧扩展/MCP 工具，仍受 `denyTools`、禁止工具列表与“不暴露宿主内建工具”约束。
 - 远程 agent 自己完成文件与命令操作；这里声明的宿主工具用于补充远程缺少的检索、MCP 等服务，`contact_supervisor` 始终可用（非阻塞通知父会话）。
+- 宿主工具以 ACP v1 原生 MCP 服务器声明提供（随 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 传入）：
+  - agent 在 `initialize` 声明 `agentCapabilities.mcpCapabilities.http: true` 时，声明 `{ "type": "http", "name": "bearbot-host", "url": "http://127.0.0.1:<端口>/mcp", "headers": [{ "name": "Authorization", "value": "Bearer <本次随机 token>" }] }`，宿主回环 HTTP 服务实现标准 MCP Streamable HTTP（`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`）。
+  - 未声明 HTTP 能力时按规范回退到所有 ACP agent 必须支持的 stdio：本地/同主机命令使用 `process.execPath` 运行扩展自带的 `acp-mcp-bridge.mjs`；`command` 是 `ssh`（或 `ssh.exe`）时，宿主自动给 ssh 追加 `-R 127.0.0.1:<远端随机端口>:127.0.0.1:<宿主本地端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（通过 `BEARBOT_ACP_MCP_URL` 指向远端回环端口的 `/rpc`），远程主机需要 `PATH` 中有 `node`（18+，提供全局 `fetch`；Claude Code ACP、Gemini CLI 等 Node 环境的 ACP agent 通常满足）。这样不依赖远程主机能访问宿主的脚本路径或本机回环端口。
+  - SSH 反向转发失败（端口被占用、sshd 禁止 TCP 转发等）时 ssh 因 `ExitOnForwardFailure=yes` 直接退出，运行会失败并在错误里带上 ssh stderr 与“SSH 反向转发失败”提示，不会静默缺少宿主工具。非 `ssh` 的远程包装命令（如 `sshpass`、`docker exec`）不会被自动改写，需自行保证其目标环境能访问声明的回环地址，或改为直接使用 `ssh`。
+- 真实 ACP agent 调研：ACP v1 规范规定所有 agent 必须支持 stdio MCP，HTTP 仅在 `mcpCapabilities.http` 为 `true` 时可用（SSE 已弃用，不使用）；Claude Code ACP（`@agentclientprotocol/claude-agent-acp`）接受 `session/new` 中客户端提供的 stdio/http MCP 服务器；Gemini CLI 的 ACP 模式当前声明 `mcpCapabilities.http/sse` 并接受会话 `mcpServers`，若使用不具备动态 `mcpServers` 的旧版本或其它 agent，需要把 MCP 服务器预置在 agent 自己的配置中（例如 Gemini 的 `settings.json`/`--allowed-mcp-server-names`），否则宿主工具不会出现在该 agent 的工具列表里。
 
 ## 2. 用 codemode 编排（不阻塞主会话）
 
@@ -100,7 +105,7 @@ text(result);
 
 ## 3. 协议与恢复限制
 
-- 宿主工具通道优先使用 ACP RFD 草案的 MCP-over-ACP（`agentCapabilities.mcpCapabilities.acp` 为 `true` 时，通过 `mcp/message` 传递 `tools/list`、`tools/call`）；不支持该能力的 ACP agent 会自动回退到 stdio MCP bridge（`session/new` 的 `mcpServers` 里包含本地 bridge 脚本命令）。stdio bridge 要求外部命令所在主机能执行本机 bridge 脚本路径；通过 ssh 连到远程主机时应使用支持 `mcpCapabilities.acp` 的 agent，或把宿主工具留在远程环境里（此时只用 `contact_supervisor` 的会话能力依赖 agent 的对应支持）。
+- 宿主工具通道只使用 ACP v1 原生 `mcpServers`（HTTP 或 stdio），每次 `session/new`/`session/load`/`session/resume` 都会重新声明；不支持的 agent→client 请求（包括任何非标准扩展方法）会按未知方法返回 `-32601`。
 - 远程 agent 的 `session/request_permission` 在无人值守后台里会自动选择 `allow_once`（其次 `allow_always`）；没有允许选项时返回 cancelled。
 - 超时或 `subagent_stop` 会发送 `session/cancel` 并结束子进程，状态记为 `timed_out` / `stopped`，保留元数据与 ACP 会话 id。
 - ACP 稳定协议不提供累计 token 统计，`totalTokens` 在 ACP 运行中保持 0；工具调用次数与轮次照常统计并上报 `/v1/subagents/event`。

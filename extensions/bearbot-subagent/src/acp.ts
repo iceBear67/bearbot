@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import readline from "node:readline";
 
 /** ACP 协议版本（协议 major 1）。 */
 export const ACP_PROTOCOL_VERSION = 1;
@@ -70,7 +70,7 @@ export interface AcpAgentCapabilities {
   agentCapabilities?: {
     loadSession?: boolean;
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
-    mcpCapabilities?: { http?: boolean; sse?: boolean; acp?: boolean };
+    mcpCapabilities?: { http?: boolean; sse?: boolean };
     sessionCapabilities?: {
       resume?: unknown;
       close?: unknown;
@@ -83,7 +83,44 @@ export interface AcpAgentCapabilities {
   authMethods?: Array<{ id?: string; name?: string; description?: string }>;
 }
 
-export type AcpMcpServerDeclaration = Record<string, unknown>;
+export interface AcpMcpStdioServerDeclaration {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+}
+
+export interface AcpMcpHttpServerDeclaration {
+  type: "http";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export type AcpMcpServerDeclaration = AcpMcpStdioServerDeclaration | AcpMcpHttpServerDeclaration;
+
+/** 只有直接通过 ssh/ssh.exe 启动的外部命令才自动注入反向转发参数（保持 argv，不经过 shell）。 */
+export function isSshCommand(command: string): boolean {
+  return /^ssh(?:\.exe)?$/i.test(basename(command));
+}
+
+/** 为 ssh 命令追加远端回环端口转发与失败即退出选项，保证宿主 MCP 服务可达且不会静默失效。 */
+export function buildSshReverseForwardArgs(args: readonly string[], localPort: number, remotePort: number): string[] {
+  return [
+    "-R", `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`,
+    "-o", "ExitOnForwardFailure=yes",
+    ...args,
+  ];
+}
+
+/** 远端回环端口：随机高位端口，避免与本机回环端口冲突。 */
+export function pickRemoteForwardPort(localPort: number): number {
+  let port = localPort;
+  while (port === localPort) {
+    port = 20000 + (randomBytes(2).readUInt16BE(0) % 40000);
+  }
+  return port;
+}
 
 export interface AcpClientOptions {
   command: string;
@@ -93,7 +130,6 @@ export interface AcpClientOptions {
   /** 定义声明的环境变量（用于 stderr 脱敏）。 */
   definitionEnv: Record<string, string>;
   onUpdate: (update: Record<string, unknown>, replaying: boolean) => void;
-  onMcpMessage?: (params: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>;
 }
 
 interface PendingRequest {
@@ -110,7 +146,8 @@ function textFromError(error: unknown): string {
 
 /**
  * ACP v1 over stdio 的最小客户端：spawn(argv) 启动外部 agent，按换行分隔的 JSON-RPC 2.0 通信，
- * 处理 session/update 通知、session/request_permission、MCP-over-ACP 宿主工具请求、退出与超时。
+ * 处理 session/update 通知、session/request_permission、退出与超时。宿主工具只通过 session 的
+ * 原生 mcpServers 声明暴露。
  */
 export class AcpClient {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -265,11 +302,6 @@ export class AcpClient {
     try {
       if (method === "session/request_permission") {
         respond(this.permissionOutcome(params));
-        return;
-      }
-      if (method === "mcp/message" && this.options.onMcpMessage) {
-        const outcome = await this.options.onMcpMessage(params, this.abortController.signal);
-        respond(outcome);
         return;
       }
       respondError(-32601, `Method not found: ${method}`);

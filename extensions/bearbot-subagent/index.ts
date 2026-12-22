@@ -54,8 +54,8 @@ const formatDefinition = (def: SubagentDefinition): string => {
     const envKeys = acp && Object.keys(acp.env).length > 0 ? `，env: ${Object.keys(acp.env).join(", ")}` : "";
     const cwd = acp?.cwd ?? "派发目录";
     const tools = def.tools && def.tools.length > 0
-      ? `宿主工具：${def.tools.join(", ")}（另附 contact_supervisor；远程 agent 自带文件/shell 能力）`
-      : "宿主工具：仅 contact_supervisor（远程 agent 自带文件/shell 能力）";
+      ? `宿主工具：${def.tools.join(", ")}（可再用 extraTools 按次追加，另附 contact_supervisor；远程 agent 自带文件/shell 能力）`
+      : "宿主工具：仅 contact_supervisor（可再用 extraTools 按次追加；远程 agent 自带文件/shell 能力）";
     const deny = def.denyTools.length > 0 ? `；禁止：${def.denyTools.join(", ")}` : "";
     const timeout = def.timeoutMs !== null ? `；超时：${formatTimeout(def.timeoutMs)}` : "";
     return `- ${def.name}：${def.description}\n  后端：ACP（${command}${args}，cwd: ${cwd}${envKeys}）；${tools}${deny}${timeout}`;
@@ -180,10 +180,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     // 同一进程内的父会话工具注册表：active 工具加 ctx.tools 可调用工具（含 deferred 的 mcp__* 工具）。
     const available = [...new Set([...active, ...ctx.tools.map((t) => t.name)])];
     if (def.transport === "acp") {
-      if (extraTools.length > 0) {
-        throw new Error(`ACP 子代理 ${def.name} 只暴露定义 tools 中明确声明的宿主侧工具，不支持 extraTools`);
-      }
-      const { tools: acpTools, unresolved } = resolveAcpHostToolsDetailed(def, available);
+      const { tools: acpTools, unresolved } = resolveAcpHostToolsDetailed(def, available, extraTools);
       if (unresolved.length > 0) {
         const hint = unresolved.some(isMcpToolSelector) ? "；MCP 工具形如 mcp__<server>__<tool>，请确认父会话已连接对应服务器" : "";
         throw new Error(`ACP 子代理 ${def.name} 的以下宿主工具选择器没有匹配到父会话工具注册表：${unresolved.join(", ")}${hint}`);
@@ -356,15 +353,15 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "派发子代理",
-    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（仅 pi 后端；ACP 后端只暴露定义明确声明的宿主工具与 contact_supervisor，会拒绝 extraTools），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
+    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。async 只能为 true（默认 true），传 false 会被拒绝。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
     promptSnippet: "派发、恢复与停止后台子代理（subagent、subagent_list、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
       "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
-      "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。ACP 后端不支持 extraTools。",
-      "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 中声明的宿主侧工具和 contact_supervisor；需要多阶段开发/审查/修复时在主会话用 codemode 分阶段派发，靠完成通知继续，不要轮询等待。",
+      "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加；ACP 后端同样支持，但不会暴露宿主内建读写/shell 工具）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
+      "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 声明的及 extraTools 按次追加的宿主侧工具和 contact_supervisor；需要多阶段开发/审查/修复时在主会话用 codemode 分阶段派发，靠完成通知继续，不要轮询等待。",
     ],
     parameters: Type.Object({
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
