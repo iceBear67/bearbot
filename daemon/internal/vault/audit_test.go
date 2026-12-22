@@ -145,10 +145,29 @@ func TestAuditStoreOpenWALAndPermissions(t *testing.T) {
 		}
 	}
 
+	t.Run("migrate credential-host primary key schema to append-only", func(t *testing.T) {
+		migPath := testDBPath(t, "cred-host-audit.db")
+		createRawDB(t, migPath,
+			`CREATE TABLE audit_hosts (credential TEXT NOT NULL, host TEXT NOT NULL, last_seen_at INTEGER NOT NULL, PRIMARY KEY (credential, host)) STRICT`,
+			`CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at)`,
+			`INSERT INTO audit_hosts (credential, host, last_seen_at) VALUES ('openai', 'api.openai.com', 1700000000)`)
+		migStore, err := OpenAuditStore(migPath, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatalf("OpenAuditStore cred-host migrate failed: %v", err)
+		}
+		defer migStore.Close()
+		if _, err := migStore.UpsertEvents([]AuditEvent{{Credential: "openai", Host: "api.openai.com"}}, time.Unix(1700000120, 0)); err != nil {
+			t.Fatalf("UpsertEvents after migration: %v", err)
+		}
+		entries, err := migStore.HostEntries()
+		if err != nil || len(entries) != 2 || entries[0].LastSeenAt != 1700000120 || entries[1].LastSeenAt != 1700000000 {
+			t.Fatalf("entries after migration = %v, %v", entries, err)
+		}
+	})
 	t.Run("non strict schema", func(t *testing.T) {
 		badPath := testDBPath(t, "bad-audit.db")
 		createRawDB(t, badPath,
-			`CREATE TABLE audit_hosts (credential TEXT NOT NULL, host TEXT NOT NULL, last_seen_at INTEGER NOT NULL, PRIMARY KEY (credential, host))`,
+			`CREATE TABLE audit_hosts (id INTEGER PRIMARY KEY, credential TEXT NOT NULL, host TEXT NOT NULL, last_seen_at INTEGER NOT NULL)`,
 			createAuditIndexSQL)
 		if _, err := OpenAuditStore(badPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
 			t.Fatal("OpenAuditStore accepted non-STRICT audit_hosts")
@@ -236,16 +255,16 @@ func TestAuditStoreUpsertHostsUniqueAndSorted(t *testing.T) {
 		t.Fatalf("a timestamp = %d", ts)
 	}
 	now2 := time.Unix(1700000300, 0)
-	if total, err = store.UpsertEvents([]AuditEvent{{Credential: "api", Host: "b.example.com"}}, now2); err != nil || total != 2 {
-		t.Fatalf("second upsert = %d, %v", total, err)
+	if total, err = store.UpsertEvents([]AuditEvent{{Credential: "api", Host: "b.example.com"}}, now2); err != nil || total != 3 {
+		t.Fatalf("second append = %d, %v", total, err)
 	}
-	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ?`, "api", "b.example.com").Scan(&ts); err != nil {
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ? ORDER BY id DESC LIMIT 1`, "api", "b.example.com").Scan(&ts); err != nil {
 		t.Fatal(err)
 	}
 	if ts != now2.Unix() {
-		t.Fatalf("b timestamp = %d", ts)
+		t.Fatalf("b latest timestamp = %d", ts)
 	}
-	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ?`, "api", "a.example.com").Scan(&ts); err != nil {
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ? ORDER BY id DESC LIMIT 1`, "api", "a.example.com").Scan(&ts); err != nil {
 		t.Fatal(err)
 	}
 	if ts != now1.Unix() {
@@ -257,7 +276,7 @@ func TestAuditStoreUpsertHostsUniqueAndSorted(t *testing.T) {
 	if _, err := store.UpsertEvents([]AuditEvent{{Credential: "", Host: "good.example.com"}}, now2); err == nil {
 		t.Fatal("empty credential accepted")
 	}
-	if count, err := store.Count(); err != nil || count != 2 {
+	if count, err := store.Count(); err != nil || count != 3 {
 		t.Fatalf("invalid batch partially wrote: count=%d, %v", count, err)
 	}
 }

@@ -19,10 +19,10 @@ const (
 	auditForceRows      = 100000
 	auditRetention      = 24 * time.Hour
 	createAuditHostsSQL = `CREATE TABLE audit_hosts (
+  id INTEGER PRIMARY KEY,
   credential TEXT NOT NULL,
   host TEXT NOT NULL,
-  last_seen_at INTEGER NOT NULL,
-  PRIMARY KEY (credential, host)
+  last_seen_at INTEGER NOT NULL
 ) STRICT`
 	createAuditIndexSQL = `CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at)`
 )
@@ -32,8 +32,9 @@ var (
 	auditInitSQLs       = []string{createAuditHostsSQL, createAuditIndexSQL}
 	auditExpectedSchema = map[string][]expectedColumn{
 		"audit_hosts": {
-			{name: "credential", typ: "TEXT", notNull: true, pk: 1},
-			{name: "host", typ: "TEXT", notNull: true, pk: 2},
+			{name: "id", typ: "INTEGER", notNull: false, pk: 1},
+			{name: "credential", typ: "TEXT", notNull: true},
+			{name: "host", typ: "TEXT", notNull: true},
 			{name: "last_seen_at", typ: "INTEGER", notNull: true},
 		},
 	}
@@ -93,16 +94,23 @@ func migrateAuditSchema(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("检查 audit_hosts 表结构失败：%w", err)
 	}
-	if len(cols) > 0 && !slices.Contains(cols, "credential") {
-		if err := execTx(db, "主机审计数据库迁移",
-			`DROP TABLE audit_hosts`,
-			createAuditHostsSQL,
-			createAuditIndexSQL,
-		); err != nil {
-			return err
-		}
+	if len(cols) == 0 || slices.Contains(cols, "id") {
+		return nil
 	}
-	return nil
+	if slices.Contains(cols, "credential") {
+		return execTx(db, "主机审计数据库迁移",
+			`ALTER TABLE audit_hosts RENAME TO audit_hosts_old`,
+			createAuditHostsSQL,
+			`INSERT INTO audit_hosts (credential, host, last_seen_at) SELECT credential, host, last_seen_at FROM audit_hosts_old ORDER BY last_seen_at ASC, credential ASC, host ASC`,
+			`DROP TABLE audit_hosts_old`,
+			createAuditIndexSQL,
+		)
+	}
+	return execTx(db, "主机审计数据库迁移",
+		`DROP TABLE audit_hosts`,
+		createAuditHostsSQL,
+		createAuditIndexSQL,
+	)
 }
 
 func (s *AuditStore) Close() error { return s.sqliteHandle.close("主机审计数据库") }
@@ -170,8 +178,7 @@ func (s *AuditStore) UpsertEvents(events []AuditEvent, now time.Time) (int64, er
 	err = s.withLocked("主机审计数据库", func() error {
 		if err := s.execTx("审计写入", func(tx *sql.Tx) error {
 			if len(normalized) > 0 {
-				stmt, err := tx.Prepare(`INSERT INTO audit_hosts (credential, host, last_seen_at) VALUES (?, ?, ?)
-					ON CONFLICT(credential, host) DO UPDATE SET last_seen_at = excluded.last_seen_at`)
+				stmt, err := tx.Prepare(`INSERT INTO audit_hosts (credential, host, last_seen_at) VALUES (?, ?, ?)`)
 				if err != nil {
 					return fmt.Errorf("准备审计写入语句失败：%w", err)
 				}
@@ -208,7 +215,7 @@ func (s *AuditStore) HostEntries() ([]HostEntry, error) {
 	var entries []HostEntry
 	err := s.withLocked("主机审计数据库", func() error {
 		var err error
-		entries, err = scanRows(s.db, `SELECT credential, host, last_seen_at FROM audit_hosts ORDER BY last_seen_at DESC, credential ASC, host ASC`, func(r *sql.Rows) (HostEntry, bool, error) {
+		entries, err = scanRows(s.db, `SELECT credential, host, last_seen_at FROM audit_hosts ORDER BY last_seen_at DESC, id DESC`, func(r *sql.Rows) (HostEntry, bool, error) {
 			var e HostEntry
 			err := r.Scan(&e.Credential, &e.Host, &e.LastSeenAt)
 			return e, true, err
@@ -315,8 +322,8 @@ func trimOldestTx(tx *sql.Tx) error {
 		return nil
 	}
 	if _, err := tx.Exec(
-		`DELETE FROM audit_hosts WHERE rowid IN (
-			SELECT rowid FROM audit_hosts ORDER BY last_seen_at ASC, rowid ASC LIMIT ?
+		`DELETE FROM audit_hosts WHERE id IN (
+			SELECT id FROM audit_hosts ORDER BY last_seen_at ASC, id ASC LIMIT ?
 		)`, total-auditKeepRows); err != nil {
 		return fmt.Errorf("删除最旧主机审计记录失败：%w", err)
 	}

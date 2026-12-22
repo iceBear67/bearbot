@@ -16,7 +16,7 @@ import (
 func auditHostTimestamp(t *testing.T, audit *AuditLog, host string) (int64, bool) {
 	t.Helper()
 	var ts int64
-	err := audit.store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, host).Scan(&ts)
+	err := audit.store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ? ORDER BY id DESC LIMIT 1`, host).Scan(&ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false
 	}

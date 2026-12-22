@@ -253,10 +253,10 @@ vault 记录经过容器的流量实际使用的主机名，用于管理员在�
 
 ```sql
 CREATE TABLE audit_hosts (
+  id INTEGER PRIMARY KEY,
   credential TEXT NOT NULL,
   host TEXT NOT NULL,
-  last_seen_at INTEGER NOT NULL,
-  PRIMARY KEY (credential, host)
+  last_seen_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at);

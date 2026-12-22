@@ -277,17 +277,34 @@ export const SecretsPage: React.FC = () => {
   }, [auditEntries, auditSearch]);
 
   const groupedAudit = useMemo(() => {
-    const map = new Map<string, { credential: string; latestAt: number; hosts: Array<{ host: string; lastSeenAt: number }> }>();
+    const map = new Map<
+      string,
+      { credential: string; latestAt: number; totalCount: number; hostsMap: Map<string, { host: string; lastSeenAt: number; count: number }> }
+    >();
     for (const entry of filteredAudit) {
       let group = map.get(entry.credential);
       if (!group) {
-        group = { credential: entry.credential, latestAt: entry.lastSeenAt, hosts: [] };
+        group = { credential: entry.credential, latestAt: entry.lastSeenAt, totalCount: 0, hostsMap: new Map() };
         map.set(entry.credential, group);
       }
+      group.totalCount += 1;
       if (entry.lastSeenAt > group.latestAt) group.latestAt = entry.lastSeenAt;
-      group.hosts.push({ host: entry.host, lastSeenAt: entry.lastSeenAt });
+      const existing = group.hostsMap.get(entry.host);
+      if (!existing) {
+        group.hostsMap.set(entry.host, { host: entry.host, lastSeenAt: entry.lastSeenAt, count: 1 });
+      } else {
+        existing.count += 1;
+        if (entry.lastSeenAt > existing.lastSeenAt) existing.lastSeenAt = entry.lastSeenAt;
+      }
     }
-    return Array.from(map.values()).sort((a, b) => b.latestAt - a.latestAt || a.credential.localeCompare(b.credential));
+    return Array.from(map.values())
+      .map((g) => ({
+        credential: g.credential,
+        latestAt: g.latestAt,
+        totalCount: g.totalCount,
+        hosts: Array.from(g.hostsMap.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt || a.host.localeCompare(b.host)),
+      }))
+      .sort((a, b) => b.latestAt - a.latestAt || a.credential.localeCompare(b.credential));
   }, [filteredAudit]);
 
   const distinctHostCount = useMemo(() => new Set(auditEntries.map((e) => e.host)).size, [auditEntries]);
@@ -347,7 +364,7 @@ export const SecretsPage: React.FC = () => {
                 label={auditStatus?.Accepting ? "接受上报" : "已暂停上报"}
               />
               <span>
-                共 {distinctCredCount} 个凭据、{distinctHostCount} 个域名（{auditEntries.length} 条记录）
+                共 {auditEntries.length} 条日志（{distinctCredCount} 个凭据、{distinctHostCount} 个域名）
               </span>
               {auditStatus?.LastCleanupError && <span className="text-rose-500">{auditStatus.LastCleanupError}</span>}
             </div>
@@ -435,7 +452,14 @@ export const SecretsPage: React.FC = () => {
                     <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
                       {group.hosts.map((item) => (
                         <div key={`${group.credential}:${item.host}`} className="flex items-center justify-between px-4 py-2 text-xs">
-                          <span className="font-mono text-slate-800 dark:text-slate-200">{item.host}</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-slate-800 dark:text-slate-200">{item.host}</span>
+                            {item.count > 1 && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                                {item.count} 次
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-[11px] text-slate-500">{formatTime(item.lastSeenAt * 1000)}</span>
                         </div>
                       ))}
@@ -462,8 +486,8 @@ export const SecretsPage: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    filteredAudit.map((entry) => (
-                      <tr key={`${entry.credential}:${entry.host}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    filteredAudit.map((entry, idx) => (
+                      <tr key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                         <td className="px-4 py-2.5 font-mono font-semibold">{entry.credential}</td>
                         <td className="px-4 py-2.5 font-mono">{entry.host}</td>
                         <td className="px-4 py-2.5 font-mono text-slate-500">{formatTime(entry.lastSeenAt * 1000)}</td>
