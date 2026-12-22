@@ -623,22 +623,16 @@ func (s *Supervisor) RecoverySessionEvents(incidentID string, limit int) ([]json
 	return readSessionJSONL(s.paths.RecoverySessionsDir, incidentID, limit)
 }
 
-func readSessionJSONL(dir, sessionID string, limit int) ([]json.RawMessage, error) {
+func findSessionJSONL(dir, sessionID string) (string, error) {
 	if sessionID == "" || strings.ContainsAny(sessionID, "/\\\x00") || strings.Contains(sessionID, "..") {
-		return []json.RawMessage{}, nil
-	}
-	if limit <= 0 {
-		limit = 200
-	}
-	if limit > 2000 {
-		limit = 2000
+		return "", nil
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []json.RawMessage{}, nil
+			return "", nil
 		}
-		return nil, err
+		return "", err
 	}
 	var matches []string
 	suffix := "_" + sessionID + ".jsonl"
@@ -653,10 +647,26 @@ func readSessionJSONL(dir, sessionID string, limit int) ([]json.RawMessage, erro
 		}
 	}
 	if len(matches) == 0 {
-		return []json.RawMessage{}, nil
+		return "", nil
 	}
 	sort.Strings(matches)
-	target := matches[len(matches)-1]
+	return matches[len(matches)-1], nil
+}
+
+func readSessionJSONL(dir, sessionID string, limit int) ([]json.RawMessage, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	target, err := findSessionJSONL(dir, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if target == "" {
+		return []json.RawMessage{}, nil
+	}
 	lines, err := proc.TailFile(target, limit)
 	if err != nil {
 		return nil, err

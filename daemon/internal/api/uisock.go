@@ -207,24 +207,48 @@ func (s *Server) UIHandler() http.Handler {
 
 	// --- Main Session & Agent Controls ---
 	mux.HandleFunc("GET /ctl/v1/session", s.uiJSON(func(r *http.Request) (any, error) {
-		limit := parseIntParam(r.URL.Query().Get("limit"), 200, 1, 2000)
+		q := r.URL.Query()
+		limit := parseIntParam(q.Get("limit"), agent.SessionEventsDefaultLimit, 1, agent.SessionEventsMaxLimit)
+		after, err := parseOptionalInt64Param(q.Get("after"))
+		if err != nil {
+			return nil, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
+		}
+		before, err := parseOptionalInt64Param(q.Get("before"))
+		if err != nil {
+			return nil, badRequest("before 必须是非负整数，收到 %q", q.Get("before"))
+		}
+		if after != nil && before != nil {
+			return nil, badRequest("after 与 before 不能同时指定")
+		}
 		status, err := s.Sup.Status(s.Ctx)
 		if err != nil {
 			return nil, err
 		}
-		events, err := s.Sup.SessionEvents("", limit)
+		page, err := s.Sup.SessionEventsPage(agent.SessionEventsQuery{
+			SessionID: q.Get("sessionId"),
+			Limit:     limit,
+			After:     after,
+			Before:    before,
+		})
 		if err != nil {
 			return nil, err
 		}
-		var live any
-		if s.Live != nil {
-			live = s.Live.Snapshot()
+		resp := map[string]any{
+			"status":      status,
+			"events":      page.Events,
+			"startOffset": page.StartOffset,
+			"nextOffset":  page.NextOffset,
+			"hasMore":     page.HasMore,
+			"reset":       page.Reset,
 		}
-		return map[string]any{
-			"status": status,
-			"live":   live,
-			"events": events,
-		}, nil
+		if q.Get("includeLive") != "0" || page.Reset {
+			var live any
+			if s.Live != nil {
+				live = s.Live.Snapshot()
+			}
+			resp["live"] = live
+		}
+		return resp, nil
 	}))
 	mux.HandleFunc("POST /ctl/v1/session/action", uiDecode(s, func(_ *http.Request, b struct {
 		Action       string `json:"action"`
@@ -839,6 +863,17 @@ func parseIntParam(raw string, def, minVal, maxVal int) int {
 		return def
 	}
 	return max(minVal, min(n, maxVal))
+}
+
+func parseOptionalInt64Param(raw string) (*int64, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return nil, errors.New("invalid int64")
+	}
+	return &v, nil
 }
 
 var _ = io.EOF

@@ -39,13 +39,27 @@ import {
   type SessionImage,
 } from "../components/session/parseSession";
 
-interface SessionData {
+interface SessionResponse {
+  status: AgentStatus;
+  live?: LiveSnapshot | null;
+  events: Array<Record<string, unknown>>;
+  startOffset: number;
+  nextOffset: number;
+  hasMore: boolean;
+  reset: boolean;
+}
+
+interface SessionState {
   status: AgentStatus;
   live: LiveSnapshot | null;
   events: Array<Record<string, unknown>>;
+  startOffset: number;
+  nextOffset: number;
+  hasMore: boolean;
 }
 
-const LIMIT_STEPS = [300, 600, 1200, 2000] as const;
+const INITIAL_LIMIT = 60;
+const INCREMENTAL_LIMIT = 120;
 
 function applyLiveEvent(prev: LiveSnapshot | null, item: LiveEvent): LiveSnapshot {
   const base: LiveSnapshot = prev
@@ -169,8 +183,7 @@ function applyLiveEvent(prev: LiveSnapshot | null, item: LiveEvent): LiveSnapsho
 }
 
 export const SessionPage: React.FC = () => {
-  const [data, setData] = useState<SessionData | null>(null);
-  const [limit, setLimit] = useState<number>(LIMIT_STEPS[0]);
+  const [data, setData] = useState<SessionState | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now());
@@ -187,26 +200,128 @@ export const SessionPage: React.FC = () => {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
-  const limitRef = useRef(limit);
+  const sessionIdRef = useRef("");
+  const startOffsetRef = useRef(0);
+  const nextOffsetRef = useRef(0);
+  const initializedRef = useRef(false);
+  const fullLoadInFlightRef = useRef(false);
+  const epochRef = useRef(0);
+  const syncIdRef = useRef(0);
+  const syncInFlightRef = useRef(false);
+  const syncPendingRef = useRef<{ includeLive: boolean } | null>(null);
   const syncTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    limitRef.current = limit;
-  }, [limit]);
-
-  const load = useCallback(async (targetLimit?: number, silent = false) => {
-    const reqLimit = targetLimit ?? limitRef.current;
+  const loadFull = useCallback(async (silent = false) => {
+    const epoch = ++epochRef.current;
+    fullLoadInFlightRef.current = true;
+    syncInFlightRef.current = false;
+    syncPendingRef.current = null;
     if (!silent) setRefreshing(true);
     try {
-      const res = await apiRequest<SessionData>(`/session?limit=${reqLimit}`);
-      setData(res);
+      const res = await apiRequest<SessionResponse>(`/session?limit=${INITIAL_LIMIT}`);
+      if (epoch !== epochRef.current) return;
+      initializedRef.current = true;
+      sessionIdRef.current = res.status.sessionId ?? "";
+      startOffsetRef.current = res.startOffset;
+      nextOffsetRef.current = res.nextOffset;
+      setData({
+        status: res.status,
+        live: res.live ?? null,
+        events: res.events ?? [],
+        startOffset: res.startOffset,
+        nextOffset: res.nextOffset,
+        hasMore: res.hasMore,
+      });
       setError(null);
     } catch (e) {
+      if (epoch !== epochRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (!silent) setRefreshing(false);
+      if (epoch === epochRef.current) {
+        fullLoadInFlightRef.current = false;
+        if (!silent) setRefreshing(false);
+      }
     }
   }, []);
+
+  const syncIncremental = useCallback(
+    async (silent = true, includeLive = false) => {
+      if (!initializedRef.current) {
+        if (!fullLoadInFlightRef.current) {
+          await loadFull(silent);
+        }
+        return;
+      }
+      if (syncInFlightRef.current) {
+        syncPendingRef.current = {
+          includeLive: Boolean(syncPendingRef.current?.includeLive || includeLive),
+        };
+        return;
+      }
+
+      const epoch = epochRef.current;
+      const mySyncId = ++syncIdRef.current;
+      const reqAfter = nextOffsetRef.current;
+      const reqSessionId = sessionIdRef.current;
+      syncInFlightRef.current = true;
+      if (!silent) setRefreshing(true);
+
+      try {
+        const params = new URLSearchParams({
+          limit: String(INCREMENTAL_LIMIT),
+          after: String(reqAfter),
+        });
+        if (reqSessionId) params.set("sessionId", reqSessionId);
+        if (!includeLive) params.set("includeLive", "0");
+
+        const res = await apiRequest<SessionResponse>(`/session?${params.toString()}`);
+        if (epoch !== epochRef.current) return;
+
+        if (res.reset) {
+          sessionIdRef.current = res.status.sessionId ?? "";
+          startOffsetRef.current = res.startOffset;
+          nextOffsetRef.current = res.nextOffset;
+          setData((prev) => ({
+            status: res.status,
+            live: res.live !== undefined ? res.live : (prev?.live ?? null),
+            events: res.events ?? [],
+            startOffset: res.startOffset,
+            nextOffset: res.nextOffset,
+            hasMore: res.hasMore,
+          }));
+        } else if (reqAfter === nextOffsetRef.current && reqSessionId === sessionIdRef.current) {
+          sessionIdRef.current = res.status.sessionId ?? reqSessionId;
+          nextOffsetRef.current = res.nextOffset;
+          const incoming = res.events ?? [];
+          setData((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              status: res.status,
+              live: includeLive && res.live !== undefined ? res.live : prev.live,
+              events: incoming.length > 0 ? [...prev.events, ...incoming] : prev.events,
+              nextOffset: res.nextOffset,
+            };
+          });
+        }
+        setError(null);
+      } catch (e) {
+        if (epoch !== epochRef.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (syncIdRef.current === mySyncId) {
+          syncInFlightRef.current = false;
+        }
+        if (!silent) setRefreshing(false);
+        if (epoch === epochRef.current && syncPendingRef.current !== null) {
+          const pending = syncPendingRef.current;
+          syncPendingRef.current = null;
+          void syncIncremental(true, pending.includeLive);
+        }
+      }
+    },
+    [loadFull],
+  );
 
   const scheduleSync = useCallback(() => {
     if (syncTimerRef.current !== null) {
@@ -214,25 +329,27 @@ export const SessionPage: React.FC = () => {
     }
     syncTimerRef.current = window.setTimeout(() => {
       syncTimerRef.current = null;
-      void load(limitRef.current, true);
+      void syncIncremental(true, false);
     }, 260);
-  }, [load]);
+  }, [syncIncremental]);
 
   useEffect(() => {
-    void load(LIMIT_STEPS[0], false);
+    void loadFull(false);
     const timer = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => {
+      epochRef.current += 1;
+      syncPendingRef.current = null;
       window.clearInterval(timer);
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
       }
     };
-  }, [load]);
+  }, [loadFull]);
 
   useWSReconnect(
     useCallback(() => {
-      void load(limitRef.current, true);
-    }, [load]),
+      void syncIncremental(true, true);
+    }, [syncIncremental]),
   );
 
   const onSessionEvent = useCallback(
@@ -376,21 +493,63 @@ export const SessionPage: React.FC = () => {
   ]);
 
   const handleLoadEarlier = async () => {
-    const nextIdx = LIMIT_STEPS.findIndex((x) => x > limit);
-    if (nextIdx < 0 || loadingMore) return;
-    const nextLimit = LIMIT_STEPS[nextIdx];
+    const reqBefore = startOffsetRef.current;
+    if (!data?.hasMore || loadingMore || reqBefore <= 0) return;
+    const epoch = epochRef.current;
+    const reqSessionId = sessionIdRef.current;
     const el = scrollRef.current;
     const prevHeight = el?.scrollHeight ?? 0;
     setLoadingMore(true);
     autoFollowRef.current = false;
     try {
-      setLimit(nextLimit);
-      await load(nextLimit, true);
-      window.requestAnimationFrame(() => {
-        if (el) {
-          el.scrollTop = Math.max(0, el.scrollHeight - prevHeight);
-        }
+      const params = new URLSearchParams({
+        limit: String(INITIAL_LIMIT),
+        before: String(reqBefore),
+        includeLive: "0",
       });
+      if (reqSessionId) params.set("sessionId", reqSessionId);
+
+      const res = await apiRequest<SessionResponse>(`/session?${params.toString()}`);
+      if (epoch !== epochRef.current) return;
+
+      if (res.reset) {
+        epochRef.current += 1;
+        syncInFlightRef.current = false;
+        syncPendingRef.current = null;
+        sessionIdRef.current = res.status.sessionId ?? "";
+        startOffsetRef.current = res.startOffset;
+        nextOffsetRef.current = res.nextOffset;
+        setData((prev) => ({
+          status: res.status,
+          live: res.live !== undefined ? res.live : (prev?.live ?? null),
+          events: res.events ?? [],
+          startOffset: res.startOffset,
+          nextOffset: res.nextOffset,
+          hasMore: res.hasMore,
+        }));
+      } else if (reqBefore === startOffsetRef.current && reqSessionId === sessionIdRef.current) {
+        startOffsetRef.current = res.startOffset;
+        const older = res.events ?? [];
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            status: res.status,
+            events: older.length > 0 ? [...older, ...prev.events] : prev.events,
+            startOffset: res.startOffset,
+            hasMore: res.hasMore,
+          };
+        });
+        window.requestAnimationFrame(() => {
+          if (el) {
+            el.scrollTop = Math.max(0, el.scrollHeight - prevHeight);
+          }
+        });
+      }
+      setError(null);
+    } catch (e) {
+      if (epoch !== epochRef.current) return;
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoadingMore(false);
     }
@@ -427,10 +586,11 @@ export const SessionPage: React.FC = () => {
       setModal(null);
       setCompactInstructions("");
       if (modal === "new") {
-        setLimit(LIMIT_STEPS[0]);
         autoFollowRef.current = true;
+        void loadFull(true);
+      } else {
+        void syncIncremental(true, true);
       }
-      void load(modal === "new" ? LIMIT_STEPS[0] : limitRef.current, true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -440,7 +600,7 @@ export const SessionPage: React.FC = () => {
 
   const ctxPercent = live?.context?.percent ?? 0;
   const activeToolElapsed = live?.activeTool ? Math.max(0, nowMs - live.activeTool.startedAt) : 0;
-  const canLoadEarlier = !parsed.hasSessionHeader && (data?.events.length ?? 0) >= limit && limit < LIMIT_STEPS[LIMIT_STEPS.length - 1];
+  const canLoadEarlier = Boolean(data?.hasMore);
   const modelText = live?.provider ? `${live.provider}/${live.modelId}` : live?.modelId || "未选择模型";
 
   const liveStatusLine = useMemo(() => {
@@ -706,7 +866,7 @@ export const SessionPage: React.FC = () => {
                   <button
                     type="button"
                     disabled={refreshing}
-                    onClick={() => void load(limitRef.current, false)}
+                    onClick={() => void syncIncremental(false, true)}
                     className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 px-3 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />

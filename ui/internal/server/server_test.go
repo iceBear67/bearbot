@@ -1,6 +1,7 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -248,5 +249,84 @@ func TestRoutingRedirectCSRFAndWebSocketRevocation(t *testing.T) {
 	}
 	if !strings.Contains(string(msgBytes), "ping_test") {
 		t.Fatalf("unexpected ws message: %s", msgBytes)
+	}
+}
+
+func TestProxyGzipCompression(t *testing.T) {
+	largeText := strings.Repeat("session-event-payload-", 200)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ctl/v1/session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"events": []map[string]string{{"text": largeText}}})
+	})
+	mux.HandleFunc("POST /ctl/v1/vault/credentials/secret/reveal", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"name": "secret", "secret": largeText})
+	})
+
+	sock := startTestDaemonCtl(t, mux)
+	srv := New(Options{
+		BaseURL:    "http://localhost:18080",
+		SessionTTL: time.Hour,
+		Ctl:        ctlclient.New(sock),
+	})
+	token, _ := srv.sessions.Create("pk-gzip-test", "TestBrowser")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	rawClient := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
+
+	// Normal large JSON endpoint is gzip-compressed when client accepts gzip
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/ui/api/v1/session?limit=60", nil)
+	req.AddCookie(&http.Cookie{Name: "bbui_session", Value: token})
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	resp, err := rawClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /session = %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		resp.Body.Close()
+		t.Fatalf("gzip reader: %v", err)
+	}
+	decoded, err := io.ReadAll(gz)
+	gz.Close()
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	if !strings.Contains(string(decoded), largeText) {
+		t.Fatalf("decoded gzip payload missing expected text")
+	}
+
+	// Sensitive noStore endpoint (credential reveal) is never gzip-compressed
+	revealReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/api/v1/vault/credentials/secret/reveal", strings.NewReader("{}"))
+	revealReq.AddCookie(&http.Cookie{Name: "bbui_session", Value: token})
+	revealReq.Header.Set("Accept-Encoding", "gzip")
+	revealReq.Header.Set("X-Bearbot-UI", "1")
+	revealReq.Header.Set("Origin", "http://localhost:18080")
+	revealResp, err := rawClient.Do(revealReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revealBody, _ := io.ReadAll(revealResp.Body)
+	revealResp.Body.Close()
+	if revealResp.StatusCode != http.StatusOK {
+		t.Fatalf("reveal = %d %s", revealResp.StatusCode, revealBody)
+	}
+	if got := revealResp.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("sensitive endpoint Content-Encoding = %q, want empty", got)
+	}
+	if got := revealResp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("sensitive endpoint Cache-Control = %q, want no-store", got)
+	}
+	if !strings.Contains(string(revealBody), largeText) {
+		t.Fatalf("reveal body missing expected text")
 	}
 }
