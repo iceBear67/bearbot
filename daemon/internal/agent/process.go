@@ -55,16 +55,18 @@ func (ap *agentProc) markReady() { ap.readyOnce.Do(func() { close(ap.readyCh) })
 
 func (ap *agentProc) onEvent(ev pirpc.Event) {
 	s := ap.s
+	switch ev.Type {
+	case "agent_start":
+		ap.setBusy(true)
+	case "agent_settled":
+		ap.setBusy(false)
+	}
 	if ev.RPCLogged() {
 		if _, err := s.rpcLog.Write(append(ev.LogRecord(), '\n')); err != nil {
 			s.log.Error("write rpc-events.jsonl", "err", err)
 		}
 	}
 	switch ev.Type {
-	case "agent_start":
-		ap.setBusy(true)
-	case "agent_settled":
-		ap.setBusy(false)
 	case "extension_error":
 		x, ok := ev.ExtensionError()
 		if !ok {
