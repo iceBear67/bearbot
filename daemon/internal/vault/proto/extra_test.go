@@ -19,7 +19,7 @@ func TestLocalAcceptEncodingConvergence(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "accept-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "accept", Secret: secret, Dummy: dummy, Hosts: []string{"accept.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "accept", Secret: secret, Dummy: dummy, Hosts: []string{"accept.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	var mu sync.Mutex
@@ -67,7 +67,7 @@ func TestLocalAcceptEncodingZeroQualityForms(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "accept-q0-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "acceptq0", Secret: secret, Dummy: dummy, Hosts: []string{"acceptq0.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "acceptq0", Secret: secret, Dummy: dummy, Hosts: []string{"acceptq0.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	var mu sync.Mutex
@@ -112,8 +112,8 @@ func TestLocalKeepAliveConnectionUsesNewSnapshotPerRequest(t *testing.T) {
 	pki := newTestPKI(t)
 	dummy1 := mustDummy(t)
 	dummy2 := mustDummy(t)
-	snap1 := mustSnapshot(t, 1, vault.Credential{Name: "c", Secret: "secret-one", Dummy: dummy1, Hosts: []string{"keep.example.test"}, ApplyToHTTP: true})
-	snap2 := mustSnapshot(t, 2, vault.Credential{Name: "c", Secret: "secret-two", Dummy: dummy2, Hosts: []string{"keep.example.test"}, ApplyToHTTP: true})
+	snap1 := mustSnapshot(t, 1, vault.Credential{Name: "c", Secret: "secret-one", Dummy: dummy1, Hosts: []string{"keep.example.test"}, ApplyToHTTP: true, CleanResponse: true})
+	snap2 := mustSnapshot(t, 2, vault.Credential{Name: "c", Secret: "secret-two", Dummy: dummy2, Hosts: []string{"keep.example.test"}, ApplyToHTTP: true, CleanResponse: true})
 
 	var mu sync.Mutex
 	var current = snap1
@@ -291,7 +291,7 @@ func TestLocalLongSecretResponseCleaning(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := strings.Repeat("S", 70000) + "-tail"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "long", Secret: secret, Dummy: dummy, Hosts: []string{"long.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "long", Secret: secret, Dummy: dummy, Hosts: []string{"long.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	plain := "pre-" + secret + "-post"
 	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +322,7 @@ func TestLocalResponseMD5DigestHeadersRemovedWhenCleaned(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "digest-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "dig", Secret: secret, Dummy: dummy, Hosts: []string{"dig.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "dig", Secret: secret, Dummy: dummy, Hosts: []string{"dig.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-MD5", "abc")

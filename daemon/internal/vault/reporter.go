@@ -23,8 +23,8 @@ type AuditReporterOptions struct {
 	Now                  func() time.Time
 	RetryInitial         time.Duration
 	RetryMax             time.Duration
-	Report               func(ctx context.Context, hosts []string) error
-	ReportWithGeneration func(ctx context.Context, hosts []string, generation uint64) error
+	Report               func(ctx context.Context, events []AuditEvent) error
+	ReportWithGeneration func(ctx context.Context, events []AuditEvent, generation uint64) error
 	InitialGeneration    uint64
 }
 
@@ -32,8 +32,8 @@ type AuditReporter struct {
 	opts AuditReporterOptions
 
 	mu           sync.Mutex
-	lru          *simplelru.LRU[string, time.Time]
-	queue        []string
+	lru          *simplelru.LRU[AuditEvent, time.Time]
+	queue        []AuditEvent
 	generation   uint64
 	closed       bool
 	inflight     context.CancelFunc
@@ -59,7 +59,7 @@ func NewAuditReporter(opts AuditReporterOptions) (*AuditReporter, error) {
 		opts.RetryMax = defaultAuditRetryMax
 	}
 	opts.RetryMax = max(opts.RetryMax, opts.RetryInitial)
-	lruCache, err := simplelru.NewLRU[string, time.Time](auditLRUCapacity, nil)
+	lruCache, err := simplelru.NewLRU[AuditEvent, time.Time](auditLRUCapacity, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -81,20 +81,24 @@ func notifyChannel(ch chan struct{}) {
 	}
 }
 
-func (r *AuditReporter) Observe(host string) {
+func (r *AuditReporter) Observe(credential, host string) {
+	if !validNonControl(credential) {
+		return
+	}
 	normalized, err := NormalizeHost(host)
 	if err != nil {
 		return
 	}
+	key := AuditEvent{Credential: credential, Host: normalized}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return
 	}
 	now, enqueued := r.opts.Now(), false
-	if last, ok := r.lru.Get(normalized); !ok || now.Sub(last) >= auditRefreshInterval {
-		r.lru.Add(normalized, now)
-		r.queue = append(r.queue, normalized)
+	if last, ok := r.lru.Get(key); !ok || now.Sub(last) >= auditRefreshInterval {
+		r.lru.Add(key, now)
+		r.queue = append(r.queue, key)
 		if len(r.queue) > auditQueueCapacity {
 			r.queue = append(r.queue[:0], r.queue[len(r.queue)-auditQueueCapacity:]...)
 		}
@@ -106,22 +110,22 @@ func (r *AuditReporter) Observe(host string) {
 	}
 }
 
-func (r *AuditReporter) takeBatchLocked() ([]string, uint64) {
+func (r *AuditReporter) takeBatchLocked() ([]AuditEvent, uint64) {
 	n := min(len(r.queue), auditBatchSize)
-	batch := append([]string(nil), r.queue[:n]...)
+	batch := append([]AuditEvent(nil), r.queue[:n]...)
 	remaining := copy(r.queue, r.queue[n:])
 	clear(r.queue[remaining:])
 	r.queue = r.queue[:remaining]
 	return batch, r.generation
 }
 
-func (r *AuditReporter) requeueFailed(hosts []string, generation uint64) bool {
+func (r *AuditReporter) requeueFailed(events []AuditEvent, generation uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || generation != r.generation {
 		return false
 	}
-	combined := append(append(make([]string, 0, len(hosts)+len(r.queue)), hosts...), r.queue...)
+	combined := append(append(make([]AuditEvent, 0, len(events)+len(r.queue)), events...), r.queue...)
 	if len(combined) > auditQueueCapacity {
 		combined = combined[len(combined)-auditQueueCapacity:]
 	}
@@ -217,7 +221,7 @@ func (r *AuditReporter) loop() {
 			}
 			continue
 		}
-		hosts, generation := r.takeBatchLocked()
+		events, generation := r.takeBatchLocked()
 		ctx, cancel := context.WithTimeout(r.rootCtx, auditReportTimeout)
 		inflightDone := make(chan struct{})
 		r.inflight, r.inflightDone = cancel, inflightDone
@@ -225,9 +229,9 @@ func (r *AuditReporter) loop() {
 
 		var err error
 		if r.opts.ReportWithGeneration != nil {
-			err = r.opts.ReportWithGeneration(ctx, hosts, generation)
+			err = r.opts.ReportWithGeneration(ctx, events, generation)
 		} else {
-			err = r.opts.Report(ctx, hosts)
+			err = r.opts.Report(ctx, events)
 		}
 		cancel()
 
@@ -239,7 +243,7 @@ func (r *AuditReporter) loop() {
 		if closed {
 			return
 		}
-		if err == nil || !r.requeueFailed(hosts, generation) {
+		if err == nil || !r.requeueFailed(events, generation) {
 			backoff = r.opts.RetryInitial
 			continue
 		}

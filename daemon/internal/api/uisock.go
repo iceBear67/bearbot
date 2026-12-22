@@ -356,16 +356,17 @@ func (s *Server) UIHandler() http.Handler {
 	mux.HandleFunc("POST /ctl/v1/vault/credentials", uiDecode(s, func(_ *http.Request, b struct {
 		Name         string   `json:"name"`
 		Secret       string   `json:"secret"`
-		Hosts        []string `json:"hosts"`
-		PathPrefixes []string `json:"pathPrefixes"`
-		Placements   []string `json:"placements"`
-		ApplyToHTTP  bool     `json:"applyToHttp"`
+		Hosts         []string `json:"hosts"`
+		PathPrefixes  []string `json:"pathPrefixes"`
+		Placements    []string `json:"placements"`
+		ApplyToHTTP   bool     `json:"applyToHttp"`
+		CleanResponse bool     `json:"cleanResponse"`
 	}) (any, error) {
 		m, err := s.vaultManager()
 		if err != nil {
 			return nil, err
 		}
-		res, err := m.Add(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+		res, err := m.AddWithOptions(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
 		if err != nil {
 			return nil, &agent.UserError{Err: err}
 		}
@@ -373,16 +374,17 @@ func (s *Server) UIHandler() http.Handler {
 		return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
 	}))
 	mux.HandleFunc("PUT /ctl/v1/vault/credentials/{name}", uiDecode(s, func(r *http.Request, b struct {
-		Hosts        *[]string `json:"hosts"`
-		PathPrefixes *[]string `json:"pathPrefixes"`
-		Placements   *[]string `json:"placements"`
-		ApplyToHTTP  *bool     `json:"applyToHttp"`
+		Hosts         *[]string `json:"hosts"`
+		PathPrefixes  *[]string `json:"pathPrefixes"`
+		Placements    *[]string `json:"placements"`
+		ApplyToHTTP   *bool     `json:"applyToHttp"`
+		CleanResponse *bool     `json:"cleanResponse"`
 	}) (any, error) {
 		m, err := s.vaultManager()
 		if err != nil {
 			return nil, err
 		}
-		res, err := m.UpdateFields(r.PathValue("name"), b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+		res, err := m.UpdateFieldsWithOptions(r.PathValue("name"), b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
 		if err != nil {
 			return nil, &agent.UserError{Err: err}
 		}

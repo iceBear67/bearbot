@@ -141,12 +141,12 @@ func startTLSHTTPUpstream(t *testing.T, pki *testPKI, hosts []string, nextProtos
 	return &testUpstream{addr: addr, server: srv, listener: ln}
 }
 
-func newProxyForTest(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string)) (*Server, *x509.CertPool) {
+func newProxyForTest(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string)) (*Server, *x509.CertPool) {
 	srv, roots, _ := newProxyForTestWithCA(t, pki, snap, audit, nil)
 	return srv, roots
 }
 
-func newProxyForTestWithOptions(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string), opts Options) (*Server, *x509.CertPool, *CA) {
+func newProxyForTestWithOptions(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string), opts Options) (*Server, *x509.CertPool, *CA) {
 	certPEM, keyPEM, err := GenerateCA()
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func newProxyForTestWithOptions(t *testing.T, pki *testPKI, snap *vault.Snapshot
 	return srv, proxyRoots, ca
 }
 
-func newProxyForTestWithCA(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string), opts *Options) (*Server, *x509.CertPool, *CA) {
+func newProxyForTestWithCA(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string), opts *Options) (*Server, *x509.CertPool, *CA) {
 	var o Options
 	if opts != nil {
 		o = *opts
@@ -186,7 +186,7 @@ func newProxyForTestWithCA(t *testing.T, pki *testPKI, snap *vault.Snapshot, aud
 	return newProxyForTestWithOptions(t, pki, snap, audit, o)
 }
 
-func newProxyWithSnapshotFunc(t *testing.T, pki *testPKI, snapshot func() *vault.Snapshot, audit func(string), opts Options) (*Server, *x509.CertPool, *CA) {
+func newProxyWithSnapshotFunc(t *testing.T, pki *testPKI, snapshot func() *vault.Snapshot, audit func(string, string), opts Options) (*Server, *x509.CertPool, *CA) {
 	t.Helper()
 	certPEM, keyPEM, err := GenerateCA()
 	if err != nil {

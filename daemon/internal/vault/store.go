@@ -28,7 +28,8 @@ const (
   path_prefixes TEXT NOT NULL,
   placements TEXT NOT NULL,
   apply_to_http INTEGER NOT NULL DEFAULT 0 CHECK (apply_to_http IN (0, 1)),
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  clean_response INTEGER NOT NULL DEFAULT 0 CHECK (clean_response IN (0, 1))
 ) STRICT`
 	createCredentialHostsSQL = `CREATE TABLE credential_hosts (
   credential TEXT NOT NULL REFERENCES credentials(name) ON DELETE CASCADE,
@@ -56,6 +57,7 @@ var (
 			{name: "placements", typ: "TEXT", notNull: true},
 			{name: "apply_to_http", typ: "INTEGER", notNull: true, defaultVal: "0"},
 			{name: "updated_at", typ: "INTEGER", notNull: true},
+			{name: "clean_response", typ: "INTEGER", notNull: true, defaultVal: "0"},
 		},
 		tableCredentialHosts: {
 			{name: "credential", typ: "TEXT", notNull: true, pk: 1},
@@ -82,6 +84,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 			return err
 		}
 		s = &Store{sqliteHandle: sqliteHandle{db: db, path: path, skipOwnerCheck: opts.SkipOwnerCheck}}
+		if err := s.migrateSchema(); err != nil {
+			return err
+		}
 		if err := s.validateSchema(); err != nil {
 			return err
 		}
@@ -93,6 +98,27 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	}
 	s.db = db
 	return s, nil
+}
+
+func (s *Store) migrateSchema() error {
+	cols, err := scanRows(s.db, "PRAGMA table_info("+quoteSQLiteIdent(tableCredentials)+")", func(r *sql.Rows) (string, bool, error) {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		err := r.Scan(&cid, &name, &typ, &notNull, &dflt, &pk)
+		return name, true, err
+	})
+	if err != nil {
+		return fmt.Errorf("检查 credentials 表结构失败：%w", err)
+	}
+	if len(cols) > 0 && !slices.Contains(cols, "clean_response") {
+		if err := execTx(s.db, "凭据数据库迁移",
+			`ALTER TABLE credentials ADD COLUMN clean_response INTEGER NOT NULL DEFAULT 0 CHECK (clean_response IN (0, 1))`,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) validateSchema() error {
@@ -127,9 +153,14 @@ func (s *Store) validateSchema() error {
 	}
 	checkName := "__vault_schema_check_" + dummy[len(DummyPrefix):len(DummyPrefix)+8]
 	if _, err := tx.Exec(
-		`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, updated_at)
-		 VALUES (?, '', ?, '[]', '[]', 2, 0)`, checkName, dummy); err == nil {
+		`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at)
+		 VALUES (?, '', ?, '[]', '[]', 2, 0, 0)`, checkName, dummy); err == nil {
 		return errors.New("credentials.apply_to_http 缺少 CHECK 约束")
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at)
+		 VALUES (?, '', ?, '[]', '[]', 0, 2, 0)`, checkName, dummy); err == nil {
+		return errors.New("credentials.clean_response 缺少 CHECK 约束")
 	}
 	return nil
 }
@@ -202,18 +233,22 @@ func loadSnapshotTx(tx *sql.Tx) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	creds, err := scanRows(tx, `SELECT name, secret, dummy, path_prefixes, placements, apply_to_http, updated_at
+	creds, err := scanRows(tx, `SELECT name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at
 		FROM credentials ORDER BY name`, func(r *sql.Rows) (Credential, bool, error) {
 		var (
 			cred                Credential
 			rawPaths, rawPlaces string
-			apply, updated      int64
+			apply, cleanResp    int64
+			updated             int64
 		)
-		if err := r.Scan(&cred.Name, &cred.Secret, &cred.Dummy, &rawPaths, &rawPlaces, &apply, &updated); err != nil {
+		if err := r.Scan(&cred.Name, &cred.Secret, &cred.Dummy, &rawPaths, &rawPlaces, &apply, &cleanResp, &updated); err != nil {
 			return Credential{}, false, fmt.Errorf("读取 credentials 失败：%w", err)
 		}
 		if apply != 0 && apply != 1 {
 			return Credential{}, false, fmt.Errorf("凭据 %q 的 apply_to_http 不是 0 或 1", cred.Name)
+		}
+		if cleanResp != 0 && cleanResp != 1 {
+			return Credential{}, false, fmt.Errorf("凭据 %q 的 clean_response 不是 0 或 1", cred.Name)
 		}
 		paths, err := decodeStringList(rawPaths, "path_prefixes")
 		if err != nil {
@@ -223,7 +258,7 @@ func loadSnapshotTx(tx *sql.Tx) (*Snapshot, error) {
 		if err != nil {
 			return Credential{}, false, fmt.Errorf("凭据 %q：%w", cred.Name, err)
 		}
-		cred.PathPrefixes, cred.Placements, cred.ApplyToHTTP = paths, placements, apply == 1
+		cred.PathPrefixes, cred.Placements, cred.ApplyToHTTP, cred.CleanResponse = paths, placements, apply == 1, cleanResp == 1
 		cred.UpdatedAt, cred.Hosts = time.Unix(updated, 0).UTC(), []string{}
 		return cred, true, nil
 	})
@@ -369,6 +404,10 @@ func checkAffectedOne(res sql.Result, op, name string) error {
 }
 
 func (s *Store) Add(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP bool, now time.Time) (int64, error) {
+	return s.AddWithOptions(name, secret, hosts, pathPrefixes, placements, applyToHTTP, false, now)
+}
+
+func (s *Store) AddWithOptions(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP, cleanResponse bool, now time.Time) (int64, error) {
 	if !validNonControl(name) {
 		return 0, fmt.Errorf("凭据名称 %q 不合法", name)
 	}
@@ -412,9 +451,9 @@ func (s *Store) Add(name, secret string, hosts, pathPrefixes, placements []strin
 			return errors.New("无法生成唯一的占位令牌")
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			name, secret, dummy, pathsJSON, placesJSON, boolToInt(applyToHTTP), now.Unix()); err != nil {
+			`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			name, secret, dummy, pathsJSON, placesJSON, boolToInt(applyToHTTP), boolToInt(cleanResponse), now.Unix()); err != nil {
 			return fmt.Errorf("写入凭据失败：%w", err)
 		}
 		return insertCredentialHostsTx(tx, name, normHosts)
@@ -426,6 +465,10 @@ func (s *Store) Update(name string, hosts, pathPrefixes, placements []string, ap
 }
 
 func (s *Store) UpdateFields(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP *bool, now time.Time) (int64, error) {
+	return s.UpdateFieldsWithOptions(name, hosts, pathPrefixes, placements, applyToHTTP, nil, now)
+}
+
+func (s *Store) UpdateFieldsWithOptions(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP, cleanResponse *bool, now time.Time) (int64, error) {
 	if !validNonControl(name) {
 		return 0, fmt.Errorf("凭据名称 %q 不合法", name)
 	}
@@ -463,10 +506,10 @@ func (s *Store) UpdateFields(name string, hosts, pathPrefixes, placements *[]str
 	}
 	return s.mutateNamed(name, func(tx *sql.Tx) error {
 		var secret, rawPaths, rawPlaces string
-		var applyInt int
+		var applyInt, cleanInt int
 		if err := tx.QueryRow(
-			`SELECT secret, path_prefixes, placements, apply_to_http FROM credentials WHERE name = ?`, name,
-		).Scan(&secret, &rawPaths, &rawPlaces, &applyInt); errors.Is(err, sql.ErrNoRows) {
+			`SELECT secret, path_prefixes, placements, apply_to_http, clean_response FROM credentials WHERE name = ?`, name,
+		).Scan(&secret, &rawPaths, &rawPlaces, &applyInt, &cleanInt); errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("凭据 %q 不存在", name)
 		} else if err != nil {
 			return fmt.Errorf("读取凭据失败：%w", err)
@@ -483,9 +526,12 @@ func (s *Store) UpdateFields(name string, hosts, pathPrefixes, placements *[]str
 		if applyToHTTP != nil {
 			applyInt = boolToInt(*applyToHTTP)
 		}
+		if cleanResponse != nil {
+			cleanInt = boolToInt(*cleanResponse)
+		}
 		res, err := tx.Exec(
-			`UPDATE credentials SET path_prefixes = ?, placements = ?, apply_to_http = ?, updated_at = ? WHERE name = ?`,
-			rawPaths, rawPlaces, applyInt, now.Unix(), name)
+			`UPDATE credentials SET path_prefixes = ?, placements = ?, apply_to_http = ?, clean_response = ?, updated_at = ? WHERE name = ?`,
+			rawPaths, rawPlaces, applyInt, cleanInt, now.Unix(), name)
 		if err != nil {
 			return fmt.Errorf("更新凭据失败：%w", err)
 		}

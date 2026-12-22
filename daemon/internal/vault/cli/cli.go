@@ -50,6 +50,13 @@ func vaultUpdateBody(cmd *cobra.Command, name string) (map[string]any, error) {
 		}
 		body["applyToHttp"] = value
 	}
+	if flags.Changed("clean-response") {
+		value, err := flags.GetBool("clean-response")
+		if err != nil {
+			return nil, err
+		}
+		body["cleanResponse"] = value
+	}
 	if len(body) == 1 {
 		return nil, errors.New("没有指定要修改的项")
 	}
@@ -121,25 +128,27 @@ func Command(client func() (Client, error)) *cobra.Command {
 	}
 
 	addHosts, addPaths, addPlacements := []string{}, []string{}, []string{}
-	var addApplyToHTTP bool
+	var addApplyToHTTP, addCleanResponse bool
 	add := &cobra.Command{
-		Use:   "add <名称> [--host <主机后缀>]... [--path <路径前缀>]... [--placement <替换位置>]... [--apply-to-http]",
+		Use:   "add <名称> [--host <主机后缀>]... [--path <路径前缀>]... [--placement <替换位置>]... [--apply-to-http] [--clean-response]",
 		Short: "添加凭据，真实凭据从终端无回显或标准输入读取",
 		Args:  cobra.ExactArgs(1),
 		RunE: sendWithSecret("/admin/v1/vault/add", func(name, secret string) any {
 			return map[string]any{
 				"name": name, "secret": secret, "hosts": addHosts,
-				"pathPrefixes": addPaths, "placements": addPlacements, "applyToHttp": addApplyToHTTP,
+				"pathPrefixes": addPaths, "placements": addPlacements,
+				"applyToHttp": addApplyToHTTP, "cleanResponse": addCleanResponse,
 			}
 		}),
 	}
 	add.Flags().StringArrayVar(&addHosts, "host", []string{}, "允许使用凭据的主机域名后缀，可重复；省略时适用于所有主机")
 	add.Flags().StringArrayVar(&addPaths, "path", []string{}, "允许替换的路径前缀，可重复；省略时适用于所有路径")
-	add.Flags().StringArrayVar(&addPlacements, "placement", []string{}, "允许替换的请求位置，可重复；省略时适用于全部位置")
+	add.Flags().StringArrayVar(&addPlacements, "placement", []string{}, "允许替换的请求位置（header:*、header:<名称>、authorization:basic、query:*、query:<名称>、path、body），可重复；省略时适用于全部位置")
 	add.Flags().BoolVar(&addApplyToHTTP, "apply-to-http", false, "允许在明文 HTTP 请求中替换")
+	add.Flags().BoolVar(&addCleanResponse, "clean-response", false, "清洗 HTTP 响应中回显的真实凭据")
 
 	update := &cobra.Command{
-		Use:   "update <名称> [--host <主机后缀>]... | [--clear-hosts] [--path <路径前缀>]... | [--clear-paths] [--placement <替换位置>]... | [--clear-placements] [--apply-to-http=true|false]",
+		Use:   "update <名称> [--host <主机后缀>]... | [--clear-hosts] [--path <路径前缀>]... | [--clear-paths] [--placement <替换位置>]... | [--clear-placements] [--apply-to-http=true|false] [--clean-response=true|false]",
 		Short: "修改凭据的匹配条件，未给出的字段保留原值",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -161,6 +170,7 @@ func Command(client func() (Client, error)) *cobra.Command {
 	update.Flags().StringArray("placement", []string{}, "替换替换位置列表，可重复")
 	update.Flags().Bool("clear-placements", false, "清空替换位置列表（适用于全部位置）")
 	update.Flags().Bool("apply-to-http", false, "允许在明文 HTTP 请求中替换；用 --apply-to-http=true 或 --apply-to-http=false 指定，省略时保留原值")
+	update.Flags().Bool("clean-response", false, "清洗 HTTP 响应中回显的真实凭据；用 --clean-response=true 或 --clean-response=false 指定，省略时保留原值")
 
 	rotate := &cobra.Command{
 		Use:   "rotate <名称>",

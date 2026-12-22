@@ -3,6 +3,7 @@ package vault
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -506,7 +507,7 @@ func TestStorePathWithSpacesAndURICharacters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenAuditStore special path: %v", err)
 	}
-	if _, err := audit.UpsertHosts([]string{"example.com"}, now); err != nil {
+	if _, err := audit.UpsertEvents([]AuditEvent{{Credential: "api", Host: "example.com"}}, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := audit.Close(); err != nil {
@@ -515,6 +516,38 @@ func TestStorePathWithSpacesAndURICharacters(t *testing.T) {
 }
 
 func TestStoreSchemaAndDataValidation(t *testing.T) {
+	t.Run("migrate legacy schema without clean_response", func(t *testing.T) {
+		path := testDBPath(t, "legacy-vault.db")
+		dummy, err := NewDummy()
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyCredentials := `CREATE TABLE credentials (
+  name TEXT PRIMARY KEY,
+  secret TEXT NOT NULL,
+  dummy TEXT NOT NULL UNIQUE,
+  path_prefixes TEXT NOT NULL,
+  placements TEXT NOT NULL,
+  apply_to_http INTEGER NOT NULL DEFAULT 0 CHECK (apply_to_http IN (0, 1)),
+  updated_at INTEGER NOT NULL
+) STRICT`
+		createRawDB(t, path, createVaultMetaSQL, legacyCredentials, createCredentialHostsSQL,
+			`INSERT INTO vault_meta (key, value) VALUES ('snapshot_version', 1)`,
+			fmt.Sprintf(`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, updated_at) VALUES ('legacy', 'sec-1', '%s', '[]', '[]', 1, 1700000000)`, dummy))
+		st, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatalf("OpenStore legacy migrate failed: %v", err)
+		}
+		defer st.Close()
+		snap, err := st.LoadSnapshot()
+		if err != nil {
+			t.Fatalf("LoadSnapshot after migrate: %v", err)
+		}
+		cred, ok := snap.Lookup("legacy")
+		if !ok || cred.Secret != "sec-1" || !cred.ApplyToHTTP || cred.CleanResponse {
+			t.Fatalf("migrated cred = %+v, ok=%v", cred, ok)
+		}
+	})
 	t.Run("missing table", func(t *testing.T) {
 		path := testDBPath(t, "vault.db")
 		createRawDB(t, path, createVaultMetaSQL)
@@ -598,13 +631,13 @@ func TestStoreSchemaAndDataValidation(t *testing.T) {
 			{
 				name: "invalid dummy",
 				sql: []string{
-					`INSERT INTO credentials VALUES ('c','s','bbv1_bad','[]','[]',0,0)`,
+					`INSERT INTO credentials VALUES ('c','s','bbv1_bad','[]','[]',0,0,0)`,
 				},
 			},
 			{
 				name: "invalid host suffix",
 				sql: []string{
-					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','[]','[]',0,0)`,
+					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','[]','[]',0,0,0)`,
 					`INSERT INTO credential_hosts VALUES ('c','bad host')`,
 				},
 			},
@@ -617,19 +650,19 @@ func TestStoreSchemaAndDataValidation(t *testing.T) {
 			{
 				name: "bad path json",
 				sql: []string{
-					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','not-json','[]',0,0)`,
+					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','not-json','[]',0,0,0)`,
 				},
 			},
 			{
 				name: "bad placement json",
 				sql: []string{
-					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','[]','[1]',0,0)`,
+					`INSERT INTO credentials VALUES ('c','s','` + validDummy + `','[]','[1]',0,0,0)`,
 				},
 			},
 			{
 				name: "newline secret with header placement",
 				sql: []string{
-					`INSERT INTO credentials VALUES ('c','line1` + "\n" + `line2','` + validDummy + `','[]','["header:X-Test"]',0,0)`,
+					`INSERT INTO credentials VALUES ('c','line1` + "\n" + `line2','` + validDummy + `','[]','["header:X-Test"]',0,0,0)`,
 				},
 			},
 			{

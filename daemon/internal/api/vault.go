@@ -27,10 +27,11 @@ func (n vaultName) credName() string { return n.Name }
 
 type vaultUpdateBody struct {
 	vaultName
-	Hosts        *[]string `json:"hosts"`
-	PathPrefixes *[]string `json:"pathPrefixes"`
-	Placements   *[]string `json:"placements"`
-	ApplyToHTTP  *bool     `json:"applyToHttp"`
+	Hosts         *[]string `json:"hosts"`
+	PathPrefixes  *[]string `json:"pathPrefixes"`
+	Placements    *[]string `json:"placements"`
+	ApplyToHTTP   *bool     `json:"applyToHttp"`
+	CleanResponse *bool     `json:"cleanResponse"`
 }
 
 func adminVault[T any](s *Server, h func(*vault.Manager, *stream, T) error) http.HandlerFunc {
@@ -83,15 +84,16 @@ func (s *Server) registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/v1/vault/add", vaultChange(s, "已添加凭据", func(m *vault.Manager, b struct {
 		vaultName
 		Secret       string   `json:"secret"`
-		Hosts        []string `json:"hosts"`
-		PathPrefixes []string `json:"pathPrefixes"`
-		Placements   []string `json:"placements"`
-		ApplyToHTTP  bool     `json:"applyToHttp"`
+		Hosts         []string `json:"hosts"`
+		PathPrefixes  []string `json:"pathPrefixes"`
+		Placements    []string `json:"placements"`
+		ApplyToHTTP   bool     `json:"applyToHttp"`
+		CleanResponse bool     `json:"cleanResponse"`
 	}) (vault.ChangeResult, error) {
-		return m.Add(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+		return m.AddWithOptions(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
 	}))
 	mux.HandleFunc("POST /admin/v1/vault/update", vaultChange(s, "已更新凭据", func(m *vault.Manager, b vaultUpdateBody) (vault.ChangeResult, error) {
-		return m.UpdateFields(b.Name, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP)
+		return m.UpdateFieldsWithOptions(b.Name, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
 	}))
 	mux.HandleFunc("POST /admin/v1/vault/rotate", vaultChange(s, "已轮换凭据", func(m *vault.Manager, b struct {
 		vaultName

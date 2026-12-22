@@ -104,8 +104,8 @@ type ReadyParams struct {
 	IPv6Available bool  `json:"ipv6Available"`
 }
 type AuditReportParams struct {
-	Hosts           []string `json:"hosts"`
-	AuditGeneration uint64   `json:"auditGeneration"`
+	Events          []AuditEvent `json:"events"`
+	AuditGeneration uint64       `json:"auditGeneration"`
 }
 
 func DecodeParams(raw *json.RawMessage, v any) error {
@@ -174,16 +174,16 @@ func snapshotData(snap *Snapshot) SnapshotData {
 	return SnapshotData{Version: snap.Version(), Credentials: snap.Credentials()}
 }
 
-func SendAuditReport(ctx context.Context, conn *jsonrpc2.Conn, hosts []string) error {
-	return SendAuditReportWithGeneration(ctx, conn, hosts, 0)
+func SendAuditReport(ctx context.Context, conn *jsonrpc2.Conn, events []AuditEvent) error {
+	return SendAuditReportWithGeneration(ctx, conn, events, 0)
 }
 
-func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, hosts []string, generation uint64) error {
+func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, events []AuditEvent, generation uint64) error {
 	if conn == nil {
 		return errors.New("控制连接为空")
 	}
 	err := CallAck(ctx, conn, MethodAuditReport, AuditReportParams{
-		Hosts: append([]string{}, hosts...), AuditGeneration: generation,
+		Events: append([]AuditEvent{}, events...), AuditGeneration: generation,
 	}, "", "daemon 未确认主机审计上报")
 	var rpcErr *jsonrpc2.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == CodeAuditPaused {
@@ -245,25 +245,28 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 		if err := DecodeParams(req.Params, &params); err != nil {
 			return nil, invalid(err.Error())
 		}
-		if params.Hosts == nil {
-			return nil, invalid("缺少 hosts 数组")
+		if params.Events == nil {
+			return nil, invalid("缺少 events 数组")
 		}
-		if e.shouldDiscardAuditReport(params.AuditGeneration) || len(params.Hosts) == 0 {
+		if e.shouldDiscardAuditReport(params.AuditGeneration) || len(params.Events) == 0 {
 			return AckResult{OK: true}, nil
 		}
-		hosts := make([]string, 0, len(params.Hosts))
-		for _, host := range params.Hosts {
-			normalized, err := NormalizeHost(host)
-			if err != nil || normalized != host {
+		events := make([]AuditEvent, 0, len(params.Events))
+		for _, ev := range params.Events {
+			if !validNonControl(ev.Credential) {
+				return nil, invalid("凭据名称不合法")
+			}
+			normalized, err := NormalizeHost(ev.Host)
+			if err != nil || normalized != ev.Host {
 				return nil, invalid("主机名不合法或未规范化")
 			}
-			hosts = append(hosts, normalized)
+			events = append(events, AuditEvent{Credential: ev.Credential, Host: normalized})
 		}
 		if e.audit == nil {
 			e.log.Error("audit.report received without configured audit log")
 			return nil, &RPCError{Code: CodeInternal, Message: "主机审计未配置"}
 		}
-		err := e.audit.Report(hosts)
+		err := e.audit.Report(events)
 		if err == nil {
 			e.setAuditPaused(false)
 			if e.onAuditChange != nil {

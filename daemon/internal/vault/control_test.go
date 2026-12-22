@@ -177,7 +177,7 @@ func TestControlEndpointAuditReportPaused(t *testing.T) {
 
 	var ack AckResult
 	if err := client.Call(ctx, MethodAuditReport,
-		AuditReportParams{Hosts: []string{"example.com", "sub.example.com"}}, &ack); err != nil {
+		AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "example.com"}, {Credential: "api", Host: "sub.example.com"}}}, &ack); err != nil {
 		t.Fatalf("audit.report: %v", err)
 	}
 	if !ack.OK {
@@ -192,7 +192,7 @@ func TestControlEndpointAuditReportPaused(t *testing.T) {
 	}
 
 	err = client.Call(ctx, MethodAuditReport,
-		AuditReportParams{Hosts: []string{"UPPER.example.com"}}, &ack)
+		AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "UPPER.example.com"}}}, &ack)
 	var rpcErr *jsonrpc2.Error
 	if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
 		t.Fatalf("non-normalized host error = %v", err)
@@ -213,7 +213,7 @@ func TestControlEndpointAuditReportPaused(t *testing.T) {
 	waitFor(t, 10*time.Second, "audit log paused", func() bool { return !audit.Accepting() })
 
 	err = client.Call(ctx, MethodAuditReport,
-		AuditReportParams{Hosts: []string{"paused.example.com"}}, &ack)
+		AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "paused.example.com"}}}, &ack)
 	rpcErr = nil
 	if !errors.As(err, &rpcErr) || rpcErr.Code != CodeAuditPaused || !strings.Contains(rpcErr.Message, "暂停") {
 		t.Fatalf("paused audit.report error = %v", err)
@@ -232,7 +232,7 @@ func TestControlEndpointAuditReportPaused(t *testing.T) {
 	readTx = nil
 	waitFor(t, 10*time.Second, "audit log resumed", func() bool { return audit.Accepting() })
 	if err := client.Call(ctx, MethodAuditReport,
-		AuditReportParams{Hosts: []string{"paused.example.com"}}, &ack); err != nil {
+		AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "paused.example.com"}}}, &ack); err != nil {
 		t.Fatalf("audit.report after resume: %v", err)
 	}
 	hosts, err = audit.Hosts()
@@ -302,7 +302,7 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	defer cancel()
 
 	var ack AckResult
-	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"gen0.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "gen0.example.com"}}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("gen0 report: %+v, %v", ack, err)
 	}
 
@@ -310,7 +310,7 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	if gen != 1 {
 		t.Fatalf("beginHostsClear gen = %d, want 1", gen)
 	}
-	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"stale.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "stale.example.com"}}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("stale report during clear: %+v, %v", ack, err)
 	}
 	hosts, err := audit.Hosts()
@@ -322,7 +322,7 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	}
 
 	commit(false)
-	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"after-abort.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "after-abort.example.com"}}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("gen0 after abort: %+v, %v", ack, err)
 	}
 	hosts, err = audit.Hosts()
@@ -338,10 +338,10 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	if err := audit.ClearHosts(); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"old.example.com"}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "old.example.com"}}, AuditGeneration: 0}, &ack); err != nil || !ack.OK {
 		t.Fatalf("old gen after commit: %+v, %v", ack, err)
 	}
-	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Hosts: []string{"new.example.com"}, AuditGeneration: gen}, &ack); err != nil || !ack.OK {
+	if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "new.example.com"}}, AuditGeneration: gen}, &ack); err != nil || !ack.OK {
 		t.Fatalf("new gen after commit: %+v, %v", ack, err)
 	}
 	hosts, err = audit.Hosts()

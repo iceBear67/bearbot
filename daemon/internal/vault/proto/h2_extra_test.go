@@ -17,7 +17,7 @@ func TestLocalH2LargeStreamingRequestAndResponse(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-large-secret-value"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2big", Secret: secret, Dummy: dummy, Hosts: []string{"h2big.example.test"}}
+	cred := vault.Credential{Name: "h2big", Secret: secret, Dummy: dummy, Hosts: []string{"h2big.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	prefix := strings.Repeat("u", 300*1024)
@@ -78,7 +78,7 @@ func TestLocalH2SSEStreamingBeforeEnd(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-sse-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2sse", Secret: secret, Dummy: dummy, Hosts: []string{"h2sse.example.test"}}
+	cred := vault.Credential{Name: "h2sse", Secret: secret, Dummy: dummy, Hosts: []string{"h2sse.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	release := make(chan struct{})
@@ -146,7 +146,7 @@ func TestLocalH2OversizedHeaderRejected(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-huge-header-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2big", Secret: secret, Dummy: dummy, Hosts: []string{"h2huge.example.test"}}
+	cred := vault.Credential{Name: "h2big", Secret: secret, Dummy: dummy, Hosts: []string{"h2huge.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	var hits int
 	var mu sync.Mutex
@@ -184,7 +184,7 @@ func TestLocalH2ResponseTrailerCleaning(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-trailer-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2tr", Secret: secret, Dummy: dummy, Hosts: []string{"trail.example.test"}}
+	cred := vault.Credential{Name: "h2tr", Secret: secret, Dummy: dummy, Hosts: []string{"trail.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	upstream := startTLSHTTPUpstream(t, pki, []string{"trail.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Trailer", "X-Trailer")
@@ -235,7 +235,7 @@ func TestLocalH2ResponseCleaningSpecialStatuses(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-special-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2sp", Secret: secret, Dummy: dummy, Hosts: []string{"h2sp.example.test"}}
+	cred := vault.Credential{Name: "h2sp", Secret: secret, Dummy: dummy, Hosts: []string{"h2sp.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	upstream := startTLSHTTPUpstream(t, pki, []string{"h2sp.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Echo", secret)
@@ -289,8 +289,8 @@ func TestLocalH2ConcurrentStreamsIndependentReplacement(t *testing.T) {
 	secretA := "concurrent-secret-a"
 	secretB := "concurrent-secret-b"
 	snap := mustSnapshot(t, 1,
-		vault.Credential{Name: "a", Secret: secretA, Dummy: dummyA, Hosts: []string{"multi.example.test"}},
-		vault.Credential{Name: "b", Secret: secretB, Dummy: dummyB, Hosts: []string{"multi.example.test"}},
+		vault.Credential{Name: "a", Secret: secretA, Dummy: dummyA, Hosts: []string{"multi.example.test"}, CleanResponse: true},
+		vault.Credential{Name: "b", Secret: secretB, Dummy: dummyB, Hosts: []string{"multi.example.test"}, CleanResponse: true},
 	)
 	upstream := startTLSHTTPUpstream(t, pki, []string{"multi.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(5 * time.Millisecond)

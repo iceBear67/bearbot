@@ -142,6 +142,7 @@ func prepareResponseHeaders(src http.Header, replaced *vault.ReplacedSet, cleani
 }
 
 type upstreamExchange struct {
+	server      *Server
 	plan        *upstreamPlan
 	resp        *http.Response
 	coding      contentCoding
@@ -150,6 +151,7 @@ type upstreamExchange struct {
 }
 
 func (ex *upstreamExchange) close() {
+	ex.server.auditReplaced(ex.plan.host, ex.plan.replaced)
 	_ = ex.resp.Body.Close()
 	ex.plan.cleanup()
 }
@@ -159,28 +161,30 @@ func (s *Server) executeUpstream(ctx context.Context, dst Addr, in *incomingRequ
 	if err != nil {
 		return nil, statusFromError(err, http.StatusInternalServerError)
 	}
+	s.auditReplaced(plan.host, plan.replaced)
 	resp, err := plan.transport.RoundTrip(plan.outReq)
 	if err != nil {
 		plan.cleanup()
 		return nil, http.StatusBadGateway
 	}
+	s.auditReplaced(plan.host, plan.replaced)
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		if !plan.upgrade {
 			_ = resp.Body.Close()
 			plan.cleanup()
 			return nil, http.StatusBadGateway
 		}
-		return &upstreamExchange{plan: plan, resp: resp}, 0
+		return &upstreamExchange{server: s, plan: plan, resp: resp}, 0
 	}
 	coding, codingOK := parseContentEncoding(resp.Header)
 	bodyAllowed := responseBodyAllowed(in.method, resp.StatusCode)
-	cleaning := !plan.replaced.Empty() || !plan.potential.Empty()
+	cleaning := plan.replaced.HasCleanable() || plan.potential.HasCleanable()
 	if bodyAllowed && cleaning && !codingOK {
 		_ = resp.Body.Close()
 		plan.cleanup()
 		return nil, http.StatusBadGateway
 	}
-	return &upstreamExchange{plan: plan, resp: resp, coding: coding, bodyAllowed: bodyAllowed, cleaning: cleaning}, 0
+	return &upstreamExchange{server: s, plan: plan, resp: resp, coding: coding, bodyAllowed: bodyAllowed, cleaning: cleaning}, 0
 }
 
 func (s *Server) writeResponseBody(dst io.Writer, flush func() error, ex *upstreamExchange, cancelReq context.CancelFunc) (http.Header, error) {
@@ -299,7 +303,7 @@ func (s *Server) handleH1Upgrade(ctx context.Context, conn net.Conn, br *bufio.R
 		writeH1Error(bw, http.StatusBadGateway)
 		return h1Result{}, nil
 	}
-	outHeaders, err := prepareResponseHeaders(resp.Header, plan.replaced, !plan.replaced.Empty(), true, false)
+	outHeaders, err := prepareResponseHeaders(resp.Header, plan.replaced, plan.replaced.HasCleanable(), true, false)
 	if err != nil {
 		return h1Result{}, err
 	}

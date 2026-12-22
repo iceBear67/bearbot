@@ -303,11 +303,13 @@ export interface VaultCredential {
   pathPrefixes: string[];
   placements: string[];
   applyToHttp: boolean;
+  cleanResponse: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface VaultHostEntry {
+  credential: string;
   host: string;
   lastSeenAt: number;
 }

@@ -408,7 +408,7 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if hosts, err := m.Hosts(); err != nil || len(hosts) != 0 {
 		t.Fatalf("initial Hosts = %v, %v", hosts, err)
 	}
-	if err := audit.Report([]string{"b.example.com", "a.example.com"}); err != nil {
+	if err := audit.Report(testAuditEvents([]string{"b.example.com", "a.example.com"})); err != nil {
 		t.Fatal(err)
 	}
 	hosts, err := m.Hosts()
@@ -430,7 +430,7 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 		t.Fatalf("Hosts after failed clear = %v, %v (want %v)", hosts, err, want)
 	}
 	clearErr = nil
-	if err := audit.Report([]string{"c.example.com"}); err != nil {
+	if err := audit.Report(testAuditEvents([]string{"c.example.com"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ClearHosts(); err != nil {
@@ -445,7 +445,7 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := audit.Report([]string{"after.example.com"}); !errors.Is(err, ErrAuditClosed) {
+	if err := audit.Report(testAuditEvents([]string{"after.example.com"})); !errors.Is(err, ErrAuditClosed) {
 		t.Fatalf("Report after Manager.Close = %v", err)
 	}
 

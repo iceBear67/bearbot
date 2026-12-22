@@ -24,7 +24,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: React.ComponentType<{ 
   { id: "threads", label: "讨论串对话", icon: MessageSquare },
   { id: "session", label: "Pi 主会话", icon: Cpu },
   { id: "secrets", label: "凭据库", icon: KeyRound },
-  { id: "logs", label: "日志与审计", icon: ScrollText },
+  { id: "logs", label: "日志", icon: ScrollText },
   { id: "incidents", label: "故障与恢复", icon: AlertTriangle },
   { id: "diagnostics", label: "诊断与快照", icon: Wrench },
 ];

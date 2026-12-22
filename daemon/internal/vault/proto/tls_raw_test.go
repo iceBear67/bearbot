@@ -287,10 +287,10 @@ func TestLocalSNINoCredentialEndToEndTLS(t *testing.T) {
 	dummy := mustDummy(t)
 	cred := vault.Credential{Name: "allowed", Secret: secret, Dummy: dummy, Hosts: []string{"allowed.example.test"}}
 	snap := mustSnapshot(t, 1, cred)
-	auditCh := make(chan string, 16)
-	audit := func(h string) {
+	auditCh := make(chan vault.AuditEvent, 16)
+	audit := func(credName, h string) {
 		select {
-		case auditCh <- h:
+		case auditCh <- vault.AuditEvent{Credential: credName, Host: h}:
 		default:
 		}
 	}
@@ -332,12 +332,9 @@ func TestLocalSNINoCredentialEndToEndTLS(t *testing.T) {
 		t.Fatalf("上游 TLS 握手次数 = %d", handshakes.Load())
 	}
 	select {
-	case h := <-auditCh:
-		if h != "nocred.example.test" {
-			t.Fatalf("审计主机名 = %q", h)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("未收到审计主机名")
+	case ev := <-auditCh:
+		t.Fatalf("未关联凭据的主机不应被审计：%v", ev)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -389,7 +386,7 @@ func TestLocalWebSocketUpgradeTunnel(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "ws-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "ws", Secret: secret, Dummy: dummy, Hosts: []string{"ws.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "ws", Secret: secret, Dummy: dummy, Hosts: []string{"ws.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	var mu sync.Mutex

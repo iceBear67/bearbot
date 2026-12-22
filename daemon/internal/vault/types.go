@@ -23,14 +23,15 @@ const (
 var dummyEncoding = base32.NewEncoding(dummyAlphabet).WithPadding(base32.NoPadding)
 
 type Credential struct {
-	Name         string    `json:"name"`
-	Secret       string    `json:"secret,omitempty"`
-	Dummy        string    `json:"dummy"`
-	Hosts        []string  `json:"hosts"`
-	PathPrefixes []string  `json:"pathPrefixes"`
-	Placements   []string  `json:"placements"`
-	ApplyToHTTP  bool      `json:"applyToHttp"`
-	UpdatedAt    time.Time `json:"updatedAt"`
+	Name          string    `json:"name"`
+	Secret        string    `json:"secret,omitempty"`
+	Dummy         string    `json:"dummy"`
+	Hosts         []string  `json:"hosts"`
+	PathPrefixes  []string  `json:"pathPrefixes"`
+	Placements    []string  `json:"placements"`
+	ApplyToHTTP   bool      `json:"applyToHttp"`
+	CleanResponse bool      `json:"cleanResponse"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 func (c Credential) clone() Credential {

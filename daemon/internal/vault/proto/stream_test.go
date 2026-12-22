@@ -163,7 +163,7 @@ func TestLocalLargeRequestBodyStreamingAcrossChunks(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "large-stream-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "large", Secret: secret, Dummy: dummy, Hosts: []string{"large.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "large", Secret: secret, Dummy: dummy, Hosts: []string{"large.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	prefix := strings.Repeat("a", 32*1024-10)
@@ -225,7 +225,7 @@ func TestLocalChunkedRequestTrailersAndResponseCleaning(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "chunk-secret-42"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "chunk", Secret: secret, Dummy: dummy, Hosts: []string{"chunk.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "chunk", Secret: secret, Dummy: dummy, Hosts: []string{"chunk.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	var mu sync.Mutex
@@ -341,7 +341,7 @@ func TestLocalSSEStreamingBeforeEnd(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "sse-secret-value"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "sse", Secret: secret, Dummy: dummy, Hosts: []string{"sse.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "sse", Secret: secret, Dummy: dummy, Hosts: []string{"sse.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	release := make(chan struct{})
@@ -463,7 +463,7 @@ func TestLocalEarlyResponseStreamingBodyCleaning(t *testing.T) {
 		pki := newTestPKI(t)
 		secret := "early-h1-body-secret-1234567890"
 		dummy := mustDummy(t)
-		cred := vault.Credential{Name: "early1", Secret: secret, Dummy: dummy, Hosts: []string{"early.example.test"}, ApplyToHTTP: true}
+		cred := vault.Credential{Name: "early1", Secret: secret, Dummy: dummy, Hosts: []string{"early.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 		snap := mustSnapshot(t, 1, cred)
 
 		upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,8 +512,8 @@ func TestLocalEarlyResponseStreamingBodyCleaning(t *testing.T) {
 		secB := "sec-b-much-longer-secret-value-for-boundary-check"
 		dumB := mustDummy(t)
 		snap := mustSnapshot(t, 1,
-			vault.Credential{Name: "a", Secret: secA, Dummy: dumA, Hosts: []string{"multi.example.test"}, ApplyToHTTP: true},
-			vault.Credential{Name: "b", Secret: secB, Dummy: dumB, Hosts: []string{"multi.example.test"}, ApplyToHTTP: true},
+			vault.Credential{Name: "a", Secret: secA, Dummy: dumA, Hosts: []string{"multi.example.test"}, ApplyToHTTP: true, CleanResponse: true},
+			vault.Credential{Name: "b", Secret: secB, Dummy: dumB, Hosts: []string{"multi.example.test"}, ApplyToHTTP: true, CleanResponse: true},
 		)
 
 		upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -560,8 +560,8 @@ func TestLocalEarlyResponseStreamingBodyCleaning(t *testing.T) {
 		secTrailer := "early-trailer-secret"
 		dumTrailer := mustDummy(t)
 		snap := mustSnapshot(t, 1,
-			vault.Credential{Name: "gz", Secret: secBody, Dummy: dumBody, Hosts: []string{"gz.example.test"}, ApplyToHTTP: true},
-			vault.Credential{Name: "tr", Secret: secTrailer, Dummy: dumTrailer, Hosts: []string{"gz.example.test"}, ApplyToHTTP: true},
+			vault.Credential{Name: "gz", Secret: secBody, Dummy: dumBody, Hosts: []string{"gz.example.test"}, ApplyToHTTP: true, CleanResponse: true},
+			vault.Credential{Name: "tr", Secret: secTrailer, Dummy: dumTrailer, Hosts: []string{"gz.example.test"}, ApplyToHTTP: true, CleanResponse: true},
 		)
 
 		upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -611,7 +611,7 @@ func TestLocalEarlyResponseStreamingBodyCleaning(t *testing.T) {
 		pki := newTestPKI(t)
 		secret := "early-br-secret"
 		dummy := mustDummy(t)
-		cred := vault.Credential{Name: "br", Secret: secret, Dummy: dummy, Hosts: []string{"br.example.test"}, ApplyToHTTP: true}
+		cred := vault.Credential{Name: "br", Secret: secret, Dummy: dummy, Hosts: []string{"br.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 		snap := mustSnapshot(t, 1, cred)
 
 		upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +638,7 @@ func TestLocalH2EarlyResponseStreamingBodyCleaning(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "early-h2-secret-value-123456"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2early", Secret: secret, Dummy: dummy, Hosts: []string{"h2early.example.test"}}
+	cred := vault.Credential{Name: "h2early", Secret: secret, Dummy: dummy, Hosts: []string{"h2early.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	upstream := startTLSHTTPUpstream(t, pki, []string{"h2early.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -687,7 +687,7 @@ func TestLocalH1KeepAliveSingleReaderAndUpgrade(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "keepalive-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "ka", Secret: secret, Dummy: dummy, Hosts: []string{"ka.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "ka", Secret: secret, Dummy: dummy, Hosts: []string{"ka.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 
 	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -754,11 +754,12 @@ func TestLocalDeflateResponseCleaningPreservesTrailers(t *testing.T) {
 	secret := "deflate-trailer-secret"
 	dummy := mustDummy(t)
 	cred := vault.Credential{
-		Name:        "deflate-tr",
-		Secret:      secret,
-		Dummy:       dummy,
-		Hosts:       []string{"deftrail.example.test"},
-		ApplyToHTTP: true,
+		Name:          "deflate-tr",
+		Secret:        secret,
+		Dummy:         dummy,
+		Hosts:         []string{"deftrail.example.test"},
+		ApplyToHTTP:   true,
+		CleanResponse: true,
 	}
 	snap := mustSnapshot(t, 1, cred)
 

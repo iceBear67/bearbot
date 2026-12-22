@@ -72,15 +72,15 @@ func (quietLogger) Printf(string, ...any) {}
 type daemonPeer struct {
 	mu      sync.Mutex
 	ready   []vault.ReadyParams
-	audits  [][]string
+	audits  [][]vault.AuditEvent
 	readyCh chan vault.ReadyParams
-	auditCh chan []string
+	auditCh chan []vault.AuditEvent
 }
 
 func newDaemonPeer() *daemonPeer {
 	return &daemonPeer{
 		readyCh: make(chan vault.ReadyParams, 16),
-		auditCh: make(chan []string, 32),
+		auditCh: make(chan []vault.AuditEvent, 32),
 	}
 }
 
@@ -109,7 +109,7 @@ func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: vault.CodeInvalidParams, Message: err.Error()})
 			return
 		}
-		copied := append([]string(nil), params.Hosts...)
+		copied := append([]vault.AuditEvent(nil), params.Events...)
 		p.mu.Lock()
 		p.audits = append(p.audits, copied)
 		p.mu.Unlock()
@@ -535,11 +535,11 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	if iv.app.reporter == nil {
 		t.Fatal("reporter not initialized")
 	}
-	iv.app.reporter.Observe("observed.example.com")
+	iv.app.reporter.Observe("api-key", "observed.example.com")
 	select {
-	case hosts := <-iv.peer.auditCh:
-		if len(hosts) != 1 || hosts[0] != "observed.example.com" {
-			t.Fatalf("audit.report hosts = %v", hosts)
+	case events := <-iv.peer.auditCh:
+		if len(events) != 1 || events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
+			t.Fatalf("audit.report events = %v", events)
 		}
 	case <-ctx.Done():
 		t.Fatal("audit.report not received")
@@ -548,11 +548,11 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, &ack); err != nil || !ack.OK {
 		t.Fatalf("hosts.clear = %+v, %v", ack, err)
 	}
-	iv.app.reporter.Observe("observed.example.com")
+	iv.app.reporter.Observe("api-key", "observed.example.com")
 	select {
-	case hosts := <-iv.peer.auditCh:
-		if len(hosts) != 1 || hosts[0] != "observed.example.com" {
-			t.Fatalf("audit.report after hosts.clear = %v", hosts)
+	case events := <-iv.peer.auditCh:
+		if len(events) != 1 || events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
+			t.Fatalf("audit.report after hosts.clear = %v", events)
 		}
 	case <-ctx.Done():
 		t.Fatal("audit.report after hosts.clear not received")

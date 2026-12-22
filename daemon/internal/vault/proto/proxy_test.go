@@ -120,7 +120,7 @@ func TestLocalUpstreamProxyHTTPSMITMAndAuth(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "proxy-secret-123"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "proxy", Secret: secret, Dummy: dummy, Hosts: []string{"app.example.test"}}
+	cred := vault.Credential{Name: "proxy", Secret: secret, Dummy: dummy, Hosts: []string{"app.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	proxy := startTestConnectProxy(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:p@ss:w/rd")), 0)
 
@@ -169,7 +169,7 @@ func TestLocalUpstreamProxyHTTP2(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "h2-proxy-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2proxy.example.test"}}
+	cred := vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2proxy.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	proxy := startTestConnectProxy(t, "", 0)
 	var mu sync.Mutex
@@ -221,7 +221,7 @@ func TestLocalUpstreamProxyPlainHTTPAndRawPassthrough(t *testing.T) {
 	t.Run("plain http replacement", func(t *testing.T) {
 		secret := "plain-proxy-secret"
 		dummy := mustDummy(t)
-		cred := vault.Credential{Name: "plain", Secret: secret, Dummy: dummy, Hosts: []string{"http.example.test"}, ApplyToHTTP: true}
+		cred := vault.Credential{Name: "plain", Secret: secret, Dummy: dummy, Hosts: []string{"http.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 		snap := mustSnapshot(t, 1, cred)
 		proxy := startTestConnectProxy(t, "", 0)
 		var mu sync.Mutex

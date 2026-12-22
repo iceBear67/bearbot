@@ -102,7 +102,7 @@ func TestAuditStoreOpenWALAndPermissions(t *testing.T) {
 	checkAuditFileModes(t, path)
 
 	now := time.Unix(1700000000, 0)
-	if _, err := store.UpsertHosts([]string{"example.com"}, now); err != nil {
+	if _, err := store.UpsertEvents([]AuditEvent{{Credential: "api", Host: "example.com"}}, now); err != nil {
 		t.Fatal(err)
 	}
 	checkAuditFileModes(t, path)
@@ -148,10 +148,33 @@ func TestAuditStoreOpenWALAndPermissions(t *testing.T) {
 	t.Run("non strict schema", func(t *testing.T) {
 		badPath := testDBPath(t, "bad-audit.db")
 		createRawDB(t, badPath,
-			`CREATE TABLE audit_hosts (host TEXT PRIMARY KEY, last_seen_at INTEGER NOT NULL)`,
+			`CREATE TABLE audit_hosts (credential TEXT NOT NULL, host TEXT NOT NULL, last_seen_at INTEGER NOT NULL, PRIMARY KEY (credential, host))`,
 			createAuditIndexSQL)
 		if _, err := OpenAuditStore(badPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
 			t.Fatal("OpenAuditStore accepted non-STRICT audit_hosts")
+		}
+	})
+	t.Run("migrate legacy host-only schema", func(t *testing.T) {
+		migPath := testDBPath(t, "legacy-audit.db")
+		createRawDB(t, migPath,
+			`CREATE TABLE audit_hosts (host TEXT PRIMARY KEY, last_seen_at INTEGER NOT NULL) STRICT`,
+			`CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at)`,
+			`INSERT INTO audit_hosts (host, last_seen_at) VALUES ('orphan.example.com', 1700000000)`)
+		migStore, err := OpenAuditStore(migPath, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatalf("OpenAuditStore legacy migrate failed: %v", err)
+		}
+		defer migStore.Close()
+		entries, err := migStore.HostEntries()
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("expected unassociated legacy rows dropped, got %v, %v", entries, err)
+		}
+		if _, err := migStore.UpsertEvents([]AuditEvent{{Credential: "openai", Host: "api.openai.com"}}, time.Unix(1700000100, 0)); err != nil {
+			t.Fatalf("UpsertEvents after migration: %v", err)
+		}
+		entries, err = migStore.HostEntries()
+		if err != nil || len(entries) != 1 || entries[0].Credential != "openai" || entries[0].Host != "api.openai.com" {
+			t.Fatalf("entries after migration = %v, %v", entries, err)
 		}
 	})
 	t.Run("missing index", func(t *testing.T) {
@@ -185,7 +208,12 @@ func TestAuditStoreUpsertHostsUniqueAndSorted(t *testing.T) {
 	}
 	defer store.Close()
 	now1 := time.Unix(1700000000, 0)
-	total, err := store.UpsertHosts([]string{"B.example.com.", "a.example.com", "b.example.com", "A.EXAMPLE.com:443"}, now1)
+	total, err := store.UpsertEvents([]AuditEvent{
+		{Credential: "api", Host: "B.example.com."},
+		{Credential: "api", Host: "a.example.com"},
+		{Credential: "api", Host: "b.example.com"},
+		{Credential: "api", Host: "A.EXAMPLE.com:443"},
+	}, now1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,34 +229,45 @@ func TestAuditStoreUpsertHostsUniqueAndSorted(t *testing.T) {
 		t.Fatalf("Hosts = %v, want %v", hosts, want)
 	}
 	var ts int64
-	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "a.example.com").Scan(&ts); err != nil {
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ?`, "api", "a.example.com").Scan(&ts); err != nil {
 		t.Fatal(err)
 	}
 	if ts != now1.Unix() {
 		t.Fatalf("a timestamp = %d", ts)
 	}
 	now2 := time.Unix(1700000300, 0)
-	if total, err = store.UpsertHosts([]string{"b.example.com"}, now2); err != nil || total != 2 {
+	if total, err = store.UpsertEvents([]AuditEvent{{Credential: "api", Host: "b.example.com"}}, now2); err != nil || total != 2 {
 		t.Fatalf("second upsert = %d, %v", total, err)
 	}
-	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "b.example.com").Scan(&ts); err != nil {
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ?`, "api", "b.example.com").Scan(&ts); err != nil {
 		t.Fatal(err)
 	}
 	if ts != now2.Unix() {
 		t.Fatalf("b timestamp = %d", ts)
 	}
-	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE host = ?`, "a.example.com").Scan(&ts); err != nil {
+	if err := store.db.QueryRow(`SELECT last_seen_at FROM audit_hosts WHERE credential = ? AND host = ?`, "api", "a.example.com").Scan(&ts); err != nil {
 		t.Fatal(err)
 	}
 	if ts != now1.Unix() {
 		t.Fatalf("a timestamp changed to %d", ts)
 	}
-	if _, err := store.UpsertHosts([]string{"good.example.com", "bad host"}, now2); err == nil {
+	if _, err := store.UpsertEvents([]AuditEvent{{Credential: "api", Host: "good.example.com"}, {Credential: "api", Host: "bad host"}}, now2); err == nil {
 		t.Fatal("invalid host accepted")
+	}
+	if _, err := store.UpsertEvents([]AuditEvent{{Credential: "", Host: "good.example.com"}}, now2); err == nil {
+		t.Fatal("empty credential accepted")
 	}
 	if count, err := store.Count(); err != nil || count != 2 {
 		t.Fatalf("invalid batch partially wrote: count=%d, %v", count, err)
 	}
+}
+
+func testAuditEvents(hosts []string) []AuditEvent {
+	out := make([]AuditEvent, len(hosts))
+	for i, h := range hosts {
+		out[i] = AuditEvent{Credential: "api", Host: h}
+	}
+	return out
 }
 
 func TestAuditStoreRollingCleanup(t *testing.T) {
@@ -240,13 +279,13 @@ func TestAuditStoreRollingCleanup(t *testing.T) {
 		}
 		defer store.Close()
 		base := time.Unix(1700000000, 0)
-		if _, err := store.UpsertHosts([]string{"old.example.com"}, base.Add(-time.Second)); err != nil {
+		if _, err := store.UpsertEvents(testAuditEvents([]string{"old.example.com"}), base.Add(-time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.UpsertHosts([]string{"edge.example.com"}, base); err != nil {
+		if _, err := store.UpsertEvents(testAuditEvents([]string{"edge.example.com"}), base); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.UpsertHosts([]string{"recent.example.com"}, base.Add(time.Hour)); err != nil {
+		if _, err := store.UpsertEvents(testAuditEvents([]string{"recent.example.com"}), base.Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.RollingCleanup(base.Add(24 * time.Hour)); err != nil {
@@ -275,14 +314,14 @@ func TestAuditStoreRollingCleanup(t *testing.T) {
 		for i := range oldHosts {
 			oldHosts[i] = fmt.Sprintf("old-%02d.example.com", i)
 		}
-		if total, err := store.UpsertHosts(oldHosts, tOld); err != nil || total != 10 {
+		if total, err := store.UpsertEvents(testAuditEvents(oldHosts), tOld); err != nil || total != 10 {
 			t.Fatalf("old upsert = %d, %v", total, err)
 		}
 		newHosts := make([]string, 50000)
 		for i := range newHosts {
 			newHosts[i] = fmt.Sprintf("new-%05d.example.com", i)
 		}
-		if total, err := store.UpsertHosts(newHosts, tNew); err != nil || total != 50010 {
+		if total, err := store.UpsertEvents(testAuditEvents(newHosts), tNew); err != nil || total != 50010 {
 			t.Fatalf("new upsert = %d, %v", total, err)
 		}
 		cleanupNow := tNew.Add(time.Hour)
@@ -330,14 +369,14 @@ func TestAuditStoreForceCleanupAndVacuum(t *testing.T) {
 	for i := range oldHosts {
 		oldHosts[i] = fmt.Sprintf("old-%05d.example.com", i)
 	}
-	if total, err := store.UpsertHosts(oldHosts, tOld); err != nil || total != 60000 {
+	if total, err := store.UpsertEvents(testAuditEvents(oldHosts), tOld); err != nil || total != 60000 {
 		t.Fatalf("old upsert = %d, %v", total, err)
 	}
 	newHosts := make([]string, 50000)
 	for i := range newHosts {
 		newHosts[i] = fmt.Sprintf("new-%05d.example.com", i)
 	}
-	if total, err := store.UpsertHosts(newHosts, tNew); err != nil || total != 110000 {
+	if total, err := store.UpsertEvents(testAuditEvents(newHosts), tNew); err != nil || total != 110000 {
 		t.Fatalf("new upsert = %d, %v", total, err)
 	}
 	if err := store.ForceCleanup(); err != nil {
@@ -384,7 +423,7 @@ func TestAuditStoreClearHostsTruncatesWAL(t *testing.T) {
 	for i := range hosts {
 		hosts[i] = fmt.Sprintf("h%05d.example.com", i)
 	}
-	if _, err := store.UpsertHosts(hosts, time.Unix(1700000000, 0)); err != nil {
+	if _, err := store.UpsertEvents(testAuditEvents(hosts), time.Unix(1700000000, 0)); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path + "-wal")
@@ -433,14 +472,14 @@ func TestAuditLogThresholdForceCleanup(t *testing.T) {
 	for i := range oldHosts {
 		oldHosts[i] = fmt.Sprintf("h%06d.example.com", i)
 	}
-	if err := log.Report(oldHosts); err != nil {
+	if err := log.Report(testAuditEvents(oldHosts)); err != nil {
 		t.Fatalf("first Report: %v", err)
 	}
 	if !log.Accepting() {
 		t.Fatal("not accepting after 100000 rows")
 	}
 	clock.Set(time.Unix(1700003600, 0))
-	if err := log.Report([]string{"newest.example.com", "second.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"newest.example.com", "second.example.com"})); err != nil {
 		t.Fatalf("threshold Report: %v", err)
 	}
 	waitFor(t, 10*time.Second, "forced cleanup completion", func() bool {
@@ -471,7 +510,7 @@ func TestAuditLogThresholdForceCleanup(t *testing.T) {
 	if freelist != 0 {
 		t.Fatalf("freelist_count after VACUUM = %d", freelist)
 	}
-	if err := log.Report([]string{"later.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"later.example.com"})); err != nil {
 		t.Fatalf("Report after resume: %v", err)
 	}
 	if count, err := log.store.Count(); err != nil || count != 50001 {
@@ -489,7 +528,7 @@ func TestAuditLogStartupRecovery(t *testing.T) {
 	for i := range hosts {
 		hosts[i] = fmt.Sprintf("s%06d.example.com", i)
 	}
-	if total, err := store.UpsertHosts(hosts, time.Unix(1700000000, 0)); err != nil || total != 100001 {
+	if total, err := store.UpsertEvents(testAuditEvents(hosts), time.Unix(1700000000, 0)); err != nil || total != 100001 {
 		t.Fatalf("seed = %d, %v", total, err)
 	}
 	if err := store.Close(); err != nil {
@@ -513,7 +552,7 @@ func TestAuditLogStartupRecovery(t *testing.T) {
 	if err != nil || count != 50000 {
 		t.Fatalf("count after startup recovery = %d, %v", count, err)
 	}
-	if err := log.Report([]string{"afterstartup.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"afterstartup.example.com"})); err != nil {
 		t.Fatalf("Report after startup recovery: %v", err)
 	}
 }
@@ -537,7 +576,7 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 	for i := range hosts {
 		hosts[i] = fmt.Sprintf("h%06d.example.com", i)
 	}
-	if err := log.Report(hosts); err != nil {
+	if err := log.Report(testAuditEvents(hosts)); err != nil {
 		t.Fatalf("seed Report: %v", err)
 	}
 
@@ -570,7 +609,7 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 	defer closeReader()
 
 	clock.Set(time.Unix(1700003600, 0))
-	if err := log.Report([]string{"trigger.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"trigger.example.com"})); err != nil {
 		t.Fatalf("threshold Report: %v", err)
 	}
 	waitFor(t, 10*time.Second, "cleanup failure state", func() bool {
@@ -581,7 +620,7 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 	if !status.RetryScheduled {
 		t.Fatalf("cleanup failure did not schedule a retry: %+v", status)
 	}
-	if err := log.Report([]string{"rejected.example.com"}); !errors.Is(err, ErrAuditPaused) {
+	if err := log.Report(testAuditEvents([]string{"rejected.example.com"})); !errors.Is(err, ErrAuditPaused) {
 		t.Fatalf("Report while paused = %v, want ErrAuditPaused", err)
 	}
 	hostsBefore, err := log.Hosts()
@@ -625,7 +664,7 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 	if !hasTrigger || hasRejected {
 		t.Fatalf("trigger=%v rejected=%v", hasTrigger, hasRejected)
 	}
-	if err := log.Report([]string{"after.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"after.example.com"})); err != nil {
 		t.Fatalf("Report after recovery: %v", err)
 	}
 	checkAuditFileModes(t, path)
@@ -646,7 +685,7 @@ func TestAuditLogPeriodicRollingCleanupAndClearHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	if err := log.Report([]string{"old.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"old.example.com"})); err != nil {
 		t.Fatal(err)
 	}
 	hosts, err := log.Hosts()
@@ -658,7 +697,7 @@ func TestAuditLogPeriodicRollingCleanupAndClearHosts(t *testing.T) {
 		hosts, err := log.Hosts()
 		return err == nil && len(hosts) == 0
 	})
-	data := []string{"a.example.com", "b.example.com"}
+	data := testAuditEvents([]string{"a.example.com", "b.example.com"})
 	if err := log.Report(data); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +732,7 @@ func TestAuditLogClearHostsSucceedsWhenTruncateFails(t *testing.T) {
 	}
 	defer log.Close()
 
-	if err := log.Report([]string{"before.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"before.example.com"})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -724,7 +763,7 @@ func TestAuditLogClearHostsSucceedsWhenTruncateFails(t *testing.T) {
 	if !log.Accepting() {
 		t.Fatal("AuditLog not accepting after ClearHosts")
 	}
-	if err := log.Report([]string{"after.example.com"}); err != nil {
+	if err := log.Report(testAuditEvents([]string{"after.example.com"})); err != nil {
 		t.Fatalf("Report after ClearHosts: %v", err)
 	}
 }

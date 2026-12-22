@@ -144,6 +144,7 @@ CREATE TABLE credential_hosts (
 | `path_prefixes` | 允许替换的规范化路径前缀列表，条目以 `/` 开头；`/` 匹配所有路径，其余条目按路径段分隔匹配（例如 `/api` 匹配 `/api` 与 `/api/v1`，不匹配 `/apiv2`）；省略或空列表匹配所有路径 |
 | `placements` | 允许替换的请求位置；省略或空列表匹配全部支持的请求位置 |
 | `apply_to_http` | 是否允许在明文 HTTP 请求中替换，默认为 `false`（`0`），仅适用于完成上游 TLS 证书校验的 HTTPS 连接；开启为 `true`（`1`）后允许在明文 HTTP 中替换 |
+| `clean_response` | 是否清洗 HTTP 响应中回显的真实凭据，默认为 `false`（`0`）；仅开启时才会对该凭据执行响应解压、多编码扫描、重编码并收敛上游 `Accept-Encoding` |
 
 凭据不限制被拦截的 TCP 目标端口；默认只适用于完成上游 TLS 证书校验的 HTTPS 连接，显式开启 `apply_to_http` 后同时适用于明文 HTTP 请求。`hosts`、`path_prefixes` 和 `placements` 都没有配置时，凭据适用于其协议范围内的全部流量和全部替换位置，是否替换仍由请求中是否出现该凭据的占位令牌决定。
 
@@ -252,8 +253,10 @@ vault 记录经过容器的流量实际使用的主机名，用于管理员在�
 
 ```sql
 CREATE TABLE audit_hosts (
-  host TEXT PRIMARY KEY,
-  last_seen_at INTEGER NOT NULL
+  credential TEXT NOT NULL,
+  host TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (credential, host)
 ) STRICT;
 
 CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at);

@@ -311,9 +311,29 @@ func (r *ReplacedSet) RecordPotentialPairs(pairs []ReplacePair) error {
 		if err != nil {
 			return err
 		}
+		if !cc.info.CleanResponse {
+			continue
+		}
 		r.addName(cc.info.Name)
 	}
 	return nil
+}
+
+func (r *ReplacedSet) HasCleanable() bool {
+	if r == nil || r.snap == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.basics) > 0 {
+		return true
+	}
+	for name := range r.names {
+		if cc := r.snap.byName[name]; cc != nil && cc.info.CleanResponse {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ReplacedSet) MaxCleanLen() int {

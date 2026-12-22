@@ -156,7 +156,7 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 	dummy := mustDummy(t)
 	cred := vault.Credential{
 		Name: "plain", Secret: secret, Dummy: dummy,
-		Hosts: []string{"plain.example.test"}, ApplyToHTTP: true,
+		Hosts: []string{"plain.example.test"}, ApplyToHTTP: true, CleanResponse: true,
 	}
 	snap := mustSnapshot(t, 1, cred)
 
@@ -200,15 +200,16 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 		_, _ = io.WriteString(w, respText)
 	}))
 
-	auditCh := make(chan string, 10)
+	auditCh := make(chan vault.AuditEvent, 10)
 	var auditMu sync.Mutex
-	var audited []string
-	audit := func(h string) {
+	var audited []vault.AuditEvent
+	audit := func(credName, h string) {
+		ev := vault.AuditEvent{Credential: credName, Host: h}
 		auditMu.Lock()
-		audited = append(audited, h)
+		audited = append(audited, ev)
 		auditMu.Unlock()
 		select {
-		case auditCh <- h:
+		case auditCh <- ev:
 		default:
 		}
 	}
@@ -290,8 +291,8 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 		t.Fatalf("上游正文 = %q，期望 %q", seen.body, expectedBody)
 	}
 	auditMu.Lock()
-	if len(audited) == 0 || audited[0] != "plain.example.test" {
-		t.Fatalf("审计主机名不正确：%v", audited)
+	if len(audited) == 0 || audited[0] != (vault.AuditEvent{Credential: "plain", Host: "plain.example.test"}) {
+		t.Fatalf("审计记录不正确：%v", audited)
 	}
 	auditMu.Unlock()
 }
@@ -337,7 +338,7 @@ func TestLocalHTTPSHTTP1ReplacementAndCleaning(t *testing.T) {
 	dummy := mustDummy(t)
 	cred := vault.Credential{
 		Name: "tls", Secret: secret, Dummy: dummy,
-		Hosts: []string{"app.example.test"},
+		Hosts: []string{"app.example.test"}, CleanResponse: true,
 	}
 	snap := mustSnapshot(t, 1, cred)
 
@@ -401,7 +402,7 @@ func TestLocalHTTPSHTTP2ClientToHTTP2AndHTTP1Upstreams(t *testing.T) {
 			pki := newTestPKI(t)
 			secret := "h2-secret-" + name
 			dummy := mustDummy(t)
-			cred := vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2.example.test"}}
+			cred := vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2.example.test"}, CleanResponse: true}
 			snap := mustSnapshot(t, 1, cred)
 			var mu sync.Mutex
 			var protoMajor int
@@ -473,7 +474,7 @@ func TestLocalHTTPSHTTP1ClientToHTTP2Upstream(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "up-h2-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "u", Secret: secret, Dummy: dummy, Hosts: []string{"mix.example.test"}}
+	cred := vault.Credential{Name: "u", Secret: secret, Dummy: dummy, Hosts: []string{"mix.example.test"}, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	var protoSeen atomic.Int64
 	upstream := startTLSHTTPUpstream(t, pki, []string{"mix.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

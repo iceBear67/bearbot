@@ -60,14 +60,18 @@ func NewSnapshot(version int64, creds []Credential) (*Snapshot, error) {
 		if err := validateSecretForPlacements(raw.Secret, flags); err != nil {
 			return nil, fmt.Errorf("凭据 %q：%w", raw.Name, err)
 		}
+		var cleanForms [][]byte
+		if raw.CleanResponse {
+			cleanForms = credentialCleanForms(raw.Secret)
+		}
 		cc := &compiledCredential{
 			info: Credential{
 				Name: raw.Name, Secret: raw.Secret, Dummy: raw.Dummy,
 				Hosts: hosts, PathPrefixes: paths, Placements: placements,
-				ApplyToHTTP: raw.ApplyToHTTP, UpdatedAt: raw.UpdatedAt,
+				ApplyToHTTP: raw.ApplyToHTTP, CleanResponse: raw.CleanResponse, UpdatedAt: raw.UpdatedAt,
 			},
 			flags:      flags,
-			cleanForms: credentialCleanForms(raw.Secret),
+			cleanForms: cleanForms,
 		}
 		compiled = append(compiled, cc)
 		byName[raw.Name], byDummy[raw.Dummy] = cc, cc
@@ -181,6 +185,14 @@ type Matcher struct {
 func (m *Matcher) Host() string        { return m.host }
 func (m *Matcher) Scheme() Scheme      { return m.scheme }
 func (m *Matcher) HasCandidates() bool { return len(m.candidates) > 0 }
+func (m *Matcher) HasCleanCandidates() bool {
+	for _, cc := range m.candidates {
+		if cc.info.CleanResponse {
+			return true
+		}
+	}
+	return false
+}
 
 func (m *Matcher) Candidates(requestPath string) []Candidate {
 	out := make([]Candidate, 0, len(m.candidates))
@@ -207,6 +219,7 @@ func (c Candidate) AllowsQuery(name string) bool  { return c.cc.flags.allowsQuer
 func (c Candidate) AllowsBasicAuth() bool         { return c.cc.flags.allowsBasic() }
 func (c Candidate) AllowsPathPlacement() bool     { return c.cc.flags.allowsPath() }
 func (c Candidate) AllowsBody() bool              { return c.cc.flags.allowsBody() }
+func (c Candidate) CleanResponse() bool           { return c.cc.info.CleanResponse }
 func (c Candidate) HeaderValue() []byte           { return []byte(c.cc.info.Secret) }
 func (c Candidate) QueryValue() []byte            { return []byte(url.QueryEscape(c.cc.info.Secret)) }
 func (c Candidate) PathValue() []byte             { return []byte(url.PathEscape(c.cc.info.Secret)) }
@@ -274,9 +287,20 @@ func (m *Matcher) ReplaceBasicAuthorization(authorization, requestPath string, r
 	full := make([]byte, 0, len(user)+1+len(password))
 	encoded := base64.StdEncoding.EncodeToString(append(append(append(full, user...), ':'), password...))
 	if names := local.Names(); len(names) == 1 {
-		local.addBasic(encoded, m.snapshot.byName[names[0]].info.Dummy)
+		if cc := m.snapshot.byName[names[0]]; cc != nil && cc.info.CleanResponse {
+			local.addBasic(encoded, cc.info.Dummy)
+		}
 	} else if len(names) > 1 {
-		local.addBasic(encoded, base64.StdEncoding.EncodeToString(decoded))
+		hasClean := false
+		for _, n := range names {
+			if cc := m.snapshot.byName[n]; cc != nil && cc.info.CleanResponse {
+				hasClean = true
+				break
+			}
+		}
+		if hasClean {
+			local.addBasic(encoded, base64.StdEncoding.EncodeToString(decoded))
+		}
 	}
 	if err := replaced.absorb(local); err != nil {
 		return "", false, err

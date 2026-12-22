@@ -241,8 +241,8 @@ func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params v
 	}
 	reporter, err = vault.NewAuditReporter(vault.AuditReporterOptions{
 		InitialGeneration: params.AuditGeneration,
-		ReportWithGeneration: func(rctx context.Context, hosts []string, generation uint64) error {
-			return vault.SendAuditReportWithGeneration(rctx, conn, hosts, generation)
+		ReportWithGeneration: func(rctx context.Context, events []vault.AuditEvent, generation uint64) error {
+			return vault.SendAuditReportWithGeneration(rctx, conn, events, generation)
 		},
 	})
 	if err != nil {

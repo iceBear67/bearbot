@@ -38,7 +38,7 @@ const (
 type Options struct {
 	Snapshot        func() *vault.Snapshot
 	CA              *CA
-	Audit           func(host string)
+	Audit           func(credential, host string)
 	UpstreamRootCAs *x509.CertPool
 	UpstreamProxy   string
 	Handlers        []ProtocolHandler
@@ -59,7 +59,7 @@ type Options struct {
 type Context interface {
 	context.Context
 	Snapshot() *vault.Snapshot
-	Audit(host string)
+	Audit(credential, host string)
 }
 
 type Stream interface {
@@ -226,12 +226,21 @@ func (s *Server) Dispatcher() *Dispatcher { return s.dispatcher }
 
 func (s *Server) snapshot() *vault.Snapshot { return s.opts.Snapshot() }
 
-func (s *Server) auditHost(host string) {
-	if s.opts.Audit == nil || host == "" {
+func (s *Server) auditUsage(credential, host string) {
+	if s.opts.Audit == nil || credential == "" || host == "" {
 		return
 	}
 	if normalized, err := vault.NormalizeHost(host); err == nil {
-		s.opts.Audit(normalized)
+		s.opts.Audit(credential, normalized)
+	}
+}
+
+func (s *Server) auditReplaced(host string, replaced *vault.ReplacedSet) {
+	if s.opts.Audit == nil || host == "" || replaced == nil {
+		return
+	}
+	for _, name := range replaced.Names() {
+		s.auditUsage(name, host)
 	}
 }
 
@@ -252,7 +261,7 @@ type connSession struct {
 }
 
 func (c *connSession) Snapshot() *vault.Snapshot { return c.snapshot }
-func (c *connSession) Audit(host string)         { c.server.auditHost(host) }
+func (c *connSession) Audit(credential, host string) { c.server.auditUsage(credential, host) }
 func (c *connSession) Prefix() []byte            { return c.prefix }
 func (c *connSession) ClientConn() net.Conn      { return c.conn }
 func (c *connSession) OriginalDst() Addr         { return c.dst }
@@ -308,13 +317,8 @@ func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrP
 	prefix := []byte{firstByte}
 
 	if firstByte == tlsRecordTypeHandshake {
-		raw, hello, _ := readTLSClientHello(client, firstByte, s.maxClientHelloSize)
+		raw, _, _ := readTLSClientHello(client, firstByte, s.maxClientHelloSize)
 		prefix = raw
-		if hello != nil {
-			if sni := hello.normalizedSNI(); sni != "" {
-				s.auditHost(sni)
-			}
-		}
 	} else if firstByte >= 'A' && firstByte <= 'Z' {
 		lineBuf := make([]byte, 4096)
 		for bytes.IndexByte(prefix, '\n') < 0 && len(prefix) <= s.maxHeaderBytes {

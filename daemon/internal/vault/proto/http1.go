@@ -237,9 +237,6 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 			writeH1Error(bw, http.StatusBadRequest)
 			return nil
 		}
-		if params.scheme == vault.SchemeHTTP {
-			s.auditHost(rawInfo.normHost)
-		}
 		res, herr := s.handleH1Request(ctx, conn, br, bw, req, rawInfo, params, dst)
 		if herr != nil {
 			return herr

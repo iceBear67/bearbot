@@ -27,8 +27,9 @@ func testCredential(t *testing.T, name, secret string, hosts, paths, placements 
 		Hosts:        hosts,
 		PathPrefixes: paths,
 		Placements:   placements,
-		ApplyToHTTP:  applyHTTP,
-		UpdatedAt:    time.Unix(1700000000, 0).UTC(),
+		ApplyToHTTP:   applyHTTP,
+		CleanResponse: true,
+		UpdatedAt:     time.Unix(1700000000, 0).UTC(),
 	}
 }
 

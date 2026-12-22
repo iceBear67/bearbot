@@ -379,7 +379,7 @@ func TestRuntimeClearHostsOffline(t *testing.T) {
 	}
 	defer m.Close()
 	rt.endpoint = newControlEndpoint(audit, discardSlog(), rt.handleReady)
-	if err := audit.Report([]string{"offline.example.com"}); err != nil {
+	if err := audit.Report(testAuditEvents([]string{"offline.example.com"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ClearHosts(); err != nil {

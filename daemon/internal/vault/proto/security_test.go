@@ -362,7 +362,7 @@ func TestLocalResponseSpecialStatusesAndHEAD(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "resp-special-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "resp", Secret: secret, Dummy: dummy, Hosts: []string{"resp.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "resp", Secret: secret, Dummy: dummy, Hosts: []string{"resp.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Echo", secret)
@@ -419,7 +419,7 @@ func TestLocalUnsupportedUpstreamEncodingReturns502(t *testing.T) {
 			pki := newTestPKI(t)
 			secret := "br-secret-should-not-leak"
 			dummy := mustDummy(t)
-			cred := vault.Credential{Name: "br", Secret: secret, Dummy: dummy, Hosts: []string{"br.example.test"}}
+			cred := vault.Credential{Name: "br", Secret: secret, Dummy: dummy, Hosts: []string{"br.example.test"}, CleanResponse: true}
 			snap := mustSnapshot(t, 1, cred)
 			var mu sync.Mutex
 			var hits int
@@ -474,7 +474,7 @@ func TestLocalCompressedResponseCleaning(t *testing.T) {
 			pki := newTestPKI(t)
 			secret := "resp-" + encoding + "-secret"
 			dummy := mustDummy(t)
-			cred := vault.Credential{Name: "resp", Secret: secret, Dummy: dummy, Hosts: []string{"comp.example.test"}, ApplyToHTTP: true}
+			cred := vault.Credential{Name: "resp", Secret: secret, Dummy: dummy, Hosts: []string{"comp.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 			snap := mustSnapshot(t, 1, cred)
 			plain := "prefix " + secret + " suffix"
 			var encoded []byte

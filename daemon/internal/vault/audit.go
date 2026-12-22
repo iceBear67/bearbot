@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +19,10 @@ const (
 	auditForceRows      = 100000
 	auditRetention      = 24 * time.Hour
 	createAuditHostsSQL = `CREATE TABLE audit_hosts (
-  host TEXT PRIMARY KEY,
-  last_seen_at INTEGER NOT NULL
+  credential TEXT NOT NULL,
+  host TEXT NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (credential, host)
 ) STRICT`
 	createAuditIndexSQL = `CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at)`
 )
@@ -29,7 +32,8 @@ var (
 	auditInitSQLs       = []string{createAuditHostsSQL, createAuditIndexSQL}
 	auditExpectedSchema = map[string][]expectedColumn{
 		"audit_hosts": {
-			{name: "host", typ: "TEXT", notNull: true, pk: 1},
+			{name: "credential", typ: "TEXT", notNull: true, pk: 1},
+			{name: "host", typ: "TEXT", notNull: true, pk: 2},
 			{name: "last_seen_at", typ: "INTEGER", notNull: true},
 		},
 	}
@@ -59,6 +63,9 @@ func OpenAuditStore(path string, opts AuditOptions) (*AuditStore, error) {
 		if err := checkPragmaInt(db, "busy_timeout", sqliteBusyTimeout); err != nil {
 			return err
 		}
+		if err := migrateAuditSchema(db); err != nil {
+			return err
+		}
 		if err := validateSQLiteSchema(db, "主机审计数据库", auditExpectedSchema, []string{"audit_hosts_last_seen_at"}); err != nil {
 			return err
 		}
@@ -73,6 +80,29 @@ func OpenAuditStore(path string, opts AuditOptions) (*AuditStore, error) {
 	}
 	s.db = db
 	return s, nil
+}
+
+func migrateAuditSchema(db *sql.DB) error {
+	cols, err := scanRows(db, "PRAGMA table_info("+quoteSQLiteIdent("audit_hosts")+")", func(r *sql.Rows) (string, bool, error) {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		err := r.Scan(&cid, &name, &typ, &notNull, &dflt, &pk)
+		return name, true, err
+	})
+	if err != nil {
+		return fmt.Errorf("检查 audit_hosts 表结构失败：%w", err)
+	}
+	if len(cols) > 0 && !slices.Contains(cols, "credential") {
+		if err := execTx(db, "主机审计数据库迁移",
+			`DROP TABLE audit_hosts`,
+			createAuditHostsSQL,
+			createAuditIndexSQL,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *AuditStore) Close() error { return s.sqliteHandle.close("主机审计数据库") }
@@ -103,8 +133,36 @@ func (s *AuditStore) execTx(label string, fn func(*sql.Tx) error) error {
 	return nil
 }
 
-func (s *AuditStore) UpsertHosts(hosts []string, now time.Time) (int64, error) {
-	normalized, err := dedupeSorted(hosts, NormalizeHost)
+type AuditEvent struct {
+	Credential string `json:"credential"`
+	Host       string `json:"host"`
+}
+
+func normalizeAuditEvents(events []AuditEvent) ([]AuditEvent, error) {
+	if len(events) == 0 {
+		return []AuditEvent{}, nil
+	}
+	seen := make(map[AuditEvent]struct{}, len(events))
+	out := make([]AuditEvent, 0, len(events))
+	for _, ev := range events {
+		if !validNonControl(ev.Credential) {
+			return nil, fmt.Errorf("凭据名称 %q 不合法", ev.Credential)
+		}
+		host, err := NormalizeHost(ev.Host)
+		if err != nil {
+			return nil, err
+		}
+		norm := AuditEvent{Credential: ev.Credential, Host: host}
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out, nil
+}
+
+func (s *AuditStore) UpsertEvents(events []AuditEvent, now time.Time) (int64, error) {
+	normalized, err := normalizeAuditEvents(events)
 	if err != nil {
 		return 0, err
 	}
@@ -112,14 +170,14 @@ func (s *AuditStore) UpsertHosts(hosts []string, now time.Time) (int64, error) {
 	err = s.withLocked("主机审计数据库", func() error {
 		if err := s.execTx("审计写入", func(tx *sql.Tx) error {
 			if len(normalized) > 0 {
-				stmt, err := tx.Prepare(`INSERT INTO audit_hosts (host, last_seen_at) VALUES (?, ?)
-					ON CONFLICT(host) DO UPDATE SET last_seen_at = excluded.last_seen_at`)
+				stmt, err := tx.Prepare(`INSERT INTO audit_hosts (credential, host, last_seen_at) VALUES (?, ?, ?)
+					ON CONFLICT(credential, host) DO UPDATE SET last_seen_at = excluded.last_seen_at`)
 				if err != nil {
 					return fmt.Errorf("准备审计写入语句失败：%w", err)
 				}
 				ts := now.Unix()
-				for _, host := range normalized {
-					if _, err := stmt.Exec(host, ts); err != nil {
+				for _, ev := range normalized {
+					if _, err := stmt.Exec(ev.Credential, ev.Host, ts); err != nil {
 						stmt.Close()
 						return fmt.Errorf("写入主机审计记录失败：%w", err)
 					}
@@ -141,6 +199,7 @@ func (s *AuditStore) UpsertHosts(hosts []string, now time.Time) (int64, error) {
 }
 
 type HostEntry struct {
+	Credential string `json:"credential"`
 	Host       string `json:"host"`
 	LastSeenAt int64  `json:"lastSeenAt"`
 }
@@ -149,9 +208,9 @@ func (s *AuditStore) HostEntries() ([]HostEntry, error) {
 	var entries []HostEntry
 	err := s.withLocked("主机审计数据库", func() error {
 		var err error
-		entries, err = scanRows(s.db, `SELECT host, last_seen_at FROM audit_hosts ORDER BY last_seen_at DESC, host ASC`, func(r *sql.Rows) (HostEntry, bool, error) {
+		entries, err = scanRows(s.db, `SELECT credential, host, last_seen_at FROM audit_hosts ORDER BY last_seen_at DESC, credential ASC, host ASC`, func(r *sql.Rows) (HostEntry, bool, error) {
 			var e HostEntry
-			err := r.Scan(&e.Host, &e.LastSeenAt)
+			err := r.Scan(&e.Credential, &e.Host, &e.LastSeenAt)
 			return e, true, err
 		})
 		if err != nil {
@@ -172,7 +231,7 @@ func (s *AuditStore) Hosts() ([]string, error) {
 	var hosts []string
 	err := s.withLocked("主机审计数据库", func() error {
 		var err error
-		hosts, err = scanRows(s.db, `SELECT host FROM audit_hosts ORDER BY host ASC`, func(r *sql.Rows) (string, bool, error) {
+		hosts, err = scanRows(s.db, `SELECT DISTINCT host FROM audit_hosts ORDER BY host ASC`, func(r *sql.Rows) (string, bool, error) {
 			var host string
 			err := r.Scan(&host)
 			return host, true, err
@@ -297,9 +356,9 @@ const (
 )
 
 type auditRequest struct {
-	clear bool
-	hosts []string
-	reply chan error
+	clear  bool
+	events []AuditEvent
+	reply  chan error
 }
 
 type AuditLog struct {
@@ -462,7 +521,7 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 				req.reply <- ErrAuditPaused
 				continue
 			}
-			total, err := a.store.UpsertHosts(req.hosts, a.opts.Now())
+			total, err := a.store.UpsertEvents(req.events, a.opts.Now())
 			if err != nil || total <= auditForceRows {
 				req.reply <- err
 				continue
@@ -506,7 +565,7 @@ func (a *AuditLog) submit(req auditRequest) error {
 	}
 }
 
-func (a *AuditLog) Report(hosts []string) error {
+func (a *AuditLog) Report(events []AuditEvent) error {
 	select {
 	case <-a.done:
 		return ErrAuditClosed
@@ -515,10 +574,10 @@ func (a *AuditLog) Report(hosts []string) error {
 	if !a.accepting.Load() {
 		return ErrAuditPaused
 	}
-	if len(hosts) == 0 {
+	if len(events) == 0 {
 		return nil
 	}
-	return a.submit(auditRequest{hosts: append([]string(nil), hosts...), reply: make(chan error, 1)})
+	return a.submit(auditRequest{events: append([]AuditEvent(nil), events...), reply: make(chan error, 1)})
 }
 
 func (a *AuditLog) Hosts() ([]string, error)          { return a.store.Hosts() }

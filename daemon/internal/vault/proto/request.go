@@ -260,6 +260,7 @@ type incomingRequest struct {
 
 type upstreamPlan struct {
 	outReq    *http.Request
+	host      string
 	replaced  *vault.ReplacedSet
 	potential *vault.ReplacedSet
 	bodyDone  atomic.Bool
@@ -380,12 +381,12 @@ func (s *Server) buildUpstreamRequest(ctx context.Context, dst Addr, in *incomin
 	if rawPath != "*" {
 		u.RawPath = rawPath
 	}
-	if matcher.HasCandidates() {
+	if matcher.HasCleanCandidates() {
 		convergeAcceptEncoding(outHeader)
 	}
 
 	outReq := (&http.Request{Method: in.method, URL: u, Host: in.host, Header: outHeader}).WithContext(ctx)
-	plan := &upstreamPlan{outReq: outReq, replaced: replaced, upgrade: in.upgrade, cleanup: closeInputBody}
+	plan := &upstreamPlan{outReq: outReq, host: in.normHost, replaced: replaced, upgrade: in.upgrade, cleanup: closeInputBody}
 
 	hasBody := in.body != nil && (in.chunked || in.contentLength < 0 || in.contentLength > 0)
 	if !hasBody {

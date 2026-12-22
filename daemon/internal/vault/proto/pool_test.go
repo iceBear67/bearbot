@@ -226,7 +226,7 @@ func TestLocalConcurrentConnections(t *testing.T) {
 	for i := 0; i < workers; i++ {
 		hosts = append(hosts, fmt.Sprintf("c%d.example.test", i))
 	}
-	cred := vault.Credential{Name: "conc", Secret: secret, Dummy: dummy}
+	cred := vault.Credential{Name: "conc", Secret: secret, Dummy: dummy, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	upstream, _ := startCountingTLSHTTPUpstream(t, pki, hosts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(15 * time.Millisecond)
@@ -389,7 +389,7 @@ func TestLocalLargeResponseCleaningNotTruncated(t *testing.T) {
 	pki := newTestPKI(t)
 	secret := "large-response-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "bigresp", Secret: secret, Dummy: dummy, Hosts: []string{"bigresp.example.test"}, ApplyToHTTP: true}
+	cred := vault.Credential{Name: "bigresp", Secret: secret, Dummy: dummy, Hosts: []string{"bigresp.example.test"}, ApplyToHTTP: true, CleanResponse: true}
 	snap := mustSnapshot(t, 1, cred)
 	prefix := strings.Repeat("x", 300*1024)
 	suffix := strings.Repeat("y", 300*1024)

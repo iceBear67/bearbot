@@ -29,7 +29,11 @@ func auditHostTimestamp(t *testing.T, audit *AuditLog, host string) (int64, bool
 func reporterQueueSlice(r *AuditReporter) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]string{}, r.queue...)
+	out := make([]string, len(r.queue))
+	for i, ev := range r.queue {
+		out[i] = ev.Host
+	}
+	return out
 }
 
 func reporterInflight(r *AuditReporter) bool {
@@ -72,8 +76,8 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	defer cleanupClient()
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now: clock.Now,
-		Report: func(ctx context.Context, hosts []string) error {
-			return SendAuditReport(ctx, client, hosts)
+		Report: func(ctx context.Context, events []AuditEvent) error {
+			return SendAuditReport(ctx, client, events)
 		},
 	})
 	if err != nil {
@@ -82,7 +86,7 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	defer reporter.Close()
 
 	host := "api.example.com"
-	reporter.Observe(host)
+	reporter.Observe("api", host)
 	waitQueueDrained(t, reporter, 5*time.Second)
 	ts, ok := auditHostTimestamp(t, audit, host)
 	if !ok || ts != t0.Unix() {
@@ -90,7 +94,7 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	}
 
 	clock.Set(t0.Add(30 * time.Second))
-	reporter.Observe(host)
+	reporter.Observe("api", host)
 	time.Sleep(30 * time.Millisecond)
 	if q := reporterQueueSlice(reporter); len(q) != 0 {
 		t.Fatalf("reporter observed too early: queue = %v", q)
@@ -100,7 +104,7 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	}
 
 	clock.Set(t0.Add(60 * time.Second))
-	reporter.Observe(host)
+	reporter.Observe("api", host)
 	waitQueueDrained(t, reporter, 5*time.Second)
 	waitFor(t, 5*time.Second, "timestamp refresh after 60s", func() bool {
 		ts, ok := auditHostTimestamp(t, audit, host)
@@ -128,7 +132,7 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer audit.Close()
-	if err := audit.Report([]string{"warm.example.com"}); err != nil {
+	if err := audit.Report([]AuditEvent{{Credential: "api", Host: "warm.example.com"}}); err != nil {
 		t.Fatalf("warmup audit report: %v", err)
 	}
 	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
@@ -165,9 +169,9 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		Now:          clock.Now,
 		RetryInitial: time.Hour,
 		RetryMax:     time.Hour,
-		Report: func(ctx context.Context, hosts []string) error {
+		Report: func(ctx context.Context, events []AuditEvent) error {
 			reportCalls.Add(1)
-			return SendAuditReport(ctx, client, hosts)
+			return SendAuditReport(ctx, client, events)
 		},
 	})
 	if err != nil {
@@ -175,7 +179,7 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 	}
 	defer reporter.Close()
 
-	reporter.Observe("seed.example.com")
+	reporter.Observe("api", "seed.example.com")
 	waitFor(t, 5*time.Second, "seed requeued after paused report", func() bool {
 		reporter.mu.Lock()
 		q, inflight := len(reporter.queue), reporter.inflight != nil
@@ -184,14 +188,14 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 	})
 
 	for i := 1; i <= auditLRUCapacity; i++ {
-		reporter.Observe(fmt.Sprintf("h%04d.example.com", i))
+		reporter.Observe("api", fmt.Sprintf("h%04d.example.com", i))
 	}
 	reporter.mu.Lock()
 	if reporter.lru.Len() != auditLRUCapacity {
 		reporter.mu.Unlock()
 		t.Fatalf("LRU length = %d, want %d", reporter.lru.Len(), auditLRUCapacity)
 	}
-	if reporter.lru.Contains("seed.example.com") {
+	if reporter.lru.Contains(AuditEvent{Credential: "api", Host: "seed.example.com"}) {
 		reporter.mu.Unlock()
 		t.Fatal("seed still in LRU after capacity eviction")
 	}
@@ -201,10 +205,10 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		t.Fatalf("queue after LRU fill: len=%d first=%q last=%q", len(queue), queue[0], queue[len(queue)-1])
 	}
 
-	reporter.Observe("seed.example.com")
+	reporter.Observe("api", "seed.example.com")
 	reporter.mu.Lock()
-	seedInLRU := reporter.lru.Contains("seed.example.com")
-	h1InLRU := reporter.lru.Contains("h0001.example.com")
+	seedInLRU := reporter.lru.Contains(AuditEvent{Credential: "api", Host: "seed.example.com"})
+	h1InLRU := reporter.lru.Contains(AuditEvent{Credential: "api", Host: "h0001.example.com"})
 	lruLen := reporter.lru.Len()
 	reporter.mu.Unlock()
 	if !seedInLRU || h1InLRU || lruLen != auditLRUCapacity {
@@ -213,7 +217,7 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 
 	const extra = 2100
 	for i := 1; i <= extra; i++ {
-		reporter.Observe(fmt.Sprintf("q%04d.example.com", i))
+		reporter.Observe("api", fmt.Sprintf("q%04d.example.com", i))
 	}
 	queue = reporterQueueSlice(reporter)
 	if len(queue) != auditQueueCapacity {
@@ -236,7 +240,7 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 	reporter.mu.Unlock()
 
 	callsBefore := reportCalls.Load()
-	reporter.Observe("h0001.example.com")
+	reporter.Observe("api", "h0001.example.com")
 	waitFor(t, 5*time.Second, "cleared reporter reports host again", func() bool {
 		reporter.mu.Lock()
 		q, inflight := len(reporter.queue), reporter.inflight != nil
@@ -270,18 +274,18 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	client, cleanupClient := startControlServer(t, endpoint)
 	defer cleanupClient()
 
-	started := make(chan []string, 4)
+	started := make(chan []AuditEvent, 4)
 	release := make(chan struct{})
 	finished := make(chan struct{}, 4)
-	report := func(ctx context.Context, hosts []string) error {
+	report := func(ctx context.Context, events []AuditEvent) error {
 		select {
-		case started <- append([]string(nil), hosts...):
+		case started <- append([]AuditEvent(nil), events...):
 		default:
 		}
 		defer func() { finished <- struct{}{} }()
 		select {
 		case <-release:
-			return SendAuditReport(ctx, client, hosts)
+			return SendAuditReport(ctx, client, events)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -297,10 +301,10 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	}
 	defer reporter.Close()
 
-	reporter.Observe("old.example.com")
+	reporter.Observe("api", "old.example.com")
 	select {
 	case batch := <-started:
-		if len(batch) != 1 || batch[0] != "old.example.com" {
+		if len(batch) != 1 || batch[0].Host != "old.example.com" {
 			t.Fatalf("inflight batch = %v", batch)
 		}
 	case <-time.After(5 * time.Second):
@@ -332,7 +336,7 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	}
 
 	close(release)
-	reporter.Observe("new.example.com")
+	reporter.Observe("api", "new.example.com")
 	waitFor(t, 5*time.Second, "new host reported", func() bool {
 		hosts, err := audit.Hosts()
 		if err != nil {
@@ -371,7 +375,7 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer audit.Close()
-	if err := audit.Report([]string{"warm.example.com"}); err != nil {
+	if err := audit.Report([]AuditEvent{{Credential: "api", Host: "warm.example.com"}}); err != nil {
 		t.Fatalf("warmup audit report: %v", err)
 	}
 	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
@@ -408,8 +412,8 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 		Now:          clock.Now,
 		RetryInitial: 20 * time.Millisecond,
 		RetryMax:     100 * time.Millisecond,
-		Report: func(ctx context.Context, hosts []string) error {
-			err := SendAuditReport(ctx, client, hosts)
+		Report: func(ctx context.Context, events []AuditEvent) error {
+			err := SendAuditReport(ctx, client, events)
 			if errors.Is(err, ErrAuditReportPaused) {
 				pausedSeen.Store(true)
 			}
@@ -421,7 +425,7 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 	}
 	defer reporter.Close()
 
-	reporter.Observe("retry.example.com")
+	reporter.Observe("api", "retry.example.com")
 	waitFor(t, 5*time.Second, "paused error seen and requeued", func() bool {
 		reporter.mu.Lock()
 		defer reporter.mu.Unlock()
@@ -471,8 +475,8 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 		Now:          func() time.Time { return time.Unix(1700000000, 0) },
 		RetryInitial: 20 * time.Millisecond,
 		RetryMax:     100 * time.Millisecond,
-		Report: func(ctx context.Context, hosts []string) error {
-			return SendAuditReport(ctx, client, hosts)
+		Report: func(ctx context.Context, events []AuditEvent) error {
+			return SendAuditReport(ctx, client, events)
 		},
 	})
 	if err != nil {
@@ -505,7 +509,7 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	}
 	defer release()
 
-	reporter.Observe("slow.example.com")
+	reporter.Observe("api", "slow.example.com")
 	waitFor(t, 5*time.Second, "report in flight", func() bool { return reporterInflight(reporter) })
 	time.Sleep(50 * time.Millisecond)
 	if !reporterInflight(reporter) {
@@ -519,7 +523,7 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	for i := 0; i < concurrentObservers; i++ {
 		go func(i int) {
 			defer wg.Done()
-			reporter.Observe(fmt.Sprintf("concurrent%03d.example.com", i))
+			reporter.Observe("api", fmt.Sprintf("concurrent%03d.example.com", i))
 		}(i)
 	}
 	done := make(chan struct{})
@@ -552,15 +556,15 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 	releaseReport := make(chan struct{})
 	var mu sync.Mutex
 	var reported []struct {
-		hosts []string
-		gen   uint64
+		events []AuditEvent
+		gen    uint64
 	}
 
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		InitialGeneration: 2,
 		RetryInitial:      10 * time.Millisecond,
 		RetryMax:          50 * time.Millisecond,
-		ReportWithGeneration: func(ctx context.Context, hosts []string, generation uint64) error {
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, generation uint64) error {
 			if generation == 2 {
 				close(inReport)
 				<-ctx.Done()
@@ -569,9 +573,9 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 			}
 			mu.Lock()
 			reported = append(reported, struct {
-				hosts []string
-				gen   uint64
-			}{hosts: append([]string(nil), hosts...), gen: generation})
+				events []AuditEvent
+				gen    uint64
+			}{events: append([]AuditEvent(nil), events...), gen: generation})
 			mu.Unlock()
 			return nil
 		},
@@ -581,7 +585,7 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 	}
 	defer reporter.Close()
 
-	reporter.Observe("inflight.example.com")
+	reporter.Observe("api", "inflight.example.com")
 	<-inReport
 
 	clearDone := make(chan struct{})
@@ -598,7 +602,7 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 	close(releaseReport)
 	<-clearDone
 
-	reporter.Observe("inflight.example.com")
+	reporter.Observe("api", "inflight.example.com")
 	waitFor(t, 5*time.Second, "new generation report", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -606,7 +610,7 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	if reported[0].gen != 3 || len(reported[0].hosts) != 1 || reported[0].hosts[0] != "inflight.example.com" {
+	if reported[0].gen != 3 || len(reported[0].events) != 1 || reported[0].events[0].Host != "inflight.example.com" {
 		t.Fatalf("reported after ClearToGeneration = %+v", reported)
 	}
 }
