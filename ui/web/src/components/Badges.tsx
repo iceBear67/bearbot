@@ -23,6 +23,8 @@ const STATE_STYLES: Record<string, string> = {
   maintenance: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
   incident: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
   error: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
+  failed: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
+  timed_out: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
   deny: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
   stopped: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
   disconnected: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
@@ -52,6 +54,9 @@ const STATE_LABELS: Record<string, string> = {
   closed: "已关闭",
   allow: "放行",
   deny: "拒绝",
+  failed: "失败",
+  timed_out: "超时",
+  completed: "已完成",
 };
 
 export const StatusBadge: React.FC<{ value: string; label?: string; className?: string }> = ({ value, label, className = "" }) => {

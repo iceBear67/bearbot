@@ -1,4 +1,5 @@
 import type { Usage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, test } from "vitest";
 import {
   buildSummaryPrompt,
@@ -6,6 +7,7 @@ import {
   combineUsage,
   COMPACTION_SYSTEM_PROMPT,
   extractModifiedFiles,
+  shouldUseBearbotCompaction,
   SUMMARY_PROMPT,
   TURN_PREFIX_PROMPT,
   UPDATE_SUMMARY_PROMPT,
@@ -42,6 +44,18 @@ describe("compaction prompts", () => {
     expect(prompt).toContain("<conversation>\nUser: check status\n</conversation>");
     expect(prompt).toContain(TURN_PREFIX_PROMPT);
     expect(prompt).toContain("补充要求：聚焦报错");
+  });
+});
+
+describe("compaction session routing", () => {
+  test("main chat sessions use bearbot compaction while subagent sessions fall back to pi defaults", () => {
+    const main = SessionManager.inMemory("/workspace", { id: "bearbot-20261201-abc" });
+    const sub = SessionManager.inMemory("/workspace", { id: "subagent-sa-abc" });
+    expect(main.getSessionId()).toBe("bearbot-20261201-abc");
+    expect(sub.getSessionId()).toBe("subagent-sa-abc");
+    expect(shouldUseBearbotCompaction(main.getSessionId())).toBe(true);
+    expect(shouldUseBearbotCompaction(sub.getSessionId())).toBe(false);
+    expect(shouldUseBearbotCompaction(undefined)).toBe(true);
   });
 });
 

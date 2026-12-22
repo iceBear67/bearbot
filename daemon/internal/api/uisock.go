@@ -24,6 +24,7 @@ import (
 	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/rollback"
+	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
@@ -270,6 +271,22 @@ func (s *Server) UIHandler() http.Handler {
 		return map[string]string{"text": text}, nil
 	}))
 
+	// --- Subagents ---
+	mux.HandleFunc("GET /ctl/v1/subagents", s.uiJSON(func(*http.Request) (any, error) {
+		return map[string]any{"runs": s.Subagents.List()}, nil
+	}))
+	mux.HandleFunc("GET /ctl/v1/subagents/{id}", s.uiJSON(func(r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		if !subagent.ValidID(id) {
+			return nil, badRequest("子代理 id %q 不合法", id)
+		}
+		run, ok := s.Subagents.Get(id)
+		if !ok {
+			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个子代理：%s", id)}
+		}
+		return map[string]any{"run": run}, nil
+	}))
+
 	// --- Threads (via Gateway) ---
 	mux.HandleFunc("GET /ctl/v1/threads", s.uiJSON(func(r *http.Request) (any, error) {
 		limit := parseIntParam(r.URL.Query().Get("limit"), 100, 1, 500)
@@ -354,8 +371,8 @@ func (s *Server) UIHandler() http.Handler {
 		return map[string]any{"credentials": m.List(), "status": m.Status()}, nil
 	}))
 	mux.HandleFunc("POST /ctl/v1/vault/credentials", uiDecode(s, func(_ *http.Request, b struct {
-		Name         string   `json:"name"`
-		Secret       string   `json:"secret"`
+		Name          string   `json:"name"`
+		Secret        string   `json:"secret"`
 		Hosts         []string `json:"hosts"`
 		PathPrefixes  []string `json:"pathPrefixes"`
 		Placements    []string `json:"placements"`

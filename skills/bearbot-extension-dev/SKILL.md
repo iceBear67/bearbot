@@ -30,6 +30,7 @@ pi 安装在 `/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/`：
 |---|---|---|
 | 扩展、技能、提示模板、MCP、模型与设置 | `/bearbot/workspace/.pi/extensions/`、`.pi/skills/`、`.pi/prompts/`、`.pi/mcp.json`、`.pi/settings.json` | 检查与应用 |
 | 系统提示 | `/bearbot/workspace/.pi/SYSTEM.md`（替换默认系统提示）、`.pi/APPEND_SYSTEM.md`（追加） | 检查与应用 |
+| 后台子代理定义 | `/bearbot/workspace/.pi/agents/*.md`（同名覆盖 `/bearbot/profile/agent/agents/*.md`） | 下一个 `subagent` 派发生效（无需重启）；格式见下 |
 | 自定义模型服务 | `/bearbot/profile/agent/models.json` | 检查与应用 |
 | 扩展需要的 npm 依赖 | 扩展目录内的 `package.json`，在该目录执行 `npm install`（第 5 节） | 与扩展相同 |
 | 持久化的命令行工具 | `/bearbot/profile/bin/`（位于 `PATH` 最前） | 不需要应用 |
@@ -38,6 +39,8 @@ pi 安装在 `/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/`：
 | classifier 补充规则（只在 `admin` 回合中修改） | `/bearbot/workspace/CLASSIFIER.md` | 不需要应用，下一个 `member` 回合生效 |
 
 需要临时工具时可以用 `sudo apt update`、`sudo apt-get update` 更新索引，用 `sudo apt search <关键词>` 搜索软件包，用 `sudo apt install <包名>`、`sudo apt-get install <包名>` 安装，或用 `sudo apt remove <包名>`、`sudo apt-get remove <包名>` 卸载。`sudo` 只允许执行 `apt` 与 `apt-get` 包装脚本；`apt` 包装脚本只允许 `install`、`remove`、`update`、`search`，`apt-get` 包装脚本只允许 `install`、`remove`、`update`；只有 `install` 与 `remove` 接受 `-y`/`--yes` 选项和合法的软件包名称，`update` 不接受额外参数，`search` 只接受关键词（不接受其他子命令、其他选项、版本号、路径、通配符或 `.deb` 参数）；只能安装已配置软件源中的软件包。禁止尝试提权：不要修改 sudoers，不要通过其他命令、环境变量或 apt 配置参数获取 root 权限，也不要绕过这些限制。通过 apt 安装的软件位于容器文件系统，容器重建后会丢失，只用于当前操作；编写扩展、技能和长期使用的脚本时不要依赖通过 apt 安装的软件。镜像预装了 `bash`、`curl`、`git`、`jq`、`rg`、`fd`、`python3`、`node`、`tmux` 与 `build-essential`；其他依赖按上表写入扩展目录的 `package.json` 与 `package-lock.json`、`/bearbot/profile/python` 或 `/bearbot/profile/bin/`，并在 `AGENTS.md` 中登记。
+
+**后台子代理定义**：`bearbot-subagent` 是镜像预装的 bearbot 扩展，通过 `subagent` 工具按 markdown 定义异步派发后台子代理（`subagent_list` 列出定义与可恢复运行）。定义文件是 YAML frontmatter + 系统提示正文：`description` 必填，`name` 可选（默认文件名，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`），`tools` 与 `denyTools` 为逗号分隔字符串或数组，`inheritTools` 默认 `false`（为 `true` 时继承主会话工具，可用 `tools`/`denyTools` 限制），`agentsMd` 默认 `true`（注入工作区 `AGENTS.md`），`timeoutMs` 可选（毫秒，正整数；默认 5 小时即 `18000000`，优先级为工具 `timeoutMs` > 定义 > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS` > 默认）。未指定 `tools` 且不继承时默认只读 `read, grep, find, ls`；无论怎么配置，子代理都拿不到 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode` 与 `tool_search`，禁止递归派发与间接工具编排，需要动态编排时在主会话用 `codemode`。子代理会话使用 pi 默认 compaction 提示，不套用聊天状态快照提示；失败、超时或停止的运行会保留会话与元数据，主会话可用 `subagent_resume` 按 `runId`（或 sessionId/会话文件路径）恢复继续，保留上下文与已完成改动、不重复已完成步骤；`subagent_stop` 可停止运行中的子代理；完整结果写到工作区 `subagent-out/<runId>.md`。运行进度在 Web UI「子代理」页面查看。派发返回的 `runId` 只用于追踪，不要轮询等待结果；完成/失败/超时通知由 `bearbot.prompt()` 发普通回合，不要用 `pi.sendMessage(..., {triggerTurn: true})`。
 
 **位置检查**：`/bearbot/profile/agent/` 中存在非空的 `extensions/`、`skills/`、`prompts/`，或者存在 `mcp.json`、`AGENTS.md`、`AGENTS.override.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`、`SYSTEM.md`、`APPEND_SYSTEM.md` 时，检查失败，agent 进程也不会启动。pi 会加载这些位置的内容，它们却不在快照与检查的范围内。这些内容一律写到工作区的对应位置。
 

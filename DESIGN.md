@@ -125,7 +125,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | `pi.events` 是同一会话内所有扩展共享的事件总线（基于 `EventEmitter`，`emit` 不等待处理函数，处理函数抛出的同步异常或被拒绝的 Promise 由 pi 捕获，作为 `extension_error`（`event` 为 `events:<事件名>`）上报并进入诊断）。`pi.events.on()` 可以在工厂函数中调用；处理函数同步调用回调时，在工厂函数或 `session_start` 中 `emit` 的扩展都能立即得到结果（实测）。处理函数的执行顺序为 `-e` → 项目 settings 中的 `extensions` → 项目 `.pi/extensions` → 用户 settings 中的 `extensions` → `<agentDir>/extensions` → settings 中的包 → 内置扩展；工厂函数的执行顺序与此不同，用户级的扩展先于项目级的扩展执行（实测） | `bearbot-im` 通过 `-e` 最先加载，它的处理函数总是先于其他扩展执行，通过 `pi.events` 把 API 交给其他扩展 |
 | jiti 加载扩展时 `moduleCache: false`，每个扩展得到自己的一份被导入模块（例如 bearbot SDK），模块变量不能在扩展之间共享 | SDK 的状态全部放在 `useBearbot` 的闭包中，扩展之间只通过 `pi.events` 交换数据（第 8.1 节） |
 | jiti 的文件缓存位于 `os.tmpdir()/jiti`，使用缓存条目时不检查它由谁写入 | agent 进程、试运行、recovery、`bearbotd login` 都设置 `JITI_FS_CACHE=false`（第 5.3 节） |
-| `-e <目录>` 把目录当作包处理：目录中有 `extensions/`、`skills/`、`prompts/`、`themes/` 子目录，或者 `package.json` 中有不列出 `index.ts` 的 `pi` 键时，`index.ts` 被静默忽略。`package.json` 写明 `"pi": {"extensions": ["./index.ts"]}` 时只加载这个文件，其他约定的子目录也不加载（实测） | `bearbot-im` 与 recovery 扩展的 `package.json` 都写明这个清单（第 7.1 节） |
+| `-e <目录>` 把目录当作包处理：目录中有 `extensions/`、`skills/`、`prompts/`、`themes/` 子目录，或者 `package.json` 中有不列出 `index.ts` 的 `pi` 键时，`index.ts` 被静默忽略。`package.json` 写明 `"pi": {"extensions": ["./index.ts"]}` 时只加载这个文件，其他约定的子目录也不加载（实测） | `bearbot-im`、`bearbot-subagent` 与 recovery 扩展的 `package.json` 都写明这个清单（第 7.1 节） |
 | 工具同名时 CLI 启动失败；命令同名时都保留，改名为 `name:1`、`name:2` | 写进扩展开发技能，并由检查发现 |
 | `pi.sendUserMessage(content, {deliverAs?: "steer"\|"followUp"})` 发起或插入一轮，`content` 可以带图片；`input` 事件的 `source` 为 `"extension"`。`input` 在 `sendUserMessage` 调用返回之前同步触发（只对按加载顺序第一个注册 `input` 处理函数的扩展成立），数组内容的事件文本为各个文本块用换行连接。调用返回时运行已经开始准备，但 `agent_start` 要等 `input` 处理函数、模型与凭据检查、可能的压缩与 `before_agent_start` 之后才出现，这期间 `ctx.isIdle()` 仍为 true。在 `agent_start` 之前失败（没有凭据、没有模型、正在手动压缩、运行中调用而没有 `deliverAs`）时既没有 `agent_start` 也没有 `agent_settled`，只在 RPC stdout 上输出 `extension_error {extensionPath: "<runtime>", event: "send_user_message"}`（实测） | `bearbot-im` 用它把消息交给 agent，自己记录“已派发”的状态，由 daemon 转发的 `<runtime>` 错误结束被拒绝的回合（第 7.2 节） |
 | 被中止的运行可能以 `stopReason: "error"`、`errorMessage: "This operation was aborted"` 的助手消息结束，同时 `agent_settled.aborted` 为 true；自动重试时，每次失败的尝试都有一条 `stopReason: "error"` 的 `message_end`，只有 `agent_settled` 时的最后一条助手消息代表结果（实测） | `bearbot-im` 先判断 `aborted`，再判断最后一条助手消息是否出错 |
@@ -183,7 +183,7 @@ tini (PID 1)
     ├── node /opt/bearbot/gateway/dist/main.js --config /run/bearbot/gateway.json
     │                                                            uid bearbot-gw   cwd /opt/bearbot/gateway   （gateway）
     ├── bearbot-vault --ctl-sock /run/bearbot/vault-ctl.sock     uid bearbot-vault  （启用凭据库时存在）
-    ├── node /usr/local/bin/pi --mode rpc --session-id <id> --session-dir … --tools +grep,+find,+ls -e …/bearbot-im
+    ├── node /usr/local/bin/pi --mode rpc --session-id <id> --session-dir … --tools +grep,+find,+ls -e …/bearbot-im -e …/bearbot-subagent
     │     │                                                      uid bearbot   cwd /bearbot/workspace   （agent 进程）
     │     └── MCP stdio 服务器、bash 子进程 …
     ├── node /usr/local/bin/pi --mode rpc --no-session …         uid bearbot   （试运行，检查期间存在）
@@ -487,7 +487,9 @@ daemon/
 ```
 <node> /usr/local/bin/pi --mode rpc --session-id <会话 id> \
    --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- \
-   --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im
+   --tools +grep,+find,+ls \
+   -e /opt/bearbot/extensions/bearbot-im \
+   -e /opt/bearbot/extensions/bearbot-subagent
 ```
 
 - `<node>` 是 daemon 启动时在自己的 PATH 中用 `exec.LookPath` 找到的解释器。pi 脚本第一行的 `#!/usr/bin/env node` 会在子进程的 PATH 中查找 `node`，而这个 PATH 以 `bearbot` 可以写入的 `/bearbot/profile/bin` 开头，所以 daemon 启动的每个 node 脚本都以 `<node> <脚本> …` 的形式启动：试运行、recovery、凭据检查的 `pi auth check`、`bearbotd login`（在命令行进程自己的 PATH 中查找）、类型检查的 `tsc`、快照恢复后的 `npm`。
@@ -652,7 +654,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
    - 以 `bearbot` 身份、cwd `/bearbot/workspace` 执行 `<node> /opt/bearbot/toolchain/node_modules/.bin/tsc -p checks/<检查id>/tsconfig.json --pretty false`（tsconfig 中的 `"pretty": false` 不起作用），环境变量为 `HOME`、`PATH` 与 daemon 设置了的 `TZ`、`LANG`，最长 5 分钟，超时按类型检查失败处理。输出写入 `checks/<检查id>/tsc.out`，报告中保留前 20000 个字符。
    - 退出码为 0 时通过；否则按 `^(?:(.+)\((\d+),(\d+)\): )?error (TS\d+): (.*)$` 解析 stdout 中的诊断，以空格开头的行接在上一条诊断后面，相对路径按 cwd 转为绝对路径。任一文件有语法错误时 tsc 只报告语法错误。
    - 类型检查失败时不执行试运行。
-3. **试运行启动**。以 `bearbot` 身份、在工作区目录中启动 `<node> /usr/local/bin/pi --mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im`，环境变量为 agent 进程的环境变量加 `BEARBOT_TRIAL=1`（第 7.9 节）。发送 `get_state`，`start_timeout` 内没有响应为超时；收到响应后继续读取 stdout 3 秒：MCP 扩展连接服务器失败时输出的警告（`method` 为 `notify`、`notifyType` 为 `warning`、消息以 `MCP servers need attention:` 开头的 `extension_ui_request`）记入报告的警告部分，这 3 秒结束之前出现的 `extension_error` 使试运行失败。MCP 的警告要等全部服务器结束连接尝试后才出现，3 秒内没有结束的不会出现在报告中。然后按第 5.3 节的步骤停止进程。stderr 写入 `checks/<检查id>/trial-stderr.log`，报告中保留最后 200 行。
+3. **试运行启动**。以 `bearbot` 身份、在工作区目录中启动 `<node> /usr/local/bin/pi --mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-subagent`，环境变量为 agent 进程的环境变量加 `BEARBOT_TRIAL=1`（第 7.9 节）。发送 `get_state`，`start_timeout` 内没有响应为超时；收到响应后继续读取 stdout 3 秒：MCP 扩展连接服务器失败时输出的警告（`method` 为 `notify`、`notifyType` 为 `warning`、消息以 `MCP servers need attention:` 开头的 `extension_ui_request`）记入报告的警告部分，这 3 秒结束之前出现的 `extension_error` 使试运行失败。MCP 的警告要等全部服务器结束连接尝试后才出现，3 秒内没有结束的不会出现在报告中。然后按第 5.3 节的步骤停止进程。stderr 写入 `checks/<检查id>/trial-stderr.log`，报告中保留最后 200 行。
 4. 汇总报告写入 `checks/<检查id>/report.json`（0644）并返回。
 
 报告的通过条件：位置检查通过、类型检查通过、试运行通过。试运行通过的条件：`start_timeout` 内响应了 `get_state`、3 秒的观察时间结束之前进程没有自己退出、没有 `extension_error`。MCP 服务器连接失败只记入警告，不影响通过条件。
@@ -1595,6 +1597,39 @@ gateway 通知 message
 - **结果**：最后一条助手消息的文字（多个文字块用换行连接、去掉首尾空白）作为 `{answer}` 返回；最后一条不是助手消息、`stopReason` 为 `aborted` 或 `error`、没有文字时返回错误。之后销毁子会话。问答不写入主会话文件，也不经过 `input` 事件、派发队列与诊断。
 - **中止**：gateway 连接断开时中止全部进行中的子会话，回答已经无法送达。
 
+### 7.12 原生子代理（`bearbot-subagent` 扩展）
+
+`extensions/bearbot-subagent/` 是 bearbot 一方的 pi 扩展，随主 agent 通过 `AgentArgs` 与 `TrialArgs` 的 `-e /opt/bearbot/extensions/bearbot-subagent` 加载（试运行中注册工具但拒绝派发、恢复与停止，不发起会话）。它复用 pi 的 `createAgentSession`、`SessionManager` 与 `DefaultResourceLoader`，不依赖第三方 pi-subagents 包；旧 pi-subagents 与旧 `subagent-bridge` 的适配问题按以下设计吸收，不再回退。
+
+- **定义文件**：每个子代理是一个 markdown 文件，放在 `<workspace>/.pi/agents/*.md`（工作区）或 `<agentDir>/agents/*.md`（全局）；同名定义工作区覆盖全局。frontmatter 字段：
+  - `name`（可选，默认文件名，必须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`）；
+  - `description`（必填，非空字符串）；
+  - 正文为系统提示正文（可为空）；
+  - `tools`（可选，逗号分隔字符串或字符串数组，支持精确名与 `*` 通配，作为 allowlist）；
+  - `denyTools`（可选，同上格式，永远剔除）；
+  - `inheritTools`（可选布尔，默认 `false`）；
+  - `agentsMd`（可选布尔，默认 `true`，是否把 `<workspace>/AGENTS.md` 注入系统提示）；
+  - `timeoutMs`（可选正整数，毫秒；该定义的默认单次运行超时，不填则使用扩展默认/环境变量）。
+  加载错误按文件收集到 `subagent_list` 的输出，不影响其他定义；未知 frontmatter 字段被忽略。`subagent_list` 工具只读列出定义、加载错误与保留的可恢复运行（最近在前，最多 10 个）；`subagent` 工具按 `agent`、`task` 派发，`async` 只能为 `true` 或省略，传 `false` 报错，`timeoutMs` 可按次覆盖超时。
+- **工具集**：`inheritTools = true` 时以主会话当前 active tools 为候选，`tools` 非空时作为白名单过滤；`inheritTools = false` 时使用 `tools` 指定的精确列表，未指定则默认只读 `read`、`grep`、`find`、`ls`。`denyTools` 始终剔除；`subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode` 与 `tool_search` 永远不交给子代理（即使继承或白名单列出），防止递归派发、恢复自身或经工具编排间接触达父会话的编排工具。主会话的动态派发仍走 `codemode` 调用 `subagent`。内建工具由子会话自己创建；父会话 `ctx.tools` 中可调用的扩展与 MCP 工具按允许列表包装成子会话的 `customTools`，执行时仍走父会话的扩展实现（父会话运行中被替换时这些工具会报错）。
+- **隔离会话与持久化**：每次派发生成 `runId`（`sa-<时间>-<随机>`）与会话 id `subagent-<runId>`；`SessionManager.create(cwd, <agentDir>/subagent-sessions, {id, parentSession})` 创建独立持久化会话文件 `<时间>_subagent-<runId>.jsonl`（只记录子代理自己的消息，不写入主会话文件、不继承主会话历史，`parentSession` 只留下父子关联），同时在该目录写入运行元数据 `<runId>.meta.json`（`runId`、`sessionId`、`sessionFile`、`agent`、`task`、`origin`、`cwd`、状态、起止时间、轮次/工具调用/Token、恢复次数、超时、结果摘要/错误与产物路径；原子写入、0600）。`DefaultResourceLoader` 使用 `noExtensions: true`（不加载工作区扩展，避免依赖 bearbot SDK 的扩展在无网关子会话中报错）、关闭技能、提示模板、主题与自动 AGENTS 文件，按定义追加系统提示正文与 `AGENTS.md` 内容；工具通过上面的内建集合与 `customTools` 提供。模型与思考等级与主会话相同，模型运行时复用主会话服务注册与 API key（同 7.11）。会话文件与元数据放在 agent 配置目录下，随 profile 持久化，不进入工作区快照。
+- **非阻塞派发**：工具的 `execute` 校验定义、模型与并发上限（默认 8）后立即创建 `SubagentRun` 并返回 `runId`，模型回合随后在后台异步执行。任务写成 `<subagent-task run-id="…" agent="…">任务</subagent-task>`，用 `session.prompt(text, {expandPromptTemplates: false})` 运行；子代理会话内不加载 `bearbot-im` 与 `bearbot-subagent`，工具调用不经过 classifier，因此派发说明要求主会话把完整必要上下文写进 `task`。
+- **超时（默认 5 小时）**：单次运行默认超时 `18000000` ms（5 小时），不会在 30 分钟就被中止；优先级为工具参数 `timeoutMs` > 定义 `timeoutMs` > 环境变量 `BEARBOT_SUBAGENT_TIMEOUT_MS`（可在 `[agent.env]` 配置；非法值忽略并回落默认）> 默认 `18000000`。每次恢复重新计时并可使用新的 `timeoutMs`。超时触发 `session.abort()`，运行记为 `timed_out`，已产生的会话与工作区改动保留，并通过完成通知回合告知主会话可以 `subagent_resume` 继续。
+- **停止**：`subagent_stop` 接受运行中的 `runId` 或 sessionId，请求中止并记为 `stopped`（不发通知回合，主会话自己知道），会话、上下文与工作区改动保留供恢复。
+- **恢复（resume）**：
+  - **定位**：按 `runId`（`sa-…`）、sessionId（`subagent-sa-…`）或保留的 `<agentDir>/subagent-sessions/*_subagent-*.jsonl` 路径定位；`findRunRecord` 校验元数据与文件头部分 session id 必须为 `subagent-` 且相互匹配，拒绝把主会话或其他文件当作子代理恢复。找不到时错误信息附上 `subagent_list` 中最新的可恢复运行。
+  - **可恢复状态**：`failed`（模型/执行错误）、`timed_out`（超时）、`stopped`（手动停止或会话关闭中止）以及因进程崩溃/重启遗留的 `running`（主会话启动时 `reconcileStaleRuns` 会把它改成 `stopped` 并记“可恢复继续”，同时向 daemon 补发 `stopped` 事件；仍在运行的活跃 run 不受影响）。`completed` 的记录拒绝恢复（提示重新派发）。
+  - **继续执行**：`subagent_resume` 用 `SessionManager.open` 打开保留的会话文件，`createAgentSession` 会以该会话已有的消息作为上下文（pi 的会话投影会自动补齐未完成的工具调用/跳过出错的中止消息），因此上下文、工作目录（取自会话头部 `cwd`）与磁盘上已完成的改动都保留。恢复时发送 `<subagent-resume run-id="…" agent="…">` 继续指令，说明原任务并要求“先依据已有消息与工具结果确认已完成步骤、不要重复已完成步骤、从上次停下的位置继续”；不重发 `<subagent-task>` 原任务。可选 `instruction` 追加补充要求。
+  - **身份与统计**：恢复沿用同一 `runId`、`sessionId` 与 `origin`（结果仍通知原来源；原来源为空时回退 `telegram:1084750068`），累加轮次/工具调用/Token，`resumeCount` 加一；使用当前主会话模型、思考等级与当前同名定义的工具配置（定义被删除时报错并列出可用定义），原工作目录必须仍存在。发出 `resumed` 事件让 daemon 把状态改回 `running`、清空旧错误/结果并累计恢复次数；完成后发出新的结果通知（去重键为 `runId:resumeCount`，不会被第一次运行的完成记录吞掉）。
+  - **权限与 UI**：恢复/停止只能由主会话的 `subagent_resume`/`subagent_stop` 工具发起（与普通工具调用一样经过 classifier 检查）；子代理会话不加载 `bearbot-subagent` 且工具集合中永远没有这两个工具，不能自我恢复或停止其他子代理。Web UI 展示 `failed`/`timed_out`/`stopped` 与“可恢复”标记、恢复次数、超时、会话 id、产物路径，并在详情页提示用 `subagent_resume` 传入 runId 继续；UI 自身保持只读，不新增恢复写接口。
+- **进度与结果上报**：扩展通过 `POST /v1/subagents/event`（`agent.sock`，仅 agent 状态可写）向 daemon 上报 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 事件，事件携带当前轮次/工具调用/Token 统计、会话文件、产物路径、恢复次数与超时；思考与文本按 200ms/150ms 节流发送当前助手消息的累积正文，daemon 合并相邻同类事件。daemon 的 `internal/subagent.Store` 保留最近 50 次运行（含最多 500 条事件），通过 UI Hub 主题 `subagents`（列表摘要更新）与 `subagent:<runId>`（事件流）广播；`/ctl/v1/subagents` 与 `/ctl/v1/subagents/{id}` 提供给 Web UI，runId 校验 `^[A-Za-z0-9._-]{1,100}$`。daemon 重启后可通过 `resumed` 事件重新创建缺失的运行记录。
+- **产物路径**：运行结束（成功、失败、超时、停止）时扩展把完整结果或错误连同元数据（定义、状态、来源、工作目录、时间、统计、恢复次数、会话 id 与文件路径、任务正文）写入 `<workspace>/subagent-out/<runId>.md`（0644，临时文件 + rename；结果超过 512KB 时保留并标注截断），通知文本与 UI 摘要都包含该相对路径。主会话收到的通知正文保留尾部并注明截断，过长结果可读产物文件获取完整内容，吸收旧 `subagent-bridge` 把不在工作区的产物复制进工作区的能力。
+- **完成通知与主回路兼容**：
+  - **只用 `bearbot.prompt()` 唤醒父会话**：子代理结束（成功、失败、超时）时扩展调用 `bearbot.prompt({role: "member", origin, text})` 发起普通 `kind="prompt"` 回合，排在 `bearbot-im` 现有派发队列中串行执行，绝不阻塞当前回合、绝不丢失结果。不得使用 `pi.sendMessage(..., {triggerTurn: true})`：那会以自定义消息（如 `subagent-notify`）启动一轮，`bearbot-im` 的 `claimRun` 会中止并记为“中止了不是由 bearbot-im 发起的一轮（自定义消息 …）”诊断，再靠旧 `subagent-bridge` 补救，造成重复与诊断噪音。新扩展完全不调用 `pi.sendMessage`/`triggerTurn`，因此这条诊断不会再出现；后续若增加需要父会话决策的唤醒，也必须走同一 `prompt()` 机制（或在 `bearbot-im` 明确认可的机制上扩展）。
+  - **合并与路由**：`origin` 在派发时从最近一次 `bearbot.onTurnStart` 捕获并写入运行记录（恢复时沿用），没有来源时回退 `telegram:1084750068`；通知角色固定为 `member`（经过 classifier 保护，沿用旧 bridge 行为）。同一来源在 1.5s 窗口内完成/失败的多个子代理合并成一次通知，按 `runId:resumeCount` 去重；通知文本附摘要、统计、产物路径与（失败/超时/停止时的）`subagent_resume` 提示。通知发送失败用 `bearbot.diagnostic` 告警并按 60s 节流（吸收旧 bridge 的诊断节流）；上报 daemon 失败也按 60s 节流写 stderr，不影响运行。旧 `subagent-bridge` 的这些能力已全部被新扩展覆盖，部署新扩展后不再需要同时加载旧 bridge 或 pi-subagents。
+- **compaction 语义**：`extensions/shared/subagent-session.ts` 统一判定 `subagent-` 前缀会话；`extensions/bearbot-im/src/compaction.ts` 的 `compactSession` 检测到子代理会话时返回 `undefined`，让 pi 使用默认的单一任务 compaction 提示，不再套用 bearbot 的聊天状态快照提示；主聊天会话保持原提示。
+- **生命周期与安全**：`session_shutdown` 中止所有运行中的子代理，标记为 `stopped` 并保留会话/元数据供下次启动恢复，清理待发通知；主会话启动时把遗留的 `running` 记录收敛成 `stopped`。上报失败节流写入 stderr 不影响执行。子代理定义、运行元数据与会话文件仅对 agent 用户可读写；Web UI 侧通过既有会话认证、Origin/Cookie/CSRF 校验访问只读接口，不新增公开网络接口。
+
 ## 8. 扩展 API
 
 ### 8.1 取得 API
@@ -2369,7 +2404,7 @@ bearbot/
 │   │   │   ├── proto/                    api.go、handlers.go、http1.go、h2.go、request.go、response.go、upstream.go、ca.go、tlshello.go、compress.go 及测试
 │   │   │   ├── netfilter/                netfilter.go、origdst.go、ipv6.go、localaddr.go 及测试
 │   │   │   └── cli/                      vault 管理子命令（`bearbotd vault ...`），由 internal/cli 注册
-│   │   └── 其他包                        config、layout、proc、pirpc、state、wire、agent、gateway、check、incident、recovery、snapshot、rollback、classifierturn 与 testenv（第 5.1 节）
+│   │   └── 其他包                        config、layout、proc、pirpc、state、wire、agent、gateway、check、incident、recovery、snapshot、rollback、classifierturn、subagent 与 testenv（第 5.1 节）
 │   └── e2e/                              端到端测试：真实的 bearbotd、gateway、pi、git、uv、npm（第 16 节），含 vault_cli_test.go
 ├── gateway/
 │   ├── package.json  tsconfig.json  tsconfig.test.json  drizzle.config.ts  vitest.config.ts
@@ -2408,10 +2443,15 @@ bearbot/
 │   │   ├── src/render.ts  src/memory.ts  src/diagnostics.ts  src/tools.ts  src/trial.ts  src/classifier.ts  src/rollback.ts  src/btw.ts  src/queued.ts
 │   │   ├── prompt/bearbot.md  prompt/classifier.md  prompt/btw.md  prompt/queued-summary.md
 │   │   └── test/                         vitest：真实 pi 进程、真实 bearbotd 与 gateway 的端到端场景、各模块
-│   └── bearbot-recovery/
-│       ├── package.json  index.ts  tsconfig.json
-│       ├── prompt/recovery.md
-│       └── test/                         vitest：真实 pi 进程中的 recovery、仓库文件、技能
+│   ├── bearbot-recovery/
+│   │   ├── package.json  index.ts  tsconfig.json
+│   │   ├── prompt/recovery.md
+│   │   └── test/                         vitest：真实 pi 进程中的 recovery、仓库文件、技能
+│   ├── bearbot-subagent/
+│   │   ├── package.json  index.ts
+│   │   ├── src/definitions.ts  src/runner.ts  src/report.ts
+│   │   └── test/                         vitest：定义解析、工具解析、会话标识与通知文本
+│   └── shared/subagent-session.ts        子代理会话 id 判定（compaction 与 runner 共用）
 ├── sdk/index.ts                          第 8.2 节
 ├── recovery-profile/settings.json        第 10.1 节
 └── skills/                               第 9.1 节
@@ -2652,7 +2692,7 @@ Web UI 的详细设计在 `UI_DESIGN.md`，本节概括当前实现与集成约�
 - 配置 `[ui]` 默认 `enabled = false`；字段为 `listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`（1m～30d）与 `login_token_ttl`（30s～30m）。配置校验在启用与否都检查格式、端口与时长；`base_url` 拒绝用户信息、路径、查询和片段，并去掉 HTTP 80 与 HTTPS 443 的默认端口；`passkey = true` 时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost` 且生效的 `rp_id` 为合法域名。启用时要求 `bearbot-ui` 用户与同名组（`--rootless` 使用当前用户），`listen` 不能与 `[gateway.http] listen` 冲突。`status` 与 `logs ui` 追加 UI 状态与日志目标。
 - `bearbot-ui` 由 daemon 在启动顺序中创建 `ui-ctl.sock` 后启动并监管，退出按 1 秒到 60 秒退避重启；它没有补充组，启动时关闭 core dump 并设置 `PR_SET_DUMPABLE=0`。进程入口在 `ui/cmd/bearbot-ui`；`ui` 是独立 Go 模块，`internal/server` 通过 `embed.FS` 托管 `ui/web` 的 Vite 构建产物（`ui/internal/server/dist`，构建前用 `.gitkeep` 占位），`/` 重定向到 `/ui`，`/ui/api/v1/*` 代理到 `ui-ctl.sock`。所有非 GET 请求校验 `X-Bearbot-UI: 1` 与 `Origin == base_url`，WebSocket 握手校验 `Origin` 与 `bbui_session` Cookie。
 - 认证由 `daemon/internal/ui/auth.go` 统一处理：`[ui] passkey = true` 时启用 WebAuthn Passkey 注册与登录，`passkey = false` 时只允许 CLI 一次性令牌登录。令牌形如 `bbui-` 加 26 位小写 base32 字符，daemon 只保存其 SHA-256 小写摘要；浏览器挑战与 ceremony 都绑定随机 HttpOnly Cookie，待处理挑战和 ceremony 均有数量上限。Passkey 凭据含用户句柄与凭据数据保存在 `/bearbot/config/ui-auth.db`（root 0600，SQLite WAL），`AuthManager` 在首次启动时生成 32 字节随机用户句柄。`bearbotd ui approve <令牌>` 通过 `admin.sock` 的 `/admin/v1/ui/approve` 批准挑战，`ui passkey list|revoke` 管理设备。
-- `ui-ctl.sock`（`root:bearbot-ui 0660`）只接受 UID 为 `bearbot-ui` 且 PID 等于当前 `bearbot-ui` 子进程的连接。接口包括 `/ctl/v1/auth/*`、`/ctl/v1/overview`、会话/讨论串/日志/故障/快照/诊断/凭据库查询与控制、`/ctl/v1/events` 的 NDJSON 实时事件流与 `/ctl/v1/logs/stream`（`tail=0` 只订阅新行，避免与初始加载重复；断线按退避重连）。Web UI 的服务端会话保存在 `ui/internal/auth` 内存表，撤销事件或事件流重连后的 Passkey 列表校验会删除失效会话并断开对应 WebSocket；WebSocket 在会话到期时关闭。
-- `bearbot-ui` 服务端把事件广播到浏览器 WebSocket，订阅主题包括 `overview`、`session`、`threads`、`thread:<id>`、`vault` 与 `logs:<target>`。`daemon` 在 `[ui] enabled = true` 时打开 `telemetry.db` 与 `ui-auth.db`，启动 `sysmon` 每 2 秒采样服务器与进程资源，并把 gateway 的 `ui.threadEvent`、遥测、状态、vault 变更与审计事件发布到事件总线。gateway 只有在 `gateway.json` 的 `uiThreadEvents = true`（来自 `[ui] enabled`）时才为消息写入注册 `ui.threadEvent` 通知；`bearbot-telemetry` 在主 agent 中预装，UI 未启用时通过 `BEARBOT_TELEMETRY_DISABLED=1` 关闭采集。
+- `ui-ctl.sock`（`root:bearbot-ui 0660`）只接受 UID 为 `bearbot-ui` 且 PID 等于当前 `bearbot-ui` 子进程的连接。接口包括 `/ctl/v1/auth/*`、`/ctl/v1/overview`、`/ctl/v1/subagents`、`/ctl/v1/subagents/{id}`、会话/讨论串/日志/故障/快照/诊断/凭据库查询与控制、`/ctl/v1/events` 的 NDJSON 实时事件流与 `/ctl/v1/logs/stream`（`tail=0` 只订阅新行，避免与初始加载重复；断线按退避重连）。Web UI 的服务端会话保存在 `ui/internal/auth` 内存表，撤销事件或事件流重连后的 Passkey 列表校验会删除失效会话并断开对应 WebSocket；WebSocket 在会话到期时关闭。
+- `bearbot-ui` 服务端把事件广播到浏览器 WebSocket，订阅主题包括 `overview`、`session`、`subagents`、`subagent:<id>`、`threads`、`thread:<id>`、`vault` 与 `logs:<target>`。`daemon` 在 `[ui] enabled = true` 时打开 `telemetry.db` 与 `ui-auth.db`，启动 `sysmon` 每 2 秒采样服务器与进程资源，并把 gateway 的 `ui.threadEvent`、遥测、状态、vault 变更与审计事件发布到事件总线。gateway 只有在 `gateway.json` 的 `uiThreadEvents = true`（来自 `[ui] enabled`）时才为消息写入注册 `ui.threadEvent` 通知；`bearbot-telemetry` 在主 agent 中预装，UI 未启用时通过 `BEARBOT_TELEMETRY_DISABLED=1` 关闭采集。
 - `telemetry` 使用 SQLite 保存 90 天的 `usage_events` 与 `turn_metrics`，提供今日/累计/14 天趋势、费用、Token 构成与最近 200 个回合的阶段耗时 p50/p90；`sysmon` 直接读取 `/proc`、cgroup v2 与 `statfs` 采集内存、磁盘、CPU 与进程信息。
 - 测试命令与既有 Go 测试一致：`cd ui && go vet ./... && go test -count=1 ./...`；`npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` 生成前端产物；`daemon/e2e` 在 `--rootless` 下验证真实 `bearbotd`、gateway、`bearbot-ui` 与 agent 的认证、遥测、讨论串、日志和故障接口。

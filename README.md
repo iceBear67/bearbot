@@ -15,6 +15,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | gateway | `gateway/` | 运行 chat-sdk 的 Node 进程。连接各 IM 平台与控制台；处理管理员令牌与 `/bb` 命令；保存管理员、绑定、消息记录（SQLite） |
 | `bearbot-ui` | `ui/` | Go 编写的 Web 控制台进程。通过 `/run/bearbot/ui-ctl.sock` 读取 daemon 状态、凭据库、讨论串与日志，提供 `/ui` 页面、Passkey 与 CLI 一次性令牌认证以及 WebSocket 实时事件 |
 | `bearbot-telemetry` | `extensions/bearbot-telemetry/` | 预装到 agent 进程的遥测扩展（UI 未启用时不采集）。上报模型用量、回合阶段耗时与主会话实时状态 |
+| `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话，完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
 | recovery 扩展 | `extensions/bearbot-recovery/` | recovery agent 使用的工具：读取故障信息、提交修复报告 |
@@ -298,6 +299,34 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 | `!bb <问题>` | 在不打断 agent 的情况下询问它正在做什么：一个单独的会话根据当前会话的内容回答，主会话看不到这次问答 |
 | `!steer <文本>` | 把这条消息插入自己正在进行的回合，不受绑定的 `interrupt` 设置限制；不能插入时按普通消息排队 |
 
+### 后台子代理
+
+主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。
+
+定义文件为 `<workspace>/.pi/agents/*.md`（同名覆盖 `<agentDir>/agents/*.md` 的全局定义），格式为 YAML frontmatter + 系统提示正文：
+
+```markdown
+---
+name: worker
+description: 处理代码或资料任务的后台子代理
+tools: read, grep, find, ls, bash, edit, write
+denyTools: subagent, subagent_list, codemode, tool_search
+inheritTools: false
+agentsMd: true
+timeoutMs: 18000000
+---
+你是代码子代理，按任务说明直接完成并给出结果。
+```
+
+- `description` 必填；`name` 可选，默认文件名，匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`；`timeoutMs` 可选，单次运行超时（毫秒，正整数）；
+- `inheritTools: true` 继承主会话当前工具（可用 `tools` 白名单与 `denyTools` 黑名单进一步限制）；`false` 时使用 `tools` 指定列表，未指定则默认只读 `read`、`grep`、`find`、`ls`；
+- `agentsMd` 控制是否把工作区 `AGENTS.md` 注入子代理系统提示（默认开启）；
+- 默认单次运行超时为 5 小时（`18000000` ms），优先级为 `subagent` 工具参数 `timeoutMs` > 定义 `timeoutMs` > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）> 默认 `18000000`；超时记为 `timed_out`，保留会话与改动并通知主会话，可恢复继续；
+- 无论配置如何，子代理都不能拿到 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`（内建工具由子会话创建，父会话可调用的扩展与 MCP 工具按允许列表继承）；子代理会话使用 pi 默认 compaction 提示，不套用聊天状态快照提示；
+- **恢复与停止**：失败、超时、停止（`subagent_stop`、会话关闭或进程重启遗留的运行）都会保留持久化会话文件与运行元数据（`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`）。主会话用 `subagent_resume` 传入 `runId`（也支持 `subagent-<runId>` 或保留的 `.jsonl` 路径）即可基于已有上下文与工作目录继续执行，保留已完成改动、不重复已完成步骤；可用 `instruction` 追加要求、`timeoutMs` 覆盖本次超时。已完成的运行不能恢复；恢复与停止只能由主会话工具发起（经过 classifier 检查）。
+- **产物与通知**：每次结束会把完整结果/错误与元数据写入工作区的 `subagent-out/<runId>.md`（通知与 UI 中给出路径）；子代理完成、失败或超时时通过 `bearbot.prompt()` 发起普通 `member` 通知回合并按来源合并，不使用 `pi.sendMessage(..., {triggerTurn: true})`，因此不会触发 `bearbot-im` 的 `claimRun` 中止诊断；旧 `subagent-bridge`/pi-subagents 的功能已吸收，不需要同时加载。
+- 子代理运行记录、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、恢复次数、会话与产物路径、流式步骤显示在 Web UI 的「子代理」页面，也可通过 `GET /ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{runId}` 读取。
+
 ## 命令行
 
 在运行中的容器里执行 `docker exec bearbot bearbotd <命令>`：
@@ -356,7 +385,13 @@ session_ttl = "12h"                  # 浏览器会话有效期（1m～30d）
 login_token_ttl = "5m"               # 一次性令牌有效期（30s～30m）
 ```
 
-`base_url` 为 `http://` 时 `passkey = true` 只允许 `localhost` 或 `*.localhost`；对外网访问应使用 `https://` 并在反向代理终止 TLS。默认监听回环地址，浏览器访问 `/ui`。Passkey 关闭后每次登录都需要在浏览器生成 `bbui-...` 令牌，再由管理员执行 `bearbotd ui approve <令牌>`（容器内通过 `docker exec bearbot bearbotd ui approve <令牌>`）。`bearbotd ui passkey list|revoke <key-id>` 管理已注册设备；撤销后该设备的会话与 WebSocket 立即失效。控制台的认证、凭据库管理与实时数据都经 `/run/bearbot/ui-ctl.sock` 由 daemon 处理，`bearbot-ui` 只以 `bearbot-ui` 用户运行，不能读取 `/bearbot/config`。`status` 与 `logs ui` 可用于查看控制台状态和日志。
+`base_url` 为 `http://` 时 `passkey = true` 只允许 `localhost` 或 `*.localhost`；对外网访问应使用 `https://` 并在反向代理终止 TLS。默认监听回环地址，浏览器访问 `/ui`。Passkey 关闭后每次登录都需要在浏览器生成 `bbui-...` 令牌，再由管理员执行 `bearbotd ui approve <令牌>`（容器内通过 `docker exec bearbot bearbotd ui approve <令牌>`）。`bearbotd ui passkey list|revoke <key-id>` 管理已注册设备；撤销后该设备的会话与 WebSocket 立即失效。控制台的认证、凭据库管理、子代理实时进度与数据都经 `/run/bearbot/ui-ctl.sock` 由 daemon 处理，`bearbot-ui` 只以 `bearbot-ui` 用户运行，不能读取 `/bearbot/config`。`status` 与 `logs ui` 可用于查看控制台状态和日志。
+
+「子代理」页面的列表与详情（演示数据，不含真实凭据或隐私）：
+
+![子代理列表](docs/screenshots/subagents-list.png)
+
+![子代理详情](docs/screenshots/subagents-detail.png)
 
 ## 凭据库
 
@@ -468,8 +503,8 @@ bin/bearbotd --root /tmp/bbroot --rootless status     # 在另一个终端中执
 | `npm test -w gateway` | gateway 的测试 |
 | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI 静态资源；`ui` 模块测试与 daemon 的 UI 端到端测试需要它 |
 | `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 的单元测试 |
-| `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、SDK 与 recovery 扩展的类型检查 |
-| `node_modules/.bin/vitest run extensions` | `bearbot-im` 与 recovery 扩展的测试 |
+| `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、`bearbot-subagent`、SDK 与 recovery 扩展的类型检查 |
+| `node_modules/.bin/vitest run extensions` | `bearbot-im`、`bearbot-subagent` 与 recovery 扩展的测试 |
 | `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` | Go 的单元测试与端到端测试；端到端测试约需 11 分钟，超过 `go test` 默认的 10 分钟上限，所以必须加 `-timeout`。凭据库测试包含在内（`./internal/vault/...` 等）；需要 root 与 `CAP_NET_ADMIN` 的测试在普通用户环境自动跳过 |
 
 ## 尚未实现

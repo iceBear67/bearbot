@@ -6,6 +6,7 @@ import {
   type SessionBeforeCompactEvent,
   type SessionBeforeCompactResult,
 } from "@earendil-works/pi-coding-agent";
+import { isSubagentSessionId } from "../../shared/subagent-session.ts";
 
 const RECENT_OUTCOMES_LIMIT = 5;
 
@@ -181,10 +182,15 @@ async function summarize(
  * Custom compaction handler for bearbot's short-task multi-channel chat sessions.
  * Replaces pi's single-task coding checkpoint prompt via `session_before_compact`.
  */
+/** 只有主聊天会话使用 bearbot 的短期聊天状态快照；子代理会话走 pi 默认的单一任务压缩提示（DESIGN 7.12）。 */
+export const shouldUseBearbotCompaction = (sessionId: string | null | undefined): boolean =>
+  !isSubagentSessionId(sessionId);
+
 export async function compactSession(
   event: SessionBeforeCompactEvent,
   ctx: ExtensionContext,
-): Promise<SessionBeforeCompactResult> {
+): Promise<SessionBeforeCompactResult | undefined> {
+  if (!shouldUseBearbotCompaction(ctx.sessionManager.getSessionId())) return undefined;
   const model = ctx.model;
   if (!model) {
     throw new Error("Compaction failed: no active model selected");
