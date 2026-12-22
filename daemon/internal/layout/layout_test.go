@@ -56,6 +56,7 @@ func TestProductionPaths(t *testing.T) {
 		"GatewayMain":             "/opt/bearbot/gateway/dist/main.js",
 		"BearbotIMExt":            "/opt/bearbot/extensions/bearbot-im",
 		"BearbotTelemetryExt":     "/opt/bearbot/extensions/bearbot-telemetry",
+		"BearbotTaskMonitorExt":   "/opt/bearbot/extensions/bearbot-task-monitor",
 		"RecoveryExt":             "/opt/bearbot/extensions/bearbot-recovery",
 		"SDKFile":                 "/opt/bearbot/sdk/index.ts",
 		"SkillsDir":               "/opt/bearbot/skills",
@@ -107,7 +108,7 @@ func TestProductionPaths(t *testing.T) {
 		"GatewayCtlSock": p.GatewayCtlSock, "AgentSock": p.AgentSock, "AdminSock": p.AdminSock,
 		"VaultCtlSock": p.VaultCtlSock, "UICtlSock": p.UICtlSock, "GatewayConfig": p.GatewayConfig, "RecoveryAgentDir": p.RecoveryAgentDir,
 		"VaultDir": p.VaultDir, "VaultCADir": p.VaultCADir, "InstallDir": p.InstallDir,
-		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "RecoveryExt": p.RecoveryExt,
+		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "BearbotTaskMonitorExt": p.BearbotTaskMonitorExt, "RecoveryExt": p.RecoveryExt,
 		"SDKFile": p.SDKFile, "SkillsDir": p.SkillsDir, "RecoverySkill": p.RecoverySkill,
 		"RecoveryProfileTemplate": p.RecoveryProfileTemplate, "Tsc": p.Tsc, "ToolchainTypes": p.ToolchainTypes,
 		"PiBin": p.PiBin, "PiPackage": p.PiPackage, "Python": p.Python, "Uv": p.Uv, "VaultBin": p.VaultBin, "UIBin": p.UIBin,
@@ -238,7 +239,7 @@ func TestAgentEnvAndArgs(t *testing.T) {
 	if got := strings.Join(p.GatewayEnv(cfg), " "); got != "PATH=/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin HOME=/bearbot/profile/bearbot/gateway NODE_ENV=production TZ=Asia/Shanghai LANG=zh_CN.UTF-8 GW_A=a GW_B=b" {
 		t.Errorf("GatewayEnv = %q", got)
 	}
-	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-telemetry" {
+	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-telemetry -e /opt/bearbot/extensions/bearbot-task-monitor" {
 		t.Errorf("AgentArgs = %q", got)
 	}
 	if got := strings.Join(p.TrialArgs(), " "); got != "--mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im" {

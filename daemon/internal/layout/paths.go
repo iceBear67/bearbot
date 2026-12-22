@@ -43,6 +43,7 @@ type Paths struct {
 	GatewayMain             string `rel:"/opt/bearbot/gateway/dist/main.js"`
 	BearbotIMExt            string `rel:"/opt/bearbot/extensions/bearbot-im"`
 	BearbotTelemetryExt     string `rel:"/opt/bearbot/extensions/bearbot-telemetry"`
+	BearbotTaskMonitorExt   string `rel:"/opt/bearbot/extensions/bearbot-task-monitor"`
 	RecoveryExt             string `rel:"/opt/bearbot/extensions/bearbot-recovery"`
 	SDKFile                 string `rel:"/opt/bearbot/sdk/index.ts"`
 	SkillsDir               string `rel:"/opt/bearbot/skills"`

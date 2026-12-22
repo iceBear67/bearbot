@@ -1,0 +1,9 @@
+{
+  "name": "bearbot-task-monitor",
+  "private": true,
+  "type": "module",
+  "description": "bearbot 预装后台任务监控扩展：在后台运行 shell 命令并在结束时以 member 角色唤醒 agent",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
