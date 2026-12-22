@@ -171,7 +171,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 #### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `daemon/internal/subagent/`）
 - `bearbot-subagent` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），工具派发/恢复/停止立即返回；后台会话把 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 连同轮次/工具调用/Token、会话文件、产物路径、恢复次数与超时上报到 `POST /v1/subagents/event`（只允许 agent 状态的 `agent.sock` 请求）。
 - daemon 的 `internal/subagent.Store` 在内存中保留运行摘要、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、当前工具、轮次、工具调用数、Token 统计、会话文件/产物路径、恢复次数与最多 500 条事件（最多 50 次运行）；思考/文本事件存储为当前助手消息的累积正文，相邻同类事件替换合并，详情页一次读取即可还原完整步骤。`resumed` 事件把状态改回运行中并清空旧错误/结果，`timed_out`/`stopped` 标记为可恢复。
-- 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
+- 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流并支持可选 `afterSeq` 查询参数按递增序号增量拉取（缓冲区淘汰或序号重置时返回全量事件并置 `reset: true`）；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
 - 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表与详情展示“可恢复”标记、恢复次数、超时、会话 id 与产物路径，详情页在失败/超时/停止时提示主会话用 `subagent_resume` 继续，页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
 
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
@@ -190,7 +190,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 `bearbot-ui` 使用 `github.com/coder/websocket` 提供单一多路复用 WebSocket 连接 `/ui/api/v1/ws`：
 
 - **客户端消息**：
-  - `{ "type": "subscribe", "topics": ["overview", "session", "subagents", "subagent:<runId>", "threads", "thread:<threadId>", "logs:vault"] }`
+  - `{ "type": "subscribe", "topics": ["overview", "session", "incidents", "recovery:<incidentId>", "subagents", "subagent:<runId>", "threads", "thread:<threadId>", "logs:vault"] }`
   - `{ "type": "unsubscribe", "topics": ["logs:vault"] }`
   - `{ "type": "ping" }`
 - **服务端推送消息**：
@@ -202,6 +202,8 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - `{ "type": "event", "topic": "vault", "ts": ..., "data": { "kind": "sync"|"audit_hosts", ... } }`
   - `{ "type": "event", "topic": "subagents", "ts": ..., "data": { "kind": "update", "run": { ...SubagentSummary } } }`
   - `{ "type": "event", "topic": "subagent:<runId>", "ts": ..., "data": { "kind": "event", "event": { ...SubagentEvent } } }`
+  - `{ "type": "event", "topic": "incidents", "ts": ..., "data": { "kind": "recovery_start"|"recovery_stop", "incidentId": "..." } }`
+  - `{ "type": "event", "topic": "recovery:<incidentId>", "ts": ..., "data": { "kind": "state"|"tool_start"|"tool_end"|"thinking"|"text_delta"|"message", ... } }`
 - **断线重连**：前端封装统一的 WebSocket 管理器，连接断开后按 1 秒至 15 秒退避重连，重连成功后自动重新订阅当前页面所需主题并触发一次全量状态同步刷新。
 
 ### 7. 目录结构
@@ -282,7 +284,7 @@ ui/
   6. **日志与审计（Audit & Logs）**：
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
-  7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 对话与工具调用回放、实时恢复日志。
+  7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 分页增量回放与流式实时活动视图（复用主会话的 `useJsonlLiveSession`、`SessionTimeline`、`useAutoFollowScroll`）、实时恢复日志，通过 `incidents` / `recovery:<incidentId>` 主题实时刷新。
   8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
 
 ### 9. 构建与测试方案

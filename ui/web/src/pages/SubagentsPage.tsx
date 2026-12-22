@@ -8,6 +8,8 @@ import { AssistantMessageView } from "../components/session/AssistantMessageView
 import { MarkdownContent } from "../components/session/MarkdownContent";
 import { UserMessageBubble } from "../components/session/UserMessageBubble";
 import type { AssistantStep, ChatItem } from "../components/session/parseSession";
+import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
+import { useNowTick } from "../components/session/useNowTick";
 
 const sortRuns = (items: SubagentSummary[]): SubagentSummary[] =>
   [...items].sort((a, b) => {
@@ -157,14 +159,36 @@ const statusLabel: Record<string, string> = {
 const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
   run.resumable === true || run.status === "failed" || run.status === "timed_out" || run.status === "stopped";
 
+function computeAfterSeq(run: SubagentRun | null, id: string): number | null {
+  if (!run || run.id !== id || run.events.length === 0) return null;
+  let maxSeq = 0;
+  let tailStreaming = false;
+  for (const ev of run.events) {
+    if (ev.seq !== undefined && ev.seq >= maxSeq) {
+      maxSeq = ev.seq;
+      tailStreaming = ev.kind === "thinking" || ev.kind === "text";
+    }
+  }
+  if (maxSeq <= 0) return null;
+  // 末尾是 thinking/text 时服务端会原地覆盖该 seq 的正文，回退 1 位确保拿到最新正文。
+  return tailStreaming ? Math.max(0, maxSeq - 1) : maxSeq;
+}
+
 export const SubagentsPage: React.FC = () => {
+  const nowMs = useNowTick(1000);
   const [runs, setRuns] = useState<SubagentSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SubagentRun | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(Date.now());
   const loadReqIdRef = useRef(0);
+  const detailRef = useRef<SubagentRun | null>(null);
+  detailRef.current = detail;
+
+  const detailScroll = useAutoFollowScroll<HTMLDivElement>({
+    threshold: 80,
+    deps: [selectedId, detail?.events, detail?.status],
+  });
 
   const loadList = useCallback(async () => {
     try {
@@ -176,16 +200,20 @@ export const SubagentsPage: React.FC = () => {
     }
   }, []);
 
-  const loadDetail = useCallback(async (id: string, silent = false) => {
+  const loadDetail = useCallback(async (id: string, silent = false, incremental = false) => {
     const reqId = ++loadReqIdRef.current;
     if (!silent) setLoadingDetail(true);
     try {
-      const res = await apiRequest<{ run: SubagentRun }>(`/subagents/${encodeURIComponent(id)}`);
+      const afterSeq = incremental ? computeAfterSeq(detailRef.current, id) : null;
+      const query = afterSeq !== null ? `?afterSeq=${afterSeq}` : "";
+      const res = await apiRequest<{ run: SubagentRun; reset?: boolean }>(
+        `/subagents/${encodeURIComponent(id)}${query}`,
+      );
       if (reqId !== loadReqIdRef.current) return;
       setDetail((prev) => {
         if (!res.run) return prev;
         const normalized: SubagentRun = { ...res.run, events: res.run.events ?? [] };
-        if (prev && prev.id === normalized.id) {
+        if (!res.reset && prev && prev.id === normalized.id) {
           const keyOf = (ev: SubagentEvent) => ev.seq !== undefined
             ? `seq:${ev.seq}`
             : `${ev.ts}:${ev.kind}:${ev.toolCallId ?? ""}`;
@@ -209,10 +237,7 @@ export const SubagentsPage: React.FC = () => {
     void loadList();
   }, [loadList]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const { enableAutoFollow } = detailScroll;
 
   useEffect(() => {
     // 切换卡片或卸载时让在途请求失效，避免旧响应后到覆盖当前详情。
@@ -222,17 +247,18 @@ export const SubagentsPage: React.FC = () => {
       setLoadingDetail(false);
       return;
     }
+    enableAutoFollow();
     setDetail(null);
     void loadDetail(selectedId);
     return () => {
       loadReqIdRef.current += 1;
     };
-  }, [selectedId, loadDetail]);
+  }, [selectedId, loadDetail, enableAutoFollow]);
 
   useWSReconnect(
     useCallback(() => {
       void loadList();
-      if (selectedId) void loadDetail(selectedId, true);
+      if (selectedId) void loadDetail(selectedId, true, true);
     }, [loadList, loadDetail, selectedId]),
   );
 
@@ -347,7 +373,7 @@ export const SubagentsPage: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => { void loadList(); if (selectedId) void loadDetail(selectedId, true); }}
+            onClick={() => { void loadList(); if (selectedId) void loadDetail(selectedId, true, true); }}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -440,14 +466,14 @@ export const SubagentsPage: React.FC = () => {
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto px-4 py-4">
+          <div ref={detailScroll.scrollRef} onScroll={detailScroll.onScroll} className="flex-1 overflow-y-auto px-4 py-4">
             {loadingDetail && !detail ? (
               <div className="flex h-full items-center justify-center gap-2 text-sm text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 正在加载子代理详情...
               </div>
             ) : detail ? (
-              <div className="mx-auto max-w-4xl space-y-4">
+              <div ref={detailScroll.contentRef} className="mx-auto max-w-4xl space-y-4">
                 {taskItem && <UserMessageBubble item={taskItem} />}
                 {assistantItem && (
                   <AssistantMessageView

@@ -1,26 +1,16 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, Play, RefreshCw, RotateCcw, Wrench } from "lucide-react";
 import { apiRequest, formatTime } from "../api/client";
-import type { IncidentRecord, LiveEvent, LiveSnapshot } from "../api/types";
-import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
+import type { IncidentRecord, LiveSnapshot } from "../api/types";
+import { useWSTopic } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
-import { AssistantMessageView } from "../components/session/AssistantMessageView";
-import { applyLiveEvent } from "../components/session/liveState";
-import {
-  BashCardView,
-  CustomMessageCard,
-  InternalEntryCard,
-  SessionDividerView,
-  SummaryCardView,
-} from "../components/session/SessionDivider";
-import { UserMessageBubble } from "../components/session/UserMessageBubble";
-import {
-  parseBearbotTurn,
-  parseSessionEvents,
-  type AssistantStep,
-  type ChatItem,
-} from "../components/session/parseSession";
+import { SessionTimeline } from "../components/session/SessionTimeline";
+import { buildStreamingItems } from "../components/session/liveState";
+import { parseSessionEvents } from "../components/session/parseSession";
+import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
+import { useJsonlLiveSession } from "../components/session/useJsonlLiveSession";
+import { useNowTick } from "../components/session/useNowTick";
 
 interface IncidentDetailResponse {
   incident: IncidentRecord;
@@ -33,26 +23,19 @@ interface IncidentDetailResponse {
   reset: boolean;
 }
 
-interface IncidentDetailState {
+interface IncidentDetailMeta {
   incident: IncidentRecord;
-  recoveryEvents: Array<Record<string, unknown>>;
   recoveryLog: string[];
-  recoveryLive: LiveSnapshot | null;
-  startOffset: number;
-  nextOffset: number;
-  hasMore: boolean;
 }
 
 const INITIAL_LIMIT = 500;
 const INCREMENTAL_LIMIT = 100;
 
 export const IncidentsPage: React.FC = () => {
+  const nowMs = useNowTick(500);
   const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<IncidentDetailState | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [modal, setModal] = useState<null | "repair" | "resume" | "rollback">(null);
   const [repairNote, setRepairNote] = useState("");
@@ -60,184 +43,53 @@ export const IncidentsPage: React.FC = () => {
   const [rollbackSnap, setRollbackSnap] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const recoveryEventsRef = useRef<HTMLDivElement | null>(null);
-  const recoveryLogRef = useRef<HTMLPreElement | null>(null);
-  const eventsAutoFollowRef = useRef(true);
-  const logAutoFollowRef = useRef(true);
+  const session = useJsonlLiveSession<IncidentDetailResponse, IncidentDetailMeta>({
+    targetKey: selectedId,
+    buildUrl: (id, params) => `/incidents/${encodeURIComponent(id)}?${params.toString()}`,
+    parseResponse: (res) => ({
+      events: res.recoveryEvents ?? [],
+      live: res.recoveryLive,
+      startOffset: res.startOffset,
+      nextOffset: res.nextOffset,
+      hasMore: res.hasMore,
+      reset: res.reset,
+      meta: {
+        incident: res.incident,
+        recoveryLog: res.recoveryLog ?? [],
+      },
+    }),
+    mergeMeta: (prev, next) => ({
+      incident: next.incident,
+      recoveryLog: next.recoveryLog ?? prev.recoveryLog,
+    }),
+    wsTopic: selectedId ? `recovery:${selectedId}` : null,
+    initialLimit: INITIAL_LIMIT,
+    incrementalLimit: INCREMENTAL_LIMIT,
+    onResetScroll: () => {
+      eventsScroll.enableAutoFollow();
+      logScroll.enableAutoFollow();
+    },
+    onReconnect: () => {
+      void loadList();
+    },
+  });
 
-  const epochRef = useRef(0);
-  const selectedIdRef = useRef<string | null>(null);
-  const initializedRef = useRef(false);
-  const fullLoadInFlightRef = useRef(false);
-  const syncInFlightRef = useRef(false);
-  const syncPendingRef = useRef<{ includeLive: boolean } | null>(null);
-  const syncIdRef = useRef(0);
-  const syncTimerRef = useRef<number | null>(null);
-  const nextOffsetRef = useRef(0);
+  const { setError: setSessionError, scheduleSync, syncIncremental } = session;
 
   const loadList = useCallback(async () => {
     try {
       const res = await apiRequest<{ incidents: IncidentRecord[] }>("/incidents");
       setIncidents(res.incidents ?? []);
       setSelectedId((prev) => prev ?? res.incidents?.[0]?.id ?? null);
-      setError(null);
+      setSessionError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setSessionError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
-
-  const loadFullDetail = useCallback(async (id: string) => {
-    const epoch = ++epochRef.current;
-    selectedIdRef.current = id;
-    initializedRef.current = false;
-    fullLoadInFlightRef.current = true;
-    syncInFlightRef.current = false;
-    syncPendingRef.current = null;
-    eventsAutoFollowRef.current = true;
-    logAutoFollowRef.current = true;
-    try {
-      const res = await apiRequest<IncidentDetailResponse>(
-        `/incidents/${encodeURIComponent(id)}?limit=${INITIAL_LIMIT}`,
-      );
-      if (epoch !== epochRef.current) return;
-      initializedRef.current = true;
-      nextOffsetRef.current = res.nextOffset;
-      setDetail({
-        incident: res.incident,
-        recoveryEvents: res.recoveryEvents ?? [],
-        recoveryLog: res.recoveryLog ?? [],
-        recoveryLive: res.recoveryLive ?? null,
-        startOffset: res.startOffset,
-        nextOffset: res.nextOffset,
-        hasMore: res.hasMore,
-      });
-      setError(null);
-    } catch (e) {
-      if (epoch !== epochRef.current) return;
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (epoch === epochRef.current) {
-        fullLoadInFlightRef.current = false;
-      }
-    }
-  }, []);
-
-  const syncIncremental = useCallback(
-    async (includeLive = false) => {
-      const id = selectedIdRef.current;
-      if (!id) return;
-      if (!initializedRef.current) {
-        if (!fullLoadInFlightRef.current) {
-          await loadFullDetail(id);
-        }
-        return;
-      }
-      if (syncInFlightRef.current) {
-        syncPendingRef.current = {
-          includeLive: Boolean(syncPendingRef.current?.includeLive || includeLive),
-        };
-        return;
-      }
-
-      const epoch = epochRef.current;
-      const mySyncId = ++syncIdRef.current;
-      const reqAfter = nextOffsetRef.current;
-      syncInFlightRef.current = true;
-
-      try {
-        const params = new URLSearchParams({
-          limit: String(INCREMENTAL_LIMIT),
-          after: String(reqAfter),
-        });
-        if (!includeLive) params.set("includeLive", "0");
-
-        const res = await apiRequest<IncidentDetailResponse>(
-          `/incidents/${encodeURIComponent(id)}?${params.toString()}`,
-        );
-        if (epoch !== epochRef.current) return;
-
-        if (res.reset) {
-          nextOffsetRef.current = res.nextOffset;
-          setDetail((prev) => ({
-            incident: res.incident,
-            recoveryEvents: res.recoveryEvents ?? [],
-            recoveryLog: res.recoveryLog ?? [],
-            recoveryLive: res.recoveryLive !== undefined ? res.recoveryLive : (prev?.recoveryLive ?? null),
-            startOffset: res.startOffset,
-            nextOffset: res.nextOffset,
-            hasMore: res.hasMore,
-          }));
-        } else if (reqAfter === nextOffsetRef.current) {
-          nextOffsetRef.current = res.nextOffset;
-          const incoming = res.recoveryEvents ?? [];
-          setDetail((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              incident: res.incident,
-              recoveryEvents: incoming.length > 0 ? [...prev.recoveryEvents, ...incoming] : prev.recoveryEvents,
-              recoveryLog: res.recoveryLog ?? prev.recoveryLog,
-              recoveryLive: includeLive && res.recoveryLive !== undefined ? res.recoveryLive : prev.recoveryLive,
-              nextOffset: res.nextOffset,
-            };
-          });
-        }
-        setError(null);
-      } catch (e) {
-        if (epoch !== epochRef.current) return;
-        setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (syncIdRef.current === mySyncId) {
-          syncInFlightRef.current = false;
-        }
-        if (epoch === epochRef.current && syncPendingRef.current !== null) {
-          const pending = syncPendingRef.current;
-          syncPendingRef.current = null;
-          void syncIncremental(pending.includeLive);
-        }
-      }
-    },
-    [loadFullDetail],
-  );
-
-  const scheduleSync = useCallback(
-    (includeLive = false) => {
-      if (syncTimerRef.current !== null) {
-        window.clearTimeout(syncTimerRef.current);
-      }
-      syncTimerRef.current = window.setTimeout(() => {
-        syncTimerRef.current = null;
-        void syncIncremental(includeLive);
-      }, 260);
-    },
-    [syncIncremental],
-  );
+  }, [setSessionError]);
 
   useEffect(() => {
     void loadList();
-    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
-    return () => {
-      epochRef.current += 1;
-      syncPendingRef.current = null;
-      window.clearInterval(timer);
-      if (syncTimerRef.current !== null) {
-        window.clearTimeout(syncTimerRef.current);
-      }
-    };
   }, [loadList]);
-
-  useEffect(() => {
-    if (selectedId) {
-      void loadFullDetail(selectedId);
-    }
-  }, [selectedId, loadFullDetail]);
-
-  useWSReconnect(
-    useCallback(() => {
-      void loadList();
-      void syncIncremental(true);
-    }, [loadList, syncIncremental]),
-  );
 
   const onIncidentsListEvent = useCallback(() => {
     void loadList();
@@ -246,50 +98,17 @@ export const IncidentsPage: React.FC = () => {
 
   useWSTopic("incidents", onIncidentsListEvent);
 
-  const onRecoveryEvent = useCallback(
-    (ev: WSEvent) => {
-      const item = ev.data as LiveEvent | null;
-      if (!item) return;
-      setDetail((prev) => {
-        if (!prev) return prev;
-        return { ...prev, recoveryLive: applyLiveEvent(prev.recoveryLive, item) };
-      });
-      if (
-        item.kind === "message" ||
-        item.kind === "context" ||
-        (item.kind === "state" && item.phase === "idle")
-      ) {
-        scheduleSync(false);
-      }
-    },
-    [scheduleSync],
-  );
-
-  useWSTopic(selectedId ? `recovery:${selectedId}` : null, onRecoveryEvent);
-
-  const handleEventsScroll = useCallback(() => {
-    const el = recoveryEventsRef.current;
-    if (!el) return;
-    eventsAutoFollowRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-  }, []);
-
-  const handleLogScroll = useCallback(() => {
-    const el = recoveryLogRef.current;
-    if (!el) return;
-    logAutoFollowRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-  }, []);
-
   const handleRefresh = useCallback(() => {
     void loadList();
-    if (selectedIdRef.current) {
-      void syncIncremental(true);
+    if (selectedId) {
+      void syncIncremental(true, true);
     }
-  }, [loadList, syncIncremental]);
+  }, [loadList, selectedId, syncIncremental]);
 
   const executeAction = async () => {
     if (!modal) return;
     setBusy(true);
-    setError(null);
+    setSessionError(null);
     setNotice(null);
     try {
       let res: { text: string };
@@ -311,92 +130,36 @@ export const IncidentsPage: React.FC = () => {
       setRepairNote("");
       setRollbackSnap("");
       await loadList();
-      if (selectedId) await syncIncremental(true);
+      if (selectedId) await syncIncremental(true, true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setSessionError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const inc = detail?.incident;
+  const detail = session.data;
+  const inc = detail?.meta.incident;
+  const recoveryLog = detail?.meta.recoveryLog ?? [];
   const parsedReplay = useMemo(
-    () => parseSessionEvents(detail?.recoveryEvents ?? []),
-    [detail?.recoveryEvents],
+    () => parseSessionEvents(detail?.events ?? []),
+    [detail?.events],
   );
-  const live = detail?.recoveryLive ?? null;
-  const isLiveActive = Boolean(live && live.phase && live.phase !== "idle");
+  const live = detail?.live ?? null;
+  const { isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
+    () => buildStreamingItems(live, parsedReplay.items, "recovery-live"),
+    [live, parsedReplay.items],
+  );
 
-  const streamingUserItem = useMemo<Extract<ChatItem, { kind: "user" }> | null>(() => {
-    if (!isLiveActive || !live?.activeUserText?.trim()) return null;
-    const probe = live.activeUserText.trim().slice(0, 120);
-    const tail = parsedReplay.items.slice(-3);
-    const alreadyPersisted = tail.some(
-      (it) => it.kind === "user" && it.rawText.trim().startsWith(probe),
-    );
-    if (alreadyPersisted) return null;
-    return {
-      id: "recovery-live-user",
-      kind: "user",
-      timestamp: live.updatedAt,
-      rawText: live.activeUserText,
-      parsedTurn: parseBearbotTurn(live.activeUserText),
-      images: [],
-    };
-  }, [isLiveActive, live, parsedReplay.items]);
+  const eventsScroll = useAutoFollowScroll<HTMLDivElement>({
+    threshold: 80,
+    deps: [detail, streamingUserItem, streamingAssistantItem, live?.updatedAt],
+  });
 
-  const streamingAssistantItem = useMemo<Extract<ChatItem, { kind: "assistant" }> | null>(() => {
-    if (!isLiveActive || !live) return null;
-    const steps: AssistantStep[] = [];
-    if (live.thinkingPreview?.trim()) {
-      steps.push({ kind: "thinking", text: live.thinkingPreview });
-    }
-    const turnTools = live.turnTools ?? [];
-    for (const t of turnTools) {
-      steps.push({
-        kind: "tool",
-        toolCallId: t.toolCallId,
-        toolName: t.toolName,
-        argsSummary: t.argsSummary,
-        startedAt: t.startedAt,
-        durationMs: t.durationMs,
-        isError: t.isError,
-        resultText: t.resultPreview,
-        done: t.done,
-      });
-    }
-    if (live.responsePreview?.trim()) {
-      const lastItem = parsedReplay.items[parsedReplay.items.length - 1];
-      const lastTextStep =
-        lastItem?.kind === "assistant"
-          ? [...lastItem.steps].reverse().find((s): s is Extract<AssistantStep, { kind: "text" }> => s.kind === "text")
-          : undefined;
-      const duplicated =
-        lastTextStep &&
-        lastTextStep.text.trim() === live.responsePreview.trim() &&
-        !live.activeTool;
-      if (!duplicated) {
-        steps.push({ kind: "text", text: live.responsePreview });
-      }
-    }
-    return {
-      id: "recovery-live-assistant",
-      kind: "assistant",
-      provider: live.provider || undefined,
-      model: live.modelId || undefined,
-      steps,
-    };
-  }, [isLiveActive, live, parsedReplay.items]);
-
-  useLayoutEffect(() => {
-    if (!detail) return;
-    if (eventsAutoFollowRef.current && recoveryEventsRef.current) {
-      recoveryEventsRef.current.scrollTop = recoveryEventsRef.current.scrollHeight;
-    }
-    if (logAutoFollowRef.current && recoveryLogRef.current) {
-      recoveryLogRef.current.scrollTop = recoveryLogRef.current.scrollHeight;
-    }
-  }, [detail, streamingUserItem, streamingAssistantItem, live?.updatedAt]);
+  const logScroll = useAutoFollowScroll<HTMLPreElement>({
+    threshold: 40,
+    deps: [recoveryLog],
+  });
 
   return (
     <div className="space-y-4">
@@ -440,9 +203,9 @@ export const IncidentsPage: React.FC = () => {
           {notice}
         </div>
       )}
-      {error && (
+      {session.error && (
         <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-          {error}
+          {session.error}
         </div>
       )}
 
@@ -534,7 +297,7 @@ export const IncidentsPage: React.FC = () => {
 
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold">Recovery Session 回放（{detail.recoveryEvents.length} 条）</h4>
+                  <h4 className="text-sm font-semibold">Recovery Session 回放（{detail.events.length} 条）</h4>
                   {isLiveActive && (
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
                       <Loader2 className="h-3 w-3 animate-spin" />
@@ -543,56 +306,34 @@ export const IncidentsPage: React.FC = () => {
                   )}
                 </div>
                 <div
-                  ref={recoveryEventsRef}
-                  onScroll={handleEventsScroll}
-                  className="max-h-[36rem] space-y-4 overflow-y-auto pr-1"
+                  ref={eventsScroll.scrollRef}
+                  onScroll={eventsScroll.onScroll}
+                  className="max-h-[36rem] overflow-y-auto pr-1"
                 >
-                  {parsedReplay.items.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
-                    <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
-                  ) : (
-                    <>
-                      {parsedReplay.items.map((item) => {
-                        switch (item.kind) {
-                          case "user":
-                            return <UserMessageBubble key={item.id} item={item} />;
-                          case "assistant":
-                            return <AssistantMessageView key={item.id} item={item} nowMs={nowMs} />;
-                          case "divider":
-                            return <SessionDividerView key={item.id} item={item} />;
-                          case "summary":
-                            return <SummaryCardView key={item.id} item={item} />;
-                          case "bash":
-                            return <BashCardView key={item.id} item={item} />;
-                          case "custom":
-                            return <CustomMessageCard key={item.id} item={item} />;
-                          case "internal":
-                            return <InternalEntryCard key={item.id} item={item} />;
-                        }
-                      })}
-                      {streamingUserItem && (
-                        <UserMessageBubble item={streamingUserItem} streaming />
-                      )}
-                      {streamingAssistantItem && (
-                        <AssistantMessageView
-                          item={streamingAssistantItem}
-                          nowMs={nowMs}
-                          streaming
-                          streamingPhase={live?.phase}
-                        />
-                      )}
-                    </>
-                  )}
+                  <div ref={eventsScroll.contentRef} className="space-y-4">
+                    {parsedReplay.items.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
+                      <div className="text-xs text-slate-400">暂无 Recovery 会话记录</div>
+                    ) : (
+                      <SessionTimeline
+                        items={parsedReplay.items}
+                        nowMs={nowMs}
+                        streamingUserItem={streamingUserItem}
+                        streamingAssistantItem={streamingAssistantItem}
+                        streamingPhase={live?.phase}
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <h4 className="mb-3 text-sm font-semibold">Recovery 日志</h4>
                 <pre
-                  ref={recoveryLogRef}
-                  onScroll={handleLogScroll}
+                  ref={logScroll.scrollRef}
+                  onScroll={logScroll.onScroll}
                   className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200"
                 >
-                  {detail.recoveryLog.length ? detail.recoveryLog.join("\n") : "暂无恢复日志"}
+                  {recoveryLog.length ? recoveryLog.join("\n") : "暂无恢复日志"}
                 </pre>
               </div>
             </>

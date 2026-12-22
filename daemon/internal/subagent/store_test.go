@@ -235,3 +235,39 @@ func TestStoreTruncatesLongTextFields(t *testing.T) {
 		t.Fatalf("text was not truncated to limit: %d", got)
 	}
 }
+
+func TestStoreGetAfterIncrementalAndReset(t *testing.T) {
+	s := NewStore()
+	s.Apply(Event{RunID: "sa-inc", Kind: "started", Agent: "worker", Task: "增量", Origin: "telegram:1", TS: 100})
+	s.Apply(Event{RunID: "sa-inc", Kind: "text", Text: "阶段一", TS: 110})
+	s.Apply(Event{RunID: "sa-inc", Kind: "tool_start", ToolName: "read", TS: 120})
+	s.Apply(Event{RunID: "sa-inc", Kind: "tool_end", ToolName: "read", TS: 130})
+
+	run, reset, ok := s.GetAfter("sa-inc", 2)
+	if !ok || reset {
+		t.Fatalf("GetAfter(2) reset=%v ok=%v, want false/true", reset, ok)
+	}
+	if len(run.Events) != 2 || run.Events[0].Seq != 3 || run.Events[1].Seq != 4 {
+		t.Fatalf("GetAfter(2) events = %+v", run.Events)
+	}
+
+	run, reset, ok = s.GetAfter("sa-inc", 4)
+	if !ok || reset || len(run.Events) != 0 {
+		t.Fatalf("GetAfter(4) reset=%v ok=%v events=%+v", reset, ok, run.Events)
+	}
+
+	// afterSeq 超过服务端 nextSeq（如进程重启后序号重新计数）时触发 reset。
+	run, reset, ok = s.GetAfter("sa-inc", 50)
+	if !ok || !reset || len(run.Events) != 4 {
+		t.Fatalf("GetAfter(50) reset=%v ok=%v len=%d", reset, ok, len(run.Events))
+	}
+
+	// 环形缓冲发生淘汰导致序号出现断层时触发 reset。
+	for i := 0; i < maxEvents+10; i++ {
+		s.Apply(Event{RunID: "sa-inc", Kind: "tool_start", ToolName: "read", TS: int64(200 + i)})
+	}
+	run, reset, ok = s.GetAfter("sa-inc", 2)
+	if !ok || !reset || len(run.Events) != maxEvents {
+		t.Fatalf("GetAfter(2) after overflow reset=%v ok=%v len=%d", reset, ok, len(run.Events))
+	}
+}

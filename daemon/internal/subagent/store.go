@@ -345,3 +345,31 @@ func (s *Store) Get(id string) (Run, bool) {
 	}
 	return cp, true
 }
+
+// GetAfter 返回 seq 大于 afterSeq 的增量事件流；当缓冲发生淘汰或序号重置时返回全量事件并标记 reset=true。
+func (s *Store) GetAfter(id string, afterSeq int64) (Run, bool, bool) {
+	if s == nil || !ValidID(id) {
+		return Run{}, false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, ok := s.runs[id]
+	if !ok {
+		return Run{}, false, false
+	}
+	cp := *run
+	if afterSeq > run.nextSeq || (len(run.Events) > 0 && afterSeq < run.Events[0].Seq-1) {
+		cp.Events = append([]Event(nil), run.Events...)
+		if cp.Events == nil {
+			cp.Events = []Event{}
+		}
+		return cp, true, true
+	}
+	cp.Events = make([]Event, 0)
+	for _, ev := range run.Events {
+		if ev.Seq > afterSeq {
+			cp.Events = append(cp.Events, ev)
+		}
+	}
+	return cp, false, true
+}

@@ -47,6 +47,44 @@ func TestUIHandlerSubagentEndpoints(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/subagents/sa-1?afterSeq=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("incremental status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var inc struct {
+		Run   subagent.Run `json:"run"`
+		Reset bool         `json:"reset"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	if inc.Reset || len(inc.Run.Events) != 1 || inc.Run.Events[0].Seq != 2 {
+		t.Fatalf("unexpected incremental response %+v", inc)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/subagents/sa-1?afterSeq=99", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	inc = struct {
+		Run   subagent.Run `json:"run"`
+		Reset bool         `json:"reset"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &inc); err != nil {
+		t.Fatal(err)
+	}
+	if !inc.Reset || len(inc.Run.Events) != 2 {
+		t.Fatalf("unexpected reset response %+v", inc)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/subagents/sa-1?afterSeq=-1", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid afterSeq status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/subagents/missing", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("missing status = %d body=%s", rec.Code, rec.Body.String())

@@ -1,4 +1,5 @@
 import type { LiveEvent, LiveSnapshot, TurnTool } from "../../api/types";
+import { parseBearbotTurn, type AssistantStep, type ChatItem } from "./parseSession";
 
 function appendLiveEvent(prevEvents: LiveEvent[], item: LiveEvent): LiveEvent[] {
   const last = prevEvents[prevEvents.length - 1];
@@ -132,4 +133,84 @@ export function applyLiveEvent(prev: LiveSnapshot | null, item: LiveEvent): Live
   }
 
   return base;
+}
+
+export interface StreamingChatItems {
+  isLiveActive: boolean;
+  streamingUserItem: Extract<ChatItem, { kind: "user" }> | null;
+  streamingAssistantItem: Extract<ChatItem, { kind: "assistant" }> | null;
+}
+
+export function buildStreamingItems(
+  live: LiveSnapshot | null,
+  persistedItems: ChatItem[],
+  idPrefix = "live",
+): StreamingChatItems {
+  const isLiveActive = Boolean(live && live.phase && live.phase !== "idle");
+  if (!isLiveActive || !live) {
+    return { isLiveActive: false, streamingUserItem: null, streamingAssistantItem: null };
+  }
+
+  let streamingUserItem: Extract<ChatItem, { kind: "user" }> | null = null;
+  if (live.activeUserText?.trim()) {
+    const probe = live.activeUserText.trim().slice(0, 120);
+    const tail = persistedItems.slice(-3);
+    const alreadyPersisted = tail.some(
+      (it) => it.kind === "user" && it.rawText.trim().startsWith(probe),
+    );
+    if (!alreadyPersisted) {
+      streamingUserItem = {
+        id: `${idPrefix}-user`,
+        kind: "user",
+        timestamp: live.updatedAt,
+        rawText: live.activeUserText,
+        parsedTurn: parseBearbotTurn(live.activeUserText),
+        images: [],
+      };
+    }
+  }
+
+  const steps: AssistantStep[] = [];
+  if (live.thinkingPreview?.trim()) {
+    steps.push({ kind: "thinking", text: live.thinkingPreview });
+  }
+  for (const t of live.turnTools ?? []) {
+    steps.push({
+      kind: "tool",
+      toolCallId: t.toolCallId,
+      toolName: t.toolName,
+      argsSummary: t.argsSummary,
+      startedAt: t.startedAt,
+      durationMs: t.durationMs,
+      isError: t.isError,
+      resultText: t.resultPreview,
+      done: t.done,
+    });
+  }
+  if (live.responsePreview?.trim()) {
+    const lastItem = persistedItems[persistedItems.length - 1];
+    const lastTextStep =
+      lastItem?.kind === "assistant"
+        ? [...lastItem.steps]
+            .reverse()
+            .find((s): s is Extract<AssistantStep, { kind: "text" }> => s.kind === "text")
+        : undefined;
+    const duplicated =
+      lastTextStep &&
+      lastTextStep.text.trim() === live.responsePreview.trim() &&
+      !live.activeTool;
+    if (!duplicated) {
+      steps.push({ kind: "text", text: live.responsePreview });
+    }
+  }
+
+  const streamingAssistantItem: Extract<ChatItem, { kind: "assistant" }> = {
+    id: `${idPrefix}-assistant`,
+    kind: "assistant",
+    provider: live.provider || undefined,
+    model: live.modelId || undefined,
+    steps,
+  };
+
+  return { isLiveActive: true, streamingUserItem, streamingAssistantItem };
 }

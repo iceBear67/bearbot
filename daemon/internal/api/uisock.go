@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -209,30 +210,15 @@ func (s *Server) UIHandler() http.Handler {
 	// --- Main Session & Agent Controls ---
 	mux.HandleFunc("GET /ctl/v1/session", s.uiJSON(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
-		limit := parseIntParam(q.Get("limit"), agent.SessionEventsDefaultLimit, 1, agent.SessionEventsMaxLimit)
-		maxBytes := int64(parseIntParam(q.Get("maxBytes"), agent.SessionEventsDefaultMaxBytes, 1, agent.SessionEventsMaxBytes))
-		after, err := parseOptionalInt64Param(q.Get("after"))
+		pageQuery, err := parseSessionPageQuery(q, agent.SessionEventsDefaultLimit, q.Get("sessionId"))
 		if err != nil {
-			return nil, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
-		}
-		before, err := parseOptionalInt64Param(q.Get("before"))
-		if err != nil {
-			return nil, badRequest("before 必须是非负整数，收到 %q", q.Get("before"))
-		}
-		if after != nil && before != nil {
-			return nil, badRequest("after 与 before 不能同时指定")
+			return nil, err
 		}
 		status, err := s.Sup.Status(s.Ctx)
 		if err != nil {
 			return nil, err
 		}
-		page, err := s.Sup.SessionEventsPage(agent.SessionEventsQuery{
-			SessionID: q.Get("sessionId"),
-			Limit:     limit,
-			MaxBytes:  maxBytes,
-			After:     after,
-			Before:    before,
-		})
+		page, err := s.Sup.SessionEventsPage(pageQuery)
 		if err != nil {
 			return nil, err
 		}
@@ -280,11 +266,24 @@ func (s *Server) UIHandler() http.Handler {
 		if !subagent.ValidID(id) {
 			return nil, badRequest("子代理 id %q 不合法", id)
 		}
-		run, ok := s.Subagents.Get(id)
+		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
+		if err != nil {
+			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
+		}
+		var (
+			run   subagent.Run
+			reset bool
+			ok    bool
+		)
+		if afterSeq != nil {
+			run, reset, ok = s.Subagents.GetAfter(id, *afterSeq)
+		} else {
+			run, ok = s.Subagents.Get(id)
+		}
 		if !ok {
 			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个子代理：%s", id)}
 		}
-		return map[string]any{"run": run}, nil
+		return map[string]any{"run": run, "reset": reset}, nil
 	}))
 
 	// --- Threads (via Gateway) ---
@@ -511,26 +510,11 @@ func (s *Server) UIHandler() http.Handler {
 		if logLines == nil {
 			logLines = []string{}
 		}
-		limit := parseIntParam(q.Get("limit"), 500, 1, agent.SessionEventsMaxLimit)
-		maxBytes := int64(parseIntParam(q.Get("maxBytes"), agent.SessionEventsDefaultMaxBytes, 1, agent.SessionEventsMaxBytes))
-		after, err := parseOptionalInt64Param(q.Get("after"))
+		pageQuery, err := parseSessionPageQuery(q, 500, id)
 		if err != nil {
-			return nil, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
+			return nil, err
 		}
-		before, err := parseOptionalInt64Param(q.Get("before"))
-		if err != nil {
-			return nil, badRequest("before 必须是非负整数，收到 %q", q.Get("before"))
-		}
-		if after != nil && before != nil {
-			return nil, badRequest("after 与 before 不能同时指定")
-		}
-		page, err := s.Sup.RecoverySessionEventsPage(id, agent.SessionEventsQuery{
-			SessionID: id,
-			Limit:     limit,
-			MaxBytes:  maxBytes,
-			After:     after,
-			Before:    before,
-		})
+		page, err := s.Sup.RecoverySessionEventsPage(id, pageQuery)
 		if err != nil {
 			return nil, err
 		}
@@ -927,6 +911,29 @@ func readJSONLFile(path string, limit int) []json.RawMessage {
 		}
 	}
 	return out
+}
+
+func parseSessionPageQuery(q url.Values, defaultLimit int, sessionID string) (agent.SessionEventsQuery, error) {
+	limit := parseIntParam(q.Get("limit"), defaultLimit, 1, agent.SessionEventsMaxLimit)
+	maxBytes := int64(parseIntParam(q.Get("maxBytes"), agent.SessionEventsDefaultMaxBytes, 1, agent.SessionEventsMaxBytes))
+	after, err := parseOptionalInt64Param(q.Get("after"))
+	if err != nil {
+		return agent.SessionEventsQuery{}, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
+	}
+	before, err := parseOptionalInt64Param(q.Get("before"))
+	if err != nil {
+		return agent.SessionEventsQuery{}, badRequest("before 必须是非负整数，收到 %q", q.Get("before"))
+	}
+	if after != nil && before != nil {
+		return agent.SessionEventsQuery{}, badRequest("after 与 before 不能同时指定")
+	}
+	return agent.SessionEventsQuery{
+		SessionID: sessionID,
+		Limit:     limit,
+		MaxBytes:  maxBytes,
+		After:     after,
+		Before:    before,
+	}, nil
 }
 
 func parseIntParam(raw string, def, minVal, maxVal int) int {
