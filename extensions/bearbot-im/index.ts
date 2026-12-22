@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CONNECT_EVENT, getBridge } from "./src/bridge.ts";
+import { compactSession } from "./src/compaction.ts";
 import { registerTools } from "./src/tools.ts";
 
 const extensionDir = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,7 @@ export default function bearbotIm(pi: ExtensionAPI): void {
     if (event.message.role === "assistant") bridge.dispatcher.onAssistantMessage(event.message as AssistantMessage);
   });
   pi.on("agent_settled", (event) => bridge.onAgentSettled(event));
+  pi.on("session_before_compact", (event, ctx) => compactSession(event, ctx));
   pi.on("session_compact", (event) => bridge.onSessionCompact(event));
   pi.on("session_compact_failed", () => bridge.dispatcher.kick());
   pi.on("tool_call", (event, ctx) => bridge.classifier.onToolCall(event, ctx));

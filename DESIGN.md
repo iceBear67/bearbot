@@ -1426,6 +1426,7 @@ gateway 通知 message
 - 记忆只有一个文件：`/bearbot/workspace/AGENTS.md`。pi 在进程启动时自己加载它；profile 中的 `AGENTS.md` 由位置检查禁止使用。
 - `bearbot-im` 在每个 `session_start`（任何 `reason`）与 `session_compact` 时重新读取这个文件（去掉开头的 BOM）并缓存，文件不存在时缓存为空。在每次属于 `bearbot-im` 回合的 `before_agent_start` 中修改 `systemPromptOptions.contextFiles`：pi 每个目录只加载一个上下文文件，优先读取 `AGENTS.override.md`（第 2.1 节），所以 `bearbot-im` 同时以工作区词法路径与真实路径识别工作区条目（对无法 `realpath` 的非工作区条目回退到词法比较），找到工作区条目后把它换成 `{path: <工作区>/AGENTS.md, content: <缓存>}`；没有这一项时追加它；`AGENTS.md` 不存在时删除全部工作区条目。这样即使 agent 在工作区中写了 `AGENTS.override.md` 或工作区路径含符号链接，记忆仍然只有 `AGENTS.md`。agent 在会话中途修改 `AGENTS.md` 后，修改在下一次新会话或压缩后才进入系统提示，这也保证了提示缓存在会话中途保持有效。
 - 压缩发生在 `bearbot-im` 的回合中（按 `bearbot-im` 自己记录的回合状态判断，压缩处理函数中 `ctx.isIdle()` 总是 false），并且本轮还会继续时，`bearbot-im` 用 `pi.sendMessage({customType: "bearbot-memory", content, display: false}, {deliverAs: "steer"})` 把最新的记忆内容送入当前回合。“本轮还会继续”指 `session_compact` 事件的 `willRetry` 为 true，或者本轮最后一条助手消息以 `stopReason: "toolUse"` 结束。其他情况不插入：压缩发生在本轮最后一个回答之后时，插入的消息会让 pi 多发一次请求并替换掉真正的回答（第 2.1 节）；刷新后的缓存由下一轮的 `before_agent_start` 使用。`content` 为 `<bearbot-memory path="…">` 包住的说明与 `AGENTS.md` 的全文。
+- `bearbot-im` 通过 `session_before_compact` 钩子接管上下文压缩的摘要生成（`extensions/bearbot-im/src/compaction.ts`），替换 pi 内置面向单一长期编程任务的摘要提示词。摘要结构分为“当前活跃事项”“当前环境与系统状态”“近期结果”（上限 5 条）与“本会话临时约定”四节：更新压缩时把旧摘要作为待筛选淘汰的候选内容，主动丢弃已完成的一次性问答、玩梗、新闻或推文总结、已解决的排查细节、已写入持久化文件的规则以及临时读取路径；摘要末尾仅在存在修改文件时附带 `<modified-files>`，不附带 `<read-files>`（`details.readFiles` 为空数组）。存在 `isSplitTurn` 时单独用精简提示词总结当前回合前半部分，再合并到摘要末尾。
 
 ### 7.6 系统提示中的 bearbot 说明
 
