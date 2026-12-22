@@ -91,7 +91,7 @@ func fastConfig() testenv.Config {
 	c := testenv.DefaultConfig()
 	c.TermGrace = "1s"
 	c.ShutdownGrace = "5s"
-	c.StartTimeout = "60s"
+	c.StartTimeout = "2m"
 	c.ReadyTimeout = "40s"
 	c.HeartbeatInterval = "2s"
 	c.RPCTimeout = "5s"

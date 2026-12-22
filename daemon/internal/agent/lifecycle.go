@@ -68,6 +68,7 @@ type startStep struct {
 type monitorStep struct{}
 type incidentStep struct{ failure *incident.Failure }
 type continueStep struct{}
+type resumeStep struct{}
 type maintenanceStep struct{}
 type stopStep struct{}
 
@@ -84,11 +85,14 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			next, err = flowStep(s.incidents.Open(ctx, n.failure))
 		case continueStep:
 			next, err = flowStep(s.incidents.Continue(ctx))
+		case resumeStep:
+			next, err = s.runResume(ctx)
 		case maintenanceStep:
 			next, err = s.maintenance(ctx)
 		case stopStep:
 			err := s.stopLeftover()
 			s.setWire(wire.Stopped, "")
+			s.rejectResumeWaiters(errors.New("bearbotd 正在关闭"))
 			return err
 		}
 		if err != nil {
@@ -98,6 +102,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			}
 			s.setListening(false)
 			s.setWire(wire.Stopped, "bearbotd 出错")
+			s.rejectResumeWaiters(err)
 			return errors.Join(err, s.stopLeftover())
 		}
 	}
@@ -123,6 +128,10 @@ func (s *Supervisor) initialStep() step {
 		return maintenanceStep{}
 	case st.OpenIncident != nil && st.OpenIncident.State == state.IncidentRepairing:
 		return continueStep{}
+	case st.OpenIncident != nil && st.OpenIncident.State == state.IncidentResuming:
+		s.setWire(wire.Resuming, "故障 "+st.OpenIncident.ID+"：恢复运行")
+		s.notify(fmt.Sprintf("bearbotd 重新启动时故障 %s（%s）正在切换为恢复运行，继续执行 resume。", st.OpenIncident.ID, st.OpenIncident.Trigger))
+		return resumeStep{}
 	default:
 		return startStep{probation: st.LastGoodPending && st.ProbationUntil == nil}
 	}
@@ -132,10 +141,66 @@ func flowStep(o incident.Outcome, err error) (step, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o == incident.Running {
+	switch o {
+	case incident.Running:
 		return monitorStep{}, nil
+	case incident.Resuming:
+		return resumeStep{}, nil
+	default:
+		return maintenanceStep{}, nil
 	}
-	return maintenanceStep{}, nil
+}
+
+func (s *Supervisor) resolveResumeWaiters(res opResult, extra ...chan opResult) {
+	s.mu.Lock()
+	waiters := s.resumeWaiters
+	s.resumeWaiters = nil
+	s.mu.Unlock()
+	for _, ch := range waiters {
+		if ch != nil {
+			ch <- res
+		}
+	}
+	for _, ch := range extra {
+		if ch != nil {
+			ch <- res
+		}
+	}
+}
+
+func (s *Supervisor) rejectResumeWaiters(err error, extra ...chan opResult) {
+	s.resolveResumeWaiters(opResult{err: err}, extra...)
+}
+
+func (s *Supervisor) removeResumeWaiter(target chan opResult) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, ch := range s.resumeWaiters {
+		if ch == target {
+			s.resumeWaiters = append(s.resumeWaiters[:i], s.resumeWaiters[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Supervisor) runResume(ctx context.Context, extra ...chan opResult) (step, error) {
+	text, err := s.incidents.Resume(ctx)
+	var f *incident.Failure
+	if err != nil && !errors.As(err, &f) {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			s.rejectResumeWaiters(errors.New("bearbotd 正在关闭"), extra...)
+		} else {
+			s.rejectResumeWaiters(err, extra...)
+		}
+		return nil, err
+	}
+	s.resolveResumeWaiters(opResult{text: text}, extra...)
+	s.notify(text)
+	if f != nil {
+		return incidentStep{failure: f}, nil
+	}
+	return monitorStep{}, nil
 }
 
 func (s *Supervisor) runStart(ctx context.Context, n startStep) (step, error) {
@@ -607,18 +672,7 @@ func (s *Supervisor) maintenance(ctx context.Context) (step, error) {
 				return s.finishRepair(c, outcome, text, err)
 			case cmdResume:
 				s.setListening(false)
-				text, err := s.incidents.Resume(ctx)
-				var f *incident.Failure
-				if err != nil && !errors.As(err, &f) {
-					c.reject(err)
-					return nil, err
-				}
-				c.reply <- opResult{text: text}
-				s.notify(text)
-				if f != nil {
-					return incidentStep{failure: f}, nil
-				}
-				return monitorStep{}, nil
+				return s.runResume(ctx, c.reply)
 			default:
 				c.reject(&StateError{State: s.CurrentState(), Op: c.op})
 			}

@@ -133,7 +133,12 @@ func (s *Server) AdminHandler() http.Handler {
 		out.line("正在运行 recovery 修复，可能需要较长时间……")
 		return s.Sup.Repair(b.Note, b.Force)
 	}))
-	mux.HandleFunc("POST /admin/v1/resume", noArg(s.Sup.Resume))
+	mux.HandleFunc("POST /admin/v1/resume", adminText(s, func(out *stream, _ struct{}) (string, error) {
+		if st := s.Sup.CurrentState(); st == wire.Repairing || st == wire.Resuming {
+			out.line("正在中断 recovery 修复并恢复运行，等待当前回合结束……")
+		}
+		return s.Sup.Resume()
+	}))
 	mux.HandleFunc("POST /admin/v1/rollback", adminText(s, func(_ *stream, b struct {
 		Snapshot string `json:"snapshot"`
 	}) (string, error) {

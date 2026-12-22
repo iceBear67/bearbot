@@ -243,6 +243,16 @@ func (rp *Process) Prompt(ctx context.Context, text string) error {
 	return nil
 }
 
+func (rp *Process) Steer(ctx context.Context, text string) error {
+	fmt.Fprintf(rp.opts.Log, "=== daemon 发送 steer（%d 字符） ===\n%s\n=== steer 结束 ===\n", len([]rune(text)), text)
+	callCtx, cancel := context.WithTimeout(ctx, rp.opts.Config.Agent.RPCTimeout)
+	defer cancel()
+	_, err := rp.rpc.Steer(callCtx, text)
+	return err
+}
+
+func (rp *Process) Exited() bool { return rp.p.Exited() }
+
 func (rp *Process) Abort(ctx context.Context) error {
 	callCtx, cancel := context.WithTimeout(ctx, rp.opts.Config.Agent.RPCTimeout)
 	defer cancel()

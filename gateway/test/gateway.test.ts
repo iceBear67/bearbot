@@ -403,8 +403,10 @@ describe("maintenance notice", () => {
     gw.type("one");
     await gw.waitConsole(new RegExp(`\\[${CLOCK} bearbot #\\d+\\]\\n${notice}\\n`));
     gw.type("two");
+    await ctl.request("agent.state", { state: "resuming", reason: "正在中断修复" });
+    await gw.waitConsole(new RegExp(`agent：repairing → resuming（正在中断修复）`));
     await ctl.request("agent.state", { state: "maintenance", reason: "recovery 无法修复" });
-    await gw.waitConsole(new RegExp(`agent：repairing → maintenance（recovery 无法修复）`));
+    await gw.waitConsole(new RegExp(`agent：resuming → maintenance（recovery 无法修复）`));
     gw.type("three");
     await sleep(500);
     expect(notices(gw)).toBe(1);

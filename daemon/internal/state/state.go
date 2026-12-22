@@ -16,6 +16,7 @@ const (
 	Version = 1
 
 	IncidentRepairing   = "repairing"
+	IncidentResuming    = "resuming"
 	IncidentProbation   = "probation"
 	IncidentMaintenance = "maintenance"
 )

@@ -68,7 +68,7 @@ func TestAgentProcessExists(t *testing.T) {
 			t.Errorf("%s", s)
 		}
 	}
-	for _, s := range []AgentState{Stopped, Incident, Repairing, Maintenance, RollingBack} {
+	for _, s := range []AgentState{Stopped, Incident, Repairing, Resuming, Maintenance, RollingBack} {
 		if s.AgentProcessExists() {
 			t.Errorf("%s", s)
 		}

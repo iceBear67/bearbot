@@ -36,7 +36,8 @@ type incidentRecord struct {
 	} `json:"exit"`
 	MaintenanceReason string `json:"maintenanceReason"`
 	Resolution        *struct {
-		Kind string `json:"kind"`
+		Kind   string `json:"kind"`
+		Detail string `json:"detail"`
 	} `json:"resolution"`
 	Repairs []struct {
 		Note              string `json:"note"`

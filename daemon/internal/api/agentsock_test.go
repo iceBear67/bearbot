@@ -152,7 +152,7 @@ func TestAgentSubagentEventEndpointValidatesAndBroadcasts(t *testing.T) {
 }
 
 func TestAgentSubagentEventEndpointRequiresAgentState(t *testing.T) {
-	for _, state := range []wire.AgentState{wire.Stopped, wire.Incident, wire.Maintenance, wire.Repairing} {
+	for _, state := range []wire.AgentState{wire.Stopped, wire.Incident, wire.Maintenance, wire.Repairing, wire.Resuming} {
 		t.Run(string(state), func(t *testing.T) {
 			s, _ := newAgentEventTestServer(t, state)
 			h := s.AgentHandler()

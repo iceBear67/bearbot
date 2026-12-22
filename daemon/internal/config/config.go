@@ -176,7 +176,7 @@ func defaults() Config {
 	return Config{
 		Daemon: Daemon{LogLevel: "info", ShutdownGrace: 90 * time.Second, TermGrace: 10 * time.Second},
 		Agent: Agent{
-			StartTimeout: 60 * time.Second, ReadyTimeout: 30 * time.Second, HeartbeatInterval: 30 * time.Second,
+			StartTimeout: 2 * time.Minute, ReadyTimeout: 30 * time.Second, HeartbeatInterval: 30 * time.Second,
 			RPCTimeout: 30 * time.Second, CrashLimit: 3, CrashWindow: 10 * time.Minute,
 			Probation: 10 * time.Minute, DrainTimeout: 30 * time.Minute, Env: map[string]string{},
 		},

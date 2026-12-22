@@ -348,7 +348,7 @@ export const IncidentsPage: React.FC = () => {
           modal === "repair"
             ? "在维护状态下重新运行 recovery 修复；勾选强制修复可在运行中直接中止 Agent 并建立故障。"
             : modal === "resume"
-              ? "在维护状态下不做文件改动直接恢复运行 Agent。"
+              ? "在维护状态下直接恢复运行 Agent；若当前正在修复，将先发送 steer 中断 recovery，待其退出后切换为恢复运行。"
               : "将工作区与配置回滚至指定快照（留空则使用默认回滚目标）。"
         }
         danger={modal === "rollback"}

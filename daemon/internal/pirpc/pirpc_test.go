@@ -219,6 +219,17 @@ func TestGetState(t *testing.T) {
 	}
 }
 
+func TestSteer(t *testing.T) {
+	pi := startPi(t)
+	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
+		t.Fatal(err)
+	}
+	disp, err := pi.client.Steer(ctxTimeout(t, 10*time.Second), "管理员请求恢复运行")
+	if err != nil || disp != "queued" {
+		t.Fatalf("steer = %q, %v", disp, err)
+	}
+}
+
 func TestOutOfOrderResponses(t *testing.T) {
 	pi := startPi(t)
 	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {

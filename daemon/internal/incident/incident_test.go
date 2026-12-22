@@ -337,3 +337,79 @@ func TestCreateOriginFromWorkspaceTree(t *testing.T) {
 		t.Fatalf("matching apply/1 origin = %+v, want %s / %s", rec4.Origin, thread, requester)
 	}
 }
+
+func TestRequestResumeMarksResumingAndCancelsWork(t *testing.T) {
+	e := prepare(t)
+	incID := "inc-20261222120000"
+	rec := &Record{
+		ID:        incID,
+		CreatedAt: time.Now(),
+		Trigger:   TriggerStartFailure,
+		Detail:    "boom",
+		Before:    "incident/" + incID + "/before",
+		Status:    StatusRepairing,
+		Repairs:   []Repair{{StartedAt: time.Now()}},
+	}
+	if err := os.MkdirAll(e.Paths.IncidentDir(incID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Save(e.Paths); err != nil {
+		t.Fatal(err)
+	}
+	st := state.State{
+		OpenIncident: &state.OpenIncident{
+			ID:      incID,
+			Trigger: TriggerStartFailure,
+			State:   state.IncidentRepairing,
+		},
+	}
+	var lastWire wire.AgentState
+	h := newTestHost(e, e.Users(t), nil, &st)
+	h.SetWire = func(s wire.AgentState, _ string) { lastWire = s }
+	m := New(h)
+
+	if ok, err := m.RequestResume(); err != nil || ok {
+		t.Fatalf("RequestResume without active session = %v, %v", ok, err)
+	}
+
+	sess := m.startRepairSession(context.Background(), rec)
+	defer m.endRepairSession(sess)
+	workCtx, cancel, ok := m.beginWork(context.Background(), sess)
+	if !ok {
+		t.Fatal("beginWork rejected before resume")
+	}
+	defer cancel()
+
+	ok, err := m.RequestResume()
+	if err != nil || !ok {
+		t.Fatalf("RequestResume = %v, %v", ok, err)
+	}
+	if lastWire != wire.Resuming {
+		t.Fatalf("wire = %s, want %s", lastWire, wire.Resuming)
+	}
+	if st.OpenIncident.State != state.IncidentResuming {
+		t.Fatalf("openIncident.State = %s, want %s", st.OpenIncident.State, state.IncidentResuming)
+	}
+	loaded, err := Load(e.Paths, incID)
+	if err != nil || loaded.Status != StatusResuming {
+		t.Fatalf("loaded status = %+v, %v", loaded, err)
+	}
+	select {
+	case <-workCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("workCtx was not cancelled by RequestResume")
+	}
+	if m.closeInterruptible(sess) {
+		t.Fatal("closeInterruptible returned true after RequestResume")
+	}
+	if ok, err := m.RequestResume(); err != nil || !ok {
+		t.Fatalf("idempotent RequestResume = %v, %v", ok, err)
+	}
+	if err := m.recordResuming(sess); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = Load(e.Paths, incID)
+	if err != nil || loaded.Status != StatusResuming || loaded.Repairs[0].Result != "管理员中断修复并切换为恢复运行" {
+		t.Fatalf("after recordResuming = %+v, %v", loaded, err)
+	}
+}

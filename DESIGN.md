@@ -593,6 +593,8 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 
  INCIDENT ──▶ REPAIRING ──报告 fixed，检查通过──▶ STARTING（观察期）
                   │
+                  ├──管理员 resume（steer recovery）──▶ RESUMING ──recovery 退出──▶ STARTING（观察期）
+                  │
                   └──cannot_fix / 次数用尽 / recovery 无法运行──▶ MAINTENANCE
 
  MAINTENANCE ──管理员 repair──▶ REPAIRING
@@ -613,7 +615,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 - **DRAINING**：等待 agent 空闲（stdout 上出现 `agent_settled`），并且之后 1 秒内没有新的 `agent_start`；进入 `DRAINING` 时 agent 已经空闲的，1 秒后重启。超过 `drain_timeout` 时先发送 RPC `abort`（最长 `rpc_timeout`）再重启。排空期间收到的重启请求合并到这次重启，`/bb new` 返回状态错误。
 - **ROLLING_BACK**：第 5.12 节。
 - **变更锁**：检查、应用的第 1～4 步、快照恢复、回滚，以及修复流程中的检查、建立故障时的快照提交、修复尝试与恢复运行的快照提交，各自持有 daemon 内的一把变更锁执行，同一时间只有一个在进行。检查与应用都有超时上限（类型检查最长 5 分钟，试运行最长为 `start_timeout`、3 秒的观察时间与停止进程的时间之和），所以等待变更锁的操作一定会结束等待；等待中的回滚在状态离开可以回滚的状态时取消（第 5.12 节）。
-- **请求的接受**：来自 `agent.sock`、`admin.sock`、`gateway-ctl.sock` 的请求先按当前状态检查，再交给 daemon 内唯一执行状态变化的生命周期过程。这个过程只在 `RUNNING`、`DRAINING`、`MAINTENANCE` 中等待请求时接受改变状态的请求（重启、`/bb new`、修复、强制修复、恢复运行、回滚），其他时候这些请求立即返回状态错误，调用方不会排在一个可能很长的修复流程后面。当进程已自行退出且与 `rollback` 或 `repair --force` 同时就绪时，优先处理进程退出（记为意外退出）并向并发请求返回状态错误。
+- **请求的接受**：来自 `agent.sock`、`admin.sock`、`gateway-ctl.sock` 的请求先按当前状态检查，再交给 daemon 内唯一执行状态变化的生命周期过程。这个过程只在 `RUNNING`、`DRAINING`、`MAINTENANCE` 中等待请求时接受改变状态的请求（重启、`/bb new`、修复、强制修复、恢复运行、回滚），另外在 `REPAIRING` 与 `RESUMING` 中接受 `resume`（第 5.7、5.8 节）；其他时候这些请求立即返回状态错误，调用方不会排在一个可能很长的修复流程后面。当进程已自行退出且与 `rollback` 或 `repair --force` 同时就绪时，优先处理进程退出（记为意外退出）并向并发请求返回状态错误。
 - gateway 通过 `gateway-ctl` 的 `agent.state` 通知随时得知当前状态，用于 `/bb status` 和维护提示。
 
 ### 5.5 gateway 进程监管
@@ -709,23 +711,24 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
 5. 报告 `cannot_fix`：进入维护状态，原因中带上报告的摘要。
 6. 观察期结束后关闭故障：更新 `incident.json` 与 `report.md`，通知管理员。故障由 recovery 修复时，daemon 把故障摘要（`{id, trigger, summary, changedFiles, lesson, origin}`，`origin` 为引起故障的应用的发起者与会话串）以 `{type: "incident"}` 记录推送到当前进程打开的 `/v1/bridge/events` 连接；写入成功才算送达，没有打开的事件连接或写入失败时，交给下一次 `bridge/ready` 返回（第 5.10.1、9.4 节）。由恢复运行或回滚解决的故障只写入记录并通知管理员。
 7. 进入维护状态时也关闭 recovery 进程。
+8. **修复中中断并恢复运行**：在 `REPAIRING` 期间管理员执行 `resume` 时，daemon 先把未关闭故障与 `state.json` 标记为中间状态 `RESUMING`（`resuming`），若 recovery 进程正在运行则向其发送 RPC `steer` 要求停止后续修改并尽快结束当前回合（`steer` 失败且进程仍在运行时补发 `abort`）；若正处于准备启动 recovery 或执行检查阶段，立即取消该阶段。进入 `RESUMING` 后，无论 recovery 以提交 `fixed`、提交 `cannot_fix`、未提交报告结束回合、回合出错、进程退出还是超时方式退出，daemon 均跳过报告提醒、检查与进入维护状态，关闭 recovery 进程并删除 recovery profile，在修复记录中记为“管理员中断修复并切换为恢复运行”，随后统一转入 `resume` 流程（提交 `resume/<序号>` 快照，标记故障由恢复运行解决，启动 agent 并进入观察期）。`RESUMING` 期间重复收到 `resume` 请求会合并等待同一次恢复完成；若 daemon 在 `RESUMING` 期间重启，再次启动时继续执行 `resume`。`RESUMING` 期间仍允许当前 recovery 进程调用 `agent.sock` 的修复接口以完成收尾，直到进程停止。
 
 “recovery 无法运行”的情况：准备 recovery profile 失败；`settings.json` 中没有 `defaultProvider`；凭据检查报告这个服务没有可用的凭据或者超时；recovery 进程启动失败或没有在 `start_timeout` 内响应 `get_state`；提示发送失败；回合以错误结束；进程退出；超时之后 `abort` 也失败。这些情况直接进入维护状态，原因以“recovery 无法运行：”开头。
 
 `[recovery] attempts` 限制一次修复流程中接受的 `fixed` 报告次数，管理员每次执行 `repair` 时重新计算。故障记录（`incident.json`）中保存每次修复流程的开始时间、管理员说明与结果，以及每次尝试的报告、检查结果与启动结果；`report.md` 与 `attempts/<n>.md` 在每次记录变化时重新生成。`bearbotd incident list`、`incident show <id>` 读取这些记录（第 5.11 节）。
 
-daemon 在修复期间停止时，故障保持“修复中”。下次启动时 daemon 通知管理员，重新运行这个故障的修复流程，沿用中断的那次修复的管理员说明与维护原因。
+daemon 在修复期间停止时，故障保持“修复中”。下次启动时 daemon 通知管理员，重新运行这个故障的修复流程，沿用中断的那次修复的管理员说明与维护原因；若停止时故障已处于“恢复中”（`resuming`），下次启动时通知管理员并继续执行 `resume`。
 
 ### 5.8 维护状态
 
 1. 维护标记（原因、故障 id、开始时间）写入 `daemon/state.json`，容器重启后保持。维护状态来自回滚出错而还有未关闭的故障时，这个故障同样转为维护状态，原因为回滚出错的原因，之后的 `repair` 继续修复它。
 2. 执行 `[maintenance] on_enter` 中的命令（见下文“维护脚本”），`BEARBOT_EVENT=maintenance_enter`。
 3. 通过 gateway 通知所有管理员，消息包含故障 id 与触发（没有故障时写明“无”，有未关闭的故障时写明 `repair` 会继续修复它）、原因、可用的命令。
-4. gateway 对触发消息回复 `maintenance_notice`，每个频道在每次维护期间只回复一次（记录在 gateway 数据库的 `maintenance_notice` 表中，第 6.4 节）；消息照常记入日志，恢复后按第 6.8 节的规则补发。这一规则在 `INCIDENT`、`REPAIRING`、`ROLLING_BACK`、`MAINTENANCE` 中都适用。
+4. gateway 对触发消息回复 `maintenance_notice`，每个频道在每次维护期间只回复一次（记录在 gateway 数据库的 `maintenance_notice` 表中，第 6.4 节）；消息照常记入日志，恢复后按第 6.8 节的规则补发。这一规则在 `INCIDENT`、`REPAIRING`、`RESUMING`、`ROLLING_BACK`、`MAINTENANCE` 中都适用。
 5. 管理员可以在 IM 或命令行中执行：
    - `repair [说明]`：先完成新故障或已有故障的准备并写入 `incident.json`，再用一次 `state.json` 更新原子清除维护标记并将故障置为 `repairing`，之后执行 `on_exit`（单条命令受 `hook_timeout` 限制），最后带着说明重新运行 recovery，尝试次数重新计算。有未关闭的故障时继续修复这个故障，提示中另外写明进入维护状态的原因（第 10.4 节）；没有时（维护状态来自回滚出错）建立触发为“管理员要求”的新故障，详情为“管理员在维护状态下执行 repair，维护原因：<原因>”。回复在修复流程结束后发出。加上 `--force` 时在维护状态下的处理完全相同；
    - `rollback [快照]`：第 5.12 节，默认回到最近一次应用之前的状态。故障通常发生在应用后的观察期内，所以这个默认值通常就是 `last-good`；
-   - `resume`：不做改动，在变更锁中提交快照 `resume/<序号>`，`runningSnapshot` 改为它，退出维护状态（执行 `on_exit`），启动 agent 进程并进入观察期（管理员已手动修复时使用）。未关闭的故障标为由恢复运行解决，观察期结束后关闭。结果同时通知全部管理员；启动失败时建立新的故障。
+   - `resume`：不做改动，在变更锁中提交快照 `resume/<序号>`，`runningSnapshot` 改为它，退出维护状态（执行 `on_exit`），启动 agent 进程并进入观察期（管理员已手动修复时使用）。未关闭的故障标为由恢复运行解决，观察期结束后关闭。结果同时通知全部管理员；启动失败时建立新的故障。在 `REPAIRING` / `RESUMING` 状态下也可执行，先经 `steer` 中断 recovery 并进入 `RESUMING`，待 recovery 退出后执行上述恢复运行流程（不触发维护态 `on_exit` 钩子，第 5.7 节第 8 步）。
    从维护状态开始的回滚出错时，再次执行 `on_enter`（使用新的原因），中间不执行 `on_exit`。
 6. 维护状态之外，管理员可以在 `RUNNING`、`DRAINING` 中执行 `repair --force [说明]`，用于 agent 还在运行、但需要立即交给 recovery 修复的情况（例如回合一直不结束，队列中积压了大量消息）：
    1. 生命周期过程取到请求时 agent 进程已经自行退出的（退出与请求同时到达），请求返回“agent 进程已经自行退出，按意外退出处理，没有执行 repair --force”，这次退出按意外退出处理（第 5.4 节）。否则生命周期过程停止接受请求，等待中的回滚被取消；排空中等待的重启请求返回“管理员强制修复取代了这次重启”。
@@ -781,7 +784,7 @@ profile/agent/settings.json   profile/agent/models.json
 | `apply/<n>` | 每次应用时提交的状态，包含本次应用的改动；它的父提交 `apply/<n>^` 是这次应用之前的状态 |
 | `incident/<id>/before`、`incident/<id>/attempt-<n>` | 故障时与每次修复后的状态 |
 | `rollback/<n>/before`、`rollback/<n>/after` | 每次管理员回滚之前与之后的状态；被撤销的改动可以从 `before` 取回 |
-| `resume/<n>` | 管理员在维护状态下恢复运行时的状态 |
+| `resume/<n>` | 管理员在维护状态下或中断修复后恢复运行时的状态 |
 | `last-good` | 最近一次度过观察期的状态 |
 
 - **runningSnapshot**：`state.json` 记录当前文件状态对应的快照提交。应用在生效的那次启动时更新它，修复、回滚、恢复运行在切换文件状态时更新它，同时记下下一次启动进入观察期（第 5.4 节）；意外退出后的重启、`/bb restart`、`/bb new` 不改变它。观察期结束时 `last-good` 移到它。
@@ -836,7 +839,7 @@ type BridgeEvent =
   | { type: "incident"; incident: IncidentNotice };
 ```
 
-`ReadyResult` 各字段的交付规则：`lastExit` 在意外退出后的下一次 `bridge/ready` 返回一次；`applied` 在应用生效的那次启动后返回一次（第 5.6 节）；`classifierRestore` 返回一次；`rollback` 在回滚记录存在期间每次都返回，第一次返回后 `notified` 改为 true（第 5.12 节）；`incident` 只在观察期结束时没能经事件连接推送的情况下由下一次 `bridge/ready` 返回一次（第 5.7 节第 6 步）。`bridge/ready` 把传入的工具与命令名称排序去重后存入 `state.json` 的 `toolBaseline`；已有基线时，`toolChanges` 返回相对基线的名称增删（没有增删时为空对象），并更新基线，首次就绪没有基线时不返回这个字段。`AgentWireState` 为 `stopped`、`starting`、`running`、`draining`、`restarting`、`incident`、`repairing`、`maintenance`、`rolling_back` 之一。
+`ReadyResult` 各字段的交付规则：`lastExit` 在意外退出后的下一次 `bridge/ready` 返回一次；`applied` 在应用生效的那次启动后返回一次（第 5.6 节）；`classifierRestore` 返回一次；`rollback` 在回滚记录存在期间每次都返回，第一次返回后 `notified` 改为 true（第 5.12 节）；`incident` 只在观察期结束时没能经事件连接推送的情况下由下一次 `bridge/ready` 返回一次（第 5.7 节第 6 步）。`bridge/ready` 把传入的工具与命令名称排序去重后存入 `state.json` 的 `toolBaseline`；已有基线时，`toolChanges` 返回相对基线的名称增删（没有增删时为空对象），并更新基线，首次就绪没有基线时不返回这个字段。`AgentWireState` 为 `stopped`、`starting`、`running`、`draining`、`restarting`、`incident`、`repairing`、`resuming`、`maintenance`、`rolling_back` 之一。
 
 #### 5.10.2 `gateway-ctl.sock` 上由 gateway 发起的请求
 
@@ -848,7 +851,7 @@ type BridgeEvent =
 | `session` | `{action: "new"\|"abort"\|"compact", instructions?}` | `{text}`，`text` 是回复给管理员的中文说明。`new` 只在 `RUNNING` 时接受：中止当前回合，生成新的会话 id 并重启进程（第 5.3 节）。`abort` 在 `RUNNING`、`DRAINING` 时接受：发送 RPC `abort`（最长 `rpc_timeout`），回复说明是否有正在进行的回合；超时时返回错误，提示可以用 `/bb restart` 或 `/bb rollback` 处理。`compact` 只在 `RUNNING` 时接受：发送 RPC `compact {customInstructions}`，回复摘要的长度与压缩前后的 token 估计；pi 回答 `Nothing to compact` 或其他压缩错误时作为普通回复返回，`rpc_timeout` 内没有完成时回复“pi 仍在压缩，完成后生效”。pi 要等会话空闲才响应 `abort`，而 `bearbot-im` 会在被中止回合的 `agent_settled` 中立即派发排队的回合（第 6.7 节 `/bb stop` 不影响排队的消息），所以 daemon 收到 `abort` 的响应或读到请求之后的 `agent_settled {aborted: true}` 时都算中止完成；daemon 发送的每个 RPC `abort`（这里、排空超时、`/bb new`、回滚与强制修复的停止）都按这个规则判断 |
 | `restart` | `{}` | `{text}`。重启 agent 进程（等待回合结束），只在 `RUNNING` 时接受；新进程就绪或启动失败之后才响应，结果同时通知全部管理员 |
 | `incident.list`、`incident.get` | `{}`、`{id}` | `{text}`，故障记录，内容与命令行的 `incident list`、`incident show` 相同。第 6.7 节中没有使用它们的命令 |
-| `repair`、`resume` | `{note?, force?}`、`{}` | `{text}`。第 5.8 节，只在 `MAINTENANCE` 时接受；`repair` 带 `force: true` 时也在 `RUNNING`、`DRAINING` 时接受（第 5.8 节第 6 步）。修复流程结束、或者恢复运行后的启动结束之后才响应 |
+| `repair`、`resume` | `{note?, force?}`、`{}` | `{text}`。第 5.7、5.8 节，`repair` 在 `MAINTENANCE` 时接受，带 `force: true` 时也在 `RUNNING`、`DRAINING` 时接受（第 5.8 节第 6 步）；`resume` 在 `MAINTENANCE`、`REPAIRING`、`RESUMING` 时接受（`REPAIRING` 时先经 `steer` 中断 recovery 进入 `RESUMING`，待其退出后恢复运行）。修复流程结束、或者恢复运行后的启动结束之后才响应 |
 | `rollback` | `{snapshot?, requester, thread}` | `{text}`。第 5.12 节；`requester` 为发起命令的管理员身份，`thread` 为发起命令的会话串，两者不能为空；回滚结束之后才响应 |
 | `snapshot.list`、`snapshot.diff` | `{}`、`{ref, ref2?}` | `{text}`，快照查看，内容与命令行的 `snapshot list`、`snapshot diff` 相同 |
 
@@ -903,7 +906,7 @@ type StatusInfo = {
 | `login [--config <路径>]` | 以 `bearbot` 身份、cwd `/home/bearbot` 运行交互式 `<node> /usr/local/bin/pi -ne`，在其中执行 `/login`，凭据写入 profile 的 `auth.json`。环境变量与 agent 进程相同（所以 `PI_CODING_AGENT_DIR` 指向 agent 的 profile），直接使用 `docker exec -it` 的终端，不以 `setsid` 启动；pi 运行期间命令行进程捕获 SIGINT、SIGQUIT 而不退出，等待 pi 结束（这两个信号没有设为忽略，所以 pi 仍然按默认方式处理它们）。不经过 `admin.sock`。`[vault] enabled = true` 时启动前检查 `/run/bearbot/vault-ca/ca-bundle.pem` 与 `/usr/local/share/ca-certificates/bearbot-vault.crt` 存在，文件不存在（daemon 没有运行）时报错并提示先启动 daemon（第 17.1 节） |
 | `restart` | 重启 agent 进程（等待当前回合结束）。先输出一行“正在重启 agent，等待当前回合结束……”，只在 `RUNNING` 时可以执行 |
 | `incident list`、`incident show <id>` | 故障记录：列表按时间从新到旧，每条为 id、建立时间、触发、状态、修复次数、结果；详情为 `report.md` 的内容加上 rpc 事件与文件位置 |
-| `repair [--force] [说明]`、`resume` | 第 5.8 节，只在维护状态下可以执行；`repair --force` 也可以在 `RUNNING`、`DRAINING` 时执行，先停止 agent 进程并建立故障（第 5.8 节第 6 步）。与 `/bb repair` 一样，`--force` 只在说明之前有效，说明中像选项的词属于说明。`repair` 先输出一行“正在运行 recovery 修复，可能需要较长时间……” |
+| `repair [--force] [说明]`、`resume` | 第 5.7、5.8 节，`repair` 在维护状态下可以执行，`repair --force` 也可以在 `RUNNING`、`DRAINING` 时执行，先停止 agent 进程并建立故障（第 5.8 节第 6 步）；`resume` 在 `MAINTENANCE`、`REPAIRING`、`RESUMING` 时均可执行（`REPAIRING` / `RESUMING` 时先输出一行“正在中断 recovery 修复并恢复运行，等待当前回合结束……”）。与 `/bb repair` 一样，`--force` 只在说明之前有效，说明中像选项的词属于说明。`repair` 先输出一行“正在运行 recovery 修复，可能需要较长时间……” |
 | `rollback [快照]` | 第 5.12 节，回滚记录中的发起者与会话串为 `null` |
 | `snapshot list` | 最近 20 个快照引用（从新到旧），每个引用带提交时间、摘要、发起者；同时列出 `last-good`、`runningSnapshot` 指向的快照，以及 `rollback` 不指定快照时的默认目标（例如 `apply/12^`；还没有应用记录时写明需要指定快照） |
 | `snapshot diff <引用> [引用]` | 两个快照之间的 `git diff --stat`；只给一个引用时，与它的父提交比较 |
@@ -2123,7 +2126,7 @@ shutdown_grace = "90s"          # 收到 SIGTERM 或 SIGINT 后等待 agent 当�
 term_grace = "10s"              # 停止进程时，关闭 stdin 后、发送 SIGTERM 后各自等待的时长
 
 [agent]
-start_timeout = "60s"           # 启动后等待 get_state 响应的最长时间，超过记为启动失败
+start_timeout = "2m"            # 启动后等待 get_state 响应的最长时间，超过记为启动失败
 ready_timeout = "30s"           # 等待 bearbot-im 连接 gateway 并调用 bridge/ready 的最长时间
 heartbeat_interval = "30s"
 rpc_timeout = "30s"             # 每个 RPC 请求等待响应的最长时间

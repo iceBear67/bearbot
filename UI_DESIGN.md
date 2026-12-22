@@ -284,7 +284,7 @@ ui/
   6. **日志与审计（Audit & Logs）**：
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
-  7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 分页增量回放与流式实时活动视图（复用主会话的 `useJsonlLiveSession`、`SessionTimeline`、`useAutoFollowScroll`）、实时恢复日志，通过 `incidents` / `recovery:<incidentId>` 主题实时刷新。
+  7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行（维护状态直接恢复，修复中先 `steer` 中断 recovery 并进入 `resuming` 中间状态，待其退出后切换为恢复运行）与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 分页增量回放与流式实时活动视图（复用主会话的 `useJsonlLiveSession`、`SessionTimeline`、`useAutoFollowScroll`）、实时恢复日志，通过 `incidents` / `recovery:<incidentId>` 主题实时刷新。
   8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
 
 ### 9. 构建与测试方案

@@ -89,6 +89,7 @@ type Supervisor struct {
 	listening        bool
 	needLastGood     bool
 	pendingRollbacks map[*pendingRollback]struct{}
+	resumeWaiters    []chan opResult
 	rollbacks        uint64
 	onStateChange    func(wire.AgentState, string)
 	onRecoveryEvent  func(string, pirpc.Event)

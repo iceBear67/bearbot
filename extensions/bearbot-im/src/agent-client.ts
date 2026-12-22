@@ -4,7 +4,7 @@ import { createLineReader } from "./gateway-client.ts";
 
 export type AgentWireState =
   | "stopped" | "starting" | "running" | "draining" | "restarting"
-  | "incident" | "repairing" | "maintenance" | "rolling_back";
+  | "incident" | "repairing" | "resuming" | "maintenance" | "rolling_back";
 
 export type ApplyOrigin = { thread: string | null; requester: string | null };
 export type IncidentNotice = { id: string; trigger: string; summary: string; changedFiles: string[]; lesson: string; origin: ApplyOrigin };

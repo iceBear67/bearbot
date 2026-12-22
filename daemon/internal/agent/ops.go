@@ -93,7 +93,39 @@ func (s *Supervisor) Repair(note string, force bool) (string, error) {
 }
 
 func (s *Supervisor) Resume() (string, error) {
-	return s.run(command{kind: cmdResume, op: "resume"}, wire.Maintenance)
+	s.mu.Lock()
+	st := s.wire
+	listening := s.listening
+	if st == wire.Maintenance && listening {
+		s.mu.Unlock()
+		return s.run(command{kind: cmdResume, op: "resume"}, wire.Maintenance)
+	}
+	if st == wire.Repairing || st == wire.Resuming {
+		ch := make(chan opResult, 1)
+		s.resumeWaiters = append(s.resumeWaiters, ch)
+		s.mu.Unlock()
+		if st == wire.Repairing {
+			ok, err := s.incidents.RequestResume()
+			if err != nil {
+				s.removeResumeWaiter(ch)
+				return "", err
+			}
+			if !ok {
+				if !s.removeResumeWaiter(ch) {
+					res := <-ch
+					return res.text, res.err
+				}
+				if s.CurrentState() == wire.Maintenance {
+					return s.run(command{kind: cmdResume, op: "resume"}, wire.Maintenance)
+				}
+				return "", &StateError{State: s.CurrentState(), Op: "resume"}
+			}
+		}
+		res := <-ch
+		return res.text, res.err
+	}
+	s.mu.Unlock()
+	return "", &StateError{State: st, Op: "resume"}
 }
 
 func (s *Supervisor) Rollback(ctx context.Context, req rollback.Request) (string, error) {
@@ -358,7 +390,7 @@ func (s *Supervisor) captureCaller(op string, allowRepair bool) (caller, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case allowRepair && s.wire == wire.Repairing && s.st.OpenIncident != nil:
+	case allowRepair && (s.wire == wire.Repairing || s.wire == wire.Resuming) && s.st.OpenIncident != nil:
 		return caller{state: s.wire, incident: s.st.OpenIncident.ID, rollbacks: s.rollbacks}, nil
 	case s.wire.AgentProcessExists() && s.cur != nil:
 		return caller{state: s.wire, gen: s.cur.gen, rollbacks: s.rollbacks}, nil
@@ -377,8 +409,8 @@ func (s *Supervisor) requireCaller(c caller, forApply bool) error {
 	if s.rollbacks != c.rollbacks {
 		return &ConflictError{fmt.Sprintf("管理员在这次%s等待变更锁期间执行了回滚，这次%s已取消，%s", action, action, effect)}
 	}
-	if !forApply && c.state == wire.Repairing {
-		if s.wire != wire.Repairing || s.st.OpenIncident == nil || s.st.OpenIncident.ID != c.incident {
+	if !forApply && (c.state == wire.Repairing || c.state == wire.Resuming) {
+		if (s.wire != wire.Repairing && s.wire != wire.Resuming) || s.st.OpenIncident == nil || s.st.OpenIncident.ID != c.incident {
 			return &ConflictError{fmt.Sprintf("发起这次恢复的修复（故障 %s）已经结束，当前状态为 %s，这次恢复已取消，没有改动文件", c.incident, s.wire)}
 		}
 		return nil

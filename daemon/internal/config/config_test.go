@@ -51,7 +51,7 @@ func TestDefaults(t *testing.T) {
 		{"daemon.log_level", cfg.Daemon.LogLevel, "info"},
 		{"daemon.shutdown_grace", cfg.Daemon.ShutdownGrace, 90 * time.Second},
 		{"daemon.term_grace", cfg.Daemon.TermGrace, 10 * time.Second},
-		{"agent.start_timeout", cfg.Agent.StartTimeout, 60 * time.Second},
+		{"agent.start_timeout", cfg.Agent.StartTimeout, 2 * time.Minute},
 		{"agent.ready_timeout", cfg.Agent.ReadyTimeout, 30 * time.Second},
 		{"agent.heartbeat_interval", cfg.Agent.HeartbeatInterval, 30 * time.Second},
 		{"agent.rpc_timeout", cfg.Agent.RPCTimeout, 30 * time.Second},

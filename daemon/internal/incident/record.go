@@ -20,6 +20,7 @@ import (
 
 const (
 	StatusRepairing   = "repairing"
+	StatusResuming    = "resuming"
 	StatusProbation   = "probation"
 	StatusMaintenance = "maintenance"
 	StatusClosed      = "closed"
@@ -180,7 +181,7 @@ func (r *Record) attempt(n int) *Attempt {
 }
 
 var statusTexts = map[string]string{
-	StatusRepairing: "修复中", StatusProbation: "观察期", StatusMaintenance: "维护状态", StatusClosed: "已关闭",
+	StatusRepairing: "修复中", StatusResuming: "恢复中", StatusProbation: "观察期", StatusMaintenance: "维护状态", StatusClosed: "已关闭",
 }
 
 func StatusText(s string) string {

@@ -8,7 +8,7 @@ shutdown_grace = "90s"          # 收到 SIGTERM 或 SIGINT 后等待 agent 当�
 term_grace = "10s"              # 停止进程时，关闭 stdin 后等待退出、发送 SIGTERM 后等待退出的时长
 
 [agent]
-start_timeout = "60s"           # 启动后等待 get_state 响应的最长时间，超过记为启动失败
+start_timeout = "2m"            # 启动后等待 get_state 响应的最长时间，超过记为启动失败
 ready_timeout = "30s"           # 等待 bearbot-im 连接 gateway 并调用 bridge/ready 的最长时间
 heartbeat_interval = "30s"      # 心跳 get_state 的间隔
 rpc_timeout = "30s"             # 每个 RPC 请求等待响应的最长时间；心跳超时说明事件循环被阻塞，daemon 终止进程树

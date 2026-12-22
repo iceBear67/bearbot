@@ -372,6 +372,9 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 			}
 			uiHub.Publish("overview", map[string]any{"kind": "agent_state", "state": st, "reason": reason})
 			uiHub.Publish("session", map[string]any{"kind": "state", "phase": liveState.Snapshot().Phase, "agentState": st, "reason": reason})
+			if st == wire.Incident || st == wire.Repairing || st == wire.Resuming || st == wire.Maintenance || st == wire.Running {
+				uiHub.Publish("incidents", map[string]any{"kind": "agent_state", "state": st, "reason": reason})
+			}
 		})
 		gw.SetNotificationHandler(func(method string, params json.RawMessage) {
 			if method != "ui.threadEvent" {

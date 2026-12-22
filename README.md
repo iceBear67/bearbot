@@ -290,7 +290,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 | `/bb compact [说明]` | 压缩当前会话 |
 | `/bb restart` | 重启 agent 进程（等待当前回合结束） |
 | `/bb status` | daemon、agent、平台与绑定的状态 |
-| `/bb repair [说明]`、`/bb resume` | 维护状态下重新运行 recovery 修复，或者不修复直接恢复运行 |
+| `/bb repair [说明]`、`/bb resume` | 维护状态下重新运行 recovery 修复；`/bb resume` 可在维护状态直接恢复运行，也可在修复中发送 `steer` 中断 recovery 后切换为恢复运行 |
 | `/bb repair --force [说明]` | agent 运行时也可以使用：中止当前回合、停止 agent 进程，建立故障并交给 recovery 修复（例如回合一直不结束、队列中积压了大量消息时）；维护状态下与 `/bb repair` 相同 |
 | `/bb rollback [快照]` | 回滚到指定快照，默认为最近一次应用之前的状态 |
 | `/bb snapshot list`、`/bb snapshot diff <引用> [引用]` | 查看快照与快照之间的差异 |

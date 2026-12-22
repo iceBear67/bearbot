@@ -21,6 +21,7 @@ const (
 	Restarting  AgentState = "restarting"
 	Incident    AgentState = "incident"
 	Repairing   AgentState = "repairing"
+	Resuming    AgentState = "resuming"
 	Maintenance AgentState = "maintenance"
 	RollingBack AgentState = "rolling_back"
 

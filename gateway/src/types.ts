@@ -7,6 +7,7 @@ export const AGENT_WIRE_STATES = [
   "restarting",
   "incident",
   "repairing",
+  "resuming",
   "maintenance",
   "rolling_back",
 ] as const;
@@ -16,6 +17,7 @@ export type AgentWireState = (typeof AGENT_WIRE_STATES)[number];
 export const MAINTENANCE_STATES: ReadonlySet<AgentWireState> = new Set<AgentWireState>([
   "incident",
   "repairing",
+  "resuming",
   "rolling_back",
   "maintenance",
 ]);

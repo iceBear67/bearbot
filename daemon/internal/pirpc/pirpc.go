@@ -466,6 +466,16 @@ func (c *Client) Prompt(ctx context.Context, message string) (string, error) {
 	return d.Disposition, nil
 }
 
+func (c *Client) Steer(ctx context.Context, message string) (string, error) {
+	d, err := callDecode[struct {
+		Disposition string `json:"disposition"`
+	}](c, ctx, Command{"type": "steer", "message": message})
+	if err != nil {
+		return "", err
+	}
+	return d.Disposition, nil
+}
+
 func (c *Client) Abort(ctx context.Context) error {
 	c.mu.Lock()
 	settled := c.abortedSettle

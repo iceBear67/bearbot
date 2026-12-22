@@ -535,3 +535,153 @@ func TestRollbackFailureWithOpenIncident(t *testing.T) {
 		t.Fatalf("repairs = %+v", rec.Repairs)
 	}
 }
+
+func TestResumeInterruptsRepairing(t *testing.T) {
+	t.Parallel()
+	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
+		dir := e.Paths.RecoveryOverrideDir
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 2000}}`
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.RecoveryTimeout = "30s"
+	})
+	d := b.start()
+	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
+	b.waitState("running", 90*time.Second)
+	boom := b.ext("boom.ts", factoryThrowExtension)
+	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
+		t.Fatalf("restart: %d %s %s", code, out, stderr)
+	}
+	b.waitState("repairing", 60*time.Second)
+	id := b.state().OpenIncident.ID
+	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
+		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
+	})
+	if err := os.Remove(boom); err != nil {
+		t.Fatal(err)
+	}
+
+	type cliRes struct {
+		out, stderr string
+		code        int
+	}
+	res1 := make(chan cliRes, 1)
+	go func() {
+		out, stderr, code := b.cli("resume")
+		res1 <- cliRes{out, stderr, code}
+	}()
+
+	b.waitState("resuming", 30*time.Second)
+	b.waitFor("steer logged", 30*time.Second, func() bool {
+		return strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== daemon 发送 steer")
+	})
+
+	// 并发二次 resume 合并等待同一次恢复结果。
+	res2 := make(chan cliRes, 1)
+	go func() {
+		out, stderr, code := b.cli("resume")
+		res2 <- cliRes{out, stderr, code}
+	}()
+
+	r1 := <-res1
+	r2 := <-res2
+	for i, r := range []cliRes{r1, r2} {
+		if r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
+			t.Fatalf("resume #%d: code=%d out=%q stderr=%q", i+1, r.code, r.out, r.stderr)
+		}
+	}
+
+	b.waitState("running", 60*time.Second)
+	if fileExists(b.env.Paths.RecoveryAgentDir) {
+		t.Fatalf("%s still exists after interrupted resume", b.env.Paths.RecoveryAgentDir)
+	}
+	b.waitFor("incident closed", 30*time.Second, func() bool { return b.state().OpenIncident == nil })
+	rec := b.incident(id)
+	if rec.Status != "closed" || rec.Resolution == nil || rec.Resolution.Kind != "resume" || rec.Resolution.Detail != "resume/1" {
+		t.Fatalf("incident = %+v", rec)
+	}
+	if len(rec.Repairs) != 1 || rec.Repairs[0].Result != "管理员中断修复并切换为恢复运行" {
+		t.Fatalf("repairs = %+v", rec.Repairs)
+	}
+	if len(rec.Attempts) != 0 {
+		t.Fatalf("unexpected repair attempts: %+v", rec.Attempts)
+	}
+	if b.state().Maintenance != nil {
+		t.Fatalf("maintenance should remain nil: %+v", b.state().Maintenance)
+	}
+}
+
+func TestResumeInterruptsRepairingEvenAfterCannotFixReport(t *testing.T) {
+	t.Parallel()
+	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
+		dir := e.Paths.RecoveryOverrideDir
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 2000}}`
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.RecoveryTimeout = "30s"
+	})
+	d := b.start()
+	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
+	b.waitState("running", 90*time.Second)
+	boom := b.ext("boom.ts", factoryThrowExtension)
+	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
+		t.Fatalf("restart: %d %s %s", code, out, stderr)
+	}
+	b.waitState("repairing", 60*time.Second)
+	id := b.state().OpenIncident.ID
+	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
+		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
+	})
+	if err := os.Remove(boom); err != nil {
+		t.Fatal(err)
+	}
+
+	res := make(chan struct {
+		out, stderr string
+		code        int
+	}, 1)
+	go func() {
+		out, stderr, code := b.cli("resume")
+		res <- struct {
+			out, stderr string
+			code        int
+		}{out, stderr, code}
+	}()
+
+	b.waitState("resuming", 30*time.Second)
+	b.waitFor("steer logged", 30*time.Second, func() bool {
+		return strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== daemon 发送 steer")
+	})
+
+	// 在 resuming 中间状态下 recovery 上报 cannot_fix，daemon 仍切换为 resume。
+	var accepted map[string]any
+	report := map[string]any{"status": "cannot_fix", "summary": "放弃修复", "changed_files": []string{}, "lesson": ""}
+	if code := b.call("POST", "/v1/recovery/report", report, &accepted); code != 200 || accepted["accepted"] != true {
+		t.Fatalf("report in resuming: %d %v", code, accepted)
+	}
+
+	r := <-res
+	if r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
+		t.Fatalf("resume: code=%d out=%q stderr=%q", r.code, r.out, r.stderr)
+	}
+	b.waitState("running", 60*time.Second)
+	b.waitFor("incident closed", 30*time.Second, func() bool { return b.state().OpenIncident == nil })
+	rec := b.incident(id)
+	if rec.Status != "closed" || rec.Resolution == nil || rec.Resolution.Kind != "resume" {
+		t.Fatalf("incident = %+v", rec)
+	}
+}

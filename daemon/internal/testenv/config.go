@@ -82,7 +82,7 @@ func DefaultConfig() Config {
 		LogLevel:           "debug",
 		ShutdownGrace:      "10s",
 		TermGrace:          "2s",
-		StartTimeout:       "60s",
+		StartTimeout:       "2m",
 		ReadyTimeout:       "30s",
 		HeartbeatInterval:  "5s",
 		RPCTimeout:         "10s",

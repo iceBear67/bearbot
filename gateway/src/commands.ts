@@ -62,7 +62,7 @@ const HELP_TEXT = [
   "/bb restart：重启 agent 进程（等待回合结束）",
   "/bb status：组件状态、平台连接状态、绑定的频道、当前故障、维护状态",
   "/bb repair [--force] [说明]：维护状态下带着说明重新修复；加 --force 时中止正在运行的 agent，建立故障并修复",
-  "/bb resume：维护状态下不做改动直接恢复运行",
+  "/bb resume：维护状态或修复中不做改动直接恢复运行（修复中将中断 recovery）",
   "/bb rollback [快照]：回滚到指定快照，默认为最近一次应用之前的状态",
   "/bb snapshot list：快照列表",
   "/bb snapshot diff <引用> [引用]：两个快照之间的差异，只给一个引用时与它的父提交比较",

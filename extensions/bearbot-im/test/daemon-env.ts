@@ -50,7 +50,7 @@ shutdown_grace = "5s"
 term_grace = "2s"
 
 [agent]
-start_timeout = "60s"
+start_timeout = "2m"
 ready_timeout = "40s"
 heartbeat_interval = "2s"
 rpc_timeout = "5s"

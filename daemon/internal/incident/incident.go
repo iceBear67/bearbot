@@ -15,6 +15,7 @@ import (
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
+	"bearbot/daemon/internal/recovery"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/wire"
@@ -110,13 +111,26 @@ type Outcome int
 const (
 	Running Outcome = iota + 1
 	InMaintenance
+	Resuming
 )
 
+type repairSession struct {
+	ctx           context.Context
+	incidentID    string
+	rec           *Record
+	recMu         sync.Mutex
+	rp            *recovery.Process
+	interruptible bool
+	resuming      bool
+	workCancel    context.CancelFunc
+}
+
 type Manager struct {
-	h    *Host
-	mu   sync.Mutex
-	box  chan wire.RecoveryReport
-	logs map[string]*proc.LogWriter
+	h      *Host
+	mu     sync.Mutex
+	box    chan wire.RecoveryReport
+	logs   map[string]*proc.LogWriter
+	active *repairSession
 }
 
 func New(h *Host) *Manager     { return &Manager{h: h, logs: map[string]*proc.LogWriter{}} }
@@ -394,10 +408,17 @@ func (m *Manager) repairReply(id string, outcome Outcome) (Outcome, string, erro
 		a := rec.attempt(rec.Resolution.Attempt)
 		return outcome, fmt.Sprintf("故障 %s 已由 recovery 修复（第 %d 次修复）：%s\nagent 已启动，进入观察期（%s）。", rec.ID, a.N, strings.TrimSpace(a.Report.Summary), m.h.Config.Agent.Probation), nil
 	}
+	if outcome == Resuming {
+		return outcome, fmt.Sprintf("故障 %s 的修复已被管理员中断，正在切换为恢复运行。", rec.ID), nil
+	}
 	return outcome, fmt.Sprintf("故障 %s 没有修复，bot 仍处于维护状态。\n原因：%s", rec.ID, rec.MaintenanceReason), nil
 }
 
 func (m *Manager) Resume(ctx context.Context) (string, error) {
+	summary := "管理员在维护状态下恢复运行"
+	if m.h.State().Maintenance == nil {
+		summary = "管理员中断修复并恢复运行"
+	}
 	unlock, err := m.h.LockChanges(ctx)
 	if err != nil {
 		return "", err
@@ -406,7 +427,7 @@ func (m *Manager) Resume(ctx context.Context) (string, error) {
 	var tag, commit string
 	if err == nil {
 		tag = snapshot.ResumeTag(n)
-		commit, err = m.h.Repo.Commit(ctx, tag, snapshot.Message{Summary: "管理员在维护状态下恢复运行"})
+		commit, err = m.h.Repo.Commit(ctx, tag, snapshot.Message{Summary: summary})
 	}
 	unlock()
 	if err != nil {

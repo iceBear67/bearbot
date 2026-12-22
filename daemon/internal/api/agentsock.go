@@ -16,8 +16,8 @@ import (
 
 var (
 	agentOnly     = agent.AgentStates
-	agentOrRepair = append(slices.Clone(agent.AgentStates), wire.Repairing)
-	repairOnly    = []wire.AgentState{wire.Repairing}
+	agentOrRepair = append(slices.Clone(agent.AgentStates), wire.Repairing, wire.Resuming)
+	repairOnly    = []wire.AgentState{wire.Repairing, wire.Resuming}
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -233,7 +233,7 @@ func (s *Server) bridgeEvents(w http.ResponseWriter, r *http.Request, _ int) err
 func (s *Server) logs(r *http.Request, _ int) (any, error) {
 	q := r.URL.Query()
 	source := q.Get("source")
-	if st := s.Sup.CurrentState(); st != wire.Repairing && source != "agent" {
+	if st := s.Sup.CurrentState(); st != wire.Repairing && st != wire.Resuming && source != "agent" {
 		return nil, &agent.StateError{State: st, Op: "读取 source=" + source + " 的日志（agent 进程只能读取 source=agent）"}
 	}
 	n, err := lineCount(q.Get("n"))

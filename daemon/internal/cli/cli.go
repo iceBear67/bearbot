@@ -157,7 +157,7 @@ func Commands(client func() (*Client, error)) []*cobra.Command {
 			postArg("show <故障id>", "故障详情", "/admin/v1/incident/show", "id"),
 		),
 		repair,
-		postEmpty("resume", "维护状态下不做改动，恢复运行", "/admin/v1/resume"),
+		postEmpty("resume", "维护状态或修复中不做改动恢复运行（修复中将中断 recovery）", "/admin/v1/resume"),
 		post("rollback [快照]", "回滚到快照，默认为最近一次应用之前的状态", cobra.MaximumNArgs(1), "/admin/v1/rollback", func(a []string) any {
 			if len(a) == 1 {
 				return map[string]string{"snapshot": a[0]}
