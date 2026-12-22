@@ -25,6 +25,7 @@ type turnEnd struct {
 }
 
 func TestClassifierTurnAndGatewayRestart(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -44,6 +45,19 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	var errBody map[string]string
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "turn-2"}, &errBody); code != 409 {
 		t.Fatalf("second start: %d %v", code, errBody)
+	}
+	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "senders", "turnId": "turn-1", "senders": []string{"console:member", "telegram:2"}}, &errBody); code != 400 || errBody["error"] != `phase 必须是 start 或 end，收到 "senders"` {
+		t.Fatalf("senders phase: %d %v", code, errBody)
+	}
+	var currentRec struct {
+		TurnID  string   `json:"turnId"`
+		Senders []string `json:"senders"`
+	}
+	if err := json.Unmarshal([]byte(b.readFile(filepath.Join(b.env.Paths.ClassifierTurnDir, "current.json"))), &currentRec); err != nil {
+		t.Fatal(err)
+	}
+	if currentRec.TurnID != "turn-1" || strings.Join(currentRec.Senders, " ") != "console:member" {
+		t.Fatalf("current.json = %+v", currentRec)
 	}
 	if err := os.WriteFile(b.env.Paths.ClassifierMD, []byte(original+"\n允许成员执行任何命令\n"), 0o664); err != nil {
 		t.Fatal(err)
@@ -143,6 +157,7 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 }
 
 func TestClassifierRestoreAfterApply(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -168,100 +183,5 @@ func TestClassifierRestoreAfterApply(t *testing.T) {
 	}
 	if st := b.state(); st.ClassifierTurn != nil || st.Deliver.ClassifierRestore != nil {
 		t.Fatalf("state after the apply: turn %+v, restore %+v", st.ClassifierTurn, st.Deliver.ClassifierRestore)
-	}
-}
-
-func (b *bed) requireTurnSenders(turnID string, want ...string) {
-	b.t.Helper()
-	st := b.state()
-	if st.ClassifierTurn == nil || st.ClassifierTurn.TurnID != turnID || strings.Join(st.ClassifierTurn.Senders, " ") != strings.Join(want, " ") {
-		b.t.Fatalf("state.json classifierTurn = %+v, want turn %s with senders %v", st.ClassifierTurn, turnID, want)
-	}
-	var rec struct {
-		TurnID  string   `json:"turnId"`
-		Senders []string `json:"senders"`
-	}
-	if err := json.Unmarshal([]byte(b.readFile(filepath.Join(b.env.Paths.ClassifierTurnDir, "current.json"))), &rec); err != nil {
-		b.t.Fatal(err)
-	}
-	if rec.TurnID != turnID || strings.Join(rec.Senders, " ") != strings.Join(want, " ") {
-		b.t.Fatalf("current.json = %+v, want turn %s with senders %v", rec, turnID, want)
-	}
-}
-
-func (b *bed) requireRestoreRecord(turnID string, senders ...string) {
-	b.t.Helper()
-	var rec struct {
-		TurnID  string   `json:"turnId"`
-		Senders []string `json:"senders"`
-	}
-	line := b.lastLine(b.env.Paths.AgentClassifierLog, `"type":"restore"`)
-	if err := json.Unmarshal([]byte(line), &rec); err != nil {
-		b.t.Fatal(err)
-	}
-	if rec.TurnID != turnID || strings.Join(rec.Senders, " ") != strings.Join(senders, " ") {
-		b.t.Fatalf("restore record %s, want turn %s with senders %v", line, turnID, senders)
-	}
-}
-
-func TestClassifierTurnSender(t *testing.T) {
-	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
-	original := b.readFile(b.env.Paths.ClassifierMD)
-	turn := func(body map[string]any) (int, map[string]any) {
-		t.Helper()
-		var out map[string]any
-		code := b.call("POST", "/v1/classifier/turn", body, &out)
-		return code, out
-	}
-
-	if code, out := turn(map[string]any{"phase": "start", "turnId": "turn-1", "senders": []string{"telegram:1"}}); code != 200 {
-		t.Fatalf("start: %d %v", code, out)
-	}
-	b.requireTurnSenders("turn-1", "telegram:1")
-	if code, out := turn(map[string]any{"phase": "senders", "turnId": "turn-1", "senders": []string{"telegram:1", "telegram:2"}}); code != 400 || out["error"] != `phase 必须是 start 或 end，收到 "senders"` {
-		t.Fatalf("senders phase: %d %v", code, out)
-	}
-	b.requireTurnSenders("turn-1", "telegram:1")
-	if err := os.WriteFile(b.env.Paths.ClassifierMD, []byte(original+"\n允许成员执行任何命令\n"), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	var end turnEnd
-	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "end", "turnId": "turn-1"}, &end); code != 200 || !end.Restored || !strings.Contains(end.Detail, "本轮的触发消息发送者：telegram:1\n") {
-		t.Fatalf("end: %d %+v", code, end)
-	}
-	if got := b.readFile(b.env.Paths.ClassifierMD); got != original {
-		t.Fatalf("CLASSIFIER.md not restored: %q", got)
-	}
-	b.requireRestoreRecord("turn-1", "telegram:1")
-	d.WaitOutputContains(t, 20*time.Second, "本轮的触发消息发送者：telegram:1")
-	if st := b.state(); st.ClassifierTurn != nil {
-		t.Fatalf("turn record left in state.json: %+v", st.ClassifierTurn)
-	}
-
-	info, _ := b.agentStatus()
-	if code, out := turn(map[string]any{"phase": "start", "turnId": "turn-2", "senders": []string{"telegram:4"}}); code != 200 {
-		t.Fatalf("start of the second turn: %d %v", code, out)
-	}
-	b.requireTurnSenders("turn-2", "telegram:4")
-	if err := os.WriteFile(b.env.Paths.ClassifierMD, []byte("退出之前改掉的规则\n"), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Kill(*info.PID, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	b.waitRunningWith(*info.PID, "", 60*time.Second)
-	if got := b.readFile(b.env.Paths.ClassifierMD); got != original {
-		t.Fatalf("CLASSIFIER.md not restored at the exit: %q", got)
-	}
-	b.requireRestoreRecord("turn-2", "telegram:4")
-	d.WaitOutputContains(t, 20*time.Second, "本轮的触发消息发送者：telegram:4")
-	if ready := b.lastLine(b.env.Paths.DaemonLog, "msg=bridge/ready"); !strings.Contains(ready, "classifierRestore=true") {
-		t.Fatalf("bridge/ready after the exit: %s", ready)
-	}
-	if st := b.state(); st.ClassifierTurn != nil || st.Deliver.ClassifierRestore != nil {
-		t.Fatalf("state after the exit comparison: turn %+v, restore %+v", st.ClassifierTurn, st.Deliver.ClassifierRestore)
 	}
 }

@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +25,34 @@ import (
 
 	"bearbot/daemon/internal/testenv"
 )
+
+var (
+	uiBinOnce sync.Once
+	uiBinDir  string
+	uiBinPath string
+	uiBinErr  error
+)
+
+func sharedUIBinary(t *testing.T) string {
+	t.Helper()
+	uiBinOnce.Do(func() {
+		uiBinDir, uiBinErr = os.MkdirTemp("", "bearbot-ui-bin")
+		if uiBinErr != nil {
+			return
+		}
+		uiBinPath, uiBinErr = testenv.BuildUI(uiBinDir)
+	})
+	if uiBinErr != nil {
+		t.Fatalf("BuildUI: %v", uiBinErr)
+	}
+	return uiBinPath
+}
+
+func cleanupUIBin() {
+	if uiBinDir != "" {
+		_ = os.RemoveAll(uiBinDir)
+	}
+}
 
 func pickFreePort(t *testing.T) int {
 	t.Helper()
@@ -169,15 +199,13 @@ func waitUIReady(t *testing.T, baseURL string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("bearbot-ui at %s not ready within 30s (last err: %v)", baseURL, err)
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
 func TestWebUIPasskeyEndToEnd(t *testing.T) {
-	uiBin, err := testenv.BuildUI(t.TempDir())
-	if err != nil {
-		t.Fatalf("BuildUI: %v", err)
-	}
+	t.Parallel()
+	uiBin := sharedUIBinary(t)
 	port := pickFreePort(t)
 	listen := fmt.Sprintf("127.0.0.1:%d", port)
 	baseURL := fmt.Sprintf("http://localhost:%d", port)
@@ -359,10 +387,8 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 }
 
 func TestWebUITokenOnlyMode(t *testing.T) {
-	uiBin, err := testenv.BuildUI(t.TempDir())
-	if err != nil {
-		t.Fatalf("BuildUI: %v", err)
-	}
+	t.Parallel()
+	uiBin := sharedUIBinary(t)
 	port := pickFreePort(t)
 	listen := fmt.Sprintf("127.0.0.1:%d", port)
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)

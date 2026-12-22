@@ -43,9 +43,10 @@ export default function (pi: ExtensionAPI) {
 }
 
 func TestTurnInProgress(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		turnModelProfile(t, e)
-		c.DrainTimeout = "5s"
+		c.DrainTimeout = "2s"
 		c.ShutdownGrace = "60s"
 	})
 	d := b.start()

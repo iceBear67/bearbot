@@ -16,6 +16,7 @@ import (
 var unreachableModel = testenv.Model{BaseURL: "http://127.0.0.1:9/v1", APIKey: "invalid-key", ID: "unreachable"}
 
 func TestRecoveryTurnError(t *testing.T) {
+	t.Parallel()
 	if c, err := net.DialTimeout("tcp", "127.0.0.1:9", time.Second); err == nil {
 		c.Close()
 		t.Fatal("127.0.0.1:9 accepts connections; TestRecoveryTurnError needs a port that refuses them")
@@ -86,6 +87,7 @@ func TestRecoveryTurnError(t *testing.T) {
 }
 
 func TestRecoveryReportFixed(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -181,6 +183,7 @@ func TestRecoveryReportFixed(t *testing.T) {
 }
 
 func TestRecoveryAttemptsExhausted(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -242,6 +245,7 @@ export default function (_pi: ExtensionAPI) {
 `
 
 func TestRecoveryStartFailureNewProcess(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -304,6 +308,7 @@ func TestRecoveryStartFailureNewProcess(t *testing.T) {
 }
 
 func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -316,7 +321,7 @@ func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		c.RecoveryTimeout = "5s"
+		c.RecoveryTimeout = "3s"
 	})
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -326,7 +331,7 @@ func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 		t.Fatal("restart failed")
 	}
 	id := b.waitMaintenance(60 * time.Second)
-	if rec := b.incident(id); rec.MaintenanceReason != "recovery 在 5s 内没有提交修复报告" {
+	if rec := b.incident(id); rec.MaintenanceReason != "recovery 在 3s 内没有提交修复报告" {
 		t.Fatalf("maintenance reason = %q", rec.MaintenanceReason)
 	}
 
@@ -348,6 +353,7 @@ func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 }
 
 func TestRepairContinuesAfterRestart(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		dir := e.Paths.RecoveryOverrideDir
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -449,6 +455,7 @@ func recoveryOverride(t *testing.T, e *testenv.Env, retry bool) {
 }
 
 func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		recoveryOverride(t, e, true)
 		c.RecoveryTimeout = "8s"
@@ -479,13 +486,14 @@ func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 }
 
 func TestRollbackFailureWithOpenIncident(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) { recoveryOverride(t, e, false) })
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
 	b.waitState("running", 90*time.Second)
 	dep := b.env.Paths.WorkspaceDir + "/.pi/extensions/dep"
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/index.ts", goodExtension)
-	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "1.0.0"}}`+"\n")
+	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "workspace:*"}}`+"\n")
 	b.apply("依赖不存在的包", "apply/1")
 	b.waitRunningWith(0, "apply/1", 60*time.Second)
 	if err := os.RemoveAll(dep); err != nil {

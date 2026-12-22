@@ -64,6 +64,7 @@ func (b *bed) requirePoisonUsed(path, marker string) {
 // bin directory, the first entry of the child PATH. Neither replaces the code the daemon starts: the agent loads its
 // extensions from the files (JITI_FS_CACHE=false), and pi, tsc and the trial run with the node of the daemon's PATH.
 func TestReplacedCodeIsNotRun(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	ext := b.ext("real.ts", commandExtension("e2e-real"))
 	marker := "JITI-CACHE-POISON-" + filepath.Base(b.env.Root)

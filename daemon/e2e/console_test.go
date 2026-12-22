@@ -10,6 +10,7 @@ import (
 )
 
 func TestConsoleInputClosed(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -21,7 +22,6 @@ func TestConsoleInputClosed(t *testing.T) {
 		out, _, code := b.cli("status")
 		return code == 0 && strings.Contains(out, "console：input-ended")
 	})
-	time.Sleep(2 * time.Second)
 	if d.Process().Exited() {
 		t.Fatalf("bearbotd exited after its input was closed: %s", d.Process().Exit())
 	}
@@ -34,6 +34,7 @@ func TestConsoleInputClosed(t *testing.T) {
 }
 
 func TestConsoleWithoutInput(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.d = b.env.StartDaemonNoInput(t)
 	b.waitState("running", 90*time.Second)
@@ -59,6 +60,7 @@ func TestConsoleWithoutInput(t *testing.T) {
 }
 
 func TestConsoleDisabledOnTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.ConsoleEnabled = false })
 	d := b.env.StartDaemonOnTerminal(t)
 	b.waitState("running", 90*time.Second)
@@ -69,6 +71,7 @@ func TestConsoleDisabledOnTerminal(t *testing.T) {
 }
 
 func TestConsoleTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.env.StartDaemonOnTerminal(t)
 	n := d.WaitText(t, 90*time.Second, 0, "控制台已连接")
@@ -77,7 +80,6 @@ func TestConsoleTerminal(t *testing.T) {
 	d.Type(t, "这一行不会发送")
 	d.Type(t, "\x03")
 	n = d.WaitText(t, 10*time.Second, n, "docker attach 中按 Ctrl-P Ctrl-Q 断开")
-	time.Sleep(2 * time.Second)
 	select {
 	case <-d.Done():
 		t.Fatal("bearbotd exited after Ctrl-C")

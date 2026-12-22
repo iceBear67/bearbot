@@ -256,7 +256,7 @@ func WaitForSocket(t testing.TB, path string, timeout time.Duration) {
 		if time.Now().After(deadline) {
 			t.Fatalf("socket %s does not accept connections within %v: %v", path, timeout, err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

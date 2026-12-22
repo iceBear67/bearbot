@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +23,55 @@ import (
 	"bearbot/daemon/internal/testenv"
 )
 
-func TestMain(m *testing.M) { os.Exit(testenv.RunWithDaemon(m)) }
+func TestMain(m *testing.M) {
+	code := testenv.RunWithDaemon(m)
+	cleanupUIBin()
+	cleanupUVCache()
+	os.Exit(code)
+}
+
+var (
+	bedSlots = make(chan struct{}, min(max(runtime.GOMAXPROCS(0), 2), 12))
+
+	uvCacheOnce sync.Once
+	uvCacheRoot string
+	uvCacheDir  string
+	uvCacheErr  error
+)
+
+func sharedUVCache(t *testing.T, uvBin, pythonBin string) string {
+	t.Helper()
+	uvCacheOnce.Do(func() {
+		uvCacheRoot, uvCacheErr = os.MkdirTemp("", "bearbot-uv-cache")
+		if uvCacheErr != nil {
+			return
+		}
+		uvCacheDir = filepath.Join(uvCacheRoot, "uv-cache")
+		venv := filepath.Join(uvCacheRoot, "seed-venv")
+		if uvCacheErr = os.MkdirAll(uvCacheDir, 0o755); uvCacheErr != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, uvBin, "venv", "--seed", "--python", pythonBin, venv)
+		cmd.Env = append(os.Environ(), "UV_CACHE_DIR="+uvCacheDir, "UV_LINK_MODE=copy")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			uvCacheErr = errors.New("warm uv cache: " + err.Error() + "\n" + string(out))
+			return
+		}
+		_ = os.RemoveAll(venv)
+	})
+	if uvCacheErr != nil {
+		t.Fatal(uvCacheErr)
+	}
+	return uvCacheDir
+}
+
+func cleanupUVCache() {
+	if uvCacheRoot != "" {
+		_ = os.RemoveAll(uvCacheRoot)
+	}
+}
 
 type bed struct {
 	t   *testing.T
@@ -39,13 +89,13 @@ func requireComponents(t *testing.T, e *testenv.Env) {
 
 func fastConfig() testenv.Config {
 	c := testenv.DefaultConfig()
-	c.TermGrace = "2s"
+	c.TermGrace = "1s"
 	c.ShutdownGrace = "5s"
 	c.StartTimeout = "60s"
 	c.ReadyTimeout = "40s"
 	c.HeartbeatInterval = "2s"
 	c.RPCTimeout = "5s"
-	c.Probation = "4s"
+	c.Probation = "2s"
 	c.DrainTimeout = "30s"
 	c.RecoveryTimeout = "1m"
 	c.HookTimeout = "10s"
@@ -54,8 +104,17 @@ func fastConfig() testenv.Config {
 
 func newBed(t *testing.T, configure func(*testenv.Env, *testenv.Config)) *bed {
 	t.Helper()
+	bedSlots <- struct{}{}
+	t.Cleanup(func() { <-bedSlots })
 	e := testenv.New(t)
 	requireComponents(t, e)
+	cacheParent := filepath.Join(e.Paths.BearbotHome, ".cache")
+	if err := os.MkdirAll(cacheParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedUVCache(t, e.Paths.Uv, e.Paths.Python), filepath.Join(cacheParent, "uv")); err != nil {
+		t.Fatal(err)
+	}
 	cfg := fastConfig()
 	if configure != nil {
 		configure(e, &cfg)
@@ -200,7 +259,7 @@ func (b *bed) waitState(want string, timeout time.Duration) {
 		if time.Now().After(deadline) {
 			b.t.Fatalf("state %q not reached within %v; last state %q", want, timeout, last)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 }
 
@@ -211,7 +270,7 @@ func (b *bed) waitFor(what string, timeout time.Duration, cond func() bool) {
 		if time.Now().After(deadline) {
 			b.t.Fatalf("%s: not reached within %v", what, timeout)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 }
 

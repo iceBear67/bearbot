@@ -71,6 +71,7 @@ func (b *bed) waitMaintenance(timeout time.Duration) string {
 }
 
 func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
+	t.Parallel()
 	var enterOut, exitOut string
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		enterOut = filepath.Join(e.Root, "hook-enter.txt")
@@ -121,7 +122,7 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 	d.Send(t, "维护期间的第一条消息")
 	b.outputAfter(skip, notice, 30*time.Second)
 	d.Send(t, "维护期间的第二条消息")
-	time.Sleep(3 * time.Second)
+	b.console("/bb here", "console:main", 30*time.Second)
 	if n := strings.Count(strings.Join(d.Output()[skip:], "\n"), notice); n != 1 {
 		t.Fatalf("%d maintenance notices for two messages:\n%s", n, strings.Join(d.Output()[skip:], "\n"))
 	}
@@ -234,6 +235,7 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 }
 
 func TestForceRepair(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		turnModelProfile(t, e)
 		c.DrainTimeout = "120s"
@@ -316,13 +318,15 @@ func TestForceRepair(t *testing.T) {
 
 const slowFactoryExtension = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-export default function (_pi: ExtensionAPI) {
-  const end = Date.now() + 10_000;
-  while (Date.now() < end) {}
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", async () => {
+    await new Promise<void>(() => {});
+  });
 }
 `
 
 func TestIncidentStopWhileWaitingForLock(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -333,7 +337,10 @@ func TestIncidentStopWhileWaitingForLock(t *testing.T) {
 	b.waitCheckRunning(checks)
 	b.cliAsync("repair", "--force")
 	d.WaitOutputContains(t, 30*time.Second, "→ incident（管理员要求）")
-	time.Sleep(500 * time.Millisecond)
+	b.waitFor("forced repair stopped agent", 10*time.Second, func() bool {
+		return strings.Contains(b.readFile(b.env.Paths.DaemonLog), "forced repair, stopping the agent process") &&
+			fileExists(b.env.Paths.AgentExitsLog) && len(b.logLines(b.env.Paths.AgentExitsLog)) >= 1
+	})
 	d.Stop(t)
 	if !strings.Contains(b.readFile(b.env.Paths.DaemonLog), "forced repair, stopping the agent process") {
 		t.Fatal("the forced repair did not run")

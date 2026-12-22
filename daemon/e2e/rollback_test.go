@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"bearbot/daemon/internal/testenv"
 )
 
 const exitLaterExtension = `import { existsSync, unlinkSync } from "node:fs";
@@ -20,7 +22,7 @@ export default function (pi: ExtensionAPI) {
         unlinkSync(marker);
         process.exit(7);
       }
-    }, 100);
+    }, 25);
   });
 }
 `
@@ -31,7 +33,8 @@ func (b *bed) marker(name string) {
 }
 
 func TestProbationExitAndDefaultRollback(t *testing.T) {
-	b := newBed(t, nil)
+	t.Parallel()
+	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = "5s" })
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
 	b.waitState("running", 90*time.Second)
@@ -109,12 +112,13 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 }
 
 func TestRollbackNpmFailure(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
 	dir := b.env.Paths.WorkspaceDir + "/.pi/extensions/dep"
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/index.ts", goodExtension)
-	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "1.0.0"}}`+"\n")
+	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "workspace:*"}}`+"\n")
 	var applied map[string]any
 	if code := b.call("POST", "/v1/apply", map[string]any{"summary": "依赖不存在的包", "origin": map[string]any{"thread": nil, "requester": nil}}, &applied); code != 200 || applied["accepted"] != true {
 		t.Fatalf("apply: %d %v", code, applied)
@@ -149,6 +153,7 @@ func TestRollbackNpmFailure(t *testing.T) {
 }
 
 func TestRollbackDuringApplyCheck(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -191,6 +196,7 @@ func TestRollbackDuringApplyCheck(t *testing.T) {
 func commandExtension(name string) string { return strings.ReplaceAll(goodExtension, "e2e-good", name) }
 
 func TestRequestsQueuedBehindRollback(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -235,6 +241,7 @@ func TestRequestsQueuedBehindRollback(t *testing.T) {
 }
 
 func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -256,6 +263,7 @@ func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
 }
 
 func TestRollbackDocumentsAndSecondApply(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")

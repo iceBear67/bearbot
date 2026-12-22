@@ -14,6 +14,7 @@ import (
 )
 
 func TestStartupConsoleAndShutdown(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -147,6 +148,7 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 }
 
 func TestConsoleDisabled(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.ConsoleEnabled = false })
 	d := b.start()
 	b.waitState("running", 90*time.Second)

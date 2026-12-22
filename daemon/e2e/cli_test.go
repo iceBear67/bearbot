@@ -44,6 +44,7 @@ func otherPython(t *testing.T, e *testenv.Env) string {
 }
 
 func TestPythonVersionChange(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	b.waitState("running", 90*time.Second)
@@ -94,8 +95,30 @@ func TestPythonVersionChange(t *testing.T) {
 }
 
 type ptyReader struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
+	eof    bool
+}
+
+func newPTYReader() *ptyReader {
+	return &ptyReader{notify: make(chan struct{})}
+}
+
+func (r *ptyReader) append(p []byte) {
+	r.mu.Lock()
+	r.buf.Write(p)
+	close(r.notify)
+	r.notify = make(chan struct{})
+	r.mu.Unlock()
+}
+
+func (r *ptyReader) close() {
+	r.mu.Lock()
+	r.eof = true
+	close(r.notify)
+	r.notify = make(chan struct{})
+	r.mu.Unlock()
 }
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\`)
@@ -108,16 +131,29 @@ func (r *ptyReader) text() string {
 
 func (r *ptyReader) wait(t *testing.T, timeout time.Duration, want string) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for !strings.Contains(r.text(), want) {
-		if time.Now().After(deadline) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		r.mu.Lock()
+		text := ansi.ReplaceAllString(r.buf.String(), "")
+		notify, eof := r.notify, r.eof
+		r.mu.Unlock()
+		if strings.Contains(text, want) {
+			return
+		}
+		if eof {
+			t.Fatalf("terminal ended without showing %q:\n%s", want, text)
+		}
+		select {
+		case <-notify:
+		case <-timer.C:
 			t.Fatalf("terminal does not show %q within %v:\n%s", want, timeout, r.text())
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 func TestLogin(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	if err := os.MkdirAll(b.env.Paths.AgentDir, 0o775); err != nil {
 		t.Fatal(err)
@@ -132,14 +168,15 @@ func TestLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tty.Close()
-	r := &ptyReader{}
+	r := newPTYReader()
 	go func() {
+		defer r.close()
 		buf := make([]byte, 64*1024)
 		for {
 			n, err := tty.Read(buf)
-			r.mu.Lock()
-			r.buf.Write(buf[:n])
-			r.mu.Unlock()
+			if n > 0 {
+				r.append(buf[:n])
+			}
 			if err != nil {
 				return
 			}
@@ -168,7 +205,7 @@ func TestLogin(t *testing.T) {
 		select {
 		case waitErr = <-done:
 			ended = true
-		case <-time.After(time.Second):
+		case <-time.After(150 * time.Millisecond):
 		}
 		if ended {
 			break

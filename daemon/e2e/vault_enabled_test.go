@@ -25,6 +25,7 @@ func enableVaultConfig(t *testing.T, e *testenv.Env) {
 }
 
 func TestVaultEnabledRejectedRootless(t *testing.T) {
+	t.Parallel()
 	e := testenv.New(t)
 	enableVaultConfig(t, e)
 	cmd := exec.Command(testenv.DaemonBinary(t), "--root", e.Root, "--rootless", "run")
@@ -67,6 +68,7 @@ func TestVaultEnabledRejectedRootless(t *testing.T) {
 }
 
 func TestLoginVaultCertsMissing(t *testing.T) {
+	t.Parallel()
 	e := testenv.New(t)
 	enableVaultConfig(t, e)
 	cmd := exec.Command(testenv.DaemonBinary(t), "--root", e.Root, "--rootless", "login")

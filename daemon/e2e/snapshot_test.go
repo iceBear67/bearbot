@@ -24,6 +24,7 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 }
 
 func TestSnapshotStoresClonedPackage(t *testing.T) {
+	t.Parallel()
 	help, err := exec.Command(testenv.DaemonBinary(t), "--help").CombinedOutput()
 	if err != nil || strings.Contains(string(help), snapshot.HelperCommand) {
 		t.Fatalf("bearbotd --help: %v\n%s", err, help)

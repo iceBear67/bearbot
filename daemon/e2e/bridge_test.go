@@ -64,6 +64,7 @@ func (s *eventStream) waitFor(t *testing.T, what string, timeout time.Duration, 
 }
 
 func TestBridgeEventsStream(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")

@@ -17,6 +17,7 @@ import (
 )
 
 func TestUnexpectedExitNewSessionRestart(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -91,16 +92,17 @@ export default function (pi: ExtensionAPI) {
         unlinkSync(marker);
         for (;;) {}
       }
-    }, 100);
+    }, 25);
   });
 }
 `
 
 func TestHeartbeatTimeoutCrashLimit(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
 		c.CrashLimit = 2
-		c.HeartbeatInterval = "1s"
-		c.RPCTimeout = "2s"
+		c.HeartbeatInterval = "500ms"
+		c.RPCTimeout = "1s"
 	})
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -132,9 +134,10 @@ func TestHeartbeatTimeoutCrashLimit(t *testing.T) {
 }
 
 func TestSignalDuringStartup(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	d := b.start()
-	time.Sleep(150 * time.Millisecond)
+	b.waitFor("daemon log created", 10*time.Second, func() bool { return fileExists(b.env.Paths.DaemonLog) })
 	if err := d.Process().Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -169,13 +172,14 @@ export default function (pi: ExtensionAPI) {
         unlinkSync(marker);
         writeSync(1, "not a json record\n");
       }
-    }, 100);
+    }, 25);
   });
 }
 `
 
 func TestStdoutProtocolViolation(t *testing.T) {
-	b := newBed(t, nil)
+	t.Parallel()
+	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.TermGrace = "500ms" })
 	b.start()
 	b.waitState("running", 90*time.Second)
 	b.ext("garbage.ts", garbageExtension)
@@ -229,9 +233,10 @@ func (b *bed) mcpServer(notPID int) int {
 }
 
 func TestMCPServerProcessTree(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
-		c.HeartbeatInterval = "1s"
-		c.RPCTimeout = "2s"
+		c.HeartbeatInterval = "500ms"
+		c.RPCTimeout = "1s"
 	})
 	d := b.start()
 	b.waitState("running", 90*time.Second)
@@ -283,6 +288,7 @@ export default function (pi: ExtensionAPI) {
 `
 
 func TestStartFailureVariants(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -364,19 +370,20 @@ func (b *bed) gatewayHello() net.Conn {
 }
 
 func TestReadinessTimeouts(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
-		c.StartTimeout = "10s"
-		c.ReadyTimeout = "10s"
+		c.StartTimeout = "5s"
+		c.ReadyTimeout = "3s"
 	})
 	b.start()
 	b.waitState("running", 90*time.Second)
 	hang := b.ext("hang.ts", hangingStartExtension)
 	out, stderr, code := b.cli("restart")
-	if code != 0 || !strings.Contains(out, "agent 重启失败") || !strings.Contains(out, "start_timeout（10s）") {
+	if code != 0 || !strings.Contains(out, "agent 重启失败") || !strings.Contains(out, "start_timeout（5s）") {
 		t.Fatalf("restart: %d\n%s\n%s", code, out, stderr)
 	}
 	id := b.waitMaintenance(60 * time.Second)
-	if rec := b.incident(id); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 start_timeout（10s）内响应 get_state") {
+	if rec := b.incident(id); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 start_timeout（5s）内响应 get_state") {
 		t.Fatalf("incident = %+v", rec)
 	}
 	if err := os.Remove(hang); err != nil {
@@ -386,11 +393,11 @@ func TestReadinessTimeouts(t *testing.T) {
 	conn := b.gatewayHello()
 	out, stderr, code = b.cli("resume")
 	conn.Close()
-	if code != 0 || !strings.Contains(out, "agent 启动失败") || !strings.Contains(out, "ready_timeout（10s）") {
+	if code != 0 || !strings.Contains(out, "agent 启动失败") || !strings.Contains(out, "ready_timeout（3s）") {
 		t.Fatalf("resume while gateway.sock is taken: %d\n%s\n%s", code, out, stderr)
 	}
 	id2 := b.waitMaintenance(60 * time.Second)
-	if rec := b.incident(id2); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 ready_timeout（10s）内调用 /v1/bridge/ready") {
+	if rec := b.incident(id2); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 ready_timeout（3s）内调用 /v1/bridge/ready") {
 		t.Fatalf("incident = %+v", rec)
 	}
 	if out, stderr, code := b.cli("resume"); code != 0 || !strings.Contains(out, "agent 已启动") {

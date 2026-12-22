@@ -63,6 +63,7 @@ type checkReport struct {
 }
 
 func TestCheckAndApply(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)

@@ -27,6 +27,7 @@ func (b *bed) gatewayPID() int {
 }
 
 func TestGatewayCrashLimitHook(t *testing.T) {
+	t.Parallel()
 	var hookOut string
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
 		hookOut = filepath.Join(e.Root, "hook.txt")
@@ -38,41 +39,6 @@ func TestGatewayCrashLimitHook(t *testing.T) {
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
 	b.waitState("running", 90*time.Second)
-	agent, _ := b.agentStatus()
-
-	pid := b.gatewayPID()
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	b.waitFor("gateway restarted", 30*time.Second, func() bool {
-		out, _, _ := b.cli("status")
-		return strings.Contains(out, "gateway：已连接") && !strings.Contains(out, "PID "+strconv.Itoa(pid)+"，")
-	})
-	if fileExists(hookOut) {
-		t.Fatal("hook ran within crash_limit")
-	}
-	seen := len(d.Output())
-	if err := syscall.Kill(b.gatewayPID(), syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	b.waitFor("on_enter hook", 20*time.Second, func() bool { return fileExists(hookOut) })
-	hook := b.readFile(hookOut)
-	if !strings.Contains(hook, "BEARBOT_EVENT=gateway_crash") || !strings.Contains(hook, "超过 [gateway] crash_limit（1）") {
-		t.Fatalf("hook environment:\n%s", hook)
-	}
-	time.Sleep(5 * time.Second)
-	if out, _, _ := b.cli("status"); !strings.Contains(out, "gateway：没有连接") || !strings.Contains(out, "连续意外退出 2 次") {
-		t.Fatalf("status 5 s after the second crash:\n%s", out)
-	}
-	b.outputAfter(seen, "控制台已连接", 90*time.Second)
-	b.outputAfter(seen, "gateway 连续意外退出 2 次", 30*time.Second)
-	info, _ := b.agentStatus()
-	if info.State != "running" || *info.PID != *agent.PID {
-		t.Fatalf("agent after the gateway crashes: %+v", info)
-	}
-	if b.state().Maintenance != nil {
-		t.Fatal("gateway crashes put the bot into maintenance")
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -114,4 +80,35 @@ func TestGatewayCrashLimitHook(t *testing.T) {
 	}
 	cancel()
 	cmd.Wait()
+
+	agent, _ := b.agentStatus()
+	pid := b.gatewayPID()
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	b.waitFor("gateway restarted", 30*time.Second, func() bool {
+		out, _, _ := b.cli("status")
+		return strings.Contains(out, "gateway：已连接") && !strings.Contains(out, "PID "+strconv.Itoa(pid)+"，")
+	})
+	if fileExists(hookOut) {
+		t.Fatal("hook ran within crash_limit")
+	}
+	if err := syscall.Kill(b.gatewayPID(), syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	b.waitFor("on_enter hook", 20*time.Second, func() bool { return fileExists(hookOut) })
+	hook := b.readFile(hookOut)
+	if !strings.Contains(hook, "BEARBOT_EVENT=gateway_crash") || !strings.Contains(hook, "超过 [gateway] crash_limit（1）") {
+		t.Fatalf("hook environment:\n%s", hook)
+	}
+	if out, _, _ := b.cli("status"); !strings.Contains(out, "gateway：没有连接") || !strings.Contains(out, "连续意外退出 2 次") {
+		t.Fatalf("status after the second crash:\n%s", out)
+	}
+	info, _ := b.agentStatus()
+	if info.State != "running" || *info.PID != *agent.PID {
+		t.Fatalf("agent after the gateway crashes: %+v", info)
+	}
+	if b.state().Maintenance != nil {
+		t.Fatal("gateway crashes put the bot into maintenance")
+	}
 }

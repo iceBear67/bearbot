@@ -32,6 +32,7 @@ func runVaultCLIWithStdin(t *testing.T, root, stdin string, args ...string) (str
 }
 
 func TestVaultCLIDisabled(t *testing.T) {
+	t.Parallel()
 	b := newBed(t, nil)
 	b.start()
 	b.waitState("running", 90*time.Second)
@@ -102,15 +103,14 @@ func TestVaultCLIDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tty.Close()
-	r := &ptyReader{}
+	r := newPTYReader()
 	go func() {
+		defer r.close()
 		buf := make([]byte, 4096)
 		for {
 			n, err := tty.Read(buf)
 			if n > 0 {
-				r.mu.Lock()
-				r.buf.Write(buf[:n])
-				r.mu.Unlock()
+				r.append(buf[:n])
 			}
 			if err != nil {
 				return
