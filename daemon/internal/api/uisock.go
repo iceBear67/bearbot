@@ -209,6 +209,7 @@ func (s *Server) UIHandler() http.Handler {
 	mux.HandleFunc("GET /ctl/v1/session", s.uiJSON(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
 		limit := parseIntParam(q.Get("limit"), agent.SessionEventsDefaultLimit, 1, agent.SessionEventsMaxLimit)
+		maxBytes := int64(parseIntParam(q.Get("maxBytes"), agent.SessionEventsDefaultMaxBytes, 1, agent.SessionEventsMaxBytes))
 		after, err := parseOptionalInt64Param(q.Get("after"))
 		if err != nil {
 			return nil, badRequest("after 必须是非负整数，收到 %q", q.Get("after"))
@@ -227,6 +228,7 @@ func (s *Server) UIHandler() http.Handler {
 		page, err := s.Sup.SessionEventsPage(agent.SessionEventsQuery{
 			SessionID: q.Get("sessionId"),
 			Limit:     limit,
+			MaxBytes:  maxBytes,
 			After:     after,
 			Before:    before,
 		})

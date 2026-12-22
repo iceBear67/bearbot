@@ -148,18 +148,134 @@ func TestReadSessionJSONLPagePaginationAndIncremental(t *testing.T) {
 	}
 }
 
-func TestReadSessionJSONLPageResetsAndMultiChunkLine(t *testing.T) {
+func TestReadSessionJSONLPageByteWindowAndOversizedFallback(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Multiple ~20 KiB lines: 64 KiB window cuts across line 2, returning complete lines 3..5,
+	//    and before=startOffset seamlessly loads lines 1..2.
+	sid1 := "bearbot-20261222-win1"
+	f1 := filepath.Join(dir, sid1+".jsonl")
+	pad20K := strings.Repeat("a", 20*1024)
+	var b strings.Builder
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&b, `{"id":"k%d","text":"%s"}`+"\n", i, pad20K)
+	}
+	if err := os.WriteFile(f1, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pTail, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pTail.Reset || !pTail.HasMore || pTail.StartOffset <= 0 {
+		t.Fatalf("64KiB tail metadata = %+v", pTail)
+	}
+	if got := strings.Join(extractEventIDs(t, pTail.Events), ","); got != "k3,k4,k5" {
+		t.Fatalf("64KiB tail events = %s, want k3,k4,k5", got)
+	}
+
+	pEarlier, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
+		SessionID: sid1,
+		Limit:     20,
+		Before:    int64Ptr(pTail.StartOffset),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pEarlier.Reset || pEarlier.HasMore || pEarlier.StartOffset != 0 {
+		t.Fatalf("64KiB earlier metadata = %+v", pEarlier)
+	}
+	if got := strings.Join(extractEventIDs(t, pEarlier.Events), ","); got != "k1,k2" {
+		t.Fatalf("64KiB earlier events = %s, want k1,k2", got)
+	}
+
+	// 2. Oversized trailing line (>64 KiB) leaves no complete JSON in the last 64 KiB ->
+	//    returns empty events (WebSocket-only fallback) with nextOffset at EOF,
+	//    and picks up subsequent small entries via incremental after.
+	sid2 := "bearbot-20261222-big"
+	f2 := filepath.Join(dir, sid2+".jsonl")
+	pad100K := strings.Repeat("b", 100*1024)
+	bigContent := fmt.Sprintf(`{"id":"b1","text":"small"}`+"\n"+`{"id":"b2","text":"%s"}`+"\n", pad100K)
+	if err := os.WriteFile(f2, []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pBig, err := readSessionJSONLPage(dir, sid2, SessionEventsQuery{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pBig.Reset || pBig.HasMore || pBig.StartOffset != 0 || len(pBig.Events) != 0 {
+		t.Fatalf("oversized trailing line = %+v, want empty reset fallback", pBig)
+	}
+	if pBig.NextOffset != int64(len(bigContent)) {
+		t.Fatalf("oversized nextOffset = %d, want %d", pBig.NextOffset, len(bigContent))
+	}
+
+	// Append a normal entry after the oversized line; incremental after receives it directly
+	f, err := os.OpenFile(f2, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"id":"b3","text":"after-big"}` + "\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	pAfterBig, err := readSessionJSONLPage(dir, sid2, SessionEventsQuery{
+		SessionID: sid2,
+		Limit:     20,
+		After:     int64Ptr(pBig.NextOffset),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pAfterBig.Reset {
+		t.Fatalf("unexpected reset after oversized line: %+v", pAfterBig)
+	}
+	if got := strings.Join(extractEventIDs(t, pAfterBig.Events), ","); got != "b3" {
+		t.Fatalf("after oversized line events = %s, want b3", got)
+	}
+
+	// 3. Incremental after with >64 KiB delta triggers reset capped to SessionEventsDefaultLimit (20)
+	sid3 := "bearbot-20261222-inc-overflow"
+	f3 := filepath.Join(dir, sid3+".jsonl")
+	var b3 strings.Builder
+	pad3K := strings.Repeat("c", 3*1024)
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&b3, `{"id":"c%d","text":"%s"}`+"\n", i, pad3K)
+	}
+	if err := os.WriteFile(f3, []byte(b3.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pIncOverflow, err := readSessionJSONLPage(dir, sid3, SessionEventsQuery{
+		SessionID: sid3,
+		Limit:     40,
+		After:     int64Ptr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pIncOverflow.Reset || !pIncOverflow.HasMore {
+		t.Fatalf("incremental byte overflow expected reset=true hasMore=true: %+v", pIncOverflow)
+	}
+	if len(pIncOverflow.Events) > SessionEventsDefaultLimit || len(pIncOverflow.Events) == 0 {
+		t.Fatalf("incremental overflow returned %d events, want 1..%d", len(pIncOverflow.Events), SessionEventsDefaultLimit)
+	}
+}
+
+func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	dir := t.TempDir()
 	sid1 := "bearbot-20261222-s1"
 	sid2 := "bearbot-20261222-s2"
 	f1 := filepath.Join(dir, sid1+".jsonl")
 	f2 := filepath.Join(dir, sid2+".jsonl")
 
-	// Include a >140 KiB line spanning multiple 64 KiB backward read chunks.
-	bigPayload := strings.Repeat("x", 140*1024)
 	content := strings.Join([]string{
 		`{"id":"m1","text":"first"}`,
-		fmt.Sprintf(`{"id":"m2","text":"%s"}`, bigPayload),
+		`{"id":"m2","text":"second"}`,
 		`{"id":"m3","text":"third"}`,
 		`{"id":"m4","text":"fourth"}`,
 	}, "\n") + "\n"
@@ -167,30 +283,9 @@ func TestReadSessionJSONLPageResetsAndMultiChunkLine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read last 3 lines across chunk boundaries
 	p, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{Limit: 3})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !p.Reset || !p.HasMore || p.StartOffset <= 0 {
-		t.Fatalf("multi-chunk tail metadata = %+v", p)
-	}
-	if got := strings.Join(extractEventIDs(t, p.Events), ","); got != "m2,m3,m4" {
-		t.Fatalf("multi-chunk tail = %s, want m2,m3,m4", got)
-	}
-	pHead, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     3,
-		Before:    int64Ptr(p.StartOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pHead.Reset || pHead.HasMore || pHead.StartOffset != 0 {
-		t.Fatalf("multi-chunk head metadata = %+v", pHead)
-	}
-	if got := strings.Join(extractEventIDs(t, pHead.Events), ","); got != "m1" {
-		t.Fatalf("multi-chunk head = %s, want m1", got)
 	}
 
 	// Overflow on incremental after (more than limit new lines) triggers reset to tail

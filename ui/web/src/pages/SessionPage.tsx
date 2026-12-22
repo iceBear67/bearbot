@@ -58,8 +58,8 @@ interface SessionState {
   hasMore: boolean;
 }
 
-const INITIAL_LIMIT = 60;
-const INCREMENTAL_LIMIT = 120;
+const INITIAL_LIMIT = 20;
+const INCREMENTAL_LIMIT = 40;
 
 function applyLiveEvent(prev: LiveSnapshot | null, item: LiveEvent): LiveSnapshot {
   const base: LiveSnapshot = prev

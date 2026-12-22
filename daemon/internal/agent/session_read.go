@@ -1,23 +1,23 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 )
 
 const (
-	SessionEventsDefaultLimit = 60
-	SessionEventsMaxLimit     = 2000
-	sessionReadChunkSize      = 64 * 1024
+	SessionEventsDefaultLimit    = 20
+	SessionEventsMaxLimit        = 2000
+	SessionEventsDefaultMaxBytes = 64 * 1024
+	SessionEventsMaxBytes        = 1024 * 1024
 )
 
 type SessionEventsQuery struct {
 	SessionID string
 	Limit     int
+	MaxBytes  int64
 	After     *int64
 	Before    *int64
 }
@@ -42,6 +42,13 @@ func readSessionJSONLPage(dir, currentSessionID string, q SessionEventsQuery) (S
 	}
 	if limit > SessionEventsMaxLimit {
 		limit = SessionEventsMaxLimit
+	}
+	maxBytes := q.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = SessionEventsDefaultMaxBytes
+	}
+	if maxBytes > SessionEventsMaxBytes {
+		maxBytes = SessionEventsMaxBytes
 	}
 
 	target, err := findSessionJSONL(dir, currentSessionID)
@@ -82,8 +89,12 @@ func readSessionJSONLPage(dir, currentSessionID string, q SessionEventsQuery) (S
 	}
 	fileSize := info.Size()
 
+	resetLimit := limit
+	if q.After != nil && resetLimit > SessionEventsDefaultLimit {
+		resetLimit = SessionEventsDefaultLimit
+	}
 	tailReset := func() (SessionEventsPage, error) {
-		events, startOff, nextOff, err := readJSONLBackward(f, fileSize, limit)
+		events, startOff, nextOff, err := readJSONLBackward(f, fileSize, resetLimit, maxBytes)
 		if err != nil {
 			return SessionEventsPage{}, err
 		}
@@ -125,7 +136,7 @@ func readSessionJSONLPage(dir, currentSessionID string, q SessionEventsQuery) (S
 				return tailReset()
 			}
 		}
-		events, nextOff, overflow, err := readJSONLForward(f, after, fileSize, limit)
+		events, nextOff, overflow, err := readJSONLForward(f, after, fileSize, limit, maxBytes)
 		if err != nil {
 			return SessionEventsPage{}, err
 		}
@@ -163,7 +174,7 @@ func readSessionJSONLPage(dir, currentSessionID string, q SessionEventsQuery) (S
 	if !ok {
 		return tailReset()
 	}
-	events, startOff, nextOff, err := readJSONLBackward(f, before, limit)
+	events, startOff, nextOff, err := readJSONLBackward(f, before, limit, maxBytes)
 	if err != nil {
 		return SessionEventsPage{}, err
 	}
@@ -198,81 +209,75 @@ type jsonlSpan struct {
 	raw   json.RawMessage
 }
 
-func joinCarryParts(prefix []byte, carryParts [][]byte) []byte {
-	total := len(prefix)
-	for _, p := range carryParts {
-		total += len(p)
-	}
-	buf := make([]byte, 0, total)
-	buf = append(buf, prefix...)
-	for i := len(carryParts) - 1; i >= 0; i-- {
-		buf = append(buf, carryParts[i]...)
-	}
-	return buf
-}
-
-func readJSONLBackward(f *os.File, endOffset int64, limit int) ([]json.RawMessage, int64, int64, error) {
+func readJSONLBackward(f *os.File, endOffset int64, limit int, maxBytes int64) ([]json.RawMessage, int64, int64, error) {
 	if endOffset <= 0 {
 		return []json.RawMessage{}, 0, 0, nil
 	}
-	rev := make([]jsonlSpan, 0, min(limit, 64))
-	nextOffset := endOffset
-	checkedTrailing := false
-
-	processLine := func(raw []byte, lineStart int64) {
-		trimmed := bytes.TrimSpace(raw)
-		if !checkedTrailing {
-			checkedTrailing = true
-			if len(trimmed) > 0 && !json.Valid(trimmed) {
-				nextOffset = lineStart
-				return
-			}
-		}
-		if len(trimmed) == 0 {
-			return
-		}
-		if json.Valid(trimmed) {
-			rev = append(rev, jsonlSpan{
-				start: lineStart,
-				raw:   json.RawMessage(bytes.Clone(trimmed)),
-			})
-		}
+	windowSize := min(endOffset, maxBytes)
+	windowStart := endOffset - windowSize
+	buf := make([]byte, windowSize)
+	if _, err := f.ReadAt(buf, windowStart); err != nil {
+		return nil, 0, 0, err
 	}
 
-	pos := endOffset
-	var carryParts [][]byte
-
-	for pos > 0 && len(rev) < limit {
-		step := min(pos, int64(sessionReadChunkSize))
-		pos -= step
-		chunk := make([]byte, step)
-		if _, err := f.ReadAt(chunk, pos); err != nil {
-			return nil, 0, 0, err
+	left := 0
+	if windowStart > 0 {
+		firstNL := bytes.IndexByte(buf, '\n')
+		if firstNL < 0 {
+			return []json.RawMessage{}, 0, endOffset, nil
 		}
-		hi := len(chunk)
-		for len(rev) < limit {
-			nl := bytes.LastIndexByte(chunk[:hi], '\n')
-			if nl < 0 {
-				if hi > 0 {
-					carryParts = append(carryParts, chunk[:hi])
-				}
+		left = firstNL + 1
+	}
+
+	rev := make([]jsonlSpan, 0, min(limit, 32))
+	nextOffset := endOffset
+
+	lastNL := bytes.LastIndexByte(buf[left:], '\n')
+	if lastNL < 0 {
+		trimmed := bytes.TrimSpace(buf[left:])
+		if len(trimmed) > 0 {
+			if json.Valid(trimmed) {
+				rev = append(rev, jsonlSpan{
+					start: windowStart + int64(left),
+					raw:   json.RawMessage(bytes.Clone(trimmed)),
+				})
+			} else {
+				nextOffset = windowStart + int64(left)
+			}
+		}
+	} else {
+		trailingStart := left + lastNL + 1
+		trailing := bytes.TrimSpace(buf[trailingStart:])
+		if len(trailing) > 0 {
+			if json.Valid(trailing) {
+				rev = append(rev, jsonlSpan{
+					start: windowStart + int64(trailingStart),
+					raw:   json.RawMessage(bytes.Clone(trailing)),
+				})
+			} else {
+				nextOffset = windowStart + int64(trailingStart)
+			}
+		}
+
+		cur := left + lastNL
+		for cur > left && len(rev) < limit {
+			prev := bytes.LastIndexByte(buf[left:cur], '\n')
+			lineRelStart := left
+			if prev >= 0 {
+				lineRelStart = left + prev + 1
+			}
+			trimmed := bytes.TrimSpace(buf[lineRelStart:cur])
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				rev = append(rev, jsonlSpan{
+					start: windowStart + int64(lineRelStart),
+					raw:   json.RawMessage(bytes.Clone(trimmed)),
+				})
+			}
+			if prev < 0 {
 				break
 			}
-			lineStart := pos + int64(nl) + 1
-			var lineBytes []byte
-			if len(carryParts) == 0 {
-				lineBytes = chunk[nl+1 : hi]
-			} else {
-				lineBytes = joinCarryParts(chunk[nl+1:hi], carryParts)
-				carryParts = nil
-			}
-			processLine(lineBytes, lineStart)
-			hi = nl
+			cur = left + prev
 		}
-	}
-
-	if pos == 0 && len(rev) < limit && (len(carryParts) > 0 || !checkedTrailing) {
-		processLine(joinCarryParts(nil, carryParts), 0)
 	}
 
 	out := make([]json.RawMessage, len(rev))
@@ -280,45 +285,55 @@ func readJSONLBackward(f *os.File, endOffset int64, limit int) ([]json.RawMessag
 		out[len(rev)-1-i] = rev[i].raw
 	}
 	var startOffset int64
-	if len(rev) == limit {
+	if len(rev) > 0 && (len(rev) == limit || windowStart > 0) {
 		startOffset = rev[len(rev)-1].start
 	}
 	return out, startOffset, nextOffset, nil
 }
 
-func readJSONLForward(f *os.File, after, fileSize int64, limit int) ([]json.RawMessage, int64, bool, error) {
-	sr := io.NewSectionReader(f, after, fileSize-after)
-	br := bufio.NewReaderSize(sr, sessionReadChunkSize)
+func readJSONLForward(f *os.File, after, fileSize int64, limit int, maxBytes int64) ([]json.RawMessage, int64, bool, error) {
+	delta := fileSize - after
+	if delta > maxBytes {
+		return nil, 0, true, nil
+	}
+	buf := make([]byte, delta)
+	if _, err := f.ReadAt(buf, after); err != nil {
+		return nil, 0, false, err
+	}
 	curOffset := after
 	events := make([]json.RawMessage, 0)
-	for {
-		rawLine, readErr := br.ReadBytes('\n')
-		if len(rawLine) > 0 {
-			hasNL := rawLine[len(rawLine)-1] == '\n'
-			trimmed := bytes.TrimSpace(rawLine)
-			if len(trimmed) == 0 {
-				if hasNL {
-					curOffset += int64(len(rawLine))
-				}
-			} else if json.Valid(trimmed) {
-				if len(events) >= limit {
-					return nil, 0, true, nil
-				}
-				events = append(events, json.RawMessage(bytes.Clone(trimmed)))
-				curOffset += int64(len(rawLine))
-			} else {
-				if !hasNL {
-					break
-				}
+	pos := 0
+	for pos < len(buf) {
+		nl := bytes.IndexByte(buf[pos:], '\n')
+		var rawLine []byte
+		hasNL := false
+		if nl >= 0 {
+			rawLine = buf[pos : pos+nl+1]
+			hasNL = true
+			pos += nl + 1
+		} else {
+			rawLine = buf[pos:]
+			pos = len(buf)
+		}
+		trimmed := bytes.TrimSpace(rawLine)
+		if len(trimmed) == 0 {
+			if hasNL {
 				curOffset += int64(len(rawLine))
 			}
+			continue
 		}
-		if readErr == io.EOF {
+		if json.Valid(trimmed) {
+			if len(events) >= limit {
+				return nil, 0, true, nil
+			}
+			events = append(events, json.RawMessage(bytes.Clone(trimmed)))
+			curOffset += int64(len(rawLine))
+			continue
+		}
+		if !hasNL {
 			break
 		}
-		if readErr != nil {
-			return nil, 0, false, readErr
-		}
+		curOffset += int64(len(rawLine))
 	}
 	return events, curOffset, false, nil
 }
