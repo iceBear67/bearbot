@@ -11,7 +11,9 @@ import {
   formatCompletionPrompt,
   formatTimeout,
   isSubagentSession,
+  NOTIFY_ORIGIN_ENV,
   parsePositiveMs,
+  resolveNotificationOrigin,
   resolveSubagentThinking,
   resolveTimeoutMs,
   selectSubagentSkills,
@@ -70,6 +72,22 @@ describe("run timeout resolution", () => {
     expect(parsePositiveMs(0)).toBeNull();
     expect(parsePositiveMs(-5)).toBeNull();
     expect(() => resolveTimeoutMs({ timeoutMs: null }, -1, undefined)).toThrow(/timeoutMs/);
+  });
+});
+
+describe("notification origin resolution", () => {
+  test("prefers the run origin, then the current turn origin, then explicit env config", () => {
+    expect(NOTIFY_ORIGIN_ENV).toBe("BEARBOT_SUBAGENT_NOTIFY_ORIGIN");
+    expect(resolveNotificationOrigin("telegram:1", "telegram:2", "telegram:3")).toBe("telegram:1");
+    expect(resolveNotificationOrigin("", "telegram:2", "telegram:3")).toBe("telegram:2");
+    expect(resolveNotificationOrigin(undefined, undefined, " telegram:3 ")).toBe("telegram:3");
+    expect(resolveNotificationOrigin("  ", null, "telegram:3")).toBe("telegram:3");
+  });
+
+  test("returns empty when no origin or explicit configuration exists", () => {
+    expect(resolveNotificationOrigin(undefined, undefined, undefined)).toBe("");
+    expect(resolveNotificationOrigin("", "", "")).toBe("");
+    expect(resolveNotificationOrigin(null, null, "   ")).toBe("");
   });
 });
 

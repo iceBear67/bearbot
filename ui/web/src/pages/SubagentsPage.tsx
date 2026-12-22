@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bot, Loader2, RefreshCw, Timer } from "lucide-react";
 import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
 import type { SubagentEvent, SubagentRun, SubagentSummary } from "../api/types";
@@ -164,6 +164,7 @@ export const SubagentsPage: React.FC = () => {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
+  const loadReqIdRef = useRef(0);
 
   const loadList = useCallback(async () => {
     try {
@@ -176,9 +177,11 @@ export const SubagentsPage: React.FC = () => {
   }, []);
 
   const loadDetail = useCallback(async (id: string, silent = false) => {
+    const reqId = ++loadReqIdRef.current;
     if (!silent) setLoadingDetail(true);
     try {
       const res = await apiRequest<{ run: SubagentRun }>(`/subagents/${encodeURIComponent(id)}`);
+      if (reqId !== loadReqIdRef.current) return;
       setDetail((prev) => {
         if (!res.run) return prev;
         const normalized: SubagentRun = { ...res.run, events: res.run.events ?? [] };
@@ -195,9 +198,10 @@ export const SubagentsPage: React.FC = () => {
       });
       setError(null);
     } catch (e) {
+      if (reqId !== loadReqIdRef.current) return;
       if (!silent) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (!silent) setLoadingDetail(false);
+      if (!silent && reqId === loadReqIdRef.current) setLoadingDetail(false);
     }
   }, []);
 
@@ -211,12 +215,18 @@ export const SubagentsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // 切换卡片或卸载时让在途请求失效，避免旧响应后到覆盖当前详情。
     if (!selectedId) {
+      loadReqIdRef.current += 1;
       setDetail(null);
+      setLoadingDetail(false);
       return;
     }
     setDetail(null);
     void loadDetail(selectedId);
+    return () => {
+      loadReqIdRef.current += 1;
+    };
   }, [selectedId, loadDetail]);
 
   useWSReconnect(

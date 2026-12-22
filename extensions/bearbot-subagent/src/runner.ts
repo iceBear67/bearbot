@@ -33,12 +33,12 @@ import {
 } from "./acp.ts";
 import { AcpHostToolset, createAcpHostTools } from "./acp-tools.ts";
 
-/** 与旧 bridge 的兜底一致：没有来源回合时把完成通知发到管理员 TG 私聊。 */
-export const FALLBACK_ORIGIN = "telegram:1084750068";
 /** 默认单次运行超时：5 小时，避免长任务在 30 分钟就被杀掉。 */
 export const DEFAULT_TIMEOUT_MS = 18_000_000;
 /** 覆盖默认超时的环境变量（毫秒，正整数）。 */
 export const TIMEOUT_ENV = "BEARBOT_SUBAGENT_TIMEOUT_MS";
+/** 显式配置默认通知来源的环境变量（会话串 id，例如 telegram:-100…）；未配置时缺少 origin 不发通知。 */
+export const NOTIFY_ORIGIN_ENV = "BEARBOT_SUBAGENT_NOTIFY_ORIGIN";
 /** 完成结果完整副本写入工作区的目录（相对工作区）。 */
 export const ARTIFACT_DIR = "subagent-out";
 const ARTIFACT_MAX_BYTES = 512 * 1024;
@@ -212,6 +212,24 @@ export function formatTimeout(ms: number): string {
   if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
   if (ms % 1000 === 0) return `${ms / 1000} 秒`;
   return `${ms} 毫秒`;
+}
+
+/**
+ * 解析通知目标 origin：优先运行记录自身来源，其次最近一次派发回合来源，最后仅在显式配置
+ * BEARBOT_SUBAGENT_NOTIFY_ORIGIN 时采用配置值；都没有时返回空字符串，不默认发往任何个人私聊。
+ */
+export function resolveNotificationOrigin(
+  runOrigin: string | null | undefined,
+  turnOrigin: string | null | undefined,
+  envValue: string | undefined = process.env[NOTIFY_ORIGIN_ENV],
+): string {
+  for (const candidate of [runOrigin, turnOrigin, envValue]) {
+    if (typeof candidate === "string") {
+      const trimmed = candidate.trim();
+      if (trimmed !== "") return trimmed;
+    }
+  }
+  return "";
 }
 
 /** ACP 运行没有 pi 消息会话；仍写入只含 session 头部的占位 .jsonl，保持会话路径与恢复定位一致。 */

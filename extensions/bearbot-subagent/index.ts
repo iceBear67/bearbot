@@ -16,11 +16,12 @@ import {
 } from "./src/definitions.ts";
 import { SubagentReporter } from "./src/report.ts";
 import {
-  FALLBACK_ORIGIN,
   formatCompletionPrompt,
   formatTimeout,
   isSubagentSession,
+  NOTIFY_ORIGIN_ENV,
   parsePositiveMs,
+  resolveNotificationOrigin,
   resolveTimeoutMs,
   SubagentRun,
   type SubagentCompletion,
@@ -127,6 +128,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
   };
   const sessionDirOf = (cwd: string): string => subagentSessionDir(agentDir(), cwd);
+  const notifyOrigin = (runOrigin?: string | null, turnOrigin?: string | null): string =>
+    resolveNotificationOrigin(runOrigin, turnOrigin, process.env[NOTIFY_ORIGIN_ENV]);
 
   bearbot.onTurnStart((turn) => {
     if (turn.origin !== "") lastOrigin = turn.origin;
@@ -138,6 +141,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     pendingByOrigin.delete(origin);
     if (entry.timer) clearTimeout(entry.timer);
     if (entry.items.length === 0) return;
+    if (origin === "") return;
     const text = formatCompletionPrompt(entry.items);
     void bearbot.prompt({ role: "member", origin, text }).catch((error: unknown) => {
       const retained = entry.items
@@ -159,7 +163,14 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       if (oldest !== undefined) seenCompletions.delete(oldest);
     }
     seenCompletions.add(key);
-    const origin = completion.origin || FALLBACK_ORIGIN;
+    const origin = notifyOrigin(completion.origin);
+    if (origin === "") {
+      const artifact = completion.artifactPath === "" ? "" : `（产物：${completion.artifactPath}）`;
+      report(
+        `子代理 ${completion.runId} 已结束（${statusLabel(completion.status)}），但没有可用的通知来源，结果保留在产物与 Web UI${artifact}；在聊天回合内派发或配置 ${NOTIFY_ORIGIN_ENV} 后可发送完成通知`,
+      );
+      return;
+    }
     let entry = pendingByOrigin.get(origin);
     if (!entry) {
       entry = { items: [], timer: null };
@@ -224,9 +235,13 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       thinkingLevel: ctx.thinkingLevel,
       parentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
       contactSupervisor: async (message, info) => {
+        const origin = notifyOrigin(info.origin, lastOrigin);
+        if (origin === "") {
+          throw new Error(`没有可用的通知来源：请在聊天回合内派发，或在 [agent.env] 配置 ${NOTIFY_ORIGIN_ENV}`);
+        }
         await bearbot.prompt({
           role: "member",
-          origin: info.origin || lastOrigin || FALLBACK_ORIGIN,
+          origin,
           text: formatSupervisorContact(info, message),
         });
       },
@@ -253,7 +268,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     const timeoutMs = resolveTimeoutMs(def, timeoutOverride);
     const deps = buildDeps(ctx, ctx.cwd);
     const toolNames = resolveToolsFor(def, ctx, extraTools);
-    const origin = lastOrigin ?? FALLBACK_ORIGIN;
+    const origin = notifyOrigin(undefined, lastOrigin);
     const run = new SubagentRun({
       def,
       task,
@@ -349,7 +364,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     const run = new SubagentRun({
       def,
       task: record.task,
-      origin: record.origin || lastOrigin || FALLBACK_ORIGIN,
+      origin: notifyOrigin(record.origin, lastOrigin),
       deps,
       reporter,
       onComplete: enqueueCompletion,

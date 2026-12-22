@@ -13,4 +13,11 @@ describe("main-loop compatibility contract", () => {
     expect(source).not.toContain("subagent:async-complete");
     expect(source).not.toContain("subagent-notify");
   });
+
+  test("does not hardcode a personal notification target", () => {
+    expect(source).not.toMatch(/telegram:\d/);
+    expect(source).not.toContain("FALLBACK_ORIGIN");
+    expect(source).toContain("resolveNotificationOrigin");
+    expect(source).toContain("NOTIFY_ORIGIN_ENV");
+  });
 });

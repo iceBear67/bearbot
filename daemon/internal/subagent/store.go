@@ -11,6 +11,15 @@ import (
 const (
 	maxRuns   = 50
 	maxEvents = 500
+	// 文本字段上限与 telemetry/live.go 的 truncateRunes 惯例保持一致：按 rune 截断，保证中文等 UTF-8 字符不被截坏。
+	taskMaxLen          = 8000
+	textMaxLen          = 16000
+	summaryMaxLen       = 16000
+	errorMaxLen         = 4000
+	argsSummaryMaxLen   = 300
+	resultPreviewMaxLen = 500
+	metaFieldMaxLen     = 200
+	pathFieldMaxLen     = 1000
 	// IDPattern 限制 runId 只含安全字符，避免 URL 路径与 WS topic 注入。
 	IDPattern = `^[A-Za-z0-9._-]{1,100}$`
 )
@@ -82,6 +91,8 @@ type Summary struct {
 type Run struct {
 	Summary
 	Events []Event `json:"events"`
+	// nextSeq 是独立于事件数组长度的递增计数器；环形缓冲截断事件或合并流式事件都不会回退它。
+	nextSeq int64
 }
 
 // Store 保存当前进程内最近的子代理运行，按运行数上限淘汰最旧已结束记录。
@@ -110,6 +121,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	if !validKinds[ev.Kind] {
 		return Summary{}, false
 	}
+	ev = truncateEvent(ev)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run, ok := s.runs[ev.RunID]
@@ -121,7 +133,6 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		s.runs[ev.RunID] = run
 		s.order = append(s.order, ev.RunID)
 	}
-	ev.Seq = int64(len(run.Events) + 1)
 	run.LastEventAt = ev.TS
 	if ev.SessionFile != "" {
 		run.SessionFile = ev.SessionFile
@@ -145,7 +156,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		run.ThinkingLevel = ev.ThinkingLevel
 		run.Status = "running"
 		run.Resumable = false
-		appendEvent(run, ev)
+		run.appendEvent(ev)
 	case "resumed":
 		if ev.Agent != "" {
 			run.Agent = ev.Agent
@@ -174,23 +185,23 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		if run.ResumeCount == 0 {
 			run.ResumeCount++
 		}
-		appendEvent(run, ev)
+		run.appendEvent(ev)
 	case "thinking", "text":
 		// 扩展发送的是当前助手消息的累积正文；相邻同类事件合并存储，保留最终完整内容。
 		if n := len(run.Events); n > 0 && run.Events[n-1].Kind == ev.Kind {
 			ev.Seq = run.Events[n-1].Seq
 			run.Events[n-1] = ev
 		} else {
-			appendEvent(run, ev)
+			run.appendEvent(ev)
 		}
 	case "tool_start":
 		run.CurrentTool = ev.ToolName
-		appendEvent(run, ev)
+		run.appendEvent(ev)
 	case "tool_end":
 		if run.CurrentTool == ev.ToolName {
 			run.CurrentTool = ""
 		}
-		appendEvent(run, ev)
+		run.appendEvent(ev)
 	case "completed", "failed", "timed_out", "stopped":
 		if ev.Agent != "" {
 			run.Agent = ev.Agent
@@ -220,7 +231,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		if ev.Error != "" {
 			run.Error = ev.Error
 		}
-		appendEvent(run, ev)
+		run.appendEvent(ev)
 	}
 	if ev.Turns > 0 {
 		run.Turns = ev.Turns
@@ -236,12 +247,41 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	return run.SummaryCopy(), true
 }
 
-func appendEvent(run *Run, ev Event) {
-	if len(run.Events) >= maxEvents {
-		copy(run.Events, run.Events[1:])
-		run.Events = run.Events[:len(run.Events)-1]
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
 	}
-	run.Events = append(run.Events, ev)
+	return string(r[:maxLen])
+}
+
+func truncateEvent(ev Event) Event {
+	ev.Agent = truncateRunes(ev.Agent, metaFieldMaxLen)
+	ev.Task = truncateRunes(ev.Task, taskMaxLen)
+	ev.Origin = truncateRunes(ev.Origin, metaFieldMaxLen)
+	ev.Provider = truncateRunes(ev.Provider, metaFieldMaxLen)
+	ev.Model = truncateRunes(ev.Model, metaFieldMaxLen)
+	ev.ThinkingLevel = truncateRunes(ev.ThinkingLevel, metaFieldMaxLen)
+	ev.Text = truncateRunes(ev.Text, textMaxLen)
+	ev.ToolCallID = truncateRunes(ev.ToolCallID, metaFieldMaxLen)
+	ev.ToolName = truncateRunes(ev.ToolName, metaFieldMaxLen)
+	ev.ArgsSummary = truncateRunes(ev.ArgsSummary, argsSummaryMaxLen)
+	ev.ResultPreview = truncateRunes(ev.ResultPreview, resultPreviewMaxLen)
+	ev.Summary = truncateRunes(ev.Summary, summaryMaxLen)
+	ev.Error = truncateRunes(ev.Error, errorMaxLen)
+	ev.SessionFile = truncateRunes(ev.SessionFile, pathFieldMaxLen)
+	ev.ArtifactPath = truncateRunes(ev.ArtifactPath, pathFieldMaxLen)
+	return ev
+}
+
+func (r *Run) appendEvent(ev Event) {
+	r.nextSeq++
+	ev.Seq = r.nextSeq
+	if len(r.Events) >= maxEvents {
+		copy(r.Events, r.Events[1:])
+		r.Events = r.Events[:len(r.Events)-1]
+	}
+	r.Events = append(r.Events, ev)
 }
 
 func (r *Run) SummaryCopy() Summary { return r.Summary }

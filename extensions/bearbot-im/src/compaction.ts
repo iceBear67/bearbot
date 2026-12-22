@@ -182,7 +182,10 @@ async function summarize(
  * Custom compaction handler for bearbot's short-task multi-channel chat sessions.
  * Replaces pi's single-task coding checkpoint prompt via `session_before_compact`.
  */
-/** 只有主聊天会话使用 bearbot 的短期聊天状态快照；子代理会话走 pi 默认的单一任务压缩提示（DESIGN 7.12）。 */
+/**
+ * 只有主聊天会话使用 bearbot 的短期聊天状态快照。实际运行中子代理会话由 runner 用 `noExtensions: true` 创建资源加载器，
+ * 不加载 bearbot-im、不会注册 `session_before_compact`，压缩直接走 pi 默认的单一任务提示；本判定只作为防御性兜底。
+ */
 export const shouldUseBearbotCompaction = (sessionId: string | null | undefined): boolean =>
   !isSubagentSessionId(sessionId);
 

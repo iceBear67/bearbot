@@ -1,6 +1,10 @@
 package subagent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestStoreTracksLifecycleAndMergesStreaming(t *testing.T) {
 	s := NewStore()
@@ -115,5 +119,119 @@ func TestStoreAcceptsStaleStoppedForUnknownRun(t *testing.T) {
 	run, ok := s.Get("sa-stale")
 	if !ok || len(run.Events) != 1 || run.Events[0].Seq != 1 {
 		t.Fatalf("stale stopped run = %+v ok=%v", run, ok)
+	}
+}
+
+func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
+	s := NewStore()
+	if _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100}); !ok {
+		t.Fatal("started event rejected")
+	}
+	// 注入超过 500 条事件，验证环形缓冲截断后 seq 仍由独立计数器递增，不会停在 maxEvents+1。
+	for i := 0; i < 505; i++ {
+		if _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "tool_start", ToolName: "read", ToolCallID: "tc", ArgsSummary: "x", TS: int64(101 + i)}); !ok {
+			t.Fatalf("event %d rejected", i)
+		}
+	}
+	run, ok := s.Get("sa-ring")
+	if !ok {
+		t.Fatal("missing run")
+	}
+	if len(run.Events) != maxEvents {
+		t.Fatalf("events = %d, want %d", len(run.Events), maxEvents)
+	}
+	seen := make(map[int64]bool, len(run.Events))
+	for i, ev := range run.Events {
+		if ev.Seq <= 0 {
+			t.Fatalf("event %d has invalid seq %d", i, ev.Seq)
+		}
+		if seen[ev.Seq] {
+			t.Fatalf("duplicate seq %d at event %d", ev.Seq, i)
+		}
+		seen[ev.Seq] = true
+		if i > 0 && ev.Seq <= run.Events[i-1].Seq {
+			t.Fatalf("seq not increasing at event %d: %d <= %d", i, ev.Seq, run.Events[i-1].Seq)
+		}
+	}
+	if first, last := run.Events[0].Seq, run.Events[len(run.Events)-1].Seq; first != 7 || last != 506 {
+		t.Fatalf("retained seq range = %d..%d, want 7..506", first, last)
+	}
+	// 截断后继续上报与恢复仍沿用同一计数器继续递增。
+	summary, ok := s.Apply(Event{RunID: "sa-ring", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 1000})
+	if !ok || summary.Status != "running" {
+		t.Fatalf("resumed summary = %+v ok=%v", summary, ok)
+	}
+	run, _ = s.Get("sa-ring")
+	if len(run.Events) != maxEvents {
+		t.Fatalf("events after resumed = %d, want %d", len(run.Events), maxEvents)
+	}
+	if got := run.Events[len(run.Events)-1].Seq; got != 507 {
+		t.Fatalf("resumed event seq = %d, want 507", got)
+	}
+}
+
+func TestStoreTruncatesLongTextFields(t *testing.T) {
+	s := NewStore()
+	long := func(n int) string { return strings.Repeat("长", n) }
+	s.Apply(Event{
+		RunID: "sa-long", Kind: "started", Agent: long(500), Task: long(taskMaxLen + 10),
+		Origin: long(500), Provider: long(500), Model: long(500), ThinkingLevel: long(500),
+		SessionFile: "/tmp/" + long(pathFieldMaxLen+10), ArtifactPath: long(pathFieldMaxLen + 10), TS: 100,
+	})
+	s.Apply(Event{RunID: "sa-long", Kind: "thinking", Text: long(textMaxLen + 10), TS: 110})
+	s.Apply(Event{
+		RunID: "sa-long", Kind: "tool_start", ToolName: long(500), ToolCallID: long(500),
+		ArgsSummary: long(argsSummaryMaxLen + 10), TS: 120,
+	})
+	s.Apply(Event{
+		RunID: "sa-long", Kind: "tool_end", ToolName: long(500), ToolCallID: long(500),
+		ResultPreview: long(resultPreviewMaxLen + 10), TS: 130,
+	})
+	summary, ok := s.Apply(Event{
+		RunID: "sa-long", Kind: "completed", Summary: long(summaryMaxLen + 10), Error: long(errorMaxLen + 10), TS: 140,
+	})
+	if !ok {
+		t.Fatal("completed event rejected")
+	}
+	run, ok := s.Get("sa-long")
+	if !ok {
+		t.Fatal("missing run")
+	}
+	checkRunes := func(name, value string, maxLen int) {
+		t.Helper()
+		if !utf8.ValidString(value) {
+			t.Fatalf("%s is not valid UTF-8", name)
+		}
+		if got := utf8.RuneCountInString(value); got > maxLen {
+			t.Fatalf("%s runes = %d, want <= %d", name, got, maxLen)
+		}
+	}
+	checkRunes("summary.task", summary.Task, taskMaxLen)
+	checkRunes("summary.agent", summary.Agent, metaFieldMaxLen)
+	checkRunes("summary.origin", summary.Origin, metaFieldMaxLen)
+	checkRunes("summary.provider", summary.Provider, metaFieldMaxLen)
+	checkRunes("summary.model", summary.Model, metaFieldMaxLen)
+	checkRunes("summary.thinkingLevel", summary.ThinkingLevel, metaFieldMaxLen)
+	checkRunes("summary.sessionFile", summary.SessionFile, pathFieldMaxLen)
+	checkRunes("summary.artifactPath", summary.ArtifactPath, pathFieldMaxLen)
+	checkRunes("summary.result", summary.Result, summaryMaxLen)
+	checkRunes("summary.error", summary.Error, errorMaxLen)
+	run, _ = s.Get("sa-long")
+	if len(run.Events) != 5 {
+		t.Fatalf("events = %d, want 5", len(run.Events))
+	}
+	checkRunes("event.task", run.Events[0].Task, taskMaxLen)
+	checkRunes("event.thinking.text", run.Events[1].Text, textMaxLen)
+	checkRunes("event.tool_start.toolName", run.Events[2].ToolName, metaFieldMaxLen)
+	checkRunes("event.tool_start.toolCallId", run.Events[2].ToolCallID, metaFieldMaxLen)
+	checkRunes("event.tool_start.argsSummary", run.Events[2].ArgsSummary, argsSummaryMaxLen)
+	checkRunes("event.tool_end.resultPreview", run.Events[3].ResultPreview, resultPreviewMaxLen)
+	checkRunes("event.completed.summary", run.Events[4].Summary, summaryMaxLen)
+	checkRunes("event.completed.error", run.Events[4].Error, errorMaxLen)
+	if got := utf8.RuneCountInString(run.Events[0].Task); got != taskMaxLen {
+		t.Fatalf("task was not truncated to limit: %d", got)
+	}
+	if got := utf8.RuneCountInString(run.Events[1].Text); got != textMaxLen {
+		t.Fatalf("text was not truncated to limit: %d", got)
 	}
 }
