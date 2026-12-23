@@ -13,7 +13,6 @@ import {
   YAxis,
 } from "recharts";
 import {
-  Calendar,
   CalendarRange,
   ChevronLeft,
   ChevronRight,
@@ -25,7 +24,7 @@ import {
   Server,
 } from "lucide-react";
 import { Button, ButtonGroup, ButtonGroupItem, Datepicker, IconButton, LoadingIndicator } from "material/react";
-import { apiRequest, formatBytes, formatDurationSec, formatMs, formatNumber } from "../api/client";
+import { apiRequest, formatBytes, formatDurationSec, formatMs, formatNumber, formatTime } from "../api/client";
 import type { DailyUsage, OverviewResponse, SysmonSample } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
@@ -63,7 +62,6 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
 
   const refreshTimerRef = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
-  const singlePickerRef = useRef<DatepickerHost | null>(null);
   const rangePickerRef = useRef<DatepickerHost | null>(null);
 
   const minSelectableDate = useMemo(() => shiftLocalDate(today, -89), [today]);
@@ -182,7 +180,37 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
   const total = data?.telemetry?.total;
   const daily = data?.telemetry?.daily ?? [];
   const latencies = data?.telemetry?.latencies;
+  const recentTurns = data?.telemetry?.recentTurns ?? [];
   const sys = data?.sysmon?.latest;
+
+  const recentTurnChartData = recentTurns.map((t, idx) => {
+    const dt = new Date(t.ts);
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mm = String(dt.getMinutes()).padStart(2, "0");
+    const ss = String(dt.getSeconds()).padStart(2, "0");
+    const otherMs = Math.max(0, t.queueWaitMs + t.classifierMs + t.settleMs);
+    return {
+      key: `${t.id || idx}`,
+      label: `${hh}:${mm}`,
+      fullTime: `${hh}:${mm}:${ss}`,
+      ts: t.ts,
+      totalMs: t.totalMs,
+      modelMs: t.modelMs,
+      toolMs: t.toolMs,
+      sendMs: t.sendMs,
+      otherMs,
+      toolCalls: t.toolCalls,
+      status: t.status,
+    };
+  });
+
+  const phaseMap = new Map((latencies?.phases ?? []).map((p) => [p.phase, p]));
+  const latencySummaryPills = [
+    { key: "total", label: "总耗时", p50: phaseMap.get("total")?.p50Ms ?? 0, p90: phaseMap.get("total")?.p90Ms ?? 0 },
+    { key: "model", label: "模型", p50: phaseMap.get("model")?.p50Ms ?? 0, p90: phaseMap.get("model")?.p90Ms ?? 0 },
+    { key: "tool", label: "工具", p50: phaseMap.get("tool")?.p50Ms ?? 0, p90: phaseMap.get("tool")?.p90Ms ?? 0 },
+    { key: "send", label: "发送", p50: phaseMap.get("send")?.p50Ms ?? 0, p90: phaseMap.get("send")?.p90Ms ?? 0 },
+  ];
 
   const selectedTotalTokens = selected?.totalTokens ?? 0;
   const cumulativeTotalTokens = total?.totalTokens ?? 0;
@@ -270,40 +298,17 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               <Button
                 variant="tonal"
                 size="xs"
-                icon={iconHtml(Calendar, 14)}
-                onClick={() => singlePickerRef.current?.show?.()}
-              >
-                选单日
-              </Button>
-              <Button
-                variant="tonal"
-                size="xs"
                 icon={iconHtml(CalendarRange, 14)}
                 onClick={() => rangePickerRef.current?.show?.()}
               >
-                选区间
+                选择日期
               </Button>
             </div>
           </div>
         </div>
 
-        {/* Native Material Design 3 modal datepickers (single date + date range) */}
+        {/* Native Material Design 3 modal range datepicker (click same day twice for a single day) */}
         <div className="sr-only">
-          <Datepicker
-            ref={(el) => {
-              singlePickerRef.current = el as DatepickerHost | null;
-            }}
-            variant="modal"
-            selectionMode="single"
-            locale="zh-CN"
-            dateFormat="YYYY-MM-DD"
-            label="选择单日"
-            ariaLabel="选择统计日期"
-            min={minSelectableDate}
-            max={today}
-            value={range.end}
-            onChange={(e) => handlePickerChange(e.detail.value)}
-          />
           <Datepicker
             ref={(el) => {
               rangePickerRef.current = el as DatepickerHost | null;
@@ -312,8 +317,8 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             selectionMode="range"
             locale="zh-CN"
             dateFormat="YYYY-MM-DD"
-            label="选择日期区间"
-            ariaLabel="选择统计日期区间"
+            label="选择日期或区间"
+            ariaLabel="选择统计日期或区间"
             min={minSelectableDate}
             max={today}
             value={`${range.start}/${range.end}`}
@@ -617,42 +622,75 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
         </TonalCard>
       </div>
 
-      {/* Latency Distribution + Server Resources */}
+      {/* Recent Turns Latency + Server Resources */}
       <div className="grid grid-cols-1 gap-4 sm:gap-5 xl:grid-cols-2">
-        <TonalCard tone="low" padding="lg" className="rounded-[28px]!">
-          <div className="mb-4 flex items-center justify-between">
+        <TonalCard tone="low" padding="lg" className="flex flex-col rounded-[28px]!">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">响应耗时分布（p50 / p90）</h2>
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">最近回合处理耗时</h2>
               <p className="mt-0.5 text-xs text-md-on-surface-variant">
-                {rangeCopy.shortLabel}内 {latencies?.sampleCount ?? 0} 个回合的 7 项阶段耗时（毫秒）
+                {rangeCopy.shortLabel}共 {latencies?.sampleCount ?? 0} 个回合
+                {recentTurnChartData.length > 0 ? ` · 展示最近 ${recentTurnChartData.length} 轮阶段拆分` : ""}
               </p>
             </div>
           </div>
-          <div className="h-72 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={latencies?.phases ?? []} layout="vertical" margin={{ top: 4, right: 16, left: 4, bottom: 4 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartPalette.grid} strokeOpacity={0.35} horizontal={false} />
-                <XAxis
-                  type="number"
-                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
-                  tickFormatter={(v: number) => formatMs(v)}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="label"
-                  width={68}
-                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip contentStyle={tooltipStyle} formatter={(value: number) => formatMs(value)} />
-                <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
-                <Bar dataKey="p50Ms" name="p50" fill={chartPalette.p50} radius={[0, 8, 8, 0]} />
-                <Bar dataKey="p90Ms" name="p90" fill={chartPalette.p90} radius={[0, 8, 8, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+
+          {(latencies?.sampleCount ?? 0) > 0 && (
+            <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {latencySummaryPills.map((item) => (
+                <div key={item.key} className="rounded-2xl bg-md-surface-container px-3 py-2 text-xs">
+                  <div className="text-[11px] text-md-on-surface-variant">{item.label}</div>
+                  <div className="mt-1 flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span className="font-semibold text-md-on-surface">{formatMs(item.p50)}</span>
+                    <span className="text-[10px] text-md-on-surface-variant">p50</span>
+                  </div>
+                  <div className="font-mono text-[11px] tabular-nums text-md-on-surface-variant">
+                    {formatMs(item.p90)} <span className="text-[10px] opacity-75">p90</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="min-h-64 w-full flex-1">
+            {recentTurnChartData.length === 0 ? (
+              <div className="flex h-full min-h-64 items-center justify-center rounded-[22px] bg-md-surface-container text-xs text-md-on-surface-variant">
+                {rangeCopy.shortLabel}暂无回合耗时记录
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={recentTurnChartData} margin={{ top: 8, right: 8, left: -4, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartPalette.grid} strokeOpacity={0.35} vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                    tickFormatter={(v: number) => formatMs(v)}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={tooltipStyle}
+                    labelStyle={{ color: chartPalette.tooltipMuted, marginBottom: 4 }}
+                    labelFormatter={(_label, payload) => {
+                      const row = payload?.[0]?.payload as (typeof recentTurnChartData)[number] | undefined;
+                      if (!row) return "";
+                      return `${row.fullTime} · 总计 ${formatMs(row.totalMs)}${row.toolCalls > 0 ? ` · ${row.toolCalls} 次工具` : ""}`;
+                    }}
+                    formatter={(value: number) => formatMs(value)}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
+                  <Bar dataKey="modelMs" name="模型生成" stackId="turn" fill={chartPalette.input} />
+                  <Bar dataKey="toolMs" name="工具调用" stackId="turn" fill={chartPalette.output} />
+                  <Bar dataKey="sendMs" name="发送消息" stackId="turn" fill={chartPalette.cacheRead} />
+                  <Bar dataKey="otherMs" name="其他阶段" stackId="turn" fill={chartPalette.cacheWrite} radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </TonalCard>
 
@@ -760,7 +798,24 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   <span className="font-medium text-md-on-surface">{p.name}</span>
                   <StatusBadge value={p.state} />
                 </div>
-                {p.lastError && <div className="break-words text-md-error">{p.lastError}</div>}
+                {p.lastError && (
+                  <div
+                    className={`break-words text-[11px] leading-relaxed ${
+                      p.state === "connected" ? "text-md-on-surface-variant" : "text-md-error"
+                    }`}
+                  >
+                    <span className="font-medium">
+                      {p.state === "connected"
+                        ? p.lastErrorAt
+                          ? `上次错误（${formatTime(p.lastErrorAt)}，当前已恢复）：`
+                          : "上次错误（当前已恢复）："
+                        : p.lastErrorAt
+                          ? `最近错误（${formatTime(p.lastErrorAt)}）：`
+                          : "最近错误："}
+                    </span>
+                    {p.lastError}
+                  </div>
+                )}
               </div>
             ))
           )}

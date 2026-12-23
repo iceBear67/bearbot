@@ -65,7 +65,6 @@ export function makeEnv(overrides: Record<string, unknown> = {}): Env {
     maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
     classifierEnabledDefault: true,
     uiThreadEvents: false,
-    http: { listen: "" },
     platforms: {},
     console: { inputFd: 3, outputFd: 4 },
     ...overrides,

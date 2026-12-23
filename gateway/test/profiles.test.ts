@@ -55,7 +55,6 @@ beforeAll(async () => {
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: {
         telegram: { botToken: "123456:offline-test-token" },
         qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true },
@@ -225,7 +224,6 @@ test("console: the builtin admin has no platform lookup and no avatar", async ()
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: {},
       console: { inputFd: 3, outputFd: 4 },
     }),

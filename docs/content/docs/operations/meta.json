@@ -1,0 +1,6 @@
+{
+  "title": "运维",
+  "icon": "Wrench",
+  "defaultOpen": true,
+  "pages": ["index", "migrate-volumes", "troubleshooting"]
+}

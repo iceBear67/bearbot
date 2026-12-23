@@ -59,7 +59,6 @@ beforeAll(async () => {
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: { telegram: { botToken: "123456:offline-test-token" } },
     }),
   );

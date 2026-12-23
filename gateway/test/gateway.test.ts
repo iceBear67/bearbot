@@ -1051,7 +1051,7 @@ describe("!bb from the console", () => {
   });
 });
 
-describe("files, sockets, retention, webhook server", () => {
+describe("files, sockets, retention", () => {
   test("socket modes: gateway.sock 0660 with the configured group, gateway-ctl.sock 0600", async () => {
     const { env } = await start();
     const gwSock = statSync(env.gatewaySocket);
@@ -1103,15 +1103,6 @@ describe("files, sockets, retention, webhook server", () => {
     expect((await peer.request("history", { target: "console:main", limit: 10 })).messages).toEqual([]);
   });
 
-  test("webhook server answers 404 for platforms without webhooks", async () => {
-    const { gw } = await start({ http: { listen: "127.0.0.1:0" } });
-    await gw.waitLog(/"msg":"webhook HTTP server listening"/);
-    const port = Number(/"port":(\d+)/.exec(gw.logOut.split("webhook HTTP server listening")[0]!.split("\n").at(-1)!)![1]);
-    for (const p of ["console", "telegram", "nosuch"]) {
-      const res = await fetch(`http://127.0.0.1:${port}/webhooks/${p}`, { method: "POST", body: "{}" });
-      expect(res.status).toBe(404);
-    }
-  });
 });
 
 describe("console disabled", () => {

@@ -48,7 +48,6 @@ func BuildFile(p layout.Paths, u *layout.Users, cfg *config.Config, console bool
 		"maintenanceNotice":        cfg.Gateway.MaintenanceNotice,
 		"classifierEnabledDefault": cfg.Classifier.Enabled,
 		"uiThreadEvents":           cfg.UI.Enabled,
-		"http":                     map[string]any{"listen": cfg.Gateway.HTTP.Listen},
 		"platforms":                platforms,
 	}
 	if console {

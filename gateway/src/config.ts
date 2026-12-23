@@ -23,7 +23,6 @@ const GatewayConfigSchema = z.object({
   maintenanceNotice: nonEmpty,
   classifierEnabledDefault: z.boolean(),
   uiThreadEvents: z.boolean().default(false),
-  http: z.object({ listen: z.string() }),
   platforms: z.strictObject({
     telegram: z.object({ botToken: nonEmpty }).optional(),
     qq: z.object({ appId: nonEmpty, clientSecret: nonEmpty, sandbox: z.boolean(), markdown: z.boolean() }).optional(),

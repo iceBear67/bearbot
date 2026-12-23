@@ -1,0 +1,64 @@
+---
+title: 子代理定义字段
+description: 子代理 markdown 定义的全部 frontmatter 字段与工具选择器规则。
+icon: FileText
+---
+
+子代理定义文件位于 `<workspace>/.pi/agents/*.md`。同名定义工作区覆盖全局的 `<agentDir>/agents/*.md`。定义加载错误按文件收集到 `subagent_list` 的输出，不影响其他定义；未知 frontmatter 字段被忽略。
+
+## Frontmatter 字段
+
+| 字段 | 类型 | 默认值 | 适用后端 | 说明 |
+|---|---|---|---|---|
+| `name` | 字符串 | 文件名 | pi / acp | 必须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$` |
+| `description` | 字符串 | 必填 | pi / acp | 非空 |
+| `tools` | 字符串或数组 | 无 | pi / acp | 工具 allowlist；逗号分隔字符串或字符串数组 |
+| `denyTools` | 字符串或数组 | 无 | pi / acp | 永远剔除的工具模式 |
+| `inheritTools` | 布尔 | `false` | pi | 为 `true` 时以主会话当前工具为候选；`acp` 下设为 `true` 会报错 |
+| `agentsMd` | 布尔 | `true` | pi | 未声明 `inheritProjectContext` 时是否注入工作区 `AGENTS.md` |
+| `skills` / `skill` | 字符串或数组 | 无 | pi | 加载对应技能并注入名称、描述与 `SKILL.md` 路径；找不到时告警继续 |
+| `thinking` | 枚举或 `false` | 沿用主会话 | pi | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`false` 等价 `off` |
+| `systemPromptMode` | `append` / `replace` | `append` | pi / acp | `append` 追加到默认系统提示后；`replace` 用正文替换 |
+| `inheritProjectContext` | 布尔 | 沿用 `agentsMd` | pi | 显式决定是否继承标准项目上下文文件 |
+| `inheritSkills` | 布尔 | `false` | pi | 为 `true` 时继承主会话可用技能 |
+| `defaultContext` | `fresh` | `fresh` | pi | 只支持 `fresh`；`fork` 会报错拒绝 |
+| `timeoutMs` | 正整数 | `18000000` | pi / acp | 单次运行超时（毫秒） |
+| `transport` | `pi` / `acp` | `pi` | | 同进程 pi 会话，或者外部 ACP agent |
+| `command` | 字符串 | 必填（acp） | acp | 外部命令路径或名称，按 argv 传给 `spawn`，不经过 shell |
+| `args` | 字符串数组 | `[]` | acp | 传给外部命令的参数 |
+| `cwd` | 字符串 | 派发目录 | acp | ACP 会话工作目录；本地存在该目录时也作为子进程 cwd |
+| `env` | 字符串键值映射 | `{}` | acp | 追加到本地命令环境的安全基线上；变量名须符合 POSIX 规则 |
+
+正文是系统提示正文，可为空。
+
+## 工具选择器
+
+`tools`、`denyTools` 与每次派发的 `extraTools` 支持三种写法：
+
+| 写法 | 展开 |
+|---|---|
+| 精确工具名 | 必须存在，例如 `bash`、`im_send` |
+| `*` 通配 | 匹配任意字符，例如 `bearbot_*` |
+| `mcp:<服务器>` 或 `mcp:<服务器>/<工具>` | 按父会话工具注册表展开为实际 MCP 工具 |
+
+未匹配的精确名称、通配或 `mcp:` 选择器在派发时报错并提示可用形式。
+
+永远不可用的工具包括 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`subagent_steer`、`codemode` 与 `tool_search`，无论是否继承或通过 `extraTools` 追加。
+
+ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`bash`、`grep`、`find`、`ls`、`edit`、`powershell`。`contact_supervisor` 始终追加。
+
+## 超时优先级
+
+1. `subagent` 工具参数 `timeoutMs`
+2. 定义 `timeoutMs`
+3. `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）
+4. 默认 `18000000` ms（5 小时）
+
+超时或停止后保留会话与改动，并通知主会话可以恢复。
+
+## 产物与通知
+
+- 产物文件：`<workspace>/subagent-out/<runId>.md`，超过 512 KB 时保留并标注截断。
+- 会话文件与元数据：`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`。
+- 完成通知通过 `bearbot.prompt()` 发起 `member` 回合，按 `runId:resumeCount` 去重，1.5 秒内同来源的完成或失败合并成一次。
+- 子代理会话不加载 `bearbot-im` 等扩展，也不经过 classifier。

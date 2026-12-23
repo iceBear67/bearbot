@@ -70,6 +70,7 @@ export interface TelemetrySummary {
     sampleCount: number;
     phases: PhaseLatency[];
   };
+  recentTurns?: TurnMetric[];
 }
 
 export interface ContextUsage {

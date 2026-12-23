@@ -2,9 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   Bot,
-  Check,
   ChevronUp,
-  Copy,
   Eye,
   EyeOff,
   Loader2,
@@ -51,7 +49,6 @@ export const SessionPage: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [showInternal, setShowInternal] = useState(false);
-  const [copiedSessionId, setCopiedSessionId] = useState(false);
   const [previewImage, setPreviewImage] = useState<SessionImage | null>(null);
 
   const session = useJsonlLiveSession<SessionResponse, AgentStatus>({
@@ -105,18 +102,6 @@ export const SessionPage: React.FC = () => {
     threshold: 80,
     deps: [timelineItems, streamingUserItem, streamingAssistantItem, live?.updatedAt],
   });
-
-  const handleCopySessionId = async () => {
-    const sid = session.data?.meta.sessionId;
-    if (!sid) return;
-    try {
-      await navigator.clipboard.writeText(sid);
-      setCopiedSessionId(true);
-      window.setTimeout(() => setCopiedSessionId(false), 1500);
-    } catch {
-      // ignore
-    }
-  };
 
   const runAction = async () => {
     if (!modal) return;
@@ -189,72 +174,34 @@ export const SessionPage: React.FC = () => {
               )}
             </div>
             <StatusBadge value={live?.phase || "idle"} />
-            {session.data?.meta.sessionId && (
-              <button
-                type="button"
-                onClick={() => void handleCopySessionId()}
-                title={`点击复制完整 Session ID：${session.data.meta.sessionId}`}
-                className="hidden items-center gap-1 rounded-full px-2 py-1 font-mono text-[11px] text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface sm:inline-flex"
-              >
-                <span className="max-w-36 truncate">{session.data.meta.sessionId}</span>
-                {copiedSessionId ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3 opacity-70" />}
-              </button>
-            )}
           </div>
 
-          <div className="flex w-full flex-wrap items-center justify-between gap-1.5 sm:w-auto sm:justify-end sm:gap-2">
-            {/* Context window meter */}
-            <div
-              className="flex items-center gap-2 rounded-full bg-md-surface-container-low px-3 py-1 text-[11px]"
-              title="上下文窗口占用"
-              style={ctxToneStyle}
+          <div className="flex flex-wrap items-center gap-1">
+            <Button variant="tonal" size="xs" icon={iconHtml(PlusCircle, 14)} onClick={() => setModal("new")}>
+              新建
+            </Button>
+            <Button variant="tonal" size="xs" icon={iconHtml(Minimize2, 14)} onClick={() => setModal("compact")}>
+              压缩
+            </Button>
+            <Button
+              variant="tonal"
+              size="xs"
+              icon={iconHtml(RotateCw, 14)}
+              className="mtrl-danger-button"
+              onClick={() => setModal("restart")}
             >
-              <div className="w-16 sm:w-20">
-                <Progress variant="linear" value={Math.min(100, Math.max(0, ctxPercent))} max={100} hideStopIndicator />
-              </div>
-              <span className="font-mono tabular-nums text-md-on-surface-variant">
-                {live?.context?.tokens != null ? formatNumber(live.context.tokens) : "—"} /{" "}
-                {live?.context?.contextWindow ? formatNumber(live.context.contextWindow) : "—"}{" "}
-                <span className="opacity-75">({ctxPercent.toFixed(1)}%)</span>
-              </span>
-            </div>
+              重启
+            </Button>
 
-            <div className="flex flex-wrap items-center gap-1">
-              <Button variant="tonal" size="xs" icon={iconHtml(PlusCircle, 14)} onClick={() => setModal("new")}>
-                新建
-              </Button>
-              <Button variant="tonal" size="xs" icon={iconHtml(Minimize2, 14)} onClick={() => setModal("compact")}>
-                压缩
-              </Button>
-              <Button
-                variant="tonal"
-                size="xs"
-                icon={iconHtml(RotateCw, 14)}
-                className="mtrl-danger-button"
-                onClick={() => setModal("restart")}
-              >
-                重启
-              </Button>
-
-              <IconButton
-                variant={showInternal ? "tonal" : "standard"}
-                size="xs"
-                icon={iconHtml(showInternal ? Eye : EyeOff, 16)}
-                ariaLabel={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
-                title={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
-                onClick={() => setShowInternal((v) => !v)}
-              />
-
-              <Button
-                variant={drawerOpen ? "filled" : "tonal"}
-                size="xs"
-                icon={iconHtml(Terminal, 14)}
-                onClick={() => setDrawerOpen((v) => !v)}
-              >
-                <span className="hidden md:inline">事件流</span>
-                {(live?.events.length ?? 0) > 0 ? ` (${live?.events.length})` : ""}
-              </Button>
-            </div>
+            <Button
+              variant={drawerOpen ? "filled" : "tonal"}
+              size="xs"
+              icon={iconHtml(Terminal, 14)}
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              <span className="hidden md:inline">事件流</span>
+              {(live?.events.length ?? 0) > 0 ? ` (${live?.events.length})` : ""}
+            </Button>
           </div>
         </div>
 
@@ -348,7 +295,7 @@ export const SessionPage: React.FC = () => {
 
             {/* Bottom floating status & turn control capsule bar */}
             <div className="shrink-0 px-3 py-2.5 sm:px-4 sm:py-3">
-              <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 rounded-full bg-md-surface-container-high px-4 py-2">
+              <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[24px] bg-md-surface-container-high px-4 py-2 sm:rounded-full">
                 <div className="flex min-w-0 items-center gap-2.5">
                   {isLiveActive ? (
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-md-primary" />
@@ -365,7 +312,32 @@ export const SessionPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {/* Context window meter */}
+                  <div
+                    className="flex items-center gap-2 rounded-full bg-md-surface-container-low px-2.5 py-1 text-[11px]"
+                    title="上下文窗口占用"
+                    style={ctxToneStyle}
+                  >
+                    <div className="w-14 sm:w-16">
+                      <Progress variant="linear" value={Math.min(100, Math.max(0, ctxPercent))} max={100} hideStopIndicator />
+                    </div>
+                    <span className="font-mono tabular-nums text-md-on-surface-variant">
+                      {live?.context?.tokens != null ? formatNumber(live.context.tokens) : "—"} /{" "}
+                      {live?.context?.contextWindow ? formatNumber(live.context.contextWindow) : "—"}{" "}
+                      <span className="opacity-75">({ctxPercent.toFixed(1)}%)</span>
+                    </span>
+                  </div>
+
+                  <IconButton
+                    variant={showInternal ? "tonal" : "standard"}
+                    size="xs"
+                    icon={iconHtml(showInternal ? Eye : EyeOff, 16)}
+                    ariaLabel={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
+                    title={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
+                    onClick={() => setShowInternal((v) => !v)}
+                  />
+
                   {isLiveActive ? (
                     <Button
                       variant="filled"

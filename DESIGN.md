@@ -973,11 +973,11 @@ daemon 在启动顺序第 5 步（第 5.2 节）判断控制台是否启用：`[
 
 ## 6. gateway
 
-TypeScript（ESM），Node 24，用 TypeScript 7.1.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.49.0）、`@amatsuka/chat-adapter-qq`（0.3.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`hono` 与 `@hono/node-server`（只在配置了 webhook 模式时启用 HTTP 服务）、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
+TypeScript（ESM），Node 24，用 TypeScript 7.1.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.49.0）、`@amatsuka/chat-adapter-qq`（0.3.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
 
 进程：`<node> dist/main.js --config <gateway.json>`，命令行只接受 `--config`。`gateway.json`（第 5.2 节）按字段严格校验，`platforms` 中只能有 `telegram`、`qq`、`slack`，`logLevel` 只能是 `debug`、`info`、`warn`、`error`，出错时退出。日志为 pino 的 JSON 行，写到 stdout（daemon 写入 `gateway.log`），每行带 `component: "gateway"`，chat-sdk 的子日志另带 `scope`。
 
-启动顺序：打开数据库（WAL 模式，执行迁移）→ 把上次进程中断的附件下载记为出错（附件的 `error` 为“gateway 重启，附件没有下载完成”）→ 控制台启用时确保控制台频道的绑定存在（第 6.2.5 节）→ 创建 `Chat` 并注册处理器 → `bot.initialize()` → 监听 `gateway-ctl.sock`（0600）与 `gateway.sock`（0660，组改为 `socketGroupGid`）→ 配置了 `[gateway.http] listen` 时启动 HTTP 服务 → 执行一次保留期清理，之后每小时一次（第 6.4 节）。收到 SIGTERM 或 SIGINT 时：停止接收 → 等待正在进行的发送结束 → 关闭 HTTP 服务与两个 socket → `bot.shutdown()` → 关闭数据库 → 以退出码 0 退出。
+启动顺序：打开数据库（WAL 模式，执行迁移）→ 把上次进程中断的附件下载记为出错（附件的 `error` 为“gateway 重启，附件没有下载完成”）→ 控制台启用时确保控制台频道的绑定存在（第 6.2.5 节）→ 创建 `Chat` 并注册处理器 → `bot.initialize()` → 监听 `gateway-ctl.sock`（0600）与 `gateway.sock`（0660，组改为 `socketGroupGid`）→ 执行一次保留期清理，之后每小时一次（第 6.4 节）。收到 SIGTERM 或 SIGINT 时：停止接收 → 等待正在进行的发送结束 → 关闭两个 socket → `bot.shutdown()` → 关闭数据库 → 以退出码 0 退出。
 
 ### 6.1 chat-sdk 配置
 
@@ -1014,7 +1014,6 @@ await bot.initialize();
 - Telegram 适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（第 2.3 节）；`Chat` 的 `userName` 仍为 `[gateway] user_name`。QQ 与 Slack 适配器传入 `userName`：QQ 用它作为发出消息的作者名称，Slack 用它作为初始显示名称（`auth.test` 成功后将适配器用户名更新为 `auth.test` 返回的真实用户名，仅在缺失时回退到配置值，见第 6.2.3 节）。
 - `GatewayTelegramAdapter`、`GatewayQQAdapter`、`GatewaySlackAdapter` 是官方适配器的子类：它们的 `initialize()` 把真正的首次连接放进后台循环，失败时记录到平台状态，按 1 秒到 60 秒的指数退避重试，所以 `bot.initialize()` 从不拒绝（第 2.2 节），一个平台连接不上时控制台与其他平台照常工作。`drain` 时结束这个循环并停止接收（Telegram `stopPolling()`，QQ `stopSocketMode()`，Slack 断开 socket）。
 - 平台连接状态（`platforms.status`）：Telegram 由 `getUpdates` 请求的成功与失败得出（重写 `telegramFetch`，认证错误记为 `error`，其他错误记为 `disconnected`）；QQ 适配器没有状态接口，由它的日志行（连接、关闭、错误、认证失败等）得出；Slack 的首次连接由第 6.1 节的循环记录，连接建立后的 Web API 错误由适配器重写 `handleSlackError` 记入平台状态（`lastError` 与 `lastErrorAt`）。
-- `[gateway.http] listen` 非空时（`host:port`、`:port` 或 `port`），HTTP 服务只提供 `POST /webhooks/<platform>`，交给启用的 Telegram、QQ 适配器处理；Slack 使用 Socket Mode，webhook 请求返回 405，其他平台返回 404。
 
 ### 6.2 平台
 
@@ -2153,8 +2152,6 @@ image_max_bytes = 5242880       # 不超过这个大小的图片同时以 base64
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"   # 每个频道每次维护期间只回复一次
 [gateway.env]
 # gateway 进程中的环境变量，默认为空；例如 HTTP_PROXY = "${HTTP_PROXY}"
-[gateway.http]
-listen = ""                     # 非空时启动 HTTP 服务，用于 webhook 模式，例如 "0.0.0.0:8080"
 
 [platforms.telegram]
 enabled = true
@@ -2236,11 +2233,10 @@ hook_timeout = "30s"            # 每条命令的最长执行时间
 - `log_level` 只能是 `debug`、`info`、`warn`、`error`。
 - `[agent] crash_limit`、`[gateway] crash_limit`、`[recovery] attempts`、`image_max_bytes`、`rules_max_bytes` 不小于 1；`observe_limit` 不小于 0。
 - `user_name`、`maintenance_notice`、`error_notice` 不能为空；启用的平台的凭据不能为空（Slack 是两个：`bot_token` 与 `app_token`）；`[maintenance]` 中的每一项不能为空。
-- `[gateway.http] listen` 为空，或者写成 `host:port`、`:port`、`port`，端口为 1～65535。
 - `[classifier] model` 必须写成 `<provider>/<model id>`，两部分都不能为空（模型 id 中可以再有 `/`）。
 - `[vault] enabled` 默认为 `false`；省略 `intercept_tcp_ports` 时默认为 `[80, 443]`，省略 `block_udp_ports` 时默认为 `[443]`。`intercept_tcp_ports` 与 `block_udp_ports` 中的每一项必须是 1～65535 的整数，列表内不重复，`intercept_tcp_ports` 不能包含凭据代理的监听端口 15001；`upstream_proxy` 默认为空，非空时必须是 `http://[用户:密码@]主机[:端口]` 形式的 HTTP 代理地址，端口为 1～65535，不能包含路径、查询或片段，校验错误不回显其中的密码；这些校验在 `[vault] enabled = false` 时同样执行。
 - `[vault] enabled = true` 的启动前提（以 root 身份运行、具备 `CAP_NET_ADMIN`、存在 `bearbot-vault` 用户且与 `bearbot` 用户组互不包含、数据库及伴随文件的属主与权限符合要求）在 daemon 启动时检查，不满足时报错退出；`--rootless` 模式下拒绝启用（第 5.2、17 节）。
-- `[ui] enabled` 默认为 `false`；`listen` 非空时为合法的 `host:port` 且端口为 1～65535、不能为 15001，启用时不能与 `[gateway.http] listen` 冲突；`base_url` 非空时为 `http://` 或 `https://` 基准地址，不允许用户信息、路径、查询参数或片段，末尾 `/` 与默认端口（HTTP 80、HTTPS 443）会被归一化去掉；`rp_name` 不能为空，`rp_id` 非空时为合法域名且匹配 `base_url` 的主机名；`session_ttl` 在 1m～30d 之间，`login_token_ttl` 在 30s～30m 之间；`passkey = true` 且启用时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost`，生效的 `rp_id` 必须为合法域名；这些校验在 `[ui] enabled = false` 时同样执行。
+- `[ui] enabled` 默认为 `false`；`listen` 非空时为合法的 `host:port` 且端口为 1～65535、不能为 15001；`base_url` 非空时为 `http://` 或 `https://` 基准地址，不允许用户信息、路径、查询参数或片段，末尾 `/` 与默认端口（HTTP 80、HTTPS 443）会被归一化去掉；`rp_name` 不能为空，`rp_id` 非空时为合法域名且匹配 `base_url` 的主机名；`session_ttl` 在 1m～30d 之间，`login_token_ttl` 在 30s～30m 之间；`passkey = true` 且启用时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost`，生效的 `rp_id` 必须为合法域名；这些校验在 `[ui] enabled = false` 时同样执行。
 - `[platforms.wecom] enabled = true` 被拒绝：这个版本没有实现企业微信适配器。
 
 `bearbotd login` 同样读取配置文件（`--config`，默认与 `run` 相同），用 `[agent.env]` 生成 pi 的环境变量；`[vault] enabled = true` 时还检查信任证书文件存在（第 5.11 节）。
@@ -2382,7 +2378,7 @@ docker attach bearbot                           # 按回车显示提示符；Ctr
 
 只使用控制台时，`[platforms.console]` 以外的平台可以全部设为 `enabled = false`。
 
-启用 `[gateway.http]` 或扩展需要对外提供端口时，另加 `-p` 映射。需要多个互相独立的 bot 时，用不同的容器名与挂载目录运行多个容器。
+扩展需要对外提供端口时，另加 `-p` 映射。需要多个互相独立的 bot 时，用不同的容器名与挂载目录运行多个容器。
 
 启用凭据库（`[vault] enabled = true`）时，`docker run` 需要加 `--cap-add NET_ADMIN`，例如：
 
@@ -2451,7 +2447,6 @@ bearbot/
 │   │   ├── safe-open.ts                  不跟随符号链接地打开工作区中的文件
 │   │   ├── console-adapter.ts            console 适配器（第 6.2.5 节）
 │   │   ├── outbound.ts                   发送、分段、文件读取
-│   │   ├── http-server.ts                webhook 模式的 HTTP 服务
 │   │   └── time.ts
 │   └── test/                             vitest：gateway 进程、控制台交互模式、平台、分段、SQLite state、Telegram / QQ / Slack 入站、令牌
 ├── extensions/
@@ -2710,7 +2705,7 @@ bearbot/
 
 Web UI 的详细设计在 `UI_DESIGN.md`，本节概括当前实现与集成约定。
 
-- 配置 `[ui]` 默认 `enabled = false`；字段为 `listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`（1m～30d）与 `login_token_ttl`（30s～30m）。配置校验在启用与否都检查格式、端口与时长；`base_url` 拒绝用户信息、路径、查询和片段，并去掉 HTTP 80 与 HTTPS 443 的默认端口；`passkey = true` 时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost` 且生效的 `rp_id` 为合法域名。启用时要求 `bearbot-ui` 用户与同名组（`--rootless` 使用当前用户），`listen` 不能与 `[gateway.http] listen` 冲突。`status` 与 `logs ui` 追加 UI 状态与日志目标。
+- 配置 `[ui]` 默认 `enabled = false`；字段为 `listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`（1m～30d）与 `login_token_ttl`（30s～30m）。配置校验在启用与否都检查格式、端口与时长；`base_url` 拒绝用户信息、路径、查询和片段，并去掉 HTTP 80 与 HTTPS 443 的默认端口；`passkey = true` 时 `base_url` 必须为 `https://` 或 `localhost`/`*.localhost` 且生效的 `rp_id` 为合法域名。启用时要求 `bearbot-ui` 用户与同名组（`--rootless` 使用当前用户）。`status` 与 `logs ui` 追加 UI 状态与日志目标。
 - `bearbot-ui` 由 daemon 在启动顺序中创建 `ui-ctl.sock` 后启动并监管，退出按 1 秒到 60 秒退避重启；它没有补充组，启动时关闭 core dump 并设置 `PR_SET_DUMPABLE=0`。进程入口在 `ui/cmd/bearbot-ui`；`ui` 是独立 Go 模块，`internal/server` 通过 `embed.FS` 托管 `ui/web` 的 Vite 构建产物（`ui/internal/server/dist`，构建前用 `.gitkeep` 占位），`/` 重定向到 `/ui`，`/ui/api/v1/*` 代理到 `ui-ctl.sock`。所有非 GET 请求校验 `X-Bearbot-UI: 1` 与 `Origin == base_url`，WebSocket 握手校验 `Origin` 与 `bbui_session` Cookie。
 - 认证由 `daemon/internal/ui/auth.go` 统一处理：`[ui] passkey = true` 时启用 WebAuthn Passkey 注册与登录，`passkey = false` 时只允许 CLI 一次性令牌登录。令牌形如 `bbui-` 加 26 位小写 base32 字符，daemon 只保存其 SHA-256 小写摘要；浏览器挑战与 ceremony 都绑定随机 HttpOnly Cookie，待处理挑战和 ceremony 均有数量上限。Passkey 凭据含用户句柄与凭据数据保存在 `/bearbot/config/ui-auth.db`（root 0600，SQLite WAL），`AuthManager` 在首次启动时生成 32 字节随机用户句柄。`bearbotd ui approve <令牌>` 通过 `admin.sock` 的 `/admin/v1/ui/approve` 批准挑战，`ui passkey list|revoke` 管理设备。
 - `ui-ctl.sock`（`root:bearbot-ui 0660`）只接受 UID 为 `bearbot-ui` 且 PID 等于当前 `bearbot-ui` 子进程的连接。接口包括 `/ctl/v1/auth/*`、`/ctl/v1/overview`、`/ctl/v1/subagents`、`/ctl/v1/subagents/{id}`、会话/讨论串/日志/故障/快照/诊断/凭据库查询与控制、`/ctl/v1/events` 的 NDJSON 实时事件流与 `/ctl/v1/logs/stream`（`tail=0` 只订阅新行，避免与初始加载重复；断线按退避重连）。Web UI 的服务端会话保存在 `ui/internal/auth` 内存表，撤销事件或事件流重连后的 Passkey 列表校验会删除失效会话并断开对应 WebSocket；WebSocket 在会话到期时关闭。

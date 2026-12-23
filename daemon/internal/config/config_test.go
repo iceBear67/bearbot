@@ -69,7 +69,6 @@ func TestDefaults(t *testing.T) {
 		{"gateway.image_max_bytes", cfg.Gateway.ImageMaxBytes, int64(5242880)},
 		{"gateway.maintenance_notice", cfg.Gateway.MaintenanceNotice, "bearbot 正在修复，暂时无法回复。"},
 		{"gateway.env", len(cfg.Gateway.Env), 0},
-		{"gateway.http.listen", cfg.Gateway.HTTP.Listen, ""},
 		{"platforms.telegram.enabled", cfg.Platforms.Telegram.Enabled, false},
 		{"platforms.qq.enabled", cfg.Platforms.QQ.Enabled, false},
 		{"platforms.qq.sandbox", cfg.Platforms.QQ.Sandbox, false},
@@ -149,8 +148,6 @@ image_max_bytes = 5242880
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"
 [gateway.env]
 GATEWAY_SECRET = "${BEARBOT_GATEWAY_SECRET}"
-[gateway.http]
-listen = "127.0.0.1:8080"
 
 [platforms.telegram]
 enabled = true
@@ -207,8 +204,8 @@ hook_timeout = "30s"
 	if got := cfg.Agent.Env["PLAIN"]; got != "prefix-sk-agent-suffix $NOT_A_REF" {
 		t.Errorf("agent env PLAIN = %q", got)
 	}
-	if cfg.Gateway.HTTP.Listen != "127.0.0.1:8080" || cfg.Gateway.Env["GATEWAY_SECRET"] != "gw-secret" {
-		t.Errorf("listen = %q, gateway env = %q", cfg.Gateway.HTTP.Listen, cfg.Gateway.Env)
+	if cfg.Gateway.Env["GATEWAY_SECRET"] != "gw-secret" {
+		t.Errorf("gateway env = %q", cfg.Gateway.Env)
 	}
 	if cfg.Platforms.Telegram.BotToken != "123:abc" {
 		t.Errorf("bot token = %q", cfg.Platforms.Telegram.BotToken)
@@ -324,9 +321,6 @@ func TestErrors(t *testing.T) {
 		{"empty notice", minimal + "[gateway]\nmaintenance_notice = \" \"\n", []string{"maintenance_notice"}},
 		{"rules max bytes", minimal + "[classifier]\nrules_max_bytes = 0\n", []string{"rules_max_bytes"}},
 		{"queued summary after", minimal + "[bridge]\nqueued_summary_after = 0\n", []string{"[bridge] queued_summary_after"}},
-		{"listen without port", minimal + "[gateway.http]\nlisten = \"localhost\"\n", []string{"[gateway.http] listen", "localhost", "host:port"}},
-		{"listen port too large", minimal + "[gateway.http]\nlisten = \"0.0.0.0:99999\"\n", []string{"[gateway.http] listen", "1～65535"}},
-		{"listen port zero", minimal + "[gateway.http]\nlisten = \":0\"\n", []string{"[gateway.http] listen"}},
 		{"sub-millisecond gateway duration", minimal + "[gateway]\ntoken_ttl = \"500us\"\n", []string{"[gateway] token_ttl", "必须不小于 1ms"}},
 		{"sub-millisecond classifier timeout", minimal + "[classifier]\ntimeout = \"500us\"\n", []string{"[classifier] timeout", "必须不小于 1ms"}},
 		{"sub-millisecond hold warning", minimal + "[bridge]\nhold_warn_after = \"999us\"\n", []string{"[bridge] hold_warn_after", "必须不小于 1ms"}},
@@ -427,13 +421,7 @@ app_token = "${BEARBOT_TEST_SURELY_MISSING_VAR}"
 	}
 }
 
-func TestListenForms(t *testing.T) {
-	for _, listen := range []string{"8080", ":8080", "127.0.0.1:8080", "[::1]:8443", "0.0.0.0:65535"} {
-		cfg := mustLoad(t, minimal+"[gateway.http]\nlisten = \""+listen+"\"\n")
-		if cfg.Gateway.HTTP.Listen != listen {
-			t.Errorf("listen = %q, want %q", cfg.Gateway.HTTP.Listen, listen)
-		}
-	}
+func TestMinMillisecondDurations(t *testing.T) {
 	cfg := mustLoad(t, minimal+"[gateway]\ntoken_ttl = \"1ms\"\n[classifier]\ntimeout = \"1500us\"\n")
 	if cfg.Gateway.TokenTTL != time.Millisecond || cfg.Classifier.Timeout != 1500*time.Microsecond {
 		t.Fatalf("durations = %v %v", cfg.Gateway.TokenTTL, cfg.Classifier.Timeout)
@@ -631,7 +619,6 @@ func TestUIErrors(t *testing.T) {
 	}{
 		{"listen bad format", minimal + "[ui]\nlisten = \"18080\"\n", []string{"[ui] listen"}},
 		{"listen vault port", minimal + "[ui]\nlisten = \"127.0.0.1:15001\"\n", []string{"[ui] listen", "15001"}},
-		{"listen conflict gateway", minimal + "[gateway.http]\nlisten = \"0.0.0.0:18080\"\n[ui]\nenabled = true\nlisten = \"127.0.0.1:18080\"\n", []string{"[ui] listen", "冲突"}},
 		{"base_url with path", minimal + "[ui]\nbase_url = \"https://ui.example.com/ui\"\n", []string{"[ui] base_url"}},
 		{"base_url with query", minimal + "[ui]\nbase_url = \"https://ui.example.com?a=1\"\n", []string{"[ui] base_url"}},
 		{"rp_id ip", minimal + "[ui]\nrp_id = \"127.0.0.1\"\n", []string{"[ui] rp_id"}},

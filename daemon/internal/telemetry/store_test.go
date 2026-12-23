@@ -79,6 +79,9 @@ func TestStoreSummaryAndCleanup(t *testing.T) {
 	if sum.Latencies.Phases[0].P50Ms != 500 || sum.Latencies.Phases[0].P90Ms != 900 {
 		t.Fatalf("total latency phase = %+v", sum.Latencies.Phases[0])
 	}
+	if len(sum.RecentTurns) != 10 || sum.RecentTurns[0].TotalMs != 100 || sum.RecentTurns[9].TotalMs != 1000 {
+		t.Fatalf("recentTurns = %+v", sum.RecentTurns)
+	}
 
 	turns, usages, err := store.ThreadMetrics("telegram:1", 20)
 	if err != nil {

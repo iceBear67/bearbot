@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Terminal, X } from "lucide-react";
-import { Button, IconButton, Search, TextField } from "material/react";
+import { ArrowDown, ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Search as SearchIcon, Terminal, X } from "lucide-react";
+import { Button, IconButton, TextField } from "material/react";
 import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
 import type { ThreadMessage, ThreadSummary, TurnMetric, UsageEvent } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
@@ -305,15 +305,30 @@ export const ThreadsPage: React.FC = () => {
           showMobileDetail ? "hidden lg:flex" : "flex"
         } w-full shrink-0 flex-col overflow-hidden rounded-[24px] bg-md-surface-container-low lg:w-80 xl:w-88`}
       >
-        <div className="p-3 pb-2">
-          <Search
-            placeholder="搜索讨论串或频道..."
-            value={threadSearch}
-            className="w-full"
-            onInput={(e) => setThreadSearch((e.detail as { value?: string })?.value ?? "")}
-          />
+        <div className="px-3 pt-3 pb-2">
+          <div className="flex h-10 w-full min-w-0 items-center gap-2 rounded-full bg-md-surface-container-high px-3.5 transition-colors focus-within:ring-2 focus-within:ring-md-primary/40">
+            <SearchIcon className="h-4 w-4 shrink-0 text-md-on-surface-variant" />
+            <input
+              type="text"
+              value={threadSearch}
+              onChange={(e) => setThreadSearch(e.target.value)}
+              placeholder="搜索讨论串或频道..."
+              aria-label="搜索讨论串或频道"
+              className="min-w-0 flex-1 bg-transparent text-xs text-md-on-surface placeholder:text-md-on-surface-variant focus:outline-none"
+            />
+            {threadSearch && (
+              <button
+                type="button"
+                onClick={() => setThreadSearch("")}
+                aria-label="清空搜索"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-container-highest hover:text-md-on-surface"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
-        <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2">
+        <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
           {threads.length === 0 ? (
             <div className="p-8 text-center text-xs text-md-on-surface-variant">暂无讨论串记录</div>
           ) : (
@@ -453,13 +468,28 @@ export const ThreadsPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="w-full sm:w-60">
-            <Search
-              placeholder="筛选本串消息关键字..."
-              value={msgSearch}
-              className="w-full"
-              onInput={(e) => setMsgSearch((e.detail as { value?: string })?.value ?? "")}
-            />
+          <div className="w-full min-w-0 sm:w-64 sm:shrink-0">
+            <div className="flex h-10 w-full min-w-0 items-center gap-2 rounded-full bg-md-surface-container-high px-3.5 transition-colors focus-within:ring-2 focus-within:ring-md-primary/40">
+              <SearchIcon className="h-4 w-4 shrink-0 text-md-on-surface-variant" />
+              <input
+                type="text"
+                value={msgSearch}
+                onChange={(e) => setMsgSearch(e.target.value)}
+                placeholder="筛选本串消息关键字..."
+                aria-label="筛选本串消息关键字"
+                className="min-w-0 flex-1 bg-transparent text-xs text-md-on-surface placeholder:text-md-on-surface-variant focus:outline-none"
+              />
+              {msgSearch && (
+                <button
+                  type="button"
+                  onClick={() => setMsgSearch("")}
+                  aria-label="清空筛选"
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-container-highest hover:text-md-on-surface"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

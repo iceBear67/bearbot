@@ -1,0 +1,16 @@
+{
+  "title": "使用指南",
+  "icon": "Compass",
+  "defaultOpen": true,
+  "pages": [
+    "index",
+    "platforms",
+    "chat-commands",
+    "console",
+    "self-evolution",
+    "recovery",
+    "web-console",
+    "subagents",
+    "credential-vault"
+  ]
+}

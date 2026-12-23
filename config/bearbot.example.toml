@@ -32,8 +32,6 @@ image_max_bytes = 5242880       # 不超过这个大小的图片同时以 base64
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"   # 故障、修复、回滚、维护期间对触发消息的回复，每个频道每次维护期间只回复一次
 [gateway.env]
 # gateway 进程中的环境变量，默认为空；例如 HTTP_PROXY = "${HTTP_PROXY}"
-[gateway.http]
-listen = ""                     # 非空时启动 HTTP 服务，用于 webhook 模式，例如 "0.0.0.0:8080"；需要在 docker run 中映射端口
 
 [platforms.telegram]
 enabled = true
@@ -44,7 +42,7 @@ enabled = false
 app_id = "${QQ_BOT_APP_ID}"           # QQ 开放平台的机器人 AppID
 client_secret = "${QQ_BOT_CLIENT_SECRET}"
 sandbox = false                       # 使用 QQ 的沙箱环境
-markdown = true                       # 文本以 QQ 的 markdown 消息发送（需要平台开通的权限）；false 时以纯文本发送
+markdown = true                       # 文本以 QQ 的 markdown 消息发送；false 时以纯文本发送
 
 [platforms.slack]
 enabled = false

@@ -35,7 +35,6 @@ type Config struct {
 	ImageMaxBytes     int64
 	MaintenanceNotice string
 	GatewayEnv        map[string]string
-	HTTPListen        string
 
 	TelegramEnabled  bool
 	TelegramBotToken string
@@ -100,7 +99,6 @@ func DefaultConfig() Config {
 		ImageMaxBytes:      5242880,
 		MaintenanceNotice:  "bearbot 正在修复，暂时无法回复。",
 		GatewayEnv:         map[string]string{},
-		HTTPListen:         "",
 		QQMarkdown:         true,
 		ConsoleEnabled:     true,
 		ObserveLimit:       30,
@@ -192,8 +190,6 @@ maintenance_notice = {{q .MaintenanceNotice}}
 [gateway.env]
 {{range $k, $v := .GatewayEnv}}{{$k}} = {{q $v}}
 {{end}}
-[gateway.http]
-listen = {{q .HTTPListen}}
 
 [platforms.telegram]
 enabled = {{.TelegramEnabled}}

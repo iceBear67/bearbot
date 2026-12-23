@@ -68,7 +68,6 @@ beforeAll(async () => {
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: { slack: { botToken: "xoxb-not-a-real-token", appToken: "xapp-not-a-real-token" } },
     }),
   );

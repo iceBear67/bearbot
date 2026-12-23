@@ -70,8 +70,6 @@ message_retention = "30d"
 attachment_timeout = "60s"
 image_max_bytes = 5242880
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"
-[gateway.http]
-listen = ""
 
 [platforms.telegram]
 enabled = false

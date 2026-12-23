@@ -85,7 +85,7 @@ login_token_ttl = "5m"               # 一次性令牌（新设备注册 / 非 P
   - `rp_id` 非空时必须是合法域名（不能为 IP 地址、不含协议/端口/路径），且当 `base_url` 非空时，`base_url` 的主机名必须等于 `rp_id` 或以 `.` + `rp_id` 结尾；
   - `session_ttl` 在 `1m..30d` 之间，`login_token_ttl` 在 `30s..30m` 之间。
 - 当 `enabled = true` 时：
-  - `listen` 不能为空且不能与 `[gateway.http] listen` 冲突；
+  - `listen` 不能为空；
   - `base_url` 不能为空；
   - 当 `passkey = true` 时，`base_url` 必须满足 WebAuthn 安全上下文要求（`https://` 协议，或者主机名为 `localhost` / `*.localhost`），且生效的 `rp_id` 不能为 IP 地址（防止使用 `http://127.0.0.1:...` 或明文 HTTP 域名导致浏览器拒绝创建 Passkey）。
 - Cookie 的 `Secure` 属性根据 `base_url` 的协议自动设定（`https` 为 `true`，`http` 为 `false`）；CSRF 与 WebSocket 的 `Origin` 校验以及 WebAuthn 的 `RPOrigins` 严格匹配归一化后的 `base_url`。`--rootless` 模式允许启用 `[ui]`。
@@ -165,7 +165,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - 所选单日或区间（`range`、`selected`）、今日（`today`）与 90 天留存累计（`total`）Token 总量、费用、消息数；
   - 按日堆叠统计（`input`、`output`、`cacheRead`、`cacheWrite`、`costUsd`、`messages`）：单日模式返回截至所选日期的 14 天窗口，多日区间返回区间内全部自然日；
   - 所选时段的 Token 构成占比；
-  - 最近 200 个回合（显式指定日期/区间时限定于对应本地时间范围）各阶段耗时的 `p50` 与 `p90` 分位值。
+  - 最近 200 个回合（显式指定日期/区间时限定于对应本地时间范围）各阶段耗时的 `p50` 与 `p90` 分位值，以及最近 20 个回合的阶段耗时明细（`recentTurns`，按时间升序排列）。
 - 定时清理：保留最近 90 天的明细记录。
 
 #### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `daemon/internal/subagent/`）
@@ -265,22 +265,23 @@ ui/
 ### 8. 前端页面与视觉设计
 
 - **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、`material`（`md3.io` Material Design 3 组件库与 2025 动态配色方案）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
-- **视觉与交互风格**：基于 `material/react` 组件库与 `material/theme/2025` 动态色阶构建的 Material Design 3 Expressive 运维控制台，全站卡片仅通过容器色阶区分层级，去除常规卡片投影；默认采用「跟随系统」主题模式，通过外置首屏脚本 `/ui/theme-init.js`（符合 `script-src 'self'` CSP）在渲染前应用主题标记与 `theme-color`，并实时监听操作系统 `prefers-color-scheme` 变化，同时支持手动切换并记忆「跟随系统 / 浅色 / 深色」三态偏好。界面按桌面端展开式 `NavigationRail`、平板端折叠式 `NavigationRail` 与手机端 `AppBar` 配合 `NavigationBar` 和模态 `NavigationDrawer` 三级断点自适应，并支持移动端 PWA 安装（提供 `/ui/manifest.webmanifest`、标准及 `maskable` 与 Apple Touch 图标、仅缓存静态外壳并跳过 `/ui/api/` 的 `/ui/sw.js` Service Worker、`no-cache` 响应头以及安全区留白）；讨论串与故障页在窄屏下采用列表与详情切换视图，宽表页面在手机端切换为卡片列表。顶部应用栏实时显示 WebSocket 连接状态与当前 Agent 状态。
+- **视觉与交互风格**：基于 `material/react` 组件库与 `material/theme/2025` 动态色阶构建的 Material Design 3 Expressive 运维控制台，全站卡片仅通过容器色阶区分层级，去除常规卡片投影；默认采用「跟随系统」主题模式，通过外置首屏脚本 `/ui/theme-init.js`（符合 `script-src 'self'` CSP）在渲染前应用主题标记与 `theme-color`，并实时监听操作系统 `prefers-color-scheme` 变化，同时通过顶部应用栏右上角的单按钮循环切换并记忆「跟随系统 / 浅色 / 深色」三态偏好。界面按桌面端展开式 `NavigationRail`、平板端折叠式 `NavigationRail` 与手机端 `AppBar` 配合模态 `NavigationDrawer` 三级断点自适应，并支持移动端 PWA 安装（提供 `/ui/manifest.webmanifest`、标准及 `maskable` 与 Apple Touch 图标、仅缓存静态外壳并跳过 `/ui/api/` 的 `/ui/sw.js` Service Worker、`no-cache` 响应头以及安全区留白）；讨论串与故障页在窄屏下采用列表与详情切换视图，宽表页面在手机端切换为卡片列表。顶部应用栏实时显示 WebSocket 连接状态、当前 Agent 状态与主题切换按钮。
 - **八大核心页面**：
   1. **运行总览（Overview）**：
-     - 顶部日期与区间控制条：提供「今日 / 昨日 / 近 7 天 / 近 14 天 / 近 30 天」快捷预设、前后时段步进按钮，以及基于 `material/react` 模态 `Datepicker` 的单日与自定义日期区间选择器；
+     - 顶部日期与区间控制条：提供「今日 / 昨日 / 近 7 天 / 近 14 天 / 近 30 天」快捷预设、前后时段步进按钮，以及基于 `material/react` 模态区间 `Datepicker` 的日期选择器（双击同一天即为单日）；
      - Material 3 Expressive 便当盒主指标区：所选时段 Token 与费用主卡片与 90 天累计卡片采用高对比彩色容器色阶与占据主体约三分之二面积的大字号彩色核心数字，搭配费用、消息数与缓存命中率胶囊徽标；侧栏紧凑呈现活跃讨论串统计与当前模型/思考等级；
      - 用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，点击柱条可直接切至对应单日）；
      - 所选时段 Token 构成（Recharts 环形图与居中总量数字，配合分量占比色阶网格）；
-     - 响应耗时分布（所选时段内 7 项阶段耗时的 p50 与 p90 水平对比条形图）；
-     - 服务器资源面板（内存、根分区磁盘、CPU 负载三个环形仪表盘，配合系统运行时长、各 bearbot 子进程 PID / RSS / 状态列表，每 2 秒通过 WebSocket 实时刷新）。
+     - 最近回合处理耗时（p50 / p90 阶段摘要卡片，配合最近 20 轮回合的模型生成 / 工具调用 / 发送消息 / 其他阶段堆叠柱状图）；
+     - 服务器资源面板（内存、根分区磁盘、CPU 负载三个环形仪表盘，配合系统运行时长、各 bearbot 子进程 PID / RSS / 状态列表，每 2 秒通过 WebSocket 实时刷新）；
+     - Gateway 与接入平台状态条（展示各平台当前连接状态；当存在历史 `lastError` 且当前已恢复连接时，以弱化样式标注“上次错误（时间，当前已恢复）”，避免与当前断连错误混淆）。
   2. **讨论串对话（Threads）**：
      - 左侧为 Gateway 全部讨论串列表（按最近活跃排序，显示平台图标、频道名称、触发模式、收发消息数、未读高亮）；
      - 右侧为实时对话流（区分用户消息、机器人回复、命令与附件），支持向上加载历史、关键字搜索，并在每轮对话旁展示对应的耗时与 Token 消耗徽标；新消息到达时通过 WebSocket 即时插入。
   3. **Pi 主会话（Main Session）**：
-     - 顶部会话仪表条：当前 Session ID、模型与思考等级、上下文窗口使用率进度条（已用 Token / 窗口上限），以及快捷操作（新建会话、中止当前回合、压缩会话、重启 Agent）；
-     - 实时活动面板：展示当前 pi 是否处于「思考中」「生成回复」「执行工具」或「空闲」，实时展示正在调用的工具名称、参数摘要、耗时计时器与思考内容流预览；
-     - 下方为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）。
+     - 顶部会话操作条：模型与思考等级、实时阶段徽标，以及快捷操作（新建会话、压缩会话、重启 Agent、事件流抽屉）；
+     - 底部状态与控制胶囊条：实时活动状态（思考中 / 生成回复 / 执行工具 / 空闲与来源讨论串）、上下文窗口使用率进度条（已用 Token / 窗口上限）、系统与内部消息显隐开关，以及中止当前回合或手动刷新按钮；
+     - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）。
   4. **子代理（Subagents）**：卡片列表展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、可恢复与恢复次数标记、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径与会话 id，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` 主题实时刷新。
   5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看。
   6. **日志与审计（Audit & Logs）**：

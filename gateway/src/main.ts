@@ -8,7 +8,6 @@ import { Commands } from "./commands.ts";
 import { loadConfigFromArgs, type GatewayConfig } from "./config.ts";
 import { CtlServer } from "./ctl-server.ts";
 import { openDb } from "./db/index.ts";
-import { HttpServer } from "./http-server.ts";
 import { Ingest } from "./ingest.ts";
 import { createLogger, toChatLogger, type PinoLogger } from "./log.ts";
 import { MessageLog } from "./message-log.ts";
@@ -113,9 +112,6 @@ async function main(): Promise<void> {
 
   await ctl.listen();
   await bridge.listen();
-  const webhookPlatforms = new Set([...platforms.names()].filter((name) => name !== "console"));
-  const http = cfg.http.listen !== "" ? new HttpServer(cfg.http.listen, bot, webhookPlatforms, logger) : null;
-  await http?.start();
 
   purgeRetention(cfg, log, logger);
   setInterval(() => purgeRetention(cfg, log, logger), RETENTION_INTERVAL_MS).unref();
@@ -127,7 +123,6 @@ async function main(): Promise<void> {
     logger.info({ signal }, "shutting down");
     await platforms.stopReceiving();
     await outbound.whenIdle();
-    await http?.close();
     await bridge.close();
     await ctl.close();
     await bot.shutdown();

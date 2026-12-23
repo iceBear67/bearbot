@@ -21,6 +21,7 @@ const (
 	dailyWindowDays   = 14
 	maxQueryDays      = 366
 	latencySampleSize = 200
+	recentTurnsLimit  = 20
 )
 
 var ErrInvalidDateRange = errors.New("日期区间无效")
@@ -91,12 +92,13 @@ type DateRange struct {
 }
 
 type Summary struct {
-	Range     DateRange      `json:"range"`
-	Selected  UsageTotals    `json:"selected"`
-	Today     UsageTotals    `json:"today"`
-	Total     UsageTotals    `json:"total"`
-	Daily     []DailyUsage   `json:"daily"`
-	Latencies LatencySummary `json:"latencies"`
+	Range       DateRange      `json:"range"`
+	Selected    UsageTotals    `json:"selected"`
+	Today       UsageTotals    `json:"today"`
+	Total       UsageTotals    `json:"total"`
+	Daily       []DailyUsage   `json:"daily"`
+	Latencies   LatencySummary `json:"latencies"`
+	RecentTurns []TurnMetric   `json:"recentTurns"`
 }
 
 type Store struct {
@@ -507,22 +509,23 @@ func (s *Store) SummaryRange(now time.Time, startStr, endStr string) (*Summary, 
 		startMs = &sMs
 		endMs = &eMs
 	}
-	lat, err := s.queryLatenciesLocked(startMs, endMs)
+	lat, recentTurns, err := s.queryLatenciesLocked(startMs, endMs)
 	if err != nil {
 		return nil, err
 	}
 	out.Latencies = lat
+	out.RecentTurns = recentTurns
 	return &out, nil
 }
 
-func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, error) {
+func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, []TurnMetric, error) {
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if startMs != nil && endMs != nil {
 		rows, err = s.db.Query(
-			`SELECT total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms
+			`SELECT id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status
 			 FROM turn_metrics
 			 WHERE ts >= ? AND ts < ?
 			 ORDER BY ts DESC, id DESC
@@ -530,33 +533,42 @@ func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, err
 		)
 	} else {
 		rows, err = s.db.Query(
-			`SELECT total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms
+			`SELECT id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status
 			 FROM turn_metrics
 			 ORDER BY ts DESC, id DESC
 			 LIMIT ?`, latencySampleSize,
 		)
 	}
 	if err != nil {
-		return LatencySummary{}, err
+		return LatencySummary{}, nil, err
 	}
 	defer rows.Close()
 	var total, model, tool, queueWait, classifier, settle, send []int64
+	recent := make([]TurnMetric, 0, recentTurnsLimit)
 	for rows.Next() {
-		var vTotal, vModel, vTool, vQueue, vClass, vSettle, vSend int64
-		if err := rows.Scan(&vTotal, &vModel, &vTool, &vQueue, &vClass, &vSettle, &vSend); err != nil {
-			return LatencySummary{}, err
+		var m TurnMetric
+		if err := rows.Scan(
+			&m.ID, &m.TS, &m.ThreadID, &m.ChannelID,
+			&m.TotalMs, &m.ModelMs, &m.ToolMs, &m.QueueWaitMs, &m.ClassifierMs, &m.SettleMs, &m.SendMs,
+			&m.ToolCalls, &m.Status,
+		); err != nil {
+			return LatencySummary{}, nil, err
 		}
-		total = append(total, vTotal)
-		model = append(model, vModel)
-		tool = append(tool, vTool)
-		queueWait = append(queueWait, vQueue)
-		classifier = append(classifier, vClass)
-		settle = append(settle, vSettle)
-		send = append(send, vSend)
+		total = append(total, m.TotalMs)
+		model = append(model, m.ModelMs)
+		tool = append(tool, m.ToolMs)
+		queueWait = append(queueWait, m.QueueWaitMs)
+		classifier = append(classifier, m.ClassifierMs)
+		settle = append(settle, m.SettleMs)
+		send = append(send, m.SendMs)
+		if len(recent) < recentTurnsLimit {
+			recent = append(recent, m)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return LatencySummary{}, err
+		return LatencySummary{}, nil, err
 	}
+	slices.Reverse(recent)
 	return LatencySummary{
 		SampleCount: len(total),
 		Phases: []PhaseLatency{
@@ -568,7 +580,7 @@ func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, err
 			{Phase: "settle", Label: "收尾处理", P50Ms: percentile(settle, 50), P90Ms: percentile(settle, 90)},
 			{Phase: "send", Label: "发送消息", P50Ms: percentile(send, 50), P90Ms: percentile(send, 90)},
 		},
-	}, nil
+	}, recent, nil
 }
 
 func percentile(vals []int64, p int) int64 {

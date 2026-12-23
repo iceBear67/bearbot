@@ -58,7 +58,6 @@ beforeAll(async () => {
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } },
     }),
   );
@@ -385,7 +384,6 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
         imageMaxBytes: 5242880,
         maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
         classifierEnabledDefault: true,
-        http: { listen: "" },
         platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown } },
       }),
     );
@@ -517,7 +515,6 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
         imageMaxBytes: 5242880,
         maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
         classifierEnabledDefault: true,
-        http: { listen: "" },
         platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown } },
       }),
     );
@@ -652,7 +649,6 @@ test("QQ channel names resolve via group/user info APIs, persist to binding, and
       imageMaxBytes: 5242880,
       maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
       classifierEnabledDefault: true,
-      http: { listen: "" },
       platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } },
     }),
   );

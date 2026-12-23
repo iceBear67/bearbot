@@ -60,12 +60,8 @@ type Gateway struct {
 	ImageMaxBytes     int64             `toml:"image_max_bytes" min:"1"`
 	MaintenanceNotice string            `toml:"maintenance_notice" nonempty:"1"`
 	Env               map[string]string `toml:"env"`
-	HTTP              GatewayHTTP       `toml:"http"`
 }
 
-type GatewayHTTP struct {
-	Listen string `toml:"listen"`
-}
 type Platforms struct {
 	Telegram Telegram `toml:"telegram"`
 	QQ       QQ       `toml:"qq"`
@@ -169,7 +165,6 @@ var (
 	refPattern     = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 	envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	dayPattern     = regexp.MustCompile(`^([0-9]+)d(.*)$`)
-	listenPattern  = regexp.MustCompile(`^(?:.*:)?([0-9]+)$`)
 )
 
 func defaults() Config {
@@ -438,16 +433,6 @@ func validate(cfg *Config) error {
 	if !slices.Contains([]string{"debug", "info", "warn", "error"}, cfg.Daemon.LogLevel) {
 		return fmt.Errorf("[daemon] log_level = %q 无效，可选 debug、info、warn、error", cfg.Daemon.LogLevel)
 	}
-	if listen := cfg.Gateway.HTTP.Listen; listen != "" {
-		m := listenPattern.FindStringSubmatch(listen)
-		port := 0
-		if m != nil {
-			port, _ = strconv.Atoi(m[1])
-		}
-		if m == nil || port < 1 || port > 65535 {
-			return fmt.Errorf("[gateway.http] listen = %q 无效：应当写成 host:port、:port 或 port，端口为 1～65535", listen)
-		}
-	}
 	if p, m, ok := strings.Cut(cfg.Classifier.Model, "/"); !ok || p == "" || m == "" {
 		return fmt.Errorf("[classifier] model = %q 无效，格式为 <provider>/<model id>", cfg.Classifier.Model)
 	}
@@ -489,10 +474,8 @@ func validate(cfg *Config) error {
 
 func validateUI(cfg *Config) error {
 	ui := &cfg.UI
-	var uiHost string
-	var uiPort int
 	if ui.Listen != "" {
-		host, portStr, err := net.SplitHostPort(ui.Listen)
+		_, portStr, err := net.SplitHostPort(ui.Listen)
 		if err != nil {
 			return fmt.Errorf("[ui] listen = %q 无效：应当写成 host:port 形式", ui.Listen)
 		}
@@ -503,7 +486,6 @@ func validateUI(cfg *Config) error {
 		if port == VaultListenPort {
 			return fmt.Errorf("[ui] listen 不能使用凭据代理的监听端口 %d", VaultListenPort)
 		}
-		uiHost, uiPort = host, port
 	}
 	var baseScheme, baseHost string
 	if ui.BaseURL != "" {
@@ -559,11 +541,6 @@ func validateUI(cfg *Config) error {
 	if ui.Listen == "" {
 		return errors.New("[ui] enabled = true 时 listen 不能为空")
 	}
-	if gwListen := cfg.Gateway.HTTP.Listen; gwListen != "" {
-		if listenAddressesConflict(uiHost, uiPort, gwListen) {
-			return fmt.Errorf("[ui] listen = %q 与 [gateway.http] listen = %q 冲突", ui.Listen, gwListen)
-		}
-	}
 	if ui.BaseURL == "" {
 		return errors.New("[ui] enabled = true 时 base_url 不能为空")
 	}
@@ -606,31 +583,4 @@ func isValidDomain(host string) bool {
 		}
 	}
 	return true
-}
-
-func listenAddressesConflict(uiHost string, uiPort int, gwListen string) bool {
-	gwHost, gwPortStr, err := net.SplitHostPort(gwListen)
-	if err != nil {
-		gwPort, perr := strconv.Atoi(gwListen)
-		if perr != nil {
-			return false
-		}
-		return gwPort == uiPort
-	}
-	gwPort, err := strconv.Atoi(gwPortStr)
-	if err != nil || gwPort != uiPort {
-		return false
-	}
-	norm := func(h string) string {
-		h = strings.ToLower(strings.TrimSpace(h))
-		if h == "" || h == "0.0.0.0" || h == "::" || h == "*" {
-			return ""
-		}
-		if addr, err := netip.ParseAddr(h); err == nil {
-			return addr.Unmap().String()
-		}
-		return h
-	}
-	nh1, nh2 := norm(uiHost), norm(gwHost)
-	return nh1 == "" || nh2 == "" || nh1 == nh2
 }

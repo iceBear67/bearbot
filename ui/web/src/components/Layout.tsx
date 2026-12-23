@@ -8,7 +8,6 @@ import {
   LogOut,
   Menu,
   MessageSquare,
-  MoreHorizontal,
   ScrollText,
   Wifi,
   WifiOff,
@@ -19,8 +18,6 @@ import {
   AppBar,
   Button,
   IconButton,
-  NavigationBar,
-  NavigationBarItem,
   NavigationDrawer,
   NavigationDrawerItem,
   NavigationRail,
@@ -28,7 +25,7 @@ import {
 } from "material/react";
 import { StatusBadge } from "./Badges";
 import { iconHtml } from "./iconHtml";
-import { ThemeCycleButton, ThemeSegmentedControl } from "./ThemeSelector";
+import { ThemeCycleButton } from "./ThemeSelector";
 import type { WSStatus } from "../api/ws";
 
 export type PageId =
@@ -59,7 +56,6 @@ const NAV_ITEMS: NavItem[] = [
   { id: "diagnostics", label: "诊断与快照", shortLabel: "诊断", icon: Wrench },
 ];
 
-const PRIMARY_MOBILE_PAGES: PageId[] = ["overview", "threads", "session", "subagents"];
 const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "logs"]);
 
 function isPageId(value: string | null | undefined): value is PageId {
@@ -88,10 +84,6 @@ export const Layout: React.FC<LayoutProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const handleNavChange = (value: string | null | undefined) => {
-    if (value === "__more__") {
-      setDrawerOpen(true);
-      return;
-    }
     if (value === "__logout__") {
       setDrawerOpen(false);
       onLogout();
@@ -105,7 +97,6 @@ export const Layout: React.FC<LayoutProps> = ({
 
   const currentNav = NAV_ITEMS.find((i) => i.id === page);
   const isFullHeightPage = FULL_HEIGHT_PAGES.has(page);
-  const mobileBarValue = PRIMARY_MOBILE_PAGES.includes(page) ? page : "__more__";
 
   const statusTrailing = (
     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
@@ -142,7 +133,7 @@ export const Layout: React.FC<LayoutProps> = ({
         )}
       </div>
 
-      <ThemeCycleButton className="md:hidden" />
+      <ThemeCycleButton />
     </div>
   );
 
@@ -195,7 +186,6 @@ export const Layout: React.FC<LayoutProps> = ({
               设备：{deviceName}
             </div>
           )}
-          <ThemeSegmentedControl />
           <Button
             variant="text"
             size="s"
@@ -242,7 +232,6 @@ export const Layout: React.FC<LayoutProps> = ({
           </NavigationRail>
         </div>
         <div className="flex shrink-0 flex-col items-center gap-1.5 pt-2 pb-2">
-          <ThemeCycleButton />
           <IconButton
             variant="standard"
             size="s"
@@ -277,7 +266,7 @@ export const Layout: React.FC<LayoutProps> = ({
       </NavigationDrawer>
 
       {/* Main Content Shell */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-md-surface pt-[env(safe-area-inset-top)]">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-md-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
         {/* Material Design 3 App Bar */}
         <div className="relative h-16 shrink-0">
           <AppBar
@@ -309,32 +298,6 @@ export const Layout: React.FC<LayoutProps> = ({
         >
           {children}
         </main>
-
-        {/* Mobile: Material Design 3 Navigation Bar */}
-        <div className="shrink-0 bg-md-surface-container pb-[env(safe-area-inset-bottom)] md:hidden">
-          <NavigationBar
-            value={mobileBarValue}
-            ariaLabel="底部导航"
-            onChange={(e) => handleNavChange(e.detail.value)}
-          >
-            {PRIMARY_MOBILE_PAGES.map((id) => {
-              const item = NAV_ITEMS.find((x) => x.id === id)!;
-              return (
-                <NavigationBarItem
-                  key={id}
-                  value={id}
-                  label={item.shortLabel}
-                  icon={iconHtml(item.icon, 20)}
-                />
-              );
-            })}
-            <NavigationBarItem
-              value="__more__"
-              label="更多"
-              icon={iconHtml(MoreHorizontal, 20)}
-            />
-          </NavigationBar>
-        </div>
       </div>
     </div>
   );
