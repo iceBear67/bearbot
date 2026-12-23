@@ -14,8 +14,21 @@ export const BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "bash", "edit", "write", "grep", "find", "ls", "powershell",
 ]);
 
-/** 无论定义里怎么写都不能交给子代理的工具：防止递归派发与通过 codemode/tool_search 间接触达父会话工具。 */
-export const FORBIDDEN_SUBAGENT_TOOLS = ["subagent", "subagent_list", "subagent_resume", "subagent_stop", "subagent_steer", "codemode", "tool_search"] as const;
+/** 无论定义里怎么写都不能交给子代理的工具：防止递归派发与通过 codemode/tool_search/workflow 间接触达父会话工具。 */
+export const FORBIDDEN_SUBAGENT_TOOLS = [
+  "subagent",
+  "subagent_list",
+  "subagent_resume",
+  "subagent_stop",
+  "subagent_steer",
+  "workflow_run",
+  "workflow_list",
+  "workflow_status",
+  "workflow_cancel",
+  "workflow_resume",
+  "codemode",
+  "tool_search",
+] as const;
 
 const FORBIDDEN_SET = new Set<string>(FORBIDDEN_SUBAGENT_TOOLS);
 const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];

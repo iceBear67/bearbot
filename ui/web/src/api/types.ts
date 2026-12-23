@@ -411,6 +411,8 @@ export interface SubagentSummary {
   resumeCount?: number;
   resumable?: boolean;
   timeoutMs?: number;
+  workflowId?: string;
+  workflowPhase?: string;
   eventCount: number;
 }
 
@@ -441,9 +443,107 @@ export interface SubagentEvent {
   resumeCount?: number;
   resumable?: boolean;
   timeoutMs?: number;
+  workflowId?: string;
+  workflowPhase?: string;
   seq?: number;
 }
 
 export interface SubagentRun extends SubagentSummary {
   events: SubagentEvent[];
+}
+
+export interface WorkflowSubagentRef {
+  runId: string;
+  agent: string;
+  label?: string;
+  status: string;
+  artifactPath?: string;
+  error?: string;
+  updatedAt: number;
+}
+
+export interface WorkflowPhase {
+  key: string;
+  name: string;
+  index: number;
+  status: string;
+  startedAt: number;
+  endedAt?: number;
+  output?: string;
+  error?: string;
+  subagents: WorkflowSubagentRef[];
+}
+
+export interface WorkflowSummary {
+  id: string;
+  name: string;
+  origin: string;
+  status: "running" | "completed" | "failed" | "timed_out" | "cancelled";
+  startedAt: number;
+  endedAt?: number;
+  lastEventAt: number;
+  currentPhase?: string;
+  phaseCount: number;
+  completedPhases: number;
+  subagentCount: number;
+  maxSubagents?: number;
+  turns: number;
+  toolCalls: number;
+  totalTokens: number;
+  result?: string;
+  error?: string;
+  artifactPath?: string;
+  resumeCount?: number;
+  resumable?: boolean;
+  timeoutMs?: number;
+  eventCount: number;
+}
+
+export interface WorkflowEvent {
+  workflowId: string;
+  ts: number;
+  kind:
+    | "started"
+    | "resumed"
+    | "phase_started"
+    | "phase_completed"
+    | "phase_failed"
+    | "subagent_linked"
+    | "log"
+    | "completed"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
+  name?: string;
+  origin?: string;
+  script?: string;
+  phase?: string;
+  phaseKey?: string;
+  phaseIndex?: number;
+  phaseStatus?: string;
+  phaseOutput?: string;
+  runId?: string;
+  agent?: string;
+  label?: string;
+  subagentStatus?: string;
+  artifactPath?: string;
+  message?: string;
+  level?: string;
+  result?: string;
+  error?: string;
+  resumeCount?: number;
+  resumable?: boolean;
+  timeoutMs?: number;
+  maxSubagents?: number;
+  subagentCount?: number;
+  turns?: number;
+  toolCalls?: number;
+  totalTokens?: number;
+  seq?: number;
+}
+
+export interface WorkflowRun extends WorkflowSummary {
+  script?: string;
+  phases: WorkflowPhase[];
+  events: WorkflowEvent[];
 }

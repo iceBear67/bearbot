@@ -367,7 +367,7 @@ daemon 启动时工作区目录为空，就写入以下模板（`bearbot:bearbot
 ├── extensions/bearbot-im/              对接扩展（package.json 清单只列出 index.ts，目录中的 test/ 不会被 pi 加载，第 7.1 节）
 ├── extensions/bearbot-recovery/        recovery 扩展（目录中的 tsconfig.json 与 test/ 不会被 pi 加载）
 ├── sdk/index.ts                        bearbot SDK
-├── skills/                             bearbot 自带技能：bearbot-extension-dev、bearbot-middleware、bearbot-recovery（第 9.1 节）
+├── skills/                             bearbot 自带技能：bearbot-extension-dev、bearbot-middleware、bearbot-workflow、bearbot-recovery（第 9.1 节）
 ├── recovery-profile/settings.json      recovery profile 模板
 ├── toolchain/                          typescript 7.1.2、@types/node 24（检查使用）
 └── python/                             uv 安装的 CPython（第 4.7 节）
@@ -490,7 +490,10 @@ daemon/
    --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- \
    --tools +grep,+find,+ls \
    -e /opt/bearbot/extensions/bearbot-im \
-   -e /opt/bearbot/extensions/bearbot-subagent
+   -e /opt/bearbot/extensions/bearbot-telemetry \
+   -e /opt/bearbot/extensions/bearbot-subagent \
+   -e /opt/bearbot/extensions/bearbot-workflow \
+   -e /opt/bearbot/extensions/bearbot-task-monitor
 ```
 
 - `<node>` 是 daemon 启动时在自己的 PATH 中用 `exec.LookPath` 找到的解释器。pi 脚本第一行的 `#!/usr/bin/env node` 会在子进程的 PATH 中查找 `node`，而这个 PATH 以 `bearbot` 可以写入的 `/bearbot/profile/bin` 开头，所以 daemon 启动的每个 node 脚本都以 `<node> <脚本> …` 的形式启动：试运行、recovery、凭据检查的 `pi auth check`、`bearbotd login`（在命令行进程自己的 PATH 中查找）、类型检查的 `tsc`、快照恢复后的 `npm`。
@@ -657,7 +660,7 @@ pi 自己生成的会话 id 是 UUIDv7（`session-manager.js` 中的 `createSess
    - 以 `bearbot` 身份、cwd `/bearbot/workspace` 执行 `<node> /opt/bearbot/toolchain/node_modules/.bin/tsc -p checks/<检查id>/tsconfig.json --pretty false`（tsconfig 中的 `"pretty": false` 不起作用），环境变量为 `HOME`、`PATH` 与 daemon 设置了的 `TZ`、`LANG`，最长 5 分钟，超时按类型检查失败处理。输出写入 `checks/<检查id>/tsc.out`，报告中保留前 20000 个字符。
    - 退出码为 0 时通过；否则按 `^(?:(.+)\((\d+),(\d+)\): )?error (TS\d+): (.*)$` 解析 stdout 中的诊断，以空格开头的行接在上一条诊断后面，相对路径按 cwd 转为绝对路径。任一文件有语法错误时 tsc 只报告语法错误。
    - 类型检查失败时不执行试运行。
-3. **试运行启动**。以 `bearbot` 身份、在工作区目录中启动 `<node> /usr/local/bin/pi --mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-subagent`，环境变量为 agent 进程的环境变量加 `BEARBOT_TRIAL=1`（第 7.9 节）。发送 `get_state`，`start_timeout` 内没有响应为超时；收到响应后继续读取 stdout 3 秒：MCP 扩展连接服务器失败时输出的警告（`method` 为 `notify`、`notifyType` 为 `warning`、消息以 `MCP servers need attention:` 开头的 `extension_ui_request`）记入报告的警告部分，这 3 秒结束之前出现的 `extension_error` 使试运行失败。MCP 的警告要等全部服务器结束连接尝试后才出现，3 秒内没有结束的不会出现在报告中。然后按第 5.3 节的步骤停止进程。stderr 写入 `checks/<检查id>/trial-stderr.log`，报告中保留最后 200 行。
+3. **试运行启动**。以 `bearbot` 身份、在工作区目录中启动 `<node> /usr/local/bin/pi --mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-subagent -e /opt/bearbot/extensions/bearbot-workflow`，环境变量为 agent 进程的环境变量加 `BEARBOT_TRIAL=1`（第 7.9 节）。发送 `get_state`，`start_timeout` 内没有响应为超时；收到响应后继续读取 stdout 3 秒：MCP 扩展连接服务器失败时输出的警告（`method` 为 `notify`、`notifyType` 为 `warning`、消息以 `MCP servers need attention:` 开头的 `extension_ui_request`）记入报告的警告部分，这 3 秒结束之前出现的 `extension_error` 使试运行失败。MCP 的警告要等全部服务器结束连接尝试后才出现，3 秒内没有结束的不会出现在报告中。然后按第 5.3 节的步骤停止进程。stderr 写入 `checks/<检查id>/trial-stderr.log`，报告中保留最后 200 行。
 4. 汇总报告写入 `checks/<检查id>/report.json`（0644）并返回。
 
 报告的通过条件：位置检查通过、类型检查通过、试运行通过。试运行通过的条件：`start_timeout` 内响应了 `get_state`、3 秒的观察时间结束之前进程没有自己退出、没有 `extension_error`。MCP 服务器连接失败只记入警告，不影响通过条件。
@@ -1623,9 +1626,9 @@ gateway 通知 message
   - `transport`（可选 `pi` 或 `acp`，默认 `pi`）与 ACP 字段 `command`/`args`/`cwd`/`env`（仅 `transport: acp` 读取，见下）。
   其中 `skills`/`skill`、`thinking`、`inheritProjectContext`、`inheritSkills`、`agentsMd`、`defaultContext` 仅对 `transport: pi` 生效；`transport: acp` 会解析但忽略这些旧字段，只使用 `systemPrompt`、`systemPromptMode` 与 `timeoutMs`。
   加载错误按文件收集到 `subagent_list` 的输出，不影响其他定义；未知 frontmatter 字段被忽略。`subagent_list` 工具只读列出定义、加载错误与保留的可恢复运行（最近在前，最多 10 个）；其结构化 `details` 只返回公开摘要（名称、描述、路径、工具、denyTools、后端与 timeoutMs，ACP 仅给 `command`/`argsCount`/`envKeys`/`cwd`），绝不包含 `env` 值或 `args`；`subagent` 工具按 `agent`、`task` 派发，`timeoutMs` 可按次覆盖超时，`extraTools` 可按次在定义允许的工具基础上追加工具名、通配模式或 `mcp:` 选择器（pi 与 ACP 后端都支持；只对该次派发生效，恢复沿用定义配置）。
-- **工具集**：`inheritTools = true` 时以主会话当前 active tools 为候选，`tools` 非空时作为白名单过滤（其中 `mcp:` 选择器按父会话工具注册表展开，不受 active 限制）；`inheritTools = false` 时使用 `tools` 指定的精确列表，未指定则默认只读 `read`、`grep`、`find`、`ls`。工具选择器中的精确工具名、`*` 通配与 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 在派发时基于同一进程内父会话的工具注册表解析/展开成实际工具（`ctx.tools` 可调用工具包含 deferred MCP 工具），未匹配的精确工具名、通配模式或 `mcp:` 选择器都直接报错并列出；每次 `subagent` 调用传入的 `extraTools` 在定义允许集合上做并集追加，仍统一剔除 `denyTools`（含 `mcp:` 选择器与通配）与 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search` 永远禁止的工具，防止递归派发、恢复自身或经工具编排间接触达父会话的编排工具。主会话的动态派发仍走 `codemode` 调用 `subagent`。内建工具由子会话自己创建；父会话 `ctx.tools` 中可调用的扩展与 MCP 工具按允许列表包装成子会话的 `customTools`，执行时仍走父会话的扩展实现（父会话运行中被替换时这些工具会报错），而不是改为独立进程。
+- **工具集**：`inheritTools = true` 时以主会话当前 active tools 为候选，`tools` 非空时作为白名单过滤（其中 `mcp:` 选择器按父会话工具注册表展开，不受 active 限制）；`inheritTools = false` 时使用 `tools` 指定的精确列表，未指定则默认只读 `read`、`grep`、`find`、`ls`。工具选择器中的精确工具名、`*` 通配与 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 在派发时基于同一进程内父会话的工具注册表解析/展开成实际工具（`ctx.tools` 可调用工具包含 deferred MCP 工具），未匹配的精确工具名、通配模式或 `mcp:` 选择器都直接报错并列出；每次 `subagent` 调用传入的 `extraTools` 在定义允许集合上做并集追加，仍统一剔除 `denyTools`（含 `mcp:` 选择器与通配）与 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`codemode`、`tool_search`、`workflow_run`、`workflow_list`、`workflow_status`、`workflow_cancel`、`workflow_resume` 永远禁止的工具，防止递归派发、恢复自身或经工具编排间接触达父会话的编排工具。主会话的多阶段动态编排使用 `bearbot-workflow` 的 `workflow_run`（第 7.13 节）。内建工具由子会话自己创建；父会话 `ctx.tools` 中可调用的扩展与 MCP 工具按允许列表包装成子会话的 `customTools`，执行时仍走父会话的扩展实现（父会话运行中被替换时这些工具会报错），而不是改为独立进程。
 - **外部 ACP 后端（`transport: acp`）**：定义 frontmatter 新增 `transport`（`pi` 或 `acp`，默认 `pi`，不声明的现有定义完全保持同进程 pi AgentSession 行为）；`transport: acp` 时要求非空 `command`，可选 `args`（必须字符串数组）、`cwd`（ACP 会话与本地子进程的工作目录，相对路径按派发目录解析）与 `env`（字符串键值映射，变量名符合 POSIX 规则）。启动使用 `spawn(command, args, { shell: false, stdio: pipe, detached: POSIX })`，不拼 shell（POSIX 下独立进程组，停止/关闭时按进程组终止包装脚本及其子进程）；子进程只继承 `PATH`、`HOME`、`USER`、locale、`TZ`、`TMPDIR`、`TERM`、`XDG_*` 与证书路径等安全基线环境变量，再叠加定义 `env`，不传递主进程其他变量。stderr 捕获进环形缓冲；长度至少 4 个字符的定义 `env` 值（更短的值不全局替换，避免误伤普通文本）与本次宿主 bridge 随机 token 在 stderr、JSON-RPC error（含 data）、stopReason、正常 `session/update` 思考/正文/工具事件、最终摘要、运行记录/产物/完成通知与 `contact_supervisor` 消息里统一脱敏，`subagent_list` 也不包含 `env` 值或本次宿主 bridge 随机 token（`subagent_list` 文本只显示命令、参数个数与环境变量名，结构化 details 只给公开摘要；密钥应放在 `env` 或外部命令自己的配置里，不要放进 `command`/`args`）。`inheritTools: true` 在 ACP 模式下加载报错；按次 `extraTools` 在 ACP 模式下同样生效（只追加宿主侧扩展/MCP 工具，跳过宿主内建工具，仍受 `denyTools` 与禁止工具约束）。
-  - **宿主工具暴露**：ACP 模式不创建同进程 pi 会话、不继承父会话 active 工具、不补默认只读工具；`src/definitions.ts` 的 `resolveAcpHostToolsDetailed` 按定义 `tools` 加上按次 `extraTools` 的同一套选择器（精确名、`*`、`mcp:` 别名，与 pi 后端共用选择器展开与 `denyTools` 匹配逻辑）从父会话注册表解析，跳过并强制剔除 pi 内建 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit`/`powershell`（外部 ACP agent 自带）与 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`，应用 `denyTools`，最后始终追加 `contact_supervisor`；未声明 `tools` 且未传 `extraTools` 时只暴露 `contact_supervisor`。未解析的选择器与 pi 模式一样报错。`contact_supervisor` 由宿主工具执行器实现：通过 `bearbot.prompt({role:"member", origin, text})` 向父会话发送非阻塞消息，返回确认文本，不等待父会话回复。
+  - **宿主工具暴露**：ACP 模式不创建同进程 pi 会话、不继承父会话 active 工具、不补默认只读工具；`src/definitions.ts` 的 `resolveAcpHostToolsDetailed` 按定义 `tools` 加上按次 `extraTools` 的同一套选择器（精确名、`*`、`mcp:` 别名，与 pi 后端共用选择器展开与 `denyTools` 匹配逻辑）从父会话注册表解析，跳过并强制剔除 pi 内建 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit`/`powershell`（外部 ACP agent 自带）与 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`/`workflow_run`/`workflow_list`/`workflow_status`/`workflow_cancel`/`workflow_resume`，应用 `denyTools`，最后始终追加 `contact_supervisor`；未声明 `tools` 且未传 `extraTools` 时只暴露 `contact_supervisor`。未解析的选择器与 pi 模式一样报错。`contact_supervisor` 由宿主工具执行器实现：通过 `bearbot.prompt({role:"member", origin, text})` 向父会话发送非阻塞消息，返回确认文本，不等待父会话回复。
   - **ACP 协议实现（`src/acp.ts`、`src/acp-tools.ts`、`src/acp-mcp-bridge.mjs`）**：ACP v1 over stdio，换行分隔 JSON-RPC 2.0；`initialize` 声明 `clientCapabilities.fs/terminal` 均为 false（外部 ACP agent 自己处理文件与命令）并协商 `protocolVersion: 1`；`session/new`/`session/load`/`session/resume` 使用解析后的 `cwd` 与 `mcpServers`，agent 声明 `sessionCapabilities.systemPrompt` 时发送定义正文（`systemPromptMode: replace` 且声明 `mode.override` 用 override，否则 append），未声明时在 prompt 首部以 `<subagent-system-prompt>` 附带；`session/prompt` 以纯文本块发送任务，`session/update` 的 `agent_thought_chunk`/`agent_message_chunk`/`tool_call`/`tool_call_update` 映射为现有 `thinking`/`text`/`tool_start`/`tool_end` 事件并累加轮次与工具调用次数（`session/load` 与 `session/resume` 重放期间都忽略更新，避免重复统计/事件）；`session/request_permission` 在后台自动选择 `allow_once`（其次 `allow_always`），无允许选项或已取消时返回 `outcome: cancelled`；未知 agent→client 请求返回 `-32601`。进程退出、stdout 非 JSON 警告与 stderr 尾部捕获后进入失败错误（脱敏并截断）；stdout 单行超过 1MiB 时（无论是否带换行）丢弃该行并让挂起请求失败，避免无换行输出耗尽宿主内存；非 JSON stdout 警告先脱敏再做展示截断；握手请求默认 60s 超时，prompt 随运行超时/停止中止。`totalTokens` 在 ACP 运行中保持 0（稳定 ACP 不提供累计 token 数）；需要交互式 `authenticate` 的 agent 不支持后台认证，直接报错。
   - **宿主工具回调通道（ACP 原生 `mcpServers`）**：宿主工具只按 ACP v1 原生能力在每次 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 中声明。多个并发 ACP 运行共享同一个进程内本地回环 HTTP 服务（`127.0.0.1` 随机端口，按需启动并在最后一个运行注销后关闭；请求/头超时有界，超 4MiB 请求体返回 413 并断开），每次运行注册独立的 URL 路径 `/mcp/<runId>` 与随机 Bearer token（token 比较按 UTF-8 字节长度并容错 `timingSafeEqual`，未注册路径返回 404，token 不匹配返回 401）来路由并隔离各自的工具集，提供标准 MCP Streamable HTTP（`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`，通知返回 202）。`initialize` 返回 `agentCapabilities.mcpCapabilities.http: true` 时声明 `{type:"http", name:"bearbot-host", url:"http://127.0.0.1:<端口>/mcp/<runId>", headers:[{name:"Authorization", value:"Bearer <token>"}]}`；否则按规范回退到所有 ACP agent 必须支持的 stdio（SSE 已弃用，不使用），stdio 声明使用 `{name:"bearbot-host", command: process.execPath, args:[acp-mcp-bridge.mjs], env:[BEARBOT_ACP_MCP_URL, BEARBOT_ACP_MCP_TOKEN]}`（bridge 用 `node:http` 访问对应的 `/mcp/<runId>` 端点且不设置全局 fetch 默认 5 分钟超时，长耗时宿主工具按运行超时/取消控制）。宿主工具调用仍走父会话 `ctx.tools` 的 `execute`（signal 透传）并把文本/图片内容转成 MCP content，工具异常返回 `isError: true`。Claude Code ACP 与 Gemini CLI ACP 均通过 session 的 `mcpServers` 接受宿主提供的 stdio/http MCP 服务器；不支持动态 `mcpServers` 的旧 agent 需在其自身配置中预置服务器。
   - **元数据与恢复**：运行元数据新增可选 `backend: "pi" | "acp"` 与 `acpSessionId`（原子写入元数据；产物文件记录后端与 ACP 会话 id）。`subagent_resume` 校验后端一致；ACP 恢复每次都重新 `spawn` 外部命令并 `initialize`，然后按能力选择：声明 `sessionCapabilities.resume` 优先走 `session/resume`（重放更新被忽略），失败且当前 abort 未中止时若 `loadSession: true` 继续尝试 `session/load`（重放更新被忽略）；若能力不支持、上次未建立 ACP 会话，或恢复请求均失败，则回退新建 `session/new` 并发送 `fallback="fresh-session"` 的 `<subagent-resume>` 提示重述原任务与补充要求（失败原因脱敏后附在提示中）；前两者保留同一 `acpSessionId` 并在新进程里继续原会话，后者更新为新 `acpSessionId`。ACP agent 侧会话持久化由外部 agent 负责，宿主保存本地元数据与真实写入的占位 `.jsonl` 会话文件（仅含 session 头），因此仍可按 runId、sessionId 或该 `.jsonl` 路径定位。
@@ -1646,7 +1649,17 @@ gateway 通知 message
   - **只用 `bearbot.prompt()` 唤醒父会话**：子代理结束（成功、失败、超时）时扩展调用 `bearbot.prompt({role: "member", origin, text})` 发起普通 `kind="prompt"` 回合，排在 `bearbot-im` 现有派发队列中串行执行，绝不阻塞当前回合、绝不丢失结果。不得使用 `pi.sendMessage(..., {triggerTurn: true})`：那会以自定义消息（如 `subagent-notify`）启动一轮，`bearbot-im` 的 `claimRun` 会中止并记为“中止了不是由 bearbot-im 发起的一轮（自定义消息 …）”诊断，再靠旧 `subagent-bridge` 补救，造成重复与诊断噪音。新扩展完全不调用 `pi.sendMessage`/`triggerTurn`，因此这条诊断不会再出现；后续若增加需要父会话决策的唤醒，也必须走同一 `prompt()` 机制（或在 `bearbot-im` 明确认可的机制上扩展）。
   - **合并与路由**：`origin` 在派发时从最近一次 `bearbot.onTurnStart` 捕获并写入运行记录（恢复时沿用），没有来源时只有在 `[agent.env]` 显式配置 `BEARBOT_SUBAGENT_NOTIFY_ORIGIN` 时才使用该通知目标；两者都没有时不发往任何默认个人私聊，结果仍保存在产物与 Web UI（并记一次节流诊断说明缺少通知来源）。通知角色固定为 `member`（经过 classifier 保护，沿用旧 bridge 行为）。同一来源在 1.5s 窗口内完成/失败的多个子代理合并成一次通知，按 `runId:resumeCount` 去重；通知文本附摘要、统计、产物路径与（失败/超时/停止时的）`subagent_resume` 提示。通知发送失败用 `bearbot.diagnostic` 告警并按 60s 节流（吸收旧 bridge 的诊断节流）；上报 daemon 失败也按 60s 节流写 stderr，不影响运行。旧 `subagent-bridge` 的这些能力已全部被新扩展覆盖，部署新扩展后不再需要同时加载旧 bridge 或 pi-subagents。
 - **compaction 语义**：子代理会话由 `src/runner.ts` 使用 `DefaultResourceLoader({ noExtensions: true })` 创建，不加载 `bearbot-im` 等扩展，因此不会注册 `bearbot-im` 的 `session_before_compact` 钩子，压缩直接使用 pi 默认的单一任务提示，不套用 bearbot 的聊天状态快照提示；`extensions/shared/subagent-session.ts` 的 `subagent-` 前缀判定与 `extensions/bearbot-im/src/compaction.ts` 的 `shouldUseBearbotCompaction` 仅作为防御性兜底（若该钩子意外在子代理会话执行则返回 `undefined`），主聊天会话保持原提示。
-- **生命周期与安全**：`session_shutdown` 中止所有运行中的子代理，标记为 `stopped` 并保留会话/元数据供下次启动恢复，清理待发通知；主会话启动时把遗留的 `running` 记录收敛成 `stopped`。上报失败节流写入 stderr 不影响执行。子代理定义、运行元数据与会话文件仅对 agent 用户可读写；Web UI 侧通过既有会话认证、Origin/Cookie/CSRF 校验访问只读接口，不新增公开网络接口。
+- **生命周期与安全**：`session_shutdown` 中止所有运行中的子代理，标记为 `stopped` 并保留会话/元数据供下次启动恢复，清理待发通知；主会话启动时把遗留的 `running` 记录收敛成 `stopped`。上报失败节流写入 stderr 不影响执行。子代理定义、运行元数据与会话文件仅对 agent 用户可读写；Web UI 侧通过既有会话认证、Origin/Cookie/CSRF 校验访问只读接口，不新增公开网络接口。`bearbot-subagent` 同时监听 `pi.events` 上的 `bearbot-subagent:connect`（由 `extensions/shared/subagent-bridge.ts` 定义），向同进程内置扩展暴露带作用域隔离与可取消槽位队列的 `SubagentRuntimeApi`，并将 `workflow_run`、`workflow_list`、`workflow_status`、`workflow_cancel`、`workflow_resume` 列入 `FORBIDDEN_SUBAGENT_TOOLS`。
+
+### 7.13 原生多阶段工作流（`bearbot-workflow` 扩展）
+
+`extensions/bearbot-workflow/` 是 bearbot 一方的内置 pi 扩展，随主 agent 通过 `AgentArgs` 与 `TrialArgs` 的 `-e /opt/bearbot/extensions/bearbot-workflow`（排在 `bearbot-subagent` 之后）加载，并通过 `resources_discover` 暴露自带技能 `/opt/bearbot/skills/bearbot-workflow`；试运行中注册工具但拒绝启动、取消与恢复。
+
+- **沙箱执行（`src/sandbox.ts`）**：基于生产依赖 `quickjs-wasi`（3.6.2，预编译共享单个 `WebAssembly.Module`），在独立 WASM 线性内存中执行模型提交的 JavaScript 异步函数体（上限 64 KiB），启动前先同步调用 `vm.compile` 做语法预检查。沙箱内禁用 `eval()` 与 `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` 构造函数动态求值、无隐式文件/网络/进程访问，内存默认上限 32 MiB、调用帧上限 256 KiB，通过 `interruptHandler` 对每次同步微任务切片施加 2000ms 执行时限以拦截死循环；等待子代理期间挂起在 QuickJS Promise 上不占用 CPU 与宿主事件循环。
+- **阶段与动态派生接口（`src/engine.ts`）**：注入全局只读对象 `wf`（`id`、`name`、`input`、`agents()`、`phase(name, [options], fn)`、`parseJson(text)`、`truncate(text, maxChars)`、`readArtifact(path, options?)`、`sleep(ms)`、`log(msg, data?)`）及轻量 `console`。禁止阶段嵌套，所有子代理派发均在阶段回调内通过 `p.spawn(spec)`、`p.start(spec)`、`p.spawnAll(specs, { concurrency?, failFast? })`、`p.resume(runId, options?)` 完成，脚本可依据前序阶段产出动态决定新派发或恢复的子代理列表。`wf.readArtifact` 仅允许读取本工作流已产生子代理的 `subagent-out/<runId>.md` 产物文件；注入沙箱的子代理 `summary` 超过 64 KiB 时截断并标注 `summaryTruncated: true`。
+- **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`，工作流内子代理写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配）。
+- **持久化、检查点恢复与产物（`src/store.ts`）**：运行状态原子写入 `<agentDir>/workflow-runs/<workflowId>.json`（0600）；终态将完整阶段报告写入 `<workspace>/workflow-out/<workflowId>.md`（0644，上限 512 KiB），完成、失败或超时时通过 `bearbot.prompt({ role: "member", origin, text })` 唤醒主会话（手动取消与 `session_shutdown` 不发通知）。`workflow_resume` 支持按已完成阶段检查点跳过执行并复用产出、传入修正后的 `script` 或通过 `fromPhase` 指定从某阶段重跑；`session_start` 将崩溃遗留的 `running` 工作流收敛为可恢复的 `cancelled`。
+- **事件上报与 Web UI**：通过 `POST /v1/workflows/event`（`agent.sock`）上报至 daemon `internal/workflow.Store`（保留最近 50 次运行、最多 500 条带递增 `seq` 事件），经 UI Hub 广播 `workflows` 与 `workflow:<id>` 主题，供 `/ctl/v1/workflows`、`/ctl/v1/workflows/{id}` 与 Web UI 「工作流」只读页面展示并与「子代理」页面双向跳转。
 
 ## 8. 扩展 API
 
@@ -1941,9 +1954,10 @@ agent 可以用 `sudo apt-get` 或 `sudo apt` 安装临时工具（第 13 节）
 
 - `bearbot-extension-dev`：pi 扩展文档位置（全局安装的 pi 包中的 `docs/`、`examples/`）、pi 如何发现扩展（跳过以 `.` 开头的条目）、pi 提供给扩展的 22 个模块、bearbot SDK 用法、写入位置与位置检查、扩展目录与 `package.json` 的写法、会让 agent 进程无法启动或退出的写法（工具同名、在扩展中调用 `process.exit`、留下未处理的 Promise 拒绝、与内置工具或内置扩展同名的工具与命令）、试运行中先检查 `trial` 再执行对外动作、检查与应用的流程、在 `AGENTS.md` 中登记扩展。
 - `bearbot-middleware`：第 8 节的中间件语义、第 7.2 节的处理过程、第 11 节的功能对应关系，以及完整的示例扩展。
+- `bearbot-workflow`：第 7.13 节的多阶段工作流编排指南，包含工具参数、QuickJS 沙箱约束、全局 `wf` 与阶段对象 `p` 的完整接口、返回结构、并发与配额规则、动态派发与审查修复循环范例、产物读取以及检查点恢复写法。
 - `bearbot-recovery`：只给 recovery 使用（第 10 节）：修复步骤、日志的读法、快照仓库的命令、报告的写法。
 
-agent 进程中的技能由 `bearbot-im` 的 `resources_discover` 交给 pi，有 `bearbot-extension-dev` 与 `bearbot-middleware` 两个目录（第 7.1 节）；pi 会加载给出的目录中的全部技能，所以不能给出整个 `/opt/bearbot/skills/`。recovery 用 `-ns --skill /opt/bearbot/skills/bearbot-recovery` 只加载 `bearbot-recovery`（第 10.2 节）。
+agent 进程中的技能由 `bearbot-im` 的 `resources_discover`（`bearbot-extension-dev`、`bearbot-middleware`）与 `bearbot-workflow` 的 `resources_discover`（`bearbot-workflow`）分别交给 pi（第 7.1、7.13 节）；pi 会加载给出的目录中的全部技能，所以不能给出整个 `/opt/bearbot/skills/`。recovery 用 `-ns --skill /opt/bearbot/skills/bearbot-recovery` 只加载 `bearbot-recovery`（第 10.2 节）。
 
 ### 9.2 流程
 
@@ -2418,7 +2432,7 @@ bearbot/
 │   │   │   ├── proto/                    api.go、handlers.go、http1.go、h2.go、request.go、response.go、upstream.go、ca.go、tlshello.go、compress.go 及测试
 │   │   │   ├── netfilter/                netfilter.go、origdst.go、ipv6.go、localaddr.go 及测试
 │   │   │   └── cli/                      vault 管理子命令（`bearbotd vault ...`），由 internal/cli 注册
-│   │   └── 其他包                        config、layout、proc、pirpc、state、wire、agent、gateway、check、incident、recovery、snapshot、rollback、classifierturn、subagent 与 testenv（第 5.1 节）
+│   │   └── 其他包                        config、layout、proc、pirpc、state、wire、agent、gateway、check、incident、recovery、snapshot、rollback、classifierturn、subagent、workflow 与 testenv（第 5.1 节）
 │   └── e2e/                              端到端测试：真实的 bearbotd、gateway、pi、git、uv、npm（第 16 节），含 vault_cli_test.go
 ├── gateway/
 │   ├── package.json  tsconfig.json  tsconfig.test.json  drizzle.config.ts  vitest.config.ts
@@ -2465,7 +2479,11 @@ bearbot/
 │   │   ├── src/definitions.ts  src/runner.ts  src/report.ts  src/resume.ts
 │   │   ├── src/acp.ts  src/acp-tools.ts  src/acp-mcp-bridge.mjs   外部 ACP agent 后端与宿主工具回调
 │   │   └── test/                         vitest：定义解析、工具解析、会话标识、通知文本、mock ACP agent 集成（含 review/修复回环、超时/停止/恢复）
-│   └── shared/subagent-session.ts        子代理会话 id 判定（runner 与 compaction 防御性兜底共用）
+│   ├── bearbot-workflow/
+│   │   ├── package.json  index.ts
+│   │   ├── src/sandbox.ts  src/engine.ts  src/store.ts  src/report.ts
+│   │   └── test/                         vitest：QuickJS 沙箱编排、动态子代理派发、检查点恢复、取消与真实 pi RPC 集成
+│   └── shared/                           subagent-session.ts（子代理会话 id 判定）与 subagent-bridge.ts（跨扩展子代理运行时桥接协议）
 ├── sdk/index.ts                          第 8.2 节
 ├── recovery-profile/settings.json        第 10.1 节
 └── skills/                               第 9.1 节

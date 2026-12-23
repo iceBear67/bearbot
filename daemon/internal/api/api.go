@@ -24,6 +24,7 @@ import (
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
+	"bearbot/daemon/internal/workflow"
 )
 
 type Server struct {
@@ -34,6 +35,7 @@ type Server struct {
 	Live         *telemetry.LiveState
 	RecoveryLive *RecoveryLiveTracker
 	Subagents    *subagent.Store
+	Workflows    *workflow.Store
 	Sysmon       *sysmon.Monitor
 	UIHub        *ui.Hub
 	UIAuth       *ui.AuthManager

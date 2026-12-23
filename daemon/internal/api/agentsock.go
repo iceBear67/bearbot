@@ -12,6 +12,7 @@ import (
 	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/wire"
+	"bearbot/daemon/internal/workflow"
 )
 
 var (
@@ -197,6 +198,23 @@ func (s *Server) AgentHandler() http.Handler {
 		if s.UIHub != nil {
 			s.UIHub.Publish("subagents", map[string]any{"kind": "update", "run": summary})
 			s.UIHub.Publish("subagent:"+ev.RunID, map[string]any{"kind": "event", "event": ev})
+		}
+		return map[string]bool{"ok": true}, nil
+	}))
+	mux.HandleFunc("POST /v1/workflows/event", gateJSON(s, agentOnly, func(_ int, ev workflow.Event) (any, error) {
+		if !workflow.ValidID(ev.WorkflowID) {
+			return nil, badRequest("workflowId 不合法")
+		}
+		summary, ok := s.Workflows.Apply(ev)
+		if !ok {
+			return nil, badRequest("无法应用工作流事件：%s %s", ev.WorkflowID, ev.Kind)
+		}
+		if run, found := s.Workflows.Get(ev.WorkflowID); found && len(run.Events) > 0 {
+			ev = run.Events[len(run.Events)-1]
+		}
+		if s.UIHub != nil {
+			s.UIHub.Publish("workflows", map[string]any{"kind": "update", "run": summary})
+			s.UIHub.Publish("workflow:"+ev.WorkflowID, map[string]any{"kind": "event", "event": ev})
 		}
 		return map[string]bool{"ok": true}, nil
 	}))

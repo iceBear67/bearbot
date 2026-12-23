@@ -57,6 +57,7 @@ func TestProductionPaths(t *testing.T) {
 		"BearbotIMExt":            "/opt/bearbot/extensions/bearbot-im",
 		"BearbotTelemetryExt":     "/opt/bearbot/extensions/bearbot-telemetry",
 		"BearbotSubagentExt":      "/opt/bearbot/extensions/bearbot-subagent",
+		"BearbotWorkflowExt":      "/opt/bearbot/extensions/bearbot-workflow",
 		"BearbotTaskMonitorExt":   "/opt/bearbot/extensions/bearbot-task-monitor",
 		"RecoveryExt":             "/opt/bearbot/extensions/bearbot-recovery",
 		"SDKFile":                 "/opt/bearbot/sdk/index.ts",
@@ -109,7 +110,7 @@ func TestProductionPaths(t *testing.T) {
 		"GatewayCtlSock": p.GatewayCtlSock, "AgentSock": p.AgentSock, "AdminSock": p.AdminSock,
 		"VaultCtlSock": p.VaultCtlSock, "UICtlSock": p.UICtlSock, "GatewayConfig": p.GatewayConfig, "RecoveryAgentDir": p.RecoveryAgentDir,
 		"VaultDir": p.VaultDir, "VaultCADir": p.VaultCADir, "InstallDir": p.InstallDir,
-		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "BearbotSubagentExt": p.BearbotSubagentExt, "BearbotTaskMonitorExt": p.BearbotTaskMonitorExt, "RecoveryExt": p.RecoveryExt,
+		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "BearbotSubagentExt": p.BearbotSubagentExt, "BearbotWorkflowExt": p.BearbotWorkflowExt, "BearbotTaskMonitorExt": p.BearbotTaskMonitorExt, "RecoveryExt": p.RecoveryExt,
 		"SDKFile": p.SDKFile, "SkillsDir": p.SkillsDir, "RecoverySkill": p.RecoverySkill,
 		"RecoveryProfileTemplate": p.RecoveryProfileTemplate, "Tsc": p.Tsc, "ToolchainTypes": p.ToolchainTypes,
 		"PiBin": p.PiBin, "PiPackage": p.PiPackage, "Python": p.Python, "Uv": p.Uv, "VaultBin": p.VaultBin, "UIBin": p.UIBin,
@@ -240,10 +241,10 @@ func TestAgentEnvAndArgs(t *testing.T) {
 	if got := strings.Join(p.GatewayEnv(cfg), " "); got != "PATH=/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin HOME=/bearbot/profile/bearbot/gateway NODE_ENV=production TZ=Asia/Shanghai LANG=zh_CN.UTF-8 GW_A=a GW_B=b" {
 		t.Errorf("GatewayEnv = %q", got)
 	}
-	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-telemetry -e /opt/bearbot/extensions/bearbot-subagent -e /opt/bearbot/extensions/bearbot-task-monitor" {
+	if got := strings.Join(p.AgentArgs("bearbot-20261027083000-1a2b3c4d"), " "); got != "--mode rpc --session-id bearbot-20261027083000-1a2b3c4d --session-dir /bearbot/profile/agent/sessions/--bearbot-workspace-- --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-telemetry -e /opt/bearbot/extensions/bearbot-subagent -e /opt/bearbot/extensions/bearbot-workflow -e /opt/bearbot/extensions/bearbot-task-monitor" {
 		t.Errorf("AgentArgs = %q", got)
 	}
-	if got := strings.Join(p.TrialArgs(), " "); got != "--mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-subagent" {
+	if got := strings.Join(p.TrialArgs(), " "); got != "--mode rpc --no-session --tools +grep,+find,+ls -e /opt/bearbot/extensions/bearbot-im -e /opt/bearbot/extensions/bearbot-subagent -e /opt/bearbot/extensions/bearbot-workflow" {
 		t.Errorf("TrialArgs = %q", got)
 	}
 	if got := strings.Join(p.RecoveryArgs("inc-20261027083000"), " "); got != "--mode rpc -ne -e /opt/bearbot/extensions/bearbot-recovery --tools +grep,+find,+ls -ns --skill /opt/bearbot/skills/bearbot-recovery -np -nc -na --session-dir /bearbot/profile/bearbot/recovery-sessions --session-id inc-20261027083000" {

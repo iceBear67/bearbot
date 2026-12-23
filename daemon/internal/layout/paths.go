@@ -44,6 +44,7 @@ type Paths struct {
 	BearbotIMExt            string `rel:"/opt/bearbot/extensions/bearbot-im"`
 	BearbotTelemetryExt     string `rel:"/opt/bearbot/extensions/bearbot-telemetry"`
 	BearbotSubagentExt      string `rel:"/opt/bearbot/extensions/bearbot-subagent"`
+	BearbotWorkflowExt      string `rel:"/opt/bearbot/extensions/bearbot-workflow"`
 	BearbotTaskMonitorExt   string `rel:"/opt/bearbot/extensions/bearbot-task-monitor"`
 	RecoveryExt             string `rel:"/opt/bearbot/extensions/bearbot-recovery"`
 	SDKFile                 string `rel:"/opt/bearbot/sdk/index.ts"`

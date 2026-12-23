@@ -90,6 +90,8 @@ function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
   if (event.resumable !== undefined) next.resumable = event.resumable;
   if (event.timeoutMs !== undefined) next.timeoutMs = event.timeoutMs;
+  if (event.workflowId !== undefined) next.workflowId = event.workflowId;
+  if (event.workflowPhase !== undefined) next.workflowPhase = event.workflowPhase;
   if (event.turns !== undefined) next.turns = event.turns;
   if (event.toolCalls !== undefined) next.toolCalls = event.toolCalls;
   if (event.totalTokens !== undefined) next.totalTokens = event.totalTokens;
@@ -187,10 +189,20 @@ function computeAfterSeq(run: SubagentRun | null, id: string): number | null {
   return tailStreaming ? Math.max(0, maxSeq - 1) : maxSeq;
 }
 
-export const SubagentsPage: React.FC = () => {
+interface SubagentsPageProps {
+  initialRunId?: string | null;
+  onConsumedInitial?: () => void;
+  onOpenWorkflow?: (workflowId: string) => void;
+}
+
+export const SubagentsPage: React.FC<SubagentsPageProps> = ({
+  initialRunId,
+  onConsumedInitial,
+  onOpenWorkflow,
+}) => {
   const nowMs = useNowTick(1000);
   const [runs, setRuns] = useState<SubagentSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialRunId ?? null);
   const [detail, setDetail] = useState<SubagentRun | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -244,6 +256,13 @@ export const SubagentsPage: React.FC = () => {
       if (!silent && reqId === loadReqIdRef.current) setLoadingDetail(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (initialRunId) {
+      setSelectedId(initialRunId);
+      onConsumedInitial?.();
+    }
+  }, [initialRunId, onConsumedInitial]);
 
   useEffect(() => {
     void loadList();
@@ -456,6 +475,11 @@ export const SubagentsPage: React.FC = () => {
                         </span>
                       )}
                       {(run.resumeCount ?? 0) > 0 && <span>恢复 {run.resumeCount} 次</span>}
+                      {run.workflowId && (
+                        <span className="rounded-full bg-md-primary-container px-2 py-0.5 font-mono text-md-on-primary-container">
+                          工作流 {run.workflowPhase ? `· ${run.workflowPhase}` : ""}
+                        </span>
+                      )}
                       <span>{run.turns} 轮</span>
                       <span>{run.toolCalls} 工具</span>
                       <span>{formatNumber(run.totalTokens)} tokens</span>
@@ -488,6 +512,15 @@ export const SubagentsPage: React.FC = () => {
               <span>轮次：{selected.turns}</span>
               <span>工具调用：{selected.toolCalls}</span>
               <span>Tokens：{formatNumber(selected.totalTokens)}</span>
+              {selected.workflowId && (
+                <button
+                  type="button"
+                  onClick={() => onOpenWorkflow?.(selected.workflowId!)}
+                  className="inline-flex items-center gap-1 rounded-full bg-md-primary-container px-2.5 py-0.5 font-mono text-md-on-primary-container transition hover:opacity-85"
+                >
+                  工作流：{selected.workflowId}{selected.workflowPhase ? ` / ${selected.workflowPhase}` : ""}
+                </button>
+              )}
               {selected.currentTool && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2 py-0.5 font-mono text-md-on-warning-container">
                   <Loader2 className="h-3 w-3 animate-spin" />

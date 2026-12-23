@@ -75,8 +75,12 @@ export interface SubagentRunInit {
   deps: SubagentRunDeps;
   reporter: SubagentReporter;
   onComplete: (completion: SubagentCompletion) => void;
+  /** 无论是否触发主会话通知，每次运行进入终态都会调用一次（供工作流编排器收集结果）。 */
+  onFinished?: ((completion: SubagentCompletion) => void) | null;
   onSettled?: ((runId: string) => void) | null;
   timeoutMs: number;
+  /** 所属工作流上下文（可选，仅由 bearbot-workflow 传入）。 */
+  workflow?: { id: string; phase: string };
   /** 恢复已有运行时提供原记录、打开的会话管理器与继续指令；新运行不传。 */
   resumeRecord?: RunRecord;
   sessionManager?: SessionManager;
@@ -193,6 +197,7 @@ export function writeRunArtifact(
     `- 恢复次数：${record.resumeCount}`,
     `- 会话：${record.sessionId}（${record.sessionFile}）`,
     ...(record.acpSessionId ? [`- ACP 会话：${record.acpSessionId}`] : []),
+    ...(record.workflowId ? [`- 所属工作流：${record.workflowId}${record.workflowPhase ? `（阶段：${record.workflowPhase}）` : ""}`] : []),
     "",
     "## 任务",
     "",
@@ -247,7 +252,10 @@ export class SubagentRun {
   private readonly deps: SubagentRunDeps;
   private readonly reporter: SubagentReporter;
   private readonly onComplete: (completion: SubagentCompletion) => void;
+  private readonly onFinished: ((completion: SubagentCompletion) => void) | null;
   private readonly onSettled: ((runId: string) => void) | null;
+  private readonly workflowId: string | null;
+  private readonly workflowPhase: string | null;
   private readonly sessionManager: SessionManager | null;
   private readonly promptText: string;
   private readonly resumeRecord: RunRecord | null;
@@ -275,7 +283,10 @@ export class SubagentRun {
     this.deps = init.deps;
     this.reporter = init.reporter;
     this.onComplete = init.onComplete;
+    this.onFinished = init.onFinished ?? null;
     this.onSettled = init.onSettled ?? null;
+    this.workflowId = init.workflow?.id ?? init.resumeRecord?.workflowId ?? null;
+    this.workflowPhase = init.workflow?.phase ?? init.resumeRecord?.workflowPhase ?? null;
     this.timeoutMs = init.timeoutMs;
     this.resumeRecord = init.resumeRecord ?? null;
     this.resumeInstruction = init.resumeInstruction?.trim() ?? null;
@@ -424,6 +435,8 @@ export class SubagentRun {
       turns: this.turns,
       toolCalls: this.toolCalls,
       totalTokens: this.totalTokens,
+      ...(this.workflowId ? { workflowId: this.workflowId } : {}),
+      ...(this.workflowPhase ? { workflowPhase: this.workflowPhase } : {}),
       ...fields,
     };
   }
@@ -448,6 +461,8 @@ export class SubagentRun {
       artifactPath: artifactRelativePath(this.runId),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
       ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
+      ...(this.workflowId ? { workflowId: this.workflowId } : {}),
+      ...(this.workflowPhase ? { workflowPhase: this.workflowPhase } : {}),
       ...patch,
     };
   }
@@ -513,8 +528,7 @@ export class SubagentRun {
       ...(info.error === undefined ? {} : { error: info.error }),
     }));
     this.onSettled?.(this.runId);
-    if (info.notify === false || this.disposed) return;
-    this.onComplete({
+    const completion: SubagentCompletion = {
       runId: this.runId,
       sessionId: this.sessionId,
       sessionFile: this.sessionFile,
@@ -531,7 +545,10 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       resumable,
       timeoutMs: this.timeoutMs,
-    });
+    };
+    this.onFinished?.(completion);
+    if (info.notify === false || this.disposed) return;
+    this.onComplete(completion);
   }
 }
 

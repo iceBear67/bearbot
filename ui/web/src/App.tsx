@@ -14,12 +14,14 @@ import { SecretsPage } from "./pages/SecretsPage";
 import { SessionPage } from "./pages/SessionPage";
 import { SubagentsPage } from "./pages/SubagentsPage";
 import { ThreadsPage } from "./pages/ThreadsPage";
+import { WorkflowsPage } from "./pages/WorkflowsPage";
 
 const VALID_PAGES: PageId[] = [
   "overview",
   "threads",
   "session",
   "subagents",
+  "workflows",
   "secrets",
   "logs",
   "incidents",
@@ -35,6 +37,8 @@ export const App: React.FC = () => {
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [me, setMe] = useState<AuthMe | null>(null);
   const [page, setPage] = useState<PageId>(pageFromLocation);
+  const [targetSubagentId, setTargetSubagentId] = useState<string | null>(null);
+  const [targetWorkflowId, setTargetWorkflowId] = useState<string | null>(null);
   const [agentState, setAgentState] = useState("starting");
   const [bootErr, setBootErr] = useState<string | null>(null);
   const wsStatus = useWSStatus();
@@ -164,7 +168,26 @@ export const App: React.FC = () => {
       {page === "overview" && <OverviewPage onAgentState={setAgentState} />}
       {page === "threads" && <ThreadsPage />}
       {page === "session" && <SessionPage />}
-      {page === "subagents" && <SubagentsPage />}
+      {page === "subagents" && (
+        <SubagentsPage
+          initialRunId={targetSubagentId}
+          onConsumedInitial={() => setTargetSubagentId(null)}
+          onOpenWorkflow={(workflowId) => {
+            setTargetWorkflowId(workflowId);
+            navigate("workflows");
+          }}
+        />
+      )}
+      {page === "workflows" && (
+        <WorkflowsPage
+          initialWorkflowId={targetWorkflowId}
+          onConsumedInitial={() => setTargetWorkflowId(null)}
+          onOpenSubagent={(runId) => {
+            setTargetSubagentId(runId);
+            navigate("subagents");
+          }}
+        />
+      )}
       {page === "secrets" && <SecretsPage />}
       {page === "logs" && <AuditLogsPage />}
       {page === "incidents" && <IncidentsPage />}

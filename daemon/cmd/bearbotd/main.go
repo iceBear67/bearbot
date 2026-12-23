@@ -36,6 +36,7 @@ import (
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/vault/proto"
 	"bearbot/daemon/internal/wire"
+	"bearbot/daemon/internal/workflow"
 )
 
 type globals struct {
@@ -269,6 +270,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 		liveState    *telemetry.LiveState
 		recoveryLive *api.RecoveryLiveTracker
 		subagents    = subagent.NewStore()
+		workflows    = workflow.NewStore()
 		uiHub        *ui.Hub
 		uiAuthStore  *ui.AuthStore
 		uiAuthMgr    *ui.AuthManager
@@ -402,7 +404,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 
 	server := &api.Server{
 		Sup: sup, Gateway: gw, Vault: vaultRt,
-		Telemetry: telStore, Live: liveState, RecoveryLive: recoveryLive, Subagents: subagents, Sysmon: mon,
+		Telemetry: telStore, Live: liveState, RecoveryLive: recoveryLive, Subagents: subagents, Workflows: workflows, Sysmon: mon,
 		UIHub: uiHub, UIAuth: uiAuthMgr, UIRuntime: uiRt,
 		Users: users, Paths: paths, Config: cfg,
 		Log: log.With("component", "api"), DaemonLog: daemonLog, Ctx: baseCtx,

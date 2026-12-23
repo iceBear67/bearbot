@@ -1,0 +1,248 @@
+---
+name: bearbot-workflow
+description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编写多阶段 JavaScript 编排脚本协调后台子代理时使用。说明工具参数、QuickJS 沙箱约束、全局对象 wf 与阶段对象 p 的完整接口、返回结构、并发与配额规则、动态派发与审查修复循环范例、产物读取以及检查点恢复写法。
+---
+
+# bearbot 多阶段工作流编排
+
+`bearbot-workflow` 是 bearbot 内置扩展，允许主会话通过 `workflow_run` 提交一段 JavaScript 编排脚本，在独立的 QuickJS WASM 沙箱中按阶段调度 `bearbot-subagent` 的后台子代理。
+
+## 1. 适用场景与基本流程
+
+- **适用场景**：需要分阶段推进任务、依据前序子代理输出动态决定后续派发数量与内容、按受控并发度批量执行子代理、执行审查与修复循环，或希望中途失败后从已完成阶段检查点恢复。
+- **单次任务直接用 `subagent`**：只需要派发单个独立后台任务时，直接调用 `subagent`，无需套一层工作流。
+- **标准步骤**：
+  1. 先调用 `subagent_list` 确认当前可用的子代理定义名称（`agent` 字段必须匹配已加载定义）。
+  2. 调用 `workflow_run` 提交编排脚本。调用阶段会同步检查脚本大小与 JavaScript 语法，通过后立即返回 `workflowId` 并在后台执行。
+  3. **不要轮询等待**：不要反复调用 `workflow_status`、`workflow_list` 或 `sleep` 等待结束。工作流进入完成、失败或超时终态时，会把完整报告写入工作区 `workflow-out/<workflowId>.md`，并以 `kind="prompt"`（`role="member"`）回合自动唤醒主会话。
+  4. 中途按需查询进度用 `workflow_status` / `workflow_list`，人工中止用 `workflow_cancel`（取消时同步停止关联子代理且不发送完成通知），中断后继续用 `workflow_resume`。
+
+## 2. 工具清单与参数
+
+| 工具 | 用途 | 关键参数 |
+|---|---|---|
+| `workflow_run` | 启动新工作流 | `name`（必填，1–80 字符）、`script`（必填，JS 异步函数体）、`input?`（可 JSON 序列化初始输入）、`timeoutMs?`（总超时毫秒，默认 5 小时 `18000000`）、`maxSubagents?`（默认 32，硬上限 64）、`maxConcurrency?`（默认 4，不超过全局子代理并发上限） |
+| `workflow_list` | 列出运行中与最近保留的最多 20 条工作流 | 无 |
+| `workflow_status` | 查看单个工作流的阶段明细、关联子代理、最近日志、错误与产物路径 | `workflowId` |
+| `workflow_cancel` | 取消运行中的工作流并停止其运行中及排队中的子代理 | `workflowId`、`reason?` |
+| `workflow_resume` | 基于已完成阶段检查点恢复失败、超时或已取消的工作流 | `workflowId`、`script?`（可选修正后的新脚本）、`fromPhase?`（清除该阶段及之后检查点并从该阶段重跑）、`timeoutMs?` |
+
+子代理会话内禁止调用以上全部工具，不能递归启动或操作工作流。
+
+## 3. 沙箱运行时与约束
+
+- **执行形式**：`script` 按 `(async () => { <script> })()` 包裹并以严格模式运行，支持顶层 `await` 与 `return`。
+- **资源限制**：
+  - 脚本源码上限 `64 KiB`。
+  - 沙箱内存上限 `32 MiB`，调用帧空间上限 `256 KiB`。
+  - 单次同步执行切片上限 `2000 ms`，死循环或长时间纯同步计算会被中断；等待子代理或 `wf.sleep` 期间挂起在 Promise 上，不计入同步切片耗时。
+- **隔离限制**：
+  - 禁用 `eval()` 以及 `Function`、`AsyncFunction`、`GeneratorFunction`、`AsyncGeneratorFunction` 构造函数动态求值。
+  - 没有文件系统、网络、环境变量、子进程或 Node 全局对象，只暴露 `wf` 与轻量 `console`。
+- **数据体积与序列化**：
+  - 每个 `wf.phase(...)` 的返回值以及整个脚本最终 `return` 值都必须可 JSON 序列化，且序列化后不超过 `256 KiB`。
+  - 返回给沙箱的子代理 `summary` 超过 `64 KiB` 时会保留尾部并截断，同时标记 `summaryTruncated: true`；完整内容可通过 `wf.readArtifact(result.artifactPath)` 分段读取。
+- **阶段规则**：
+  - 所有子代理派发与恢复必须在 `wf.phase(...)` 回调内完成。
+  - 禁止在阶段内部嵌套调用 `wf.phase(...)`。
+
+## 4. `wf` 与阶段对象 `p` 接口参考
+
+### 全局只读对象 `wf`
+
+| 属性 / 方法 | 说明 |
+|---|---|
+| `wf.id` | 当前工作流 ID（`wf-...`） |
+| `wf.name` | 工作流名称 |
+| `wf.input` | `workflow_run` 传入的初始输入（未传时为 `null`） |
+| `await wf.agents()` | 返回当前可用子代理定义公开摘要数组（`name`、`description`、`transport`、`tools`、`denyTools`、`timeoutMs` 等） |
+| `await wf.phase(name, [options], async (p) => { ... })` | 执行一个命名阶段并保存检查点。`options` 可选 `{ timeoutMs?, maxSubagents? }`。同名阶段多次执行时，阶段键 `p.key` 自动编号为 `name`、`name#2`、`name#3`…… |
+| `wf.parseJson(text)` | 从纯 JSON、Markdown 代码块（` ```json ... ``` `）或混排文本中提取并解析 JSON，失败抛出错误 |
+| `wf.truncate(text, maxChars)` | 按字符数截断文本，便于控制传给下一阶段子代理的上下文长度 |
+| `await wf.readArtifact(artifactPath, { offset?, maxBytes? })` | 分段读取本工作流已产生子代理的产物文件（`subagent-out/<runId>.md`），返回 `{ content, truncated }`；单次 `maxBytes` 默认 `64 KiB`、上限 `128 KiB`；拒绝读取非本工作流子代理产物路径 |
+| `await wf.sleep(ms)` | 等待指定毫秒（`0` 到 `60000`），工作流取消时会立即中断 |
+| `wf.log(message, data?)` | 写入工作流日志并上报 Web UI（`console.log` / `console.warn` / `console.error` 也会记入工作流日志） |
+
+### 阶段对象 `p`
+
+| 属性 / 方法 | 说明 |
+|---|---|
+| `p.name` | 阶段名称 |
+| `p.key` | 阶段检查点键（首次出现等于 `p.name`，重复出现为 `${p.name}#2` 等） |
+| `p.index` | 当前阶段序号（从 `0` 开始） |
+| `p.previousRuns` | 仅在恢复未完成阶段时非空：上次该阶段已运行的子代理快照数组（含 `runId`、`agent`、`label`、`status`、`artifactPath`、`summaryPreview`、`error`、`resumable`、`turns`、`toolCalls`、`totalTokens`、`resumeCount`） |
+| `await p.spawn(spec)` | 派发单个子代理并等待结束，返回 `SubagentResult` |
+| `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
+| `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
+| `await p.resume(runId, { instruction?, timeoutMs?, allowFailure? })` | 恢复本工作流先前未完成（`failed`、`timed_out`、`stopped`）的子代理并等待结束，不能操作其他工作流或独立派发的子代理 |
+| `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
+
+### `spec` 与 `SubagentResult` 结构
+
+`p.spawn`、`p.start`、`p.spawnAll` 的单项参数 `spec`：
+
+```js
+{
+  agent: "coder",            // 必填：subagent_list 中的定义名
+  task: "完整独立的任务说明",   // 必填：子代理不继承主会话上下文，需给出必要文件路径与要求
+  label: "module-a",         // 可选：在 Web UI 与报告中标识该子代理
+  timeoutMs: 600000,         // 可选：覆盖本次子代理超时（毫秒）
+  extraTools: ["mcp:docs"],  // 可选：按次追加允许工具，仍受定义 denyTools 与禁止工具约束
+  allowFailure: false        // 可选：默认 false（子代理未 completed 时抛错）；设为 true 时返回 ok: false 的结果对象供脚本自行分支处理
+}
+```
+
+`SubagentResult` 返回对象字段：
+
+```js
+{
+  ok: true,                  // status === "completed" 时为 true
+  runId: "sa-...",
+  agent: "coder",
+  label: "module-a",
+  status: "completed",       // "completed" | "failed" | "timed_out" | "stopped"
+  summary: "...",            // 子代理最终输出（超过 64 KiB 时截断尾部）
+  summaryTruncated: false,   // 为 true 时可调用 wf.readArtifact(artifactPath) 读取完整内容
+  error: undefined,          // 失败、超时或停止时的错误说明
+  artifactPath: "subagent-out/sa-....md",
+  resumable: false,          // 失败、超时或停止时为 true，可交给 p.resume(runId)
+  turns: 4,
+  toolCalls: 12,
+  totalTokens: 18500,
+  resumeCount: 0
+}
+```
+
+### 并发与配额
+
+- 工作流内部子代理共享 `bearbot-subagent` 的全局并发槽位（默认 `8`，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，硬上限 `32`）。全局槽位满时，工作流子代理会进入先进先出队列等待，并在阶段超时或工作流取消时退出排队。
+- 单个工作流同时运行的子代理受 `maxConcurrency`（默认 `4`）限制，总派发次数受 `maxSubagents`（默认 `32`，硬上限 `64`）限制，单阶段可用 `{ maxSubagents }` 进一步收紧。
+- 主会话同时运行的工作流数量默认上限为 `4`（环境变量 `BEARBOT_WORKFLOW_MAX_RUNS` 可配，硬上限 `16`）。
+
+## 5. 编排范例
+
+### 范例 A：规划阶段 → 动态批量扇出 → 汇总验证
+
+```js
+// 阶段 1：让规划子代理产出结构化 JSON 任务清单
+const plan = await wf.phase("plan", async (p) => {
+  const res = await p.spawn({
+    agent: "researcher",
+    label: "planner",
+    task: [
+      `目标：${wf.input.goal}`,
+      "请梳理需要独立修改的模块清单，最后只输出一个 JSON 代码块：",
+      '{"tasks": [{"id": "mod-a", "files": ["src/a.ts"], "instruction": "..."}]}',
+    ].join("\n"),
+  });
+  const parsed = wf.parseJson(res.summary);
+  if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+    throw new Error("规划结果缺少非空 tasks 数组");
+  }
+  return parsed;
+});
+
+// 阶段 2：按规划结果动态扇出，受控并发执行
+const impl = await wf.phase("implement", { maxSubagents: 12 }, async (p) => {
+  const results = await p.spawnAll(
+    plan.tasks.map((t) => ({
+      agent: "coder",
+      label: t.id,
+      task: `模块 ${t.id}，涉及文件：${t.files.join(", ")}\n要求：${t.instruction}`,
+      allowFailure: true,
+    })),
+    { concurrency: 3 },
+  );
+  return results.map((r) => ({
+    label: r.label,
+    runId: r.runId,
+    ok: r.ok,
+    status: r.status,
+    artifactPath: r.artifactPath,
+    summary: wf.truncate(r.summary, 1500),
+    error: r.error,
+  }));
+});
+
+// 阶段 3：针对失败项尝试恢复，随后统一审查
+const verify = await wf.phase("verify", async (p) => {
+  const retried = [];
+  for (const item of impl) {
+    if (!item.ok) {
+      p.log("恢复失败子代理", { label: item.label, runId: item.runId });
+      const recovered = await p.resume(item.runId, {
+        instruction: "请检查上次失败原因并完成剩余改动与测试。",
+      });
+      retried.push({ label: item.label, runId: recovered.runId, ok: recovered.ok });
+    }
+  }
+  const review = await p.spawn({
+    agent: "reviewer",
+    label: "final-review",
+    task: `请检查全部模块改动并运行测试。实现摘要：\n${JSON.stringify(impl, null, 2)}`,
+  });
+  let reviewText = review.summary;
+  if (review.summaryTruncated) {
+    const full = await wf.readArtifact(review.artifactPath, { maxBytes: 128 * 1024 });
+    reviewText = full.content;
+  }
+  return { retried, reviewSummary: wf.truncate(reviewText, 4000) };
+});
+
+return { taskCount: plan.tasks.length, impl, verify };
+```
+
+### 范例 B：审查与修复循环
+
+同名阶段在循环中会自动生成独立检查点键（`review`、`review#2`、`fix`、`fix#2`），中途中断后恢复不会丢失先前轮次的检查点：
+
+```js
+let lastReport = null;
+for (let round = 1; round <= 3; round++) {
+  const review = await wf.phase("review", async (p) => {
+    const r = await p.spawn({
+      agent: "reviewer",
+      label: `review-r${round}`,
+      task: '检查工作区当前改动并输出 JSON：{"passed": true/false, "issues": ["..."]}',
+    });
+    return wf.parseJson(r.summary);
+  });
+  lastReport = review;
+  if (review.passed) {
+    return { passed: true, rounds: round, report: review };
+  }
+  if (round < 3) {
+    await wf.phase("fix", async (p) => {
+      const r = await p.spawn({
+        agent: "coder",
+        label: `fix-r${round}`,
+        task: `请逐项修复以下审查问题并验证：\n${review.issues.join("\n")}`,
+      });
+      return { runId: r.runId, summary: wf.truncate(r.summary, 2000) };
+    });
+  }
+}
+return { passed: false, rounds: 3, report: lastReport };
+```
+
+### 范例 C：使用 `p.start` 并发启动并按需引导或停止
+
+```js
+return await wf.phase("explore", async (p) => {
+  const a = await p.start({ agent: "researcher", label: "path-a", task: "调研方案 A", allowFailure: true });
+  const b = await p.start({ agent: "researcher", label: "path-b", task: "调研方案 B", allowFailure: true });
+  await a.steer("补充给出兼容性与迁移成本评估");
+  const [resA, resB] = await Promise.all([a.wait(), b.wait()]);
+  return {
+    a: { ok: resA.ok, summary: wf.truncate(resA.summary, 2000) },
+    b: { ok: resB.ok, summary: wf.truncate(resB.summary, 2000) },
+  };
+});
+```
+
+## 6. 检查点与恢复写法约定
+
+- **保持阶段产出精简且自包含**：恢复工作流时，已完成阶段不会重新执行回调函数，直接返回上次保存的阶段产出。后续阶段依赖的全部信息应通过前序 `wf.phase(...)` 的返回值传递，避免把关键状态只留在阶段回调函数内部副作用里。
+- **利用 `p.previousRuns` 避免重复劳动**：某个阶段执行到一半失败或被取消，恢复进入该阶段时可通过 `p.previousRuns` 看到上次该阶段已经完成的子代理与可恢复子代理，对 `resumable === true` 的条目可调用 `p.resume(run.runId)` 接续。
+- **修改脚本或指定重跑起点**：如果原脚本逻辑有误，调用 `workflow_resume` 时传入修正后的 `script`；如果某个已完成阶段的产出需要重新生成，同时传入 `fromPhase`（填阶段名或阶段键，例如 `"implement"` 或 `"review#2"`），引擎会清除该阶段及之后的检查点并从此处继续执行。
+- **产物与排查**：完整阶段产出、关联子代理链接、错误与日志统一保存在工作区 `workflow-out/<workflowId>.md`；管理员也可在 Web UI 的「工作流」页面查看实时阶段时间线并跳转到对应子代理详情。

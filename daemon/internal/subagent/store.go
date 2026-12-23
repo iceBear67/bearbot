@@ -63,6 +63,8 @@ type Event struct {
 	ResumeCount   int    `json:"resumeCount,omitempty"`
 	Resumable     bool   `json:"resumable,omitempty"`
 	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+	WorkflowID    string `json:"workflowId,omitempty"`
+	WorkflowPhase string `json:"workflowPhase,omitempty"`
 	Seq           int64  `json:"seq,omitempty"`
 }
 
@@ -90,6 +92,8 @@ type Summary struct {
 	ResumeCount   int    `json:"resumeCount,omitempty"`
 	Resumable     bool   `json:"resumable,omitempty"`
 	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+	WorkflowID    string `json:"workflowId,omitempty"`
+	WorkflowPhase string `json:"workflowPhase,omitempty"`
 	EventCount    int    `json:"eventCount"`
 }
 
@@ -147,6 +151,12 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	}
 	if ev.TimeoutMs > 0 {
 		run.TimeoutMs = ev.TimeoutMs
+	}
+	if ev.WorkflowID != "" {
+		run.WorkflowID = ev.WorkflowID
+	}
+	if ev.WorkflowPhase != "" {
+		run.WorkflowPhase = ev.WorkflowPhase
 	}
 	switch ev.Kind {
 	case "started":
@@ -239,6 +249,8 @@ func truncateEvent(ev Event) Event {
 	ev.Error = truncateRunes(ev.Error, errorMaxLen)
 	ev.SessionFile = truncateRunes(ev.SessionFile, pathFieldMaxLen)
 	ev.ArtifactPath = truncateRunes(ev.ArtifactPath, pathFieldMaxLen)
+	ev.WorkflowID = truncateRunes(ev.WorkflowID, metaFieldMaxLen)
+	ev.WorkflowPhase = truncateRunes(ev.WorkflowPhase, metaFieldMaxLen)
 	return ev
 }
 

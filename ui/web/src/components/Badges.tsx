@@ -33,6 +33,7 @@ const STATE_STYLES: Record<string, string> = {
   failed: "bg-md-error-container text-md-on-error-container",
   deny: "bg-md-error-container text-md-on-error-container",
   stopped: "bg-md-error-container text-md-on-error-container",
+  cancelled: "bg-md-error-container text-md-on-error-container",
   disconnected: "bg-md-error-container text-md-on-error-container",
 };
 
@@ -47,6 +48,7 @@ const STATE_LABELS: Record<string, string> = {
   maintenance: "维护中",
   rolling_back: "回滚中",
   stopped: "已停止",
+  cancelled: "已取消",
   connected: "已连接",
   connecting: "连接中",
   disconnected: "已断开",

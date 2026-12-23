@@ -3,6 +3,14 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, SessionManager, truncateHead } fr
 import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
+import {
+  SUBAGENT_CONNECT_EVENT,
+  type ScopedSubagentController,
+  type SubagentBridgeCompletion,
+  type SubagentBridgeHandle,
+  type SubagentConnectRequest,
+  type SubagentRuntimeApi,
+} from "../shared/subagent-bridge.ts";
 import { runIdFromSubagentSessionId } from "../shared/subagent-session.ts";
 import {
   FORBIDDEN_SUBAGENT_TOOLS,
@@ -40,9 +48,17 @@ import {
 } from "./src/resume.ts";
 
 const MERGE_DELAY_MS = 1500;
-const MAX_RUNS = 8;
+const DEFAULT_MAX_RUNS = 8;
+const HARD_MAX_RUNS = 32;
+const MAX_CONCURRENT_ENV = "BEARBOT_SUBAGENT_MAX_CONCURRENT";
 const MAX_COMPLETION_QUEUE = 32;
 const DIAGNOSTIC_THROTTLE_MS = 60_000;
+
+const resolveMaxRuns = (): number => {
+  const parsed = parsePositiveMs(process.env[MAX_CONCURRENT_ENV]);
+  if (parsed === null) return DEFAULT_MAX_RUNS;
+  return Math.min(parsed, HARD_MAX_RUNS);
+};
 
 const toolResult = (text: string, details: unknown = undefined) => {
   const t = truncateHead(text, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
@@ -91,18 +107,68 @@ const formatSupervisorContact = (info: { runId: string; agent: string; origin: s
 /**
  * bearbot-subagent (DESIGN 7.12)：原生后台子代理扩展。
  * 派发立即返回、后台独立会话运行、完成后通过 bearbot SDK 的 prompt() 通知主回合；
- * 子代理会话不能再派发子代理，动态派发请走 codemode 主会话工具。
+ * 子代理会话不能再派发子代理，多阶段动态编排请走 workflow_run 主会话工具。
  * 不使用 pi.sendMessage 触发回合，避免 bearbot-im 的 claimRun 中止自定义消息并产生诊断。
  */
 export default function bearbotSubagent(pi: ExtensionAPI): void {
   const trial = process.env.BEARBOT_TRIAL === "1";
   const bearbot = useBearbot(pi, { name: "bearbot-subagent" });
   const reporter = new SubagentReporter(process.env.BEARBOT_AGENT_SOCKET ?? "", trial);
+  const maxConcurrent = resolveMaxRuns();
   const running = new Map<string, SubagentRun>();
+  let reservedSlots = 0;
+  interface SlotWaiter {
+    resolve: () => void;
+    reject: (error: Error) => void;
+    cleanup: () => void;
+  }
+  const slotWaiters: SlotWaiter[] = [];
   let lastOrigin: string | null = null;
   const seenCompletions = new Set<string>();
   const pendingByOrigin = new Map<string, { items: SubagentCompletion[]; timer: NodeJS.Timeout | null }>();
   let lastDiagnosticAt = 0;
+
+  const drainSlotQueue = (): void => {
+    while (running.size + reservedSlots < maxConcurrent && slotWaiters.length > 0) {
+      const next = slotWaiters.shift();
+      if (!next) break;
+      reservedSlots += 1;
+      next.cleanup();
+      next.resolve();
+    }
+  };
+
+  const acquireSlot = (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("子代理等待槽位已取消"));
+    }
+    if (running.size + reservedSlots < maxConcurrent) {
+      reservedSlots += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        const idx = slotWaiters.indexOf(waiter);
+        if (idx >= 0) slotWaiters.splice(idx, 1);
+        waiter.cleanup();
+        reject(signal?.reason instanceof Error ? signal.reason : new Error("子代理等待槽位已取消"));
+      };
+      const waiter: SlotWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        },
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      slotWaiters.push(waiter);
+    });
+  };
+
+  const releaseSettledRun = (runId: string): void => {
+    running.delete(runId);
+    drainSlotQueue();
+  };
 
   const report = (message: string, detail?: string): void => {
     const now = Date.now();
@@ -257,10 +323,10 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   ): { run: SubagentRun; toolNames: string[]; timeoutMs: number } => {
     if (trial) throw new Error("试运行中不能派发子代理");
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
-      throw new Error("子代理不能再派发子代理；需要多步编排请在主会话用 codemode 或直接调用 subagent 工具");
+      throw new Error("子代理不能再派发子代理；需要多阶段编排请在主会话使用 workflow_run 或直接调用 subagent 工具");
     }
-    if (running.size >= MAX_RUNS) {
-      throw new Error(`同时运行的子代理已达上限 ${MAX_RUNS}，请等待已有子代理完成后再派发`);
+    if (running.size + reservedSlots >= maxConcurrent) {
+      throw new Error(`同时运行的子代理已达上限 ${maxConcurrent}，请等待已有子代理完成后再派发`);
     }
     if (def.transport === "pi" && !ctx.model) {
       throw new Error("agent 当前没有选择模型，无法派发 pi 子代理");
@@ -276,7 +342,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       deps,
       reporter,
       onComplete: enqueueCompletion,
-      onSettled: (runId) => { running.delete(runId); },
+      onSettled: releaseSettledRun,
       timeoutMs,
     });
     running.set(run.runId, run);
@@ -303,8 +369,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
       throw new Error("子代理不能再恢复其他子代理；需要继续任务请在主会话使用 subagent_resume");
     }
-    if (running.size >= MAX_RUNS) {
-      throw new Error(`同时运行的子代理已达上限 ${MAX_RUNS}，请等待已有子代理完成后再恢复`);
+    if (running.size + reservedSlots >= maxConcurrent) {
+      throw new Error(`同时运行的子代理已达上限 ${maxConcurrent}，请等待已有子代理完成后再恢复`);
     }
     const sessionDir = sessionDirOf(ctx.cwd);
     const found = findRunRecord(sessionDir, ref, ctx.cwd);
@@ -368,7 +434,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       deps,
       reporter,
       onComplete: enqueueCompletion,
-      onSettled: (runId) => { running.delete(runId); },
+      onSettled: releaseSettledRun,
       timeoutMs,
       resumeRecord: record,
       ...(opened ? { sessionManager: opened } : {}),
@@ -387,11 +453,11 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     promptSnippet: "派发、引导、恢复与停止后台子代理（subagent、subagent_list、subagent_steer、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
-      "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
+      "子代理不能再派发子代理；需要多阶段子任务编排时在主会话使用 workflow_run 或直接调用 subagent。",
       "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
       "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加；ACP 后端同样支持，但不会暴露宿主内建读写/shell 工具）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
-      "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 声明的及 extraTools 按次追加的宿主侧工具和 contact_supervisor；需要多阶段开发/审查/修复时在主会话用 codemode 分阶段派发，靠完成通知继续，不要轮询等待。",
+      "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 声明的及 extraTools 按次追加的宿主侧工具和 contact_supervisor；需要多阶段开发、审查与修复编排时在主会话使用 workflow_run，后台完成后由完成通知继续，不要轮询等待。",
     ],
     parameters: Type.Object({
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
@@ -569,6 +635,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         ...(record.resumeCount > 0 ? { resumeCount: record.resumeCount } : {}),
         resumable: true,
         ...(record.error === undefined ? {} : { error: record.error }),
+        ...(record.workflowId === undefined ? {} : { workflowId: record.workflowId }),
+        ...(record.workflowPhase === undefined ? {} : { workflowPhase: record.workflowPhase }),
         turns: record.turns,
         toolCalls: record.toolCalls,
         totalTokens: record.totalTokens,
@@ -576,11 +644,290 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
   });
 
+  const createWorkflowScope = (workflowId: string, seedRunIds: readonly string[] = []): ScopedSubagentController => {
+    const ownedRuns = new Set<string>(seedRunIds.filter((id) => typeof id === "string" && id.trim() !== ""));
+    const activeRuns = new Map<string, SubagentRun>();
+    const pendingControllers = new Set<AbortController>();
+
+    const assertOwned = (runId: string): void => {
+      if (!ownedRuns.has(runId)) {
+        throw new Error(`工作流 ${workflowId} 无权操作非本工作流派发的子代理：${runId}`);
+      }
+    };
+
+    const waitWithScopeSignal = async (callerSignal?: AbortSignal): Promise<void> => {
+      const local = new AbortController();
+      pendingControllers.add(local);
+      const onCallerAbort = (): void => {
+        if (!local.signal.aborted) {
+          local.abort(callerSignal?.reason instanceof Error ? callerSignal.reason : new Error("工作流已取消"));
+        }
+      };
+      if (callerSignal?.aborted) onCallerAbort();
+      else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+      try {
+        await acquireSlot(local.signal);
+      } finally {
+        callerSignal?.removeEventListener("abort", onCallerAbort);
+        pendingControllers.delete(local);
+      }
+    };
+
+    const wrapHandle = (run: SubagentRun, agentName: string, toolNames: string[], timeoutMs: number, done: Promise<SubagentBridgeCompletion>): SubagentBridgeHandle => ({
+      runId: run.runId,
+      sessionId: run.sessionId,
+      agent: agentName,
+      backend: run.backend,
+      tools: toolNames,
+      timeoutMs,
+      done,
+      steer: async (message: string) => {
+        const trimmed = message.trim();
+        if (trimmed === "") throw new Error("message 不能为空");
+        await run.steer(trimmed);
+      },
+      stop: (reason?: string) => {
+        run.stop("stopped", reason ?? "工作流请求停止子代理");
+      },
+    });
+
+    return {
+      workflowId,
+      listDefinitions: (cwd: string) => {
+        const { agents, errors } = loadDefinitions(cwd, agentDir());
+        return { agents: agents.map(toPublicSubagentDefinition), errors };
+      },
+      spawn: async (req) => {
+        if (trial) throw new Error("试运行中不能派发子代理");
+        if (isSubagentSession(req.ctx.sessionManager.getSessionId())) {
+          throw new Error("子代理不能再派发子代理");
+        }
+        const task = req.task.trim();
+        if (task === "") throw new Error("task 不能为空");
+        const agentName = req.agent.trim();
+        if (agentName === "") throw new Error("agent 不能为空");
+        if (req.timeoutMs !== undefined && parsePositiveMs(req.timeoutMs) === null) {
+          throw new Error("timeoutMs 必须是正整数（毫秒）");
+        }
+        const extraTools = normalizeToolSelectors(req.extraTools);
+        if (extraTools === null) throw new Error("extraTools 必须是字符串数组");
+        const { agents, errors } = loadDefinitions(req.ctx.cwd, agentDir());
+        const def = agents.find((a) => a.name === agentName);
+        if (!def) {
+          const available = agents.map((a) => a.name).join(", ") || "无";
+          const detail = errors.length > 0 ? `\n定义加载错误：\n${errors.join("\n")}` : "";
+          throw new Error(`没有名为 ${agentName} 的子代理定义。可用：${available}${detail}`);
+        }
+        if (def.transport === "pi" && !req.ctx.model) {
+          throw new Error("agent 当前没有选择模型，无法派发 pi 子代理");
+        }
+        const timeoutMs = resolveTimeoutMs(def, req.timeoutMs);
+        const toolNames = resolveToolsFor(def, req.ctx, extraTools);
+        await waitWithScopeSignal(req.signal);
+        let run: SubagentRun;
+        let resolveDone!: (completion: SubagentBridgeCompletion) => void;
+        const done = new Promise<SubagentBridgeCompletion>((resolve) => {
+          resolveDone = resolve;
+        });
+        try {
+          if (req.signal?.aborted) {
+            throw req.signal.reason instanceof Error ? req.signal.reason : new Error("工作流已取消");
+          }
+          const deps = buildDeps(req.ctx, req.ctx.cwd);
+          const origin = notifyOrigin(req.origin, lastOrigin);
+          run = new SubagentRun({
+            def,
+            task,
+            origin,
+            deps,
+            reporter,
+            onComplete: () => {
+              // 工作流内部子代理完成由工作流引擎接收，不单独向主会话发送完成通知。
+            },
+            onFinished: (completion) => {
+              activeRuns.delete(completion.runId);
+              resolveDone(completion);
+            },
+            onSettled: releaseSettledRun,
+            timeoutMs,
+            workflow: { id: workflowId, phase: req.phase },
+          });
+          running.set(run.runId, run);
+          reservedSlots -= 1;
+        } catch (error) {
+          reservedSlots -= 1;
+          drainSlotQueue();
+          throw error;
+        }
+        ownedRuns.add(run.runId);
+        activeRuns.set(run.runId, run);
+        run.start(toolNames);
+        return wrapHandle(run, def.name, toolNames, timeoutMs, done);
+      },
+      resume: async (req) => {
+        if (trial) throw new Error("试运行中不能恢复子代理");
+        if (isSubagentSession(req.ctx.sessionManager.getSessionId())) {
+          throw new Error("子代理不能再恢复其他子代理");
+        }
+        if (req.timeoutMs !== undefined && parsePositiveMs(req.timeoutMs) === null) {
+          throw new Error("timeoutMs 必须是正整数（毫秒）");
+        }
+        const ref = req.runId.trim();
+        if (ref === "") throw new Error("runId 不能为空");
+        const sessionDir = sessionDirOf(req.ctx.cwd);
+        const found = findRunRecord(sessionDir, ref, req.ctx.cwd);
+        if (!found) {
+          throw new Error(`找不到可恢复的子代理：${ref}`);
+        }
+        let record = found.record;
+        if (!ownedRuns.has(record.runId) && record.workflowId !== workflowId) {
+          throw new Error(`工作流 ${workflowId} 无权恢复不属于本工作流的子代理：${record.runId}`);
+        }
+        if (running.has(record.runId)) {
+          throw new Error(`子代理 ${record.runId} 正在运行中，不需要恢复`);
+        }
+        if (record.status === "completed") {
+          throw new Error(`子代理 ${record.runId} 已完成，无需恢复`);
+        }
+        if (record.status === "running") {
+          record = staleStoppedRecord(record);
+          try {
+            writeRunRecord(sessionDir, record);
+          } catch {
+            // 元数据写入失败不阻断恢复，结束时仍会重写。
+          }
+        }
+        const { agents, errors } = loadDefinitions(req.ctx.cwd, agentDir());
+        const def = agents.find((a) => a.name === record.agent);
+        if (!def) {
+          const available = agents.map((a) => a.name).join(", ") || "无";
+          const detail = errors.length > 0 ? `\n定义加载错误：\n${errors.join("\n")}` : "";
+          throw new Error(`没有名为 ${record.agent} 的子代理定义，无法恢复 ${record.runId}。可用：${available}${detail}`);
+        }
+        const recordBackend = record.backend ?? "pi";
+        if (recordBackend !== def.transport) {
+          throw new Error(`运行 ${record.runId} 的后端是 ${recordBackend}，但定义 ${def.name} 现在是 ${def.transport}，无法恢复`);
+        }
+        if (def.transport === "pi" && !existsSync(found.sessionFile)) {
+          throw new Error(`子代理 ${record.runId} 的会话文件不存在，无法恢复：${found.sessionFile}`);
+        }
+        if (def.transport === "pi" && !req.ctx.model) {
+          throw new Error("agent 当前没有选择模型，无法恢复子代理");
+        }
+        const timeoutMs = resolveTimeoutMs(def, req.timeoutMs);
+        const toolNames = resolveToolsFor(def, req.ctx);
+        await waitWithScopeSignal(req.signal);
+        let run: SubagentRun;
+        let resolveDone!: (completion: SubagentBridgeCompletion) => void;
+        const done = new Promise<SubagentBridgeCompletion>((resolve) => {
+          resolveDone = resolve;
+        });
+        try {
+          if (req.signal?.aborted) {
+            throw req.signal.reason instanceof Error ? req.signal.reason : new Error("工作流已取消");
+          }
+          let opened: SessionManager | undefined;
+          if (def.transport === "pi") {
+            opened = SessionManager.open(found.sessionFile, sessionDir);
+            if (opened.getSessionId() !== record.sessionId) {
+              throw new Error(`会话文件与运行记录不匹配：${opened.getSessionId()} ≠ ${record.sessionId}`);
+            }
+          }
+          const cwd = opened?.getCwd() || record.cwd || req.ctx.cwd;
+          if (!existsSync(cwd)) {
+            throw new Error(`子代理原工作目录不存在，无法恢复：${cwd}`);
+          }
+          const deps = buildDeps(req.ctx, cwd);
+          run = new SubagentRun({
+            def,
+            task: record.task,
+            origin: notifyOrigin(req.origin ?? record.origin, lastOrigin),
+            deps,
+            reporter,
+            onComplete: () => {
+              // 工作流内部恢复不单独唤醒主会话。
+            },
+            onFinished: (completion) => {
+              activeRuns.delete(completion.runId);
+              resolveDone(completion);
+            },
+            onSettled: releaseSettledRun,
+            timeoutMs,
+            workflow: { id: workflowId, phase: req.phase },
+            resumeRecord: record,
+            ...(opened ? { sessionManager: opened } : {}),
+            prompt: buildResumePrompt(record, req.instruction),
+            ...(req.instruction === undefined ? {} : { resumeInstruction: req.instruction }),
+          });
+          running.set(run.runId, run);
+          reservedSlots -= 1;
+        } catch (error) {
+          reservedSlots -= 1;
+          drainSlotQueue();
+          throw error;
+        }
+        ownedRuns.add(run.runId);
+        activeRuns.set(run.runId, run);
+        run.start(toolNames);
+        return wrapHandle(run, def.name, toolNames, timeoutMs, done);
+      },
+      steer: async (rawRunId: string, message: string) => {
+        const runId = runIdFromSubagentSessionId(rawRunId.trim()) ?? rawRunId.trim();
+        assertOwned(runId);
+        const run = activeRuns.get(runId);
+        if (!run) throw new Error(`工作流 ${workflowId} 中没有正在运行的子代理：${rawRunId}`);
+        const trimmed = message.trim();
+        if (trimmed === "") throw new Error("message 不能为空");
+        await run.steer(trimmed);
+      },
+      stop: (rawRunId: string, reason?: string) => {
+        const runId = runIdFromSubagentSessionId(rawRunId.trim()) ?? rawRunId.trim();
+        assertOwned(runId);
+        const run = activeRuns.get(runId);
+        if (!run) return;
+        run.stop("stopped", reason ?? "工作流请求停止子代理");
+      },
+      stopAll: (reason?: string) => {
+        const err = new Error(reason ?? "工作流已中止");
+        for (const ctl of [...pendingControllers]) {
+          if (!ctl.signal.aborted) ctl.abort(err);
+        }
+        pendingControllers.clear();
+        for (const run of [...activeRuns.values()]) {
+          run.stop("stopped", reason ?? "工作流已中止");
+        }
+      },
+      owns: (rawRunId: string) => {
+        const runId = runIdFromSubagentSessionId(rawRunId.trim()) ?? rawRunId.trim();
+        return ownedRuns.has(runId);
+      },
+    };
+  };
+
+  const runtimeApi: SubagentRuntimeApi = {
+    apiVersion: 1,
+    maxConcurrent,
+    createScope: createWorkflowScope,
+  };
+
+  pi.events.on(SUBAGENT_CONNECT_EVENT, (raw: unknown) => {
+    const req = raw as Partial<SubagentConnectRequest> | null | undefined;
+    if (!req || req.apiVersion !== 1 || typeof req.name !== "string" || req.name.trim() === "" || typeof req.resolve !== "function") {
+      return;
+    }
+    req.resolve(runtimeApi);
+  });
+
   pi.on("session_shutdown", () => {
+    for (const waiter of slotWaiters.splice(0)) {
+      waiter.cleanup();
+      waiter.reject(new Error("会话关闭，取消等待中的子代理"));
+    }
     for (const run of [...running.values()]) {
       run.shutdown();
     }
     running.clear();
+    reservedSlots = 0;
     for (const [origin, entry] of pendingByOrigin) {
       if (entry.timer) clearTimeout(entry.timer);
       pendingByOrigin.delete(origin);

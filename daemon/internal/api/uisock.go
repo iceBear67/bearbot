@@ -30,6 +30,7 @@ import (
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
+	"bearbot/daemon/internal/workflow"
 )
 
 type PeerCredListener struct {
@@ -291,6 +292,35 @@ func (s *Server) UIHandler() http.Handler {
 		}
 		if !ok {
 			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个子代理：%s", id)}
+		}
+		return map[string]any{"run": run, "reset": reset}, nil
+	}))
+
+	// --- Workflows ---
+	mux.HandleFunc("GET /ctl/v1/workflows", s.uiJSON(func(*http.Request) (any, error) {
+		return map[string]any{"runs": s.Workflows.List()}, nil
+	}))
+	mux.HandleFunc("GET /ctl/v1/workflows/{id}", s.uiJSON(func(r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		if !workflow.ValidID(id) {
+			return nil, badRequest("工作流 id %q 不合法", id)
+		}
+		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
+		if err != nil {
+			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
+		}
+		var (
+			run   workflow.Run
+			reset bool
+			ok    bool
+		)
+		if afterSeq != nil {
+			run, reset, ok = s.Workflows.GetAfter(id, *afterSeq)
+		} else {
+			run, ok = s.Workflows.Get(id)
+		}
+		if !ok {
+			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个工作流：%s", id)}
 		}
 		return map[string]any{"run": run, "reset": reset}, nil
 	}))

@@ -28,6 +28,8 @@ export interface SubagentEvent {
   resumeCount?: number;
   resumable?: boolean;
   timeoutMs?: number;
+  workflowId?: string;
+  workflowPhase?: string;
 }
 
 const POST_TIMEOUT_MS = 3000;

@@ -14,6 +14,7 @@ import (
 	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/wire"
+	"bearbot/daemon/internal/workflow"
 )
 
 func newAgentEventTestServer(t *testing.T, st wire.AgentState) (*Server, *agent.Supervisor) {
@@ -26,6 +27,7 @@ func newAgentEventTestServer(t *testing.T, st wire.AgentState) (*Server, *agent.
 	s := &Server{
 		Sup:       sup,
 		Subagents: subagent.NewStore(),
+		Workflows: workflow.NewStore(),
 		UIHub:     ui.NewHub(),
 		Log:       log,
 	}
