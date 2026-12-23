@@ -1,7 +1,7 @@
 import React from "react";
 
 const STATE_STYLES: Record<string, string> = {
-  running: "bg-md-success-container text-md-on-success-container",
+  running: "bg-md-info-container text-md-on-info-container",
   connected: "bg-md-success-container text-md-on-success-container",
   ready: "bg-md-success-container text-md-on-success-container",
   closed: "bg-md-success-container text-md-on-success-container",
