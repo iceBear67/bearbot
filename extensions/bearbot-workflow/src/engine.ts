@@ -219,6 +219,8 @@ export interface WorkflowRunInit {
   name: string;
   script: string;
   input?: unknown;
+  /** 工作流级默认模型（规范化的 `<provider>/<modelId>`，仅对 pi 子代理生效）。 */
+  model?: string;
   origin: string;
   cwd: string;
   workspaceDir: string;
@@ -244,6 +246,7 @@ export class WorkflowRun {
   readonly workflowId: string;
   readonly name: string;
   readonly origin: string;
+  readonly model: string | undefined;
   readonly timeoutMs: number;
   readonly maxSubagents: number;
   readonly maxConcurrency: number;
@@ -287,6 +290,7 @@ export class WorkflowRun {
     this.name = init.name;
     this.script = init.script;
     this.input = init.input;
+    this.model = init.model;
     this.origin = init.origin;
     this.cwd = init.cwd;
     this.workspaceDir = init.workspaceDir;
@@ -336,6 +340,7 @@ export class WorkflowRun {
     this.reporter.publish(this.event(this.resumeCount > 0 ? "resumed" : "started", {
       name: this.name,
       origin: this.origin,
+      ...(this.model ? { model: this.model } : {}),
       script: this.script,
       timeoutMs: this.timeoutMs,
       maxSubagents: this.maxSubagents,
@@ -352,6 +357,7 @@ export class WorkflowRun {
       id: this.workflowId,
       name: this.name,
       input: this.input,
+      model: this.model ?? null,
       agents: async (): Promise<SubagentBridgeDefinition[]> => this.scope.listDefinitions(this.cwd).agents,
       runPhase: (name, options, executor) => this.runPhase(name, options, executor),
       parseJson: (text) => parseJsonFromText(text),
@@ -598,6 +604,7 @@ export class WorkflowRun {
       runId: sa.runId,
       agent: sa.agent,
       ...(sa.label ? { label: sa.label } : {}),
+      ...(sa.model ? { model: sa.model } : {}),
       status: sa.status,
       ...(sa.artifactPath ? { artifactPath: sa.artifactPath } : {}),
       ...(sa.summaryPreview ? { summaryPreview: sa.summaryPreview } : {}),
@@ -668,11 +675,15 @@ export class WorkflowRun {
     const toSandboxResult = (completion: SubagentBridgeCompletion, label?: string): SandboxSubagentResult => {
       const rawSummary = completion.summary ?? "";
       const truncated = truncateUtf8(rawSummary, MAX_SANDBOX_SUMMARY_BYTES);
+      const resolvedModel = completion.model
+        ? (completion.provider ? `${completion.provider}/${completion.model}` : completion.model)
+        : undefined;
       return {
         ok: completion.status === "completed",
         runId: completion.runId,
         agent: completion.agent,
         ...(label ? { label } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         status: completion.status,
         summary: truncated.content,
         summaryTruncated: truncated.truncated,
@@ -696,6 +707,7 @@ export class WorkflowRun {
         runId: handle.runId,
         agent: handle.agent,
         ...(label ? { label } : {}),
+        ...(handle.model ? { model: handle.model } : {}),
         status: "running",
         resumable: false,
         turns: 0,
@@ -752,6 +764,7 @@ export class WorkflowRun {
         runId: handle.runId,
         agent: handle.agent,
         ...(label ? { label } : {}),
+        ...(handle.model ? { model: handle.model } : {}),
         wait: async () => {
           const res = await settledResult;
           if (!res.ok && !allowFailure) {
@@ -778,7 +791,11 @@ export class WorkflowRun {
       if (typeof spec.task !== "string" || spec.task.trim() === "") {
         throw new Error("spawn 需要非空字符串 task");
       }
+      if (spec.model !== undefined && (typeof spec.model !== "string" || spec.model.trim() === "")) {
+        throw new Error("spawn 的 model 如果提供，必须是非空字符串");
+      }
       const label = typeof spec.label === "string" && spec.label.trim() !== "" ? spec.label.trim() : undefined;
+      const callModel = typeof spec.model === "string" ? spec.model.trim() : undefined;
       const allowFailure = spec.allowFailure === true;
       const combined = batchSignal ? AbortSignal.any([phaseAbort.signal, batchSignal]) : phaseAbort.signal;
       reserveSubagentQuota();
@@ -789,6 +806,8 @@ export class WorkflowRun {
           phase: key,
           ctx: this.ctx,
           origin: this.origin,
+          ...(callModel === undefined ? {} : { model: callModel }),
+          ...(this.model === undefined ? {} : { defaultModel: this.model }),
           ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
           ...(spec.extraTools === undefined ? {} : { extraTools: spec.extraTools }),
           signal: combined,
@@ -812,6 +831,10 @@ export class WorkflowRun {
     const resumeOne = async (runId: string, opts?: ResumeOptionsInput): Promise<SandboxSubagentResult> => {
       const trimmed = runId.trim();
       if (trimmed === "") throw new Error("phase.resume 需要非空 runId");
+      if (opts?.model !== undefined && (typeof opts.model !== "string" || opts.model.trim() === "")) {
+        throw new Error("phase.resume 的 model 如果提供，必须是非空字符串");
+      }
+      const callModel = typeof opts?.model === "string" ? opts.model.trim() : undefined;
       const allowFailure = opts?.allowFailure === true;
       return await this.concurrencyLimiter.run(phaseAbort.signal, async () => {
         reserveSubagentQuota();
@@ -822,6 +845,8 @@ export class WorkflowRun {
             ctx: this.ctx,
             origin: this.origin,
             ...(opts?.instruction === undefined ? {} : { instruction: opts.instruction }),
+            ...(callModel === undefined ? {} : { model: callModel }),
+            ...(this.model === undefined ? {} : { defaultModel: this.model }),
             ...(opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
             signal: phaseAbort.signal,
           });
@@ -964,6 +989,7 @@ export class WorkflowRun {
       cwd: this.cwd,
       script: this.script,
       ...(this.input === undefined ? {} : { input: this.input }),
+      ...(this.model === undefined ? {} : { model: this.model }),
       status: this.status,
       startedAt: this.startedAt,
       updatedAt: now,

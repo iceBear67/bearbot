@@ -37,6 +37,10 @@ export interface RunRecord {
   role?: SubagentRole;
   /** ACP agent 返回的会话 id，用于 session/load 或 session/resume。 */
   acpSessionId?: string;
+  /** 实际使用的模型服务商（仅 pi 后端存在）。 */
+  provider?: string;
+  /** 实际使用的模型 ID（仅 pi 后端存在）。 */
+  model?: string;
   /** 所属工作流 ID（仅由 bearbot-workflow 派发时存在）。 */
   workflowId?: string;
   /** 所属工作流阶段名（仅由 bearbot-workflow 派发时存在）。 */
@@ -113,6 +117,8 @@ function parseRecord(raw: unknown): RunRecord | null {
     ...(value.backend === "pi" || value.backend === "acp" ? { backend: value.backend } : {}),
     ...(value.role === "admin" || value.role === "member" ? { role: value.role } : {}),
     ...(typeof value.acpSessionId === "string" && value.acpSessionId !== "" ? { acpSessionId: value.acpSessionId } : {}),
+    ...(typeof value.provider === "string" && value.provider !== "" ? { provider: value.provider } : {}),
+    ...(typeof value.model === "string" && value.model !== "" ? { model: value.model } : {}),
     ...(typeof value.workflowId === "string" && value.workflowId !== "" ? { workflowId: value.workflowId } : {}),
     ...(typeof value.workflowPhase === "string" && value.workflowPhase !== "" ? { workflowPhase: value.workflowPhase } : {}),
   };

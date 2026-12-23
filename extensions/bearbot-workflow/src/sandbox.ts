@@ -91,6 +91,7 @@ export interface SpawnSpecInput {
   agent: string;
   task: string;
   label?: string;
+  model?: string;
   timeoutMs?: number;
   extraTools?: string[];
   allowFailure?: boolean;
@@ -103,6 +104,7 @@ export interface SpawnAllOptionsInput {
 
 export interface ResumeOptionsInput {
   instruction?: string;
+  model?: string;
   timeoutMs?: number;
   allowFailure?: boolean;
 }
@@ -112,6 +114,7 @@ export interface SandboxSubagentResult {
   runId: string;
   agent: string;
   label?: string;
+  model?: string;
   status: "completed" | "failed" | "timed_out" | "stopped";
   summary: string;
   summaryTruncated: boolean;
@@ -128,6 +131,7 @@ export interface SandboxSubagentTaskHandle {
   readonly runId: string;
   readonly agent: string;
   readonly label?: string;
+  readonly model?: string;
   wait(): Promise<SandboxSubagentResult>;
   steer(message: string): Promise<void>;
   stop(reason?: string): Promise<void>;
@@ -137,6 +141,7 @@ export interface PhaseSubagentSnapshot {
   runId: string;
   agent: string;
   label?: string;
+  model?: string;
   status: string;
   artifactPath?: string;
   summaryPreview?: string;
@@ -166,6 +171,7 @@ export interface WorkflowHostBindings {
   readonly id: string;
   readonly name: string;
   readonly input: unknown;
+  readonly model: string | null;
   agents(): Promise<SubagentBridgeDefinition[]>;
   runPhase(
     name: string,
@@ -346,6 +352,11 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
       obj.defineProp("label", labelVal, { enumerable: true, writable: false, configurable: false });
       labelVal.dispose();
     }
+    if (handle.model !== undefined) {
+      const modelVal = vm.newString(handle.model);
+      obj.defineProp("model", modelVal, { enumerable: true, writable: false, configurable: false });
+      modelVal.dispose();
+    }
     const waitFn = vm.newEphemeralFunction(() => bridgeAsync(() => handle.wait()));
     const steerFn = vm.newEphemeralFunction((msgHandle?: JSValueHandle) => {
       const message = msgHandle ? String(vm.dump(msgHandle) ?? "") : "";
@@ -454,12 +465,15 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
     const idVal = vm.newString(host.id);
     const nameVal = vm.newString(host.name);
     const inputVal = vm.hostToHandle(host.input === undefined ? null : host.input);
+    const modelVal = host.model === null ? vm.null : vm.newString(host.model);
     wfObj.defineProp("id", idVal, { enumerable: true, writable: false, configurable: false });
     wfObj.defineProp("name", nameVal, { enumerable: true, writable: false, configurable: false });
     wfObj.defineProp("input", inputVal, { enumerable: true, writable: false, configurable: false });
+    wfObj.defineProp("model", modelVal, { enumerable: true, writable: false, configurable: false });
     idVal.dispose();
     nameVal.dispose();
     inputVal.dispose();
+    if (host.model !== null) modelVal.dispose();
 
     const agentsFn = vm.newFunction("wf.agents", () => bridgeAsync(() => host.agents()));
 

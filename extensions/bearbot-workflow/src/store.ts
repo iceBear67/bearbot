@@ -19,6 +19,7 @@ export interface PhaseSubagentRef {
   runId: string;
   agent: string;
   label?: string;
+  model?: string;
   status: SubagentBridgeStatus;
   artifactPath?: string;
   summaryPreview?: string;
@@ -58,6 +59,8 @@ export interface WorkflowRecord {
   cwd: string;
   script: string;
   input?: unknown;
+  /** 工作流级默认模型（规范化的 `<provider>/<modelId>`，仅对 pi 子代理生效）。 */
+  model?: string;
   status: WorkflowStatus;
   startedAt: number;
   updatedAt: number;
@@ -122,6 +125,7 @@ function parseSubagentRef(raw: unknown): PhaseSubagentRef | null {
     runId: v.runId,
     agent: v.agent,
     ...(typeof v.label === "string" && v.label !== "" ? { label: v.label } : {}),
+    ...(typeof v.model === "string" && v.model !== "" ? { model: v.model } : {}),
     status,
     ...(typeof v.artifactPath === "string" && v.artifactPath !== "" ? { artifactPath: v.artifactPath } : {}),
     ...(typeof v.summaryPreview === "string" ? { summaryPreview: v.summaryPreview } : {}),
@@ -195,6 +199,7 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
     cwd: typeof v.cwd === "string" ? v.cwd : "",
     script: v.script,
     ...(v.input !== undefined ? { input: v.input } : {}),
+    ...(typeof v.model === "string" && v.model !== "" ? { model: v.model } : {}),
     status,
     startedAt: typeof v.startedAt === "number" ? v.startedAt : 0,
     updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : 0,
@@ -320,6 +325,7 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
     `# 工作流运行 ${record.workflowId}`,
     "",
     `- 名称：${record.name}`,
+    ...(record.model ? [`- 默认模型：${record.model}`] : []),
     `- 状态：${workflowStatusLabel(record.status)}`,
     `- 来源：${record.origin || "—"}`,
     `- 工作目录：${record.cwd || "—"}`,
@@ -341,8 +347,9 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
         lines.push("关联子代理：");
         for (const sa of phase.subagents) {
           const label = sa.label ? ` [${sa.label}]` : "";
+          const modelPart = sa.model ? `，模型：${sa.model}` : "";
           const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
-          lines.push(`- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${artifact}）`);
+          lines.push(`- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${modelPart}${artifact}）`);
         }
         lines.push("");
       }

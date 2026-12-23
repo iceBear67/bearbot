@@ -80,6 +80,7 @@ const formatWorkflowDetail = (rec: WorkflowRecord): string => {
   const lines: string[] = [
     `工作流：${rec.name}（${rec.workflowId}）`,
     `状态：${workflowStatusLabel(rec.status)}${isResumableWorkflowStatus(rec.status) ? "（可用 workflow_resume 恢复）" : ""}`,
+    ...(rec.model ? [`默认模型：${rec.model}`] : []),
     `来源：${rec.origin || "—"}`,
     `工作目录：${rec.cwd || "—"}`,
     `统计：${rec.phases.length} 个阶段，${rec.subagentCount}/${rec.maxSubagents} 次子代理，${rec.turns} 轮，${rec.toolCalls} 次工具调用，${rec.totalTokens} tokens`,
@@ -96,8 +97,9 @@ const formatWorkflowDetail = (rec: WorkflowRecord): string => {
       lines.push(`- ${p.index + 1}. ${p.name}（${p.key}）：${workflowStatusLabel(p.status)}`);
       for (const sa of p.subagents) {
         const label = sa.label ? ` [${sa.label}]` : "";
+        const modelPart = sa.model ? `，模型：${sa.model}` : "";
         const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
-        lines.push(`  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${artifact}`);
+        lines.push(`  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${modelPart}${artifact}`);
       }
       if (p.error) lines.push(`  - 错误：${p.error}`);
     }
@@ -116,14 +118,15 @@ const WORKFLOW_SCRIPT_DOC = [
   "在隔离 QuickJS WASM 沙箱中后台异步执行一段 JavaScript 编排多个阶段与后台子代理，立即返回 workflowId，不阻塞当前回合。",
   "脚本按异步函数体执行，支持顶层 await 与 return（返回值须可 JSON 序列化）。",
   "注入全局只读对象 wf：",
-  "- wf.id / wf.name / wf.input / wf.agents() / wf.parseJson(text) / wf.truncate(text, maxChars) / wf.readArtifact(path, {offset?, maxBytes?}) / wf.sleep(ms) / wf.log(msg, data?)",
+  "- wf.id / wf.name / wf.input / wf.model / wf.agents() / wf.parseJson(text) / wf.truncate(text, maxChars) / wf.readArtifact(path, {offset?, maxBytes?}) / wf.sleep(ms) / wf.log(msg, data?)",
   "- wf.phase(name, [options], async (p) => { ... })：划分有序阶段并自动保存阶段检查点；禁止嵌套阶段，所有子代理派发必须在阶段内执行。options 支持 { timeoutMs?, maxSubagents? }。",
   "- 阶段对象 p：p.name / p.key / p.index / p.previousRuns（恢复时包含上次该阶段子代理快照）；",
-  "  p.spawn({ agent, task, label?, timeoutMs?, extraTools?, allowFailure? }) 等待单个子代理返回 { ok, runId, agent, label, status, summary, summaryTruncated, error, artifactPath, resumable, turns, toolCalls, totalTokens, resumeCount }；",
-  "  p.start(spec) 非阻塞启动并返回句柄 { runId, agent, label, wait(), steer(msg), stop(reason?) }；",
+  "  p.spawn({ agent, task, label?, model?, timeoutMs?, extraTools?, allowFailure? }) 等待单个子代理返回 { ok, runId, agent, label, model, status, summary, summaryTruncated, error, artifactPath, resumable, turns, toolCalls, totalTokens, resumeCount }；",
+  "  p.start(spec) 非阻塞启动并返回句柄 { runId, agent, label, model, wait(), steer(msg), stop(reason?) }；",
   "  p.spawnAll(specs, { concurrency?, failFast? }) 按并发度批量派发并等待；",
-  "  p.resume(runId, { instruction?, timeoutMs?, allowFailure? }) 恢复本工作流先前未完成的子代理；",
+  "  p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? }) 恢复本工作流先前未完成的子代理；",
   "  p.log(msg, data?)。",
+  "模型优先级（pi 后端）：单次 spec/resume 的 model > workflow_run 的默认 model > 子代理定义 model > 主会话当前模型；ACP 子代理忽略工作流默认 model，单次显式传 model 会报错。",
   "工作流结束后将完整报告写入 <workspace>/workflow-out/<workflowId>.md 并通过完成通知唤醒主会话。",
 ].join("\n");
 
@@ -205,6 +208,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       name: Type.String({ minLength: 1, maxLength: 80, description: "工作流名称（简短说明用途）" }),
       script: Type.String({ minLength: 1, description: "JavaScript 异步函数体，使用全局 wf 对象编排阶段与子代理" }),
       input: Type.Optional(Type.Unknown({ description: "可选初始输入（可 JSON 序列化），通过 wf.input 传入脚本" })),
+      model: Type.Optional(Type.String({ minLength: 1, description: "可选本工作流内 pi 后端子代理的默认模型（<provider>/<modelId> 或唯一 <modelId>），低于单次 spec.model，高于定义 model 与主会话当前模型；ACP 子代理忽略此值" })),
       timeoutMs: Type.Optional(Type.Number({ description: "可选总超时（毫秒，正整数）；默认 5 小时（18000000）" })),
       maxSubagents: Type.Optional(Type.Number({ description: `可选子代理总派发上限（默认 ${DEFAULT_MAX_SUBAGENTS}，硬上限 ${HARD_MAX_SUBAGENTS}）` })),
       maxConcurrency: Type.Optional(Type.Number({ description: `可选本工作流同时运行子代理上限（默认 ${DEFAULT_MAX_CONCURRENCY}）` })),
@@ -232,6 +236,9 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         maxSubagents = parsed;
       }
       const runtime = subagentBridge.getRuntime();
+      const defaultModel = params.model !== undefined
+        ? runtime.resolveModel(params.model, ctx.modelRegistry)
+        : undefined;
       let maxConcurrency = Math.min(DEFAULT_MAX_CONCURRENCY, runtime.maxConcurrent);
       if (params.maxConcurrency !== undefined) {
         const parsed = parsePositiveInt(params.maxConcurrency);
@@ -255,6 +262,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         name,
         script: params.script,
         input: cleanInput,
+        ...(defaultModel === undefined ? {} : { model: defaultModel }),
         origin,
         cwd: ctx.cwd,
         workspaceDir: workspaceDirOf(ctx),
@@ -271,11 +279,13 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       running.set(run.workflowId, run);
       void run.start();
 
+      const modelLine = defaultModel ? `\n默认模型：${defaultModel}。` : "";
       return toolResult(
-        `已异步启动工作流 ${name}（workflowId：${run.workflowId}）。\n配额：最多 ${maxSubagents} 次子代理，并发上限 ${maxConcurrency}，总超时 ${formatWorkflowTimeout(timeoutMs)}（${timeoutMs}ms）。\n工作流正在后台按阶段执行，完成后会自动通知主会话；当前回合不需要等待。`,
+        `已异步启动工作流 ${name}（workflowId：${run.workflowId}）。${modelLine}\n配额：最多 ${maxSubagents} 次子代理，并发上限 ${maxConcurrency}，总超时 ${formatWorkflowTimeout(timeoutMs)}（${timeoutMs}ms）。\n工作流正在后台按阶段执行，完成后会自动通知主会话；当前回合不需要等待。`,
         {
           workflowId: run.workflowId,
           name,
+          ...(defaultModel === undefined ? {} : { model: defaultModel }),
           timeoutMs,
           maxSubagents,
           maxConcurrency,
@@ -382,6 +392,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       workflowId: Type.String({ minLength: 1, description: "要恢复的工作流 ID（wf-…）" }),
       script: Type.Optional(Type.String({ minLength: 1, description: "可选修正后的新脚本；省略时沿用原脚本" })),
       fromPhase: Type.Optional(Type.String({ minLength: 1, description: "可选阶段名称或键：清除该阶段及之后的检查点并从该阶段重跑" })),
+      model: Type.Optional(Type.String({ minLength: 1, description: "可选覆盖本工作流内 pi 后端子代理的默认模型（<provider>/<modelId> 或唯一 <modelId>）；省略时沿用原工作流默认模型" })),
       timeoutMs: Type.Optional(Type.Number({ description: "可选本次恢复的总超时（毫秒，正整数）" })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -424,6 +435,9 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
 
       const timeoutMs = params.timeoutMs !== undefined ? resolveWorkflowTimeoutMs(params.timeoutMs) : record.timeoutMs;
       const runtime = subagentBridge.getRuntime();
+      const defaultModel = params.model !== undefined
+        ? runtime.resolveModel(params.model, ctx.modelRegistry)
+        : record.model;
       const maxConcurrency = Math.min(record.maxConcurrency, runtime.maxConcurrent);
       const origin = resolveNotifyOrigin(record.origin, lastOrigin);
 
@@ -431,6 +445,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         name: record.name,
         script,
         input: record.input,
+        ...(defaultModel === undefined ? {} : { model: defaultModel }),
         origin,
         cwd,
         workspaceDir: workspaceDirOf(ctx),
@@ -450,11 +465,13 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       void run.start();
 
       const resumeCount = record.resumeCount + 1;
+      const modelLine = defaultModel ? `\n默认模型：${defaultModel}。` : "";
       return toolResult(
-        `已恢复工作流 ${record.name}（workflowId：${run.workflowId}，第 ${resumeCount} 次恢复）。\n已完成阶段将直接复用检查点产出；后台执行完成后会自动通知主会话。`,
+        `已恢复工作流 ${record.name}（workflowId：${run.workflowId}，第 ${resumeCount} 次恢复）。${modelLine}\n已完成阶段将直接复用检查点产出；后台执行完成后会自动通知主会话。`,
         {
           workflowId: run.workflowId,
           name: record.name,
+          ...(defaultModel === undefined ? {} : { model: defaultModel }),
           resumeCount,
           timeoutMs,
         },

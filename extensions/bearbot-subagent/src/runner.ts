@@ -49,6 +49,8 @@ export interface SubagentCompletion {
   agent: string;
   task: string;
   origin: string;
+  provider?: string;
+  model?: string;
   status: Exclude<SubagentStatus, "running">;
   summary?: string;
   error?: string;
@@ -203,6 +205,7 @@ export function writeRunArtifact(
     "",
     `- 定义：${record.agent}`,
     `- 后端：${record.backend === "acp" ? "ACP" : "pi"}`,
+    ...(record.model ? [`- 模型：${record.provider ? `${record.provider}/${record.model}` : record.model}`] : []),
     `- 状态：${statusLabel(info.status)}`,
     `- 来源：${record.origin || "—"}`,
     `- 工作目录：${record.cwd || "—"}`,
@@ -479,6 +482,9 @@ export class SubagentRun {
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRelativePath(this.runId),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
+      ...(this.def.transport === "pi" && this.deps.model
+        ? { provider: this.deps.model.provider, model: this.deps.model.id }
+        : {}),
       role: this.role,
       ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
       ...(this.workflowId ? { workflowId: this.workflowId } : {}),
@@ -556,6 +562,9 @@ export class SubagentRun {
       agent: this.def.name,
       task: this.task,
       origin: this.origin,
+      ...(this.def.transport === "pi" && this.deps.model
+        ? { provider: this.deps.model.provider, model: this.deps.model.id }
+        : {}),
       status,
       ...(info.summary === undefined ? {} : { summary: info.summary }),
       ...(info.error === undefined ? {} : { error: info.error }),

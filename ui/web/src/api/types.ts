@@ -478,6 +478,7 @@ export interface WorkflowSummary {
   id: string;
   name: string;
   origin: string;
+  model?: string;
   status: "running" | "completed" | "failed" | "timed_out" | "cancelled";
   startedAt: number;
   endedAt?: number;
@@ -516,6 +517,7 @@ export interface WorkflowEvent {
     | "cancelled";
   name?: string;
   origin?: string;
+  model?: string;
   script?: string;
   phase?: string;
   phaseKey?: string;

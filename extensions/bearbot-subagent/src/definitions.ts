@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { normalizeModelSpec } from "./model.ts";
 
 /** 定义名只允许小写字母、数字、下划线和短横线，便于作为工具参数与 UI 标识。 */
 export const AGENT_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -60,6 +61,8 @@ export interface SubagentDefinition {
   agentsMd: boolean;
   /** 定义声明的技能名（旧 pi-subagents 的 skill/skills 字段，仅 pi 后端生效），加载后注入子代理提示或过滤继承技能。 */
   skills: string[];
+  /** 定义声明的默认模型（`<provider>/<modelId>` 或唯一 `<modelId>`，仅 pi 后端生效）；null/undefined 表示沿用上层或主会话模型。 */
+  model?: string | null;
   /** 覆盖思考等级（仅 pi 后端生效）；null 表示沿用主会话当前思考等级。 */
   thinking: ThinkingLevel | null;
   /** 正文如何进入系统提示：append 追加到默认提示后，replace 替换成定义正文（pi 与 ACP 都支持）。 */
@@ -95,6 +98,7 @@ export interface PublicSubagentDefinition {
   name: string;
   description: string;
   sourcePath: string;
+  model: string | null;
   tools: string[] | null;
   denyTools: string[];
   transport: SubagentTransport;
@@ -107,6 +111,7 @@ export function toPublicSubagentDefinition(def: SubagentDefinition): PublicSubag
     name: def.name,
     description: def.description,
     sourcePath: def.sourcePath,
+    model: def.model ?? null,
     tools: def.tools,
     denyTools: def.denyTools,
     transport: def.transport,
@@ -239,6 +244,18 @@ export function parseDefinitionFile(path: string, fallbackName: string): { def?:
     }
   }
 
+  let model: string | null = null;
+  if (fm.model !== undefined && fm.model !== null) {
+    try {
+      model = normalizeModelSpec(fm.model, "model");
+    } catch (error) {
+      return { error: `${path}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (transport === "acp" && model !== null) {
+      return { error: `${path}: transport: acp 不支持 model 字段；外部 ACP 子代理由外部命令自行管理模型` };
+    }
+  }
+
   let thinking: ThinkingLevel | null = null;
   if (fm.thinking !== undefined && fm.thinking !== null) {
     const rawThinking = fm.thinking === false || fm.thinking === "false" ? "off" : fm.thinking;
@@ -303,6 +320,7 @@ export function parseDefinitionFile(path: string, fallbackName: string): { def?:
       inheritTools,
       agentsMd,
       skills,
+      model,
       thinking,
       systemPromptMode,
       inheritProjectContext: inheritProjectContext.value,

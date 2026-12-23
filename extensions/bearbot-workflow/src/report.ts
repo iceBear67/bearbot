@@ -18,6 +18,7 @@ export interface WorkflowEvent {
     | "cancelled";
   name?: string;
   origin?: string;
+  model?: string;
   script?: string;
   phase?: string;
   phaseKey?: string;

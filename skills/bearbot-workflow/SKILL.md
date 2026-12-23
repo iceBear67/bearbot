@@ -21,11 +21,11 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `workflow_run` | 启动新工作流 | `name`（必填，1–80 字符）、`script`（必填，JS 异步函数体）、`input?`（可 JSON 序列化初始输入）、`timeoutMs?`（总超时毫秒，默认 5 小时 `18000000`）、`maxSubagents?`（默认 32，硬上限 64）、`maxConcurrency?`（默认 4，不超过全局子代理并发上限） |
+| `workflow_run` | 启动新工作流 | `name`（必填，1–80 字符）、`script`（必填，JS 异步函数体）、`input?`（可 JSON 序列化初始输入）、`model?`（本工作流内 `pi` 后端子代理的默认模型，格式 `<provider>/<modelId>` 或唯一 `<modelId>`，启动前同步校验）、`timeoutMs?`（总超时毫秒，默认 5 小时 `18000000`）、`maxSubagents?`（默认 32，硬上限 64）、`maxConcurrency?`（默认 4，不超过全局子代理并发上限） |
 | `workflow_list` | 列出运行中与最近保留的最多 20 条工作流 | 无 |
-| `workflow_status` | 查看单个工作流的阶段明细、关联子代理、最近日志、错误与产物路径 | `workflowId` |
+| `workflow_status` | 查看单个工作流的阶段明细、默认模型、关联子代理、最近日志、错误与产物路径 | `workflowId` |
 | `workflow_cancel` | 取消运行中的工作流并停止其运行中及排队中的子代理 | `workflowId`、`reason?` |
-| `workflow_resume` | 基于已完成阶段检查点恢复失败、超时或已取消的工作流 | `workflowId`、`script?`（可选修正后的新脚本）、`fromPhase?`（清除该阶段及之后检查点并从该阶段重跑）、`timeoutMs?` |
+| `workflow_resume` | 基于已完成阶段检查点恢复失败、超时或已取消的工作流 | `workflowId`、`script?`（可选修正后的新脚本）、`fromPhase?`（清除该阶段及之后检查点并从该阶段重跑）、`model?`（可选覆盖原工作流默认模型；省略时沿用原记录）、`timeoutMs?` |
 
 子代理会话内禁止调用以上全部工具，不能递归启动或操作工作流。
 
@@ -55,7 +55,8 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `wf.id` | 当前工作流 ID（`wf-...`） |
 | `wf.name` | 工作流名称 |
 | `wf.input` | `workflow_run` 传入的初始输入（未传时为 `null`） |
-| `await wf.agents()` | 返回当前可用子代理定义公开摘要数组（`name`、`description`、`transport`、`tools`、`denyTools`、`timeoutMs` 等） |
+| `wf.model` | 当前工作流的默认模型（规范化的 `<provider>/<modelId>`；未设置时为 `null`） |
+| `await wf.agents()` | 返回当前可用子代理定义公开摘要数组（`name`、`description`、`model`、`transport`、`tools`、`denyTools`、`timeoutMs` 等） |
 | `await wf.phase(name, [options], async (p) => { ... })` | 执行一个命名阶段并保存检查点。`options` 可选 `{ timeoutMs?, maxSubagents? }`。同名阶段多次执行时，阶段键 `p.key` 自动编号为 `name`、`name#2`、`name#3`…… |
 | `wf.parseJson(text)` | 从纯 JSON、Markdown 代码块（` ```json ... ``` `）或混排文本中提取并解析 JSON，失败抛出错误 |
 | `wf.truncate(text, maxChars)` | 按字符数截断文本，便于控制传给下一阶段子代理的上下文长度 |
@@ -72,9 +73,9 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `p.index` | 当前阶段序号（从 `0` 开始） |
 | `p.previousRuns` | 仅在恢复未完成阶段时非空：上次该阶段已运行的子代理快照数组（含 `runId`、`agent`、`label`、`status`、`artifactPath`、`summaryPreview`、`error`、`resumable`、`turns`、`toolCalls`、`totalTokens`、`resumeCount`） |
 | `await p.spawn(spec)` | 派发单个子代理并等待结束，返回 `SubagentResult` |
-| `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
+| `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
 | `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
-| `await p.resume(runId, { instruction?, timeoutMs?, allowFailure? })` | 恢复本工作流先前未完成（`failed`、`timed_out`、`stopped`）的子代理并等待结束，不能操作其他工作流或独立派发的子代理 |
+| `await p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? })` | 恢复本工作流先前未完成（`failed`、`timed_out`、`stopped`）的子代理并等待结束，不能操作其他工作流或独立派发的子代理 |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
 
 ### `spec` 与 `SubagentResult` 结构
@@ -86,11 +87,14 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
   agent: "coder",            // 必填：subagent_list 中的定义名
   task: "完整独立的任务说明",   // 必填：子代理不继承主会话上下文，需给出必要文件路径与要求
   label: "module-a",         // 可选：在 Web UI 与报告中标识该子代理
+  model: "openai/gpt-5",     // 可选：按次覆盖 pi 后端模型（<provider>/<modelId> 或唯一 <modelId>）；ACP 子代理显式传此项会报错
   timeoutMs: 600000,         // 可选：覆盖本次子代理超时（毫秒）
   extraTools: ["mcp:docs"],  // 可选：按次追加允许工具，仍受定义 denyTools 与禁止工具约束
   allowFailure: false        // 可选：默认 false（子代理未 completed 时抛错）；设为 true 时返回 ok: false 的结果对象供脚本自行分支处理
 }
 ```
+
+模型选择优先级（仅 `pi` 后端）：`单次 spec.model / resume.model` > `workflow_run.model`（工作流默认模型） > `子代理定义 frontmatter model` > `主会话当前模型`。ACP 后端子代理自动忽略工作流默认 `model`，单次显式传入 `model` 时报错。
 
 `SubagentResult` 返回对象字段：
 
@@ -100,6 +104,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
   runId: "sa-...",
   agent: "coder",
   label: "module-a",
+  model: "openai/gpt-5",     // pi 后端实际使用的 <provider>/<modelId>（ACP 后端为 undefined）
   status: "completed",       // "completed" | "failed" | "timed_out" | "stopped"
   summary: "...",            // 子代理最终输出（超过 64 KiB 时截断尾部）
   summaryTruncated: false,   // 为 true 时可调用 wf.readArtifact(artifactPath) 读取完整内容

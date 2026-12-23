@@ -65,6 +65,7 @@ function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun
 
   if (event.name) next.name = event.name;
   if (event.origin) next.origin = event.origin;
+  if (event.model) next.model = event.model;
   if (event.script) next.script = event.script;
   if (event.artifactPath && event.kind !== "subagent_linked") next.artifactPath = event.artifactPath;
   if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
@@ -418,6 +419,11 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
               <span>
                 来源：<span className="font-mono text-md-on-surface">{selected.origin || "—"}</span>
               </span>
+              {selected.model && (
+                <span>
+                  默认模型：<span className="font-mono text-md-on-surface">{selected.model}</span>
+                </span>
+              )}
               <span>
                 阶段：{selected.completedPhases}/{selected.phaseCount}
               </span>

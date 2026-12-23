@@ -16,6 +16,7 @@ export interface SubagentBridgeDefinition {
   name: string;
   description: string;
   sourcePath: string;
+  model: string | null;
   tools: string[] | null;
   denyTools: string[];
   transport: "pi" | "acp";
@@ -31,6 +32,8 @@ export interface SubagentBridgeCompletion {
   agent: string;
   task: string;
   origin: string;
+  provider?: string;
+  model?: string;
   status: Exclude<SubagentBridgeStatus, "running">;
   summary?: string;
   error?: string;
@@ -52,6 +55,10 @@ export interface SubagentBridgeSpawnRequest {
   task: string;
   phase: string;
   ctx: ExtensionToolContext;
+  /** 本次派发显式指定的模型（高于工作流默认模型与定义模型；ACP 后端显式传入会报错）。 */
+  model?: string;
+  /** 工作流级默认模型（高于定义模型与主会话模型；ACP 后端忽略）。 */
+  defaultModel?: string;
   timeoutMs?: number;
   extraTools?: readonly string[];
   origin?: string;
@@ -63,6 +70,10 @@ export interface SubagentBridgeResumeRequest {
   phase: string;
   ctx: ExtensionToolContext;
   instruction?: string;
+  /** 本次恢复显式指定的模型（高于工作流默认模型与定义模型；ACP 后端显式传入会报错）。 */
+  model?: string;
+  /** 工作流级默认模型（高于定义模型与主会话模型；ACP 后端忽略）。 */
+  defaultModel?: string;
   timeoutMs?: number;
   origin?: string;
   signal?: AbortSignal;
@@ -73,6 +84,7 @@ export interface SubagentBridgeHandle {
   readonly sessionId: string;
   readonly agent: string;
   readonly backend: "pi" | "acp";
+  readonly model?: string;
   readonly tools: readonly string[];
   readonly timeoutMs: number;
   readonly done: Promise<SubagentBridgeCompletion>;
@@ -94,6 +106,8 @@ export interface ScopedSubagentController {
 export interface SubagentRuntimeApi {
   readonly apiVersion: 1;
   readonly maxConcurrent: number;
+  /** 同步校验并规范化模型引用（`<provider>/<modelId>` 或唯一 `<modelId>`），返回规范化的 `<provider>/<id>`。 */
+  resolveModel(spec: string, modelRegistry: ExtensionToolContext["modelRegistry"]): string;
   createScope(workflowId: string, seedRunIds?: readonly string[]): ScopedSubagentController;
 }
 

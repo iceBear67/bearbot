@@ -19,10 +19,11 @@ func TestStoreLifecycleAndIncrementalFetch(t *testing.T) {
 		Kind:         "started",
 		Name:         "refactor-pipeline",
 		Origin:       "telegram:-1001",
+		Model:        "beta/wf-default",
 		Script:       "return 1;",
 		MaxSubagents: 16,
 	})
-	if !ok || sum.Status != "running" || sum.Name != "refactor-pipeline" {
+	if !ok || sum.Status != "running" || sum.Name != "refactor-pipeline" || sum.Model != "beta/wf-default" {
 		t.Fatalf("started summary = %+v, ok=%v", sum, ok)
 	}
 

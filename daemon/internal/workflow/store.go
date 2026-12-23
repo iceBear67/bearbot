@@ -41,6 +41,7 @@ type Event struct {
 	Kind           string `json:"kind"`
 	Name           string `json:"name,omitempty"`
 	Origin         string `json:"origin,omitempty"`
+	Model          string `json:"model,omitempty"`
 	Script         string `json:"script,omitempty"`
 	Phase          string `json:"phase,omitempty"`
 	PhaseKey       string `json:"phaseKey,omitempty"`
@@ -96,6 +97,7 @@ type Summary struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	Origin          string `json:"origin"`
+	Model           string `json:"model,omitempty"`
 	Status          string `json:"status"` // running | completed | failed | timed_out | cancelled
 	StartedAt       int64  `json:"startedAt"`
 	EndedAt         int64  `json:"endedAt,omitempty"`
@@ -170,6 +172,9 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	}
 	if ev.Origin != "" {
 		run.Origin = ev.Origin
+	}
+	if ev.Model != "" {
+		run.Model = ev.Model
 	}
 	if ev.Script != "" {
 		run.Script = ev.Script
@@ -399,6 +404,7 @@ func truncateRunes(s string, maxLen int) string {
 func truncateEvent(ev Event) Event {
 	ev.Name = truncateRunes(ev.Name, metaFieldMaxLen)
 	ev.Origin = truncateRunes(ev.Origin, metaFieldMaxLen)
+	ev.Model = truncateRunes(ev.Model, metaFieldMaxLen)
 	ev.Script = truncateRunes(ev.Script, scriptMaxLen)
 	ev.Phase = truncateRunes(ev.Phase, metaFieldMaxLen)
 	ev.PhaseKey = truncateRunes(ev.PhaseKey, metaFieldMaxLen)
