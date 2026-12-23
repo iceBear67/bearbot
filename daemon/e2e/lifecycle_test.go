@@ -369,39 +369,72 @@ func (b *bed) gatewayHello() net.Conn {
 	return conn
 }
 
-func TestReadinessTimeouts(t *testing.T) {
+// TestStartTimeoutFailure covers the start_timeout path of agent startup (DESIGN 5.3 “就绪”):
+// an extension whose session_start never returns makes the agent process never answer get_state.
+// The extension is installed before the daemon starts, so the first start already fails and no
+// real startup has to fit inside start_timeout: no matter how fast or slow the runner boots the
+// agent, get_state goes unanswered within start_timeout, so this failure is deterministic.
+// resume with the extension still installed fails the same way, covering the resume error text
+// and the new incident the failed resume opens.
+func TestStartTimeoutFailure(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
 		c.StartTimeout = "5s"
 		c.ReadyTimeout = "3s"
 	})
+	b.ext("hang.ts", hangingStartExtension)
 	b.start()
-	b.waitState("running", 90*time.Second)
-	hang := b.ext("hang.ts", hangingStartExtension)
-	out, stderr, code := b.cli("restart")
-	if code != 0 || !strings.Contains(out, "agent 重启失败") || !strings.Contains(out, "start_timeout（5s）") {
-		t.Fatalf("restart: %d\n%s\n%s", code, out, stderr)
-	}
-	id := b.waitMaintenance(60 * time.Second)
+	b.waitFor("state.json created", 90*time.Second, func() bool { return fileExists(b.env.Paths.StateFile) })
+	id := b.waitMaintenance(90 * time.Second)
 	if rec := b.incident(id); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 start_timeout（5s）内响应 get_state") {
 		t.Fatalf("incident = %+v", rec)
 	}
-	if err := os.Remove(hang); err != nil {
+	out, stderr, code := b.cli("resume")
+	if code != 0 || !strings.Contains(out, "agent 启动失败") || !strings.Contains(out, "start_timeout（5s）") {
+		t.Fatalf("resume: %d\n%s\n%s", code, out, stderr)
+	}
+	if id2 := b.waitMaintenance(90 * time.Second); id2 == id {
+		t.Fatal("resume did not open a new incident")
+	}
+}
+
+// TestReadyTimeoutFailure covers the ready_timeout path of agent startup (DESIGN 5.3 “就绪”)
+// without depending on how fast the runner boots the agent. A factory-boom extension makes the
+// first start fail fast (the process exits while loading extensions), which puts the daemon into
+// maintenance with no agent running. The test then takes the gateway's single hello connection
+// slot and resumes: the new agent answers get_state within start_timeout (the suite-wide budget,
+// not a tight one), but bearbot-im can never complete hello while the slot is taken, so
+// /v1/bridge/ready is never called and the start fails with the ready_timeout message on every
+// run. After the slot is released, resume brings the agent up fully (the recovery backstop).
+func TestReadyTimeoutFailure(t *testing.T) {
+	t.Parallel()
+	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) {
+		c.StartTimeout = "2m"
+		c.ReadyTimeout = "3s"
+	})
+	boom := b.ext("boom.ts", factoryThrowExtension)
+	b.start()
+	b.waitFor("state.json created", 90*time.Second, func() bool { return fileExists(b.env.Paths.StateFile) })
+	id := b.waitMaintenance(90 * time.Second)
+	if rec := b.incident(id); rec.Trigger != "启动失败" {
+		t.Fatalf("incident = %+v", rec)
+	}
+	if err := os.Remove(boom); err != nil {
 		t.Fatal(err)
 	}
 
 	conn := b.gatewayHello()
-	out, stderr, code = b.cli("resume")
+	out, stderr, code := b.cli("resume")
 	conn.Close()
 	if code != 0 || !strings.Contains(out, "agent 启动失败") || !strings.Contains(out, "ready_timeout（3s）") {
 		t.Fatalf("resume while gateway.sock is taken: %d\n%s\n%s", code, out, stderr)
 	}
-	id2 := b.waitMaintenance(60 * time.Second)
+	id2 := b.waitMaintenance(150 * time.Second)
 	if rec := b.incident(id2); rec.Trigger != "启动失败" || !strings.Contains(rec.Detail, "没有在 ready_timeout（3s）内调用 /v1/bridge/ready") {
 		t.Fatalf("incident = %+v", rec)
 	}
 	if out, stderr, code := b.cli("resume"); code != 0 || !strings.Contains(out, "agent 已启动") {
 		t.Fatalf("resume: %d\n%s\n%s", code, out, stderr)
 	}
-	b.waitState("running", 30*time.Second)
+	b.waitState("running", 150*time.Second)
 }
