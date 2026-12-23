@@ -21,7 +21,7 @@ export default function (_pi: ExtensionAPI) {
 `
 
 func hookScript(out string) string {
-	return "#!/bin/sh\nenv | grep '^BEARBOT_' | sort > " + out + "\necho hook done\n"
+	return "#!/bin/sh\nenv | grep '^BEARBOT_' | sort > " + out + ".tmp && mv " + out + ".tmp " + out + "\necho hook done\n"
 }
 
 type incidentRecord struct {
