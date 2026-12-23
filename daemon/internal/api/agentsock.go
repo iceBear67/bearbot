@@ -187,17 +187,13 @@ func (s *Server) AgentHandler() http.Handler {
 		if !subagent.ValidID(ev.RunID) {
 			return nil, badRequest("runId 不合法")
 		}
-		summary, ok := s.Subagents.Apply(ev)
+		summary, applied, ok := s.Subagents.Apply(ev)
 		if !ok {
 			return nil, badRequest("无法应用子代理事件：%s %s", ev.RunID, ev.Kind)
 		}
-		// Apply 按值接收事件，内部分配的 Seq 只保存在 Store 里；发布 WS 前取回带 seq 的事件。
-		if run, found := s.Subagents.Get(ev.RunID); found && len(run.Events) > 0 {
-			ev = run.Events[len(run.Events)-1]
-		}
 		if s.UIHub != nil {
 			s.UIHub.Publish("subagents", map[string]any{"kind": "update", "run": summary})
-			s.UIHub.Publish("subagent:"+ev.RunID, map[string]any{"kind": "event", "event": ev})
+			s.UIHub.Publish("subagent:"+applied.RunID, map[string]any{"kind": "event", "event": applied})
 		}
 		return map[string]bool{"ok": true}, nil
 	}))

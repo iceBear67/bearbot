@@ -102,15 +102,22 @@ export const acpSubagentBackend: SubagentBackend = {
       }
       let finalText = "";
       let messageText = "";
+      let segmentText = "";
       let thinkingText = "";
       let currentMessageId: string | null = null;
       const toolNames = new Map<string, string>();
       const endedTools = new Set<string>();
 
+      const endStreamSegment = (): void => {
+        stream.flush();
+        segmentText = "";
+        thinkingText = "";
+      };
       const beginNewMessage = (): void => {
         stream.resetBuffers();
         if (messageText.trim() !== "") finalText = redact(messageText.trim());
         messageText = "";
+        segmentText = "";
         thinkingText = "";
         ctx.addTurn();
       };
@@ -122,7 +129,7 @@ export const acpSubagentBackend: SubagentBackend = {
           ?? (typeof update.title === "string" && update.title !== "" ? update.title : null)
           ?? toolCallId;
         const status = typeof update.status === "string" ? update.status : "";
-        stream.flush();
+        endStreamSegment();
         ctx.emit("tool_end", {
           toolCallId,
           toolName: redact(toolName || toolCallId),
@@ -137,6 +144,7 @@ export const acpSubagentBackend: SubagentBackend = {
         if (kind === "agent_thought_chunk") {
           const chunk = acpContentText(update.content);
           if (chunk !== "") {
+            if (segmentText !== "") endStreamSegment();
             thinkingText += chunk;
             stream.thinking(thinkingText);
           }
@@ -147,11 +155,14 @@ export const acpSubagentBackend: SubagentBackend = {
           if (currentMessageId === null || (messageId !== null && messageId !== currentMessageId)) {
             beginNewMessage();
             currentMessageId = messageId ?? `message-${Math.random().toString(36).slice(2, 8)}`;
+          } else if (thinkingText !== "") {
+            endStreamSegment();
           }
           const chunk = acpContentText(update.content);
           if (chunk !== "") {
             messageText += chunk;
-            stream.text(messageText);
+            segmentText += chunk;
+            stream.text(segmentText);
           }
           return;
         }
@@ -165,7 +176,7 @@ export const acpSubagentBackend: SubagentBackend = {
               : typeof update.kind === "string" && update.kind !== "" ? update.kind : toolCallId;
           toolNames.set(toolCallId, toolName);
           ctx.addToolCall();
-          stream.flush();
+          endStreamSegment();
           ctx.emit("tool_start", {
             toolCallId,
             toolName: redact(toolName),

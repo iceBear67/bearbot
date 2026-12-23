@@ -656,8 +656,14 @@ describe("ACP subagent runs with mock agent", () => {
     expect(JSON.stringify(newSession?.systemPrompt)).toContain("你是远程 ACP 开发代理");
     const toolEvents = harness.reporter.events.filter((event) => event.kind === "tool_start" || event.kind === "tool_end");
     expect(toolEvents.map((event) => event.kind)).toEqual(["tool_start", "tool_end"]);
-    expect(harness.reporter.events.some((event) => event.kind === "thinking")).toBe(true);
-    expect(harness.reporter.events.some((event) => event.kind === "text")).toBe(true);
+    expect(harness.reporter.events.map((event) => event.kind)).toEqual([
+      "started",
+      "thinking",
+      "tool_start",
+      "tool_end",
+      "text",
+      "completed",
+    ]);
     const record = readRunRecord(harness.sessionDir, handle.run.runId);
     expect(record?.backend).toBe("acp");
     expect(record?.acpSessionId).toMatch(/^mock-/);

@@ -98,18 +98,25 @@ function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   return next;
 }
 
-function buildSteps(events: SubagentEvent[]): AssistantStep[] {
+export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
   const steps: AssistantStep[] = [];
+  let lastStreamKind: "thinking" | "text" | null = null;
+  let lastStreamSeq: number | undefined;
   for (const event of events) {
-    if (event.kind === "thinking") {
+    if (event.kind === "thinking" || event.kind === "text") {
       const last = steps[steps.length - 1];
-      if (last && last.kind === "thinking") last.text = event.text ?? "";
-      else steps.push({ kind: "thinking", text: event.text ?? "" });
-    } else if (event.kind === "text") {
-      const last = steps[steps.length - 1];
-      if (last && last.kind === "text") last.text = event.text ?? "";
-      else steps.push({ kind: "text", text: event.text ?? "" });
+      const sameUnsequenced = event.seq === undefined && lastStreamSeq === undefined && lastStreamKind === event.kind;
+      const sameSequenced = event.seq !== undefined && lastStreamSeq === event.seq && lastStreamKind === event.kind;
+      if (last && last.kind === event.kind && (sameUnsequenced || sameSequenced)) {
+        last.text = event.text ?? "";
+      } else {
+        steps.push({ kind: event.kind, text: event.text ?? "" });
+      }
+      lastStreamKind = event.kind;
+      lastStreamSeq = event.seq;
     } else if (event.kind === "tool_start") {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
       steps.push({
         kind: "tool",
         toolCallId: event.toolCallId ?? `tool-${event.ts}`,
@@ -119,6 +126,8 @@ function buildSteps(events: SubagentEvent[]): AssistantStep[] {
         done: false,
       });
     } else if (event.kind === "tool_end") {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
       let idx = -1;
       for (let i = steps.length - 1; i >= 0; i--) {
         const s = steps[i];
@@ -152,6 +161,9 @@ function buildSteps(events: SubagentEvent[]): AssistantStep[] {
           s.done = true;
         }
       }
+    } else {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
     }
   }
   return steps;
@@ -330,6 +342,15 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
     const end = run.endedAt || nowMs;
     return formatMs(Math.max(0, end - run.startedAt));
   };
+
+  const streamingPhase = useMemo(() => {
+    if (!detail) return "thinking";
+    if (detail.currentTool) return "tool_running";
+    const lastStep = detailSteps[detailSteps.length - 1];
+    if (lastStep?.kind === "text") return "responding";
+    if (lastStep?.kind === "tool" && !lastStep.done) return "tool_running";
+    return "thinking";
+  }, [detail, detailSteps]);
 
   const assistantItem = useMemo<Extract<ChatItem, { kind: "assistant" }> | null>(() => {
     if (!detail) return null;
@@ -557,7 +578,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                     item={assistantItem}
                     nowMs={nowMs}
                     streaming={detail.status === "running"}
-                    streamingPhase={detail.currentTool ? "tool_running" : "thinking"}
+                    streamingPhase={streamingPhase}
                   />
                 )}
                 {detail.status === "completed" && detail.summary && detailSteps.every((s) => s.kind !== "text") && (

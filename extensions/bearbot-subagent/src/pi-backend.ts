@@ -268,19 +268,41 @@ export const piSubagentBackend: SubagentBackend = {
             textBuf = "";
           } else if (event.type === "message_update") {
             const sub = event.assistantMessageEvent;
-            if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
+            if (sub.type === "thinking_start") {
+              stream.flush();
+              thinkingBuf = "";
+            } else if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
               thinkingBuf += sub.delta;
               stream.thinking(thinkingBuf);
+            } else if (sub.type === "thinking_end") {
+              if (thinkingBuf === "" && typeof sub.content === "string" && sub.content !== "") {
+                thinkingBuf = sub.content;
+                stream.thinking(thinkingBuf);
+              }
+              stream.flush();
+              thinkingBuf = "";
+            } else if (sub.type === "text_start") {
+              stream.flush();
+              textBuf = "";
             } else if (sub.type === "text_delta" && typeof sub.delta === "string") {
               textBuf += sub.delta;
               stream.text(textBuf);
+            } else if (sub.type === "text_end") {
+              if (textBuf === "" && typeof sub.content === "string" && sub.content !== "") {
+                textBuf = sub.content;
+                stream.text(textBuf);
+              }
+              stream.flush();
+              textBuf = "";
             }
           } else if (event.type === "message_end" && event.message.role === "assistant") {
             const msg = event.message as AssistantMessage;
             if (msg.usage && typeof msg.usage.totalTokens === "number") ctx.addTokens(msg.usage.totalTokens);
             const text = msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
             if (text.trim() !== "") finalText = text.trim();
-            stream.flush();
+            stream.resetBuffers();
+            thinkingBuf = "";
+            textBuf = "";
           } else if (event.type === "turn_end") {
             ctx.addTurn();
           } else if (event.type === "tool_execution_start") {
