@@ -14,6 +14,22 @@ bearbot 把 agent 放在一个容器里运行。一个容器运行一个 agent �
 | `bearbot-vault` | 可选的凭据代理，按规则替换占位令牌并清洗响应 |
 | `bearbot-ui` | 可选的 Web 控制台 |
 
+```mermaid
+flowchart TB
+  bearbotd["bearbotd（容器入口）"]
+  gateway["gateway"]
+  agent["agent"]
+  vault["bearbot-vault（可选）"]
+  ui["bearbot-ui（可选）"]
+
+  bearbotd --> gateway
+  bearbotd --> agent
+  bearbotd --> vault
+  bearbotd --> ui
+  gateway <--> agent
+  agent --> vault
+```
+
 ## 三个挂载点
 
 容器有三个持久化目录，启动前必须已经存在：

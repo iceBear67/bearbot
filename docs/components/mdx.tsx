@@ -4,6 +4,7 @@ import { ImageZoom, Lightbox } from 'fumadocs-ui/components/image-zoom';
 import { Steps, Step } from 'fumadocs-ui/components/steps';
 import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
+import { Mermaid } from 'fumadocs-mermaid/ui';
 import {
   BookCheck,
   BookOpen,
@@ -94,6 +95,7 @@ export function getMDXComponents(components?: MDXComponents) {
     Accordions,
     Screenshot,
     Lightbox,
+    Mermaid,
     ...icons,
     ...components,
   } satisfies MDXComponents;

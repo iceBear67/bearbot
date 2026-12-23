@@ -16,7 +16,7 @@ bearbot 使用一次性管理员令牌授权管理员，并通过显式绑定决
 
    令牌默认 10 分钟内有效。
 
-2. 在 Telegram、QQ 或 Slack 中把令牌整段发送给机器人，私聊最可靠。
+2. 在 Telegram、QQ 或 Slack 中把令牌整段发送给机器人。
 
 3. 机器人核销成功后会回复 `已成为 bearbot 管理员`。之后的故障报告、修复通知与回滚提醒都会发到该聊天。
 
@@ -66,3 +66,8 @@ bearbot 使用一次性管理员令牌授权管理员，并通过显式绑定决
 - `/bb status` 查看 daemon、agent、平台与绑定状态
 
 Agent 编写完扩展后会检查改动、保存快照并重启自身。详见 [自我演进与版本回滚](/docs/guides/self-evolution)。
+
+## 推荐阅读
+
+- [Web 控制台](/docs/guides/web-console)：在浏览器中查看运行状态、对话、子代理、日志与故障，并执行修复、恢复和回滚。
+- [凭据库](/docs/guides/credential-vault)：让 agent 使用外部服务凭据，同时在它的文件、环境变量和日志中只保留占位令牌。
