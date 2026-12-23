@@ -119,15 +119,17 @@ describe("turn text of DESIGN 7.3", () => {
     expect(renderObservedLine(reaction, "2026-10-26")).toBe("[14:02] Alice (telegram:123): [添加了表情 👍，消息 42]");
   });
 
-  test("a QQ identity is full once in a turn and abbreviated afterwards", () => {
+  test("a QQ identity is full once in a turn and abbreviated afterwards, and QQ observed lines omit message ids", () => {
     const sender = { id: "qq:03EC4E61221C2854AA0C5D3D4A6C095D", name: "群主", role: "member" as const, isBot: false };
-    const first = messageFromWire(wire({ id: "qq:group/G1:1", sender, text: "第一条", trigger: false, time: "2026-10-26T21:47:00+08:00" }));
-    const second = messageFromWire(wire({ id: "qq:group/G1:2", sender, text: "第二条", trigger: false, time: "2026-10-26T21:47:30+08:00" }));
-    const trigger = messageFromWire(wire({ id: "qq:group/G1:3", sender, text: "核心", time: "2026-10-26T21:48:00+08:00" }));
+    const first = messageFromWire(wire({ platform: "qq", id: "ROBOT1.0_long_id_1", sender, text: "第一条", trigger: false, time: "2026-10-26T21:47:00+08:00" }));
+    const second = messageFromWire(wire({ platform: "qq", id: "ROBOT1.0_long_id_2", sender, text: "第二条", trigger: false, time: "2026-10-26T21:47:30+08:00" }));
+    const trigger = messageFromWire(wire({ platform: "qq", id: "ROBOT1.0_long_id_3", sender, text: "核心", time: "2026-10-26T21:48:00+08:00" }));
     const text = renderMessageTurn({ role: "member", origin: "qq:group/G1", messages: [trigger], observed: [first, second], queued: [] });
-    expect(text).toContain(`[21:47] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)（消息 qq:group/G1:1）: 第一条`);
-    expect(text).toContain(`[21:47] 群主 (qq:03E..95D)（消息 qq:group/G1:2）: 第二条`);
-    expect(text).toContain(`from="群主 (qq:03E..95D)"`);
+    expect(text).toContain(`[21:47] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D): 第一条`);
+    expect(text).toContain(`[21:47] 群主 (qq:03E..95D): 第二条`);
+    expect(text).not.toContain("ROBOT1.0_long_id_1");
+    expect(text).not.toContain("ROBOT1.0_long_id_2");
+    expect(text).toContain(`<message id="ROBOT1.0_long_id_3" from="群主 (qq:03E..95D)"`);
     expect(text.match(/qq:03EC4E61221C2854AA0C5D3D4A6C095D/g)).toHaveLength(1);
   });
 
@@ -211,15 +213,17 @@ describe("turn text of DESIGN 7.3", () => {
     ].join("\n"));
   });
 
-  test("the summary request abbreviates repeated QQ identities", () => {
+  test("the summary request abbreviates repeated QQ identities and omits QQ message ids", () => {
     const sender = { id: "qq:03EC4E61221C2854AA0C5D3D4A6C095D", name: "群主", role: "member" as const, isBot: false };
     const queued = [
-      messageFromWire(wire({ id: "qq:group/G1:1", sender, text: "第一条" })),
-      messageFromWire(wire({ id: "qq:group/G1:2", sender, text: "第二条" })),
+      messageFromWire(wire({ platform: "qq", id: "ROBOT1.0_long_id_1", sender, text: "第一条" })),
+      messageFromWire(wire({ platform: "qq", id: "ROBOT1.0_long_id_2", sender, text: "第二条" })),
     ];
     const request = buildQueuedSummaryRequest(queued, "2026-10-26");
-    expect(request).toContain(`[14:02] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D)（消息 qq:group/G1:1）: 第一条`);
-    expect(request).toContain(`[14:02] 群主 (qq:03E..95D)（消息 qq:group/G1:2）: 第二条`);
+    expect(request).toContain(`[14:02] 群主 (qq:03EC4E61221C2854AA0C5D3D4A6C095D): 第一条`);
+    expect(request).toContain(`[14:02] 群主 (qq:03E..95D): 第二条`);
+    expect(request).not.toContain("ROBOT1.0_long_id_1");
+    expect(request).not.toContain("ROBOT1.0_long_id_2");
   });
 
   test("queued messages alone open an observed block", () => {

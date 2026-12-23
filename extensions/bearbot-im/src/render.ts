@@ -127,7 +127,7 @@ export function renderMessage(m: InboundMessage, extraAttrs: Record<string, stri
 
 export function renderObservedLine(m: InboundMessage, refDate: string, queued = false, ids = new SenderIdDisplay()): string {
   const marks = [
-    (m.kind === "message" || m.kind === "command") && m.id !== "" ? `（消息 ${m.id}）` : "",
+    m.platform !== "qq" && (m.kind === "message" || m.kind === "command") && m.id !== "" ? `（消息 ${m.id}）` : "",
     m.sender.isBot ? "（机器人）" : "",
     m.edited ? "（已编辑）" : "",
     m.stale ? "（过期）" : "",
