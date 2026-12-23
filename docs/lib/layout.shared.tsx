@@ -1,4 +1,5 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
+import { withBasePath } from './base-path';
 import { appName, gitConfig } from './shared';
 
 const navLinks = [
@@ -29,7 +30,7 @@ export function baseOptions(options: { withLinks?: boolean } = {}): BaseLayoutPr
     nav: {
       title: (
         <span className="flex items-center gap-2 font-semibold">
-          <img src="/logo.png" alt="" width={24} height={24} className="rounded-md" />
+          <img src={withBasePath('/logo.png')} alt="" width={24} height={24} className="rounded-md" />
           <span>{appName}</span>
         </span>
       ),

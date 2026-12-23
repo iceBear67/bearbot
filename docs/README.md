@@ -40,9 +40,25 @@ npm run types:check
 
 样式与主题在 `app/global.css`；界面文案的中文翻译在 `lib/i18n.ts`。
 
+## 静态导出与 GitHub Pages
+
+推送 `v*` 标签时，CI 在全部测试和镜像检查通过后构建文档静态站点，并推送到 `gh-pages` 分支：
+
+```sh
+cd docs
+DOCS_EXPORT=1 \
+DOCS_BASE_PATH=/bearbot \
+DOCS_SITE_URL=https://icebear67.github.io/bearbot \
+DOCS_COMMIT=$(git rev-parse HEAD) \
+DOCS_TAG=v1.2.3 \
+npm run build
+```
+
+导出结果位于 `docs/out`。`DOCS_COMMIT` 与 `DOCS_TAG` 显示在文档页与首页的页脚；`DOCS_BASE_PATH` 需要与 GitHub Pages 仓库路径一致。本地预览静态导出结果时，把 `docs/out` 放到该路径下，例如 `/tmp/site/bearbot`。
+
 ## 其他入口
 
 - `/llms.txt` 与 `/llms-full.txt`：供 AI 工具读取的文档索引与全文；
-- `/docs/<路径>.md`：单页 Markdown；
+- `/llms.mdx/docs/<路径>.md`：单页 Markdown（开发模式下 `/docs/<路径>.md` 会重写到这个地址）；
 - `/og/docs/...`：页面 Open Graph 图片；
-- `/api/search`：站内搜索（使用 Fumadocs 默认的 zbsearch 索引）。
+- `/api/search`：导出的站内搜索索引，浏览器端静态搜索从该地址读取。

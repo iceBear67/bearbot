@@ -26,3 +26,128 @@ html > body[data-scroll-locked] {
 figure img {
   height: auto;
 }
+
+@keyframes chat-msg-in {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes chat-divider-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes caption-fade-in {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes typing-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.animate-chat-msg {
+  animation: chat-msg-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-chat-msg-delay {
+  animation: chat-msg-in 380ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+.animate-chat-divider {
+  animation: chat-divider-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-caption-in {
+  animation: caption-fade-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-typing-dot {
+  animation: typing-bounce 1.2s ease-in-out infinite;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.scenario-static-messages .animate-chat-msg,
+.scenario-static-messages .animate-chat-msg-delay,
+.scenario-static-messages .animate-chat-divider {
+  animation: none !important;
+}
+
+@keyframes scenario-exit {
+  0% {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    filter: blur(6px);
+    transform: translate3d(16px, -16px, 0) scale(1.018);
+  }
+}
+
+@keyframes scenario-enter {
+  0% {
+    opacity: 1;
+    transform: translate3d(16px, -16px, 0) scale(1.018);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-scenario-exit {
+  animation: scenario-exit 400ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.animate-scenario-enter {
+  animation: scenario-enter 400ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-chat-msg,
+  .animate-chat-msg-delay,
+  .animate-chat-divider,
+  .animate-caption-in,
+  .animate-typing-dot,
+  .animate-scenario-exit,
+  .animate-scenario-enter {
+    animation: none;
+  }
+}

@@ -5,6 +5,7 @@ import { Steps, Step } from 'fumadocs-ui/components/steps';
 import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
 import { Mermaid } from 'fumadocs-mermaid/ui';
+import { withBasePath } from '@/lib/base-path';
 import {
   BookCheck,
   BookOpen,
@@ -44,7 +45,7 @@ function Screenshot({ src, alt, width = 1440, height = 900, caption, className }
   return (
     <figure className={className ? `my-6 ${className}` : 'my-6'}>
       <ImageZoom
-        src={src}
+        src={withBasePath(src)}
         alt={alt}
         width={width}
         height={height}
