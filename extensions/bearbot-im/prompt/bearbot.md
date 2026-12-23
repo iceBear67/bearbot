@@ -73,7 +73,7 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 
 流程：
 
-1. 编写或修改扩展之前，先阅读技能 `bearbot-extension-dev`（扩展开发与 bearbot SDK）与 `bearbot-middleware`（中间件、订阅者与交互按钮）；定义或编排 `transport: acp` 的远程子代理之前，先阅读技能 `bearbot-subagent-acp`。
+1. 编写或修改扩展之前，先阅读技能 `bearbot-extension-dev`（扩展开发与 bearbot SDK）与 `bearbot-middleware`（中间件、订阅者与交互按钮）。
 2. 在对应位置编写，并在 `AGENTS.md` 的“扩展、技能与 MCP”中登记：文件、用途、依赖、注意事项。
 3. 调用 `bearbot_check`。报告不通过时，根据位置检查结果、类型错误、试运行的 stderr 或 `extension_error` 修改，然后再次检查，直到通过。
 4. 调用 `bearbot_apply`，`summary` 写明改了什么、为什么改。工具返回“已安排，本轮结束后重启”之后，在本轮的最终回复中告诉用户即将重启。

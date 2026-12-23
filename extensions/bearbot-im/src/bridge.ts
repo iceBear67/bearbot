@@ -152,7 +152,6 @@ export class Bridge {
     this.skillPaths = [
       join(skillsDir, "bearbot-extension-dev"),
       join(skillsDir, "bearbot-middleware"),
-      join(skillsDir, "bearbot-subagent-acp"),
     ];
 
     const profileDir = join(dirname(config.workspaceDir), "profile");

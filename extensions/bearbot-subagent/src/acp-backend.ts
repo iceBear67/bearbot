@@ -1,12 +1,8 @@
 import {
   AcpClient,
   acpStopReasonError,
-  buildSshReverseForwardArgs,
-  isSshCommand,
-  pickRemoteForwardPort,
   redactSecrets,
   resolveAcpSessionCwd,
-  resolveAcpSpawnCwd,
   type AcpMcpServerDeclaration,
 } from "./acp.ts";
 import { AcpHostToolset, createAcpHostTools } from "./acp-tools.ts";
@@ -73,7 +69,7 @@ function buildSteerPrompt(runId: string, agent: string, messages: string[]): str
   ].join("\n");
 }
 
-/** 外部 ACP agent 执行后端（支持本地命令与 SSH 反向转发）。 */
+/** 本地外部 ACP agent 执行后端。 */
 export const acpSubagentBackend: SubagentBackend = {
   start(hostToolNames: string[], ctx: SubagentBackendContext): SubagentBackendHandle {
     const def = ctx.def;
@@ -103,7 +99,6 @@ export const acpSubagentBackend: SubagentBackend = {
       if (!acpConfig) {
         throw new Error("ACP 定义缺少 command/args 等启动配置");
       }
-      let sshRemote = false;
       let finalText = "";
       let messageText = "";
       let thinkingText = "";
@@ -190,24 +185,18 @@ export const acpSubagentBackend: SubagentBackend = {
 
       try {
         const sessionCwd = resolveAcpSessionCwd(acpConfig.cwd, ctx.deps.cwd);
-        const spawnCwd = resolveAcpSpawnCwd(sessionCwd, ctx.deps.cwd);
         const hostTools = createAcpHostTools(def, ctx.deps.parentTools, hostToolNames, {
           contactSupervisor: ctx.deps.contactSupervisor
             ? (message) => ctx.deps.contactSupervisor!(redact(message), { runId: ctx.runId, agent: def.name, origin: ctx.origin })
             : undefined,
         });
         toolset = new AcpHostToolset(hostTools, ctx.runId);
-        const hostServer = await toolset.start();
+        await toolset.start();
         redactionEnv = { ...acpConfig.env, BEARBOT_ACP_MCP_TOKEN: toolset.authToken };
-        sshRemote = isSshCommand(acpConfig.command);
-        const remoteMcpPort = sshRemote ? pickRemoteForwardPort(hostServer.port) : null;
-        const spawnArgs = sshRemote && remoteMcpPort !== null
-          ? buildSshReverseForwardArgs(acpConfig.args, hostServer.port, remoteMcpPort)
-          : acpConfig.args;
         client = await AcpClient.connect({
           command: acpConfig.command,
-          args: spawnArgs,
-          cwd: spawnCwd,
+          args: acpConfig.args,
+          cwd: sessionCwd,
           env: acpConfig.env,
           definitionEnv: redactionEnv,
           onUpdate,
@@ -219,8 +208,6 @@ export const acpSubagentBackend: SubagentBackend = {
         const supportsHttpMcp = capabilities.agentCapabilities?.mcpCapabilities?.http === true;
         const mcpServers: AcpMcpServerDeclaration[] = toolset.mcpServers({
           supportsHttp: supportsHttpMcp,
-          remote: sshRemote,
-          ...(remoteMcpPort === null ? {} : { remotePort: remoteMcpPort }),
         });
         const systemPromptCap = capabilities.agentCapabilities?.sessionCapabilities?.systemPrompt;
         let systemPromptDecl: Record<string, unknown> | undefined;
@@ -313,11 +300,7 @@ export const acpSubagentBackend: SubagentBackend = {
         stream.flush();
         return { summary: finalText };
       } catch (error) {
-        let message = error instanceof Error ? error.message : String(error);
-        message = redact(message);
-        if (sshRemote && /remote port forwarding failed/i.test(message)) {
-          message += "\n（SSH 反向转发失败：宿主 MCP 服务无法在远端监听；请确认远程 sshd 允许 TCP 转发且端口未被占用）";
-        }
+        const message = redact(error instanceof Error ? error.message : String(error));
         throw new Error(message);
       } finally {
         stream.clear();

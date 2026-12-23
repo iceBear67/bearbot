@@ -1,6 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -34,24 +32,14 @@ const SAFE_ENV_KEYS = [
   "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
 ] as const;
 
-/** ssh 客户端认证所需的本机变量；仅在 command 是 ssh/ssh.exe 时透传，避免主进程密钥外泄。 */
-const SSH_ENV_KEYS = ["SSH_AUTH_SOCK"] as const;
-
 export function buildAcpChildEnv(
   extra: Record<string, string>,
   base: NodeJS.ProcessEnv = process.env,
-  options: { ssh?: boolean } = {},
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of SAFE_ENV_KEYS) {
     const value = base[key];
     if (value !== undefined) env[key] = value;
-  }
-  if (options.ssh) {
-    for (const key of SSH_ENV_KEYS) {
-      const value = base[key];
-      if (value !== undefined) env[key] = value;
-    }
   }
   return { ...env, ...extra };
 }
@@ -84,16 +72,6 @@ function redactUnknown(value: unknown, env: Record<string, string>, depth = 0): 
 export function resolveAcpSessionCwd(configured: string | null, dispatchCwd: string): string {
   if (configured === null || configured.trim() === "") return resolve(dispatchCwd);
   return resolve(dispatchCwd, configured.trim());
-}
-
-/** 本地存在该目录才作为子进程 cwd；远程路径不存在时退回派发目录。 */
-export function resolveAcpSpawnCwd(sessionCwd: string, dispatchCwd: string): string {
-  try {
-    if (existsSync(sessionCwd) && statSync(sessionCwd).isDirectory()) return sessionCwd;
-  } catch {
-    // fall through
-  }
-  return resolve(dispatchCwd);
 }
 
 export class AcpRpcError extends Error {
@@ -131,29 +109,6 @@ export interface AcpMcpHttpServerDeclaration {
 }
 
 export type AcpMcpServerDeclaration = AcpMcpStdioServerDeclaration | AcpMcpHttpServerDeclaration;
-
-/** 只有直接通过 ssh/ssh.exe 启动的外部命令才自动注入反向转发参数（保持 argv，不经过 shell）。 */
-export function isSshCommand(command: string): boolean {
-  return /^ssh(?:\.exe)?$/i.test(basename(command));
-}
-
-/** 为 ssh 命令追加远端回环端口转发与失败即退出选项，保证宿主 MCP 服务可达且不会静默失效。 */
-export function buildSshReverseForwardArgs(args: readonly string[], localPort: number, remotePort: number): string[] {
-  return [
-    "-R", `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`,
-    "-o", "ExitOnForwardFailure=yes",
-    ...args,
-  ];
-}
-
-/** 远端回环端口：随机高位端口，避免与本机回环端口冲突。 */
-export function pickRemoteForwardPort(localPort: number): number {
-  let port = localPort;
-  while (port === localPort) {
-    port = 20000 + (randomBytes(2).readUInt16BE(0) % 40000);
-  }
-  return port;
-}
 
 export interface AcpClientOptions {
   command: string;
@@ -210,7 +165,7 @@ export class AcpClient {
   }
 
   static async connect(options: AcpClientOptions): Promise<AcpClient> {
-    const env = buildAcpChildEnv(options.env, process.env, { ssh: isSshCommand(options.command) });
+    const env = buildAcpChildEnv(options.env, process.env);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(options.command, options.args, {

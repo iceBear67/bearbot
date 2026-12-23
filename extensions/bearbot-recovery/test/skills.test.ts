@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { commandNames, noModelsWarning, PiRpc, repoRoot } from "./pi-rpc.ts";
 
 const skillsDir = join(repoRoot, "skills");
-const skillNames = ["bearbot-extension-dev", "bearbot-middleware", "bearbot-recovery", "bearbot-subagent-acp"];
+const skillNames = ["bearbot-extension-dev", "bearbot-middleware", "bearbot-recovery"];
 
 const roots: string[] = [];
 const processes: PiRpc[] = [];

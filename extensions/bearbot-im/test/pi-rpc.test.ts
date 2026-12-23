@@ -127,7 +127,6 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     expect(commands).toContain("bbprobe");
     expect(commands).toContain("skill:bearbot-extension-dev");
     expect(commands).toContain("skill:bearbot-middleware");
-    expect(commands).toContain("skill:bearbot-subagent-acp");
     expect(commands).not.toContain("skill:bearbot-recovery");
     const results = await probeResults(pi);
     for (const tool of BEARBOT_TOOLS) expect(results.tools).toContain(tool);
