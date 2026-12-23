@@ -4,6 +4,12 @@ import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
 import {
+  useClassifierRuntime,
+  type ClassifierRuntimeApi,
+  type SubagentClassifierContext,
+  type SubagentRole,
+} from "../shared/classifier-bridge.ts";
+import {
   SUBAGENT_CONNECT_EVENT,
   type ScopedSubagentController,
   type SubagentBridgeCompletion,
@@ -113,6 +119,7 @@ const formatSupervisorContact = (info: { runId: string; agent: string; origin: s
 export default function bearbotSubagent(pi: ExtensionAPI): void {
   const trial = process.env.BEARBOT_TRIAL === "1";
   const bearbot = useBearbot(pi, { name: "bearbot-subagent" });
+  const classifierBridge = useClassifierRuntime(pi, { name: "bearbot-subagent" });
   const reporter = new SubagentReporter(process.env.BEARBOT_AGENT_SOCKET ?? "", trial);
   const maxConcurrent = resolveMaxRuns();
   const running = new Map<string, SubagentRun>();
@@ -285,9 +292,39 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     return toolNames;
   };
 
+  const requireClassifierRuntime = (): ClassifierRuntimeApi => {
+    const api = classifierBridge.getRuntime();
+    if (!api) throw new Error("bearbot-im 的 classifier 服务尚未连接，无法确定子代理权限");
+    return api;
+  };
+
+  const resolveTurnAuthority = (instruction?: string): {
+    role: SubagentRole;
+    enforced: boolean;
+    classifier?: { api: ClassifierRuntimeApi; context: SubagentClassifierContext };
+  } => {
+    const api = requireClassifierRuntime();
+    const base = api.captureCurrentContext();
+    const trimmed = instruction?.trim();
+    const context: SubagentClassifierContext = base.role === "member" && trimmed
+      ? { ...base, messages: [...base.messages, { from: "恢复指令", role: "member", text: trimmed }] }
+      : base;
+    return {
+      role: context.role,
+      enforced: context.role === "member" && api.isEnabled(),
+      ...(context.role === "member" ? { classifier: { api, context } } : {}),
+    };
+  };
+
+  const isMemberEnforced = (): boolean => {
+    const api = requireClassifierRuntime();
+    return api.captureCurrentContext().role === "member" && api.isEnabled();
+  };
+
   const buildDeps = (
     ctx: ExtensionToolContext,
     cwd: string,
+    classifier?: { api: ClassifierRuntimeApi; context: SubagentClassifierContext },
   ): SubagentRunDeps => {
     const sessionDir = sessionDirOf(cwd);
     return {
@@ -296,10 +333,12 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       workspaceDir: workspaceDirOf(ctx),
       sessionDir,
       parentTools: ctx.tools,
+      parentToolInfos: pi.getAllTools(),
       model: ctx.model,
       modelRegistry: ctx.modelRegistry,
       thinkingLevel: ctx.thinkingLevel,
       parentSessionFile: ctx.sessionManager.getSessionFile() ?? null,
+      ...(classifier ? { classifier } : {}),
       contactSupervisor: async (message, info) => {
         const origin = notifyOrigin(info.origin, lastOrigin);
         if (origin === "") {
@@ -331,8 +370,12 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (def.transport === "pi" && !ctx.model) {
       throw new Error("agent 当前没有选择模型，无法派发 pi 子代理");
     }
+    const auth = resolveTurnAuthority();
+    if (auth.enforced && def.transport === "acp") {
+      throw new Error("member 权限下且 classifier 开启时不能运行外部 ACP 后端子代理，请由管理员发起");
+    }
     const timeoutMs = resolveTimeoutMs(def, timeoutOverride);
-    const deps = buildDeps(ctx, ctx.cwd);
+    const deps = buildDeps(ctx, ctx.cwd, auth.classifier);
     const toolNames = resolveToolsFor(def, ctx, extraTools);
     const origin = notifyOrigin(undefined, lastOrigin);
     const run = new SubagentRun({
@@ -344,6 +387,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       onComplete: enqueueCompletion,
       onSettled: releaseSettledRun,
       timeoutMs,
+      role: auth.role,
     });
     running.set(run.runId, run);
     run.start(toolNames);
@@ -408,6 +452,14 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       throw new Error(`子代理 ${record.runId} 的会话文件不存在，无法恢复：${found.sessionFile}`);
     }
     if (def.transport === "pi" && !ctx.model) throw new Error("agent 当前没有选择模型，无法恢复子代理");
+    const auth = resolveTurnAuthority(options.instruction);
+    const recordRole: SubagentRole = record.role ?? "member";
+    if (auth.enforced && recordRole === "admin") {
+      throw new Error("member 回合不能恢复管理员创建的子代理，请由管理员发起");
+    }
+    if (auth.enforced && def.transport === "acp") {
+      throw new Error("member 权限下且 classifier 开启时不能恢复外部 ACP 后端子代理，请由管理员发起");
+    }
     let opened: SessionManager | undefined;
     if (def.transport === "pi") {
       try {
@@ -425,7 +477,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
     const timeoutMs = resolveTimeoutMs(def, options.timeoutMs);
     const toolNames = resolveToolsFor(def, ctx);
-    const deps = buildDeps(ctx, cwd);
+    const deps = buildDeps(ctx, cwd, auth.classifier);
     const resumeCount = record.resumeCount + 1;
     const run = new SubagentRun({
       def,
@@ -436,6 +488,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       onComplete: enqueueCompletion,
       onSettled: releaseSettledRun,
       timeoutMs,
+      role: auth.role,
       resumeRecord: record,
       ...(opened ? { sessionManager: opened } : {}),
       prompt: buildResumePrompt(record, options.instruction),
@@ -582,6 +635,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       const runId = runIdFromSubagentSessionId(raw) ?? raw;
       const run = running.get(runId);
       if (!run) throw new Error(`没有正在运行的子代理：${raw}`);
+      if (run.role === "admin" && isMemberEnforced()) {
+        throw new Error("member 回合不能引导管理员创建的子代理，请由管理员发起");
+      }
       const message = params.message.trim();
       if (message === "") throw new Error("message 不能为空");
       await run.steer(message);
@@ -610,6 +666,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       const runId = runIdFromSubagentSessionId(raw) ?? raw;
       const run = running.get(runId);
       if (!run) throw new Error(`没有正在运行的子代理：${raw}`);
+      if (run.role === "admin" && isMemberEnforced()) {
+        throw new Error("member 回合不能停止管理员创建的子代理，请由管理员发起");
+      }
       run.stop("stopped", "已手动停止子代理");
       return toolResult(
         `已请求停止子代理 ${run.runId}；会话、上下文与工作区改动会保留，可用 subagent_resume（runId：${run.runId}）继续。`,
@@ -750,6 +809,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
             },
             onSettled: releaseSettledRun,
             timeoutMs,
+            role: "admin",
             workflow: { id: workflowId, phase: req.phase },
           });
           running.set(run.runId, run);
@@ -853,6 +913,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
             },
             onSettled: releaseSettledRun,
             timeoutMs,
+            role: "admin",
             workflow: { id: workflowId, phase: req.phase },
             resumeRecord: record,
             ...(opened ? { sessionManager: opened } : {}),

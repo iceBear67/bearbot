@@ -6,7 +6,13 @@ import {
   truncateTail,
   type ExtensionContext,
   type ExtensionToolContext,
+  type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
+import type {
+  ClassifierRuntimeApi,
+  SubagentClassifierContext,
+  SubagentRole,
+} from "../../shared/classifier-bridge.ts";
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { acpSubagentBackend } from "./acp-backend.ts";
 import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "./backend.ts";
@@ -60,10 +66,17 @@ export interface SubagentRunDeps {
   workspaceDir: string;
   sessionDir: string;
   parentTools: ExtensionToolContext["tools"];
+  /** 父会话全部工具元信息（含 description、annotations 与 sourceInfo），用于子代理 classifier 检查。 */
+  parentToolInfos?: readonly ToolInfo[];
   model: ExtensionContext["model"];
   modelRegistry: ExtensionContext["modelRegistry"];
   thinkingLevel: ExtensionContext["thinkingLevel"];
   parentSessionFile: string | null;
+  /** member 权限子代理使用的 classifier 检查句柄与发起回合上下文快照。 */
+  classifier?: {
+    api: ClassifierRuntimeApi;
+    context: SubagentClassifierContext;
+  };
   /** ACP 模式下 contact_supervisor 向父会话发消息的回调。 */
   contactSupervisor?: (message: string, info: { runId: string; agent: string; origin: string }) => Promise<void> | void;
 }
@@ -79,6 +92,8 @@ export interface SubagentRunInit {
   onFinished?: ((completion: SubagentCompletion) => void) | null;
   onSettled?: ((runId: string) => void) | null;
   timeoutMs: number;
+  /** 继承的权限角色（admin 或 member，默认 member）。 */
+  role?: SubagentRole;
   /** 所属工作流上下文（可选，仅由 bearbot-workflow 传入）。 */
   workflow?: { id: string; phase: string };
   /** 恢复已有运行时提供原记录、打开的会话管理器与继续指令；新运行不传。 */
@@ -246,6 +261,7 @@ export class SubagentRun {
   readonly sessionId: string;
   readonly timeoutMs: number;
   readonly backend: SubagentDefinition["transport"];
+  readonly role: SubagentRole;
   private readonly def: SubagentDefinition;
   private readonly task: string;
   private readonly origin: string;
@@ -278,6 +294,7 @@ export class SubagentRun {
   constructor(init: SubagentRunInit) {
     this.def = init.def;
     this.backend = init.def.transport;
+    this.role = init.role ?? init.resumeRecord?.role ?? "member";
     this.task = init.task;
     this.origin = init.origin;
     this.deps = init.deps;
@@ -346,6 +363,8 @@ export class SubagentRun {
     const handle = backendFor(this.def).start(toolNames, {
       runId: this.runId,
       def: this.def,
+      task: this.task,
+      role: this.role,
       origin: this.origin,
       deps: this.deps,
       promptText: this.promptText,
@@ -460,6 +479,7 @@ export class SubagentRun {
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRelativePath(this.runId),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
+      role: this.role,
       ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
       ...(this.workflowId ? { workflowId: this.workflowId } : {}),
       ...(this.workflowPhase ? { workflowPhase: this.workflowPhase } : {}),

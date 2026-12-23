@@ -1,3 +1,4 @@
+import type { ClassifierVerdict } from "../../shared/classifier-bridge.ts";
 import {
   AcpClient,
   acpStopReasonError,
@@ -185,10 +186,36 @@ export const acpSubagentBackend: SubagentBackend = {
 
       try {
         const sessionCwd = resolveAcpSessionCwd(acpConfig.cwd, ctx.deps.cwd);
+        let beforeHostToolCall:
+          | ((toolName: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<{ block?: boolean; reason?: string } | undefined>)
+          | undefined;
+        if (ctx.role === "member" && ctx.deps.classifier) {
+          const classifier = ctx.deps.classifier;
+          const parentToolInfoByName = new Map((ctx.deps.parentToolInfos ?? []).map((t) => [t.name, t]));
+          const cache = new Map<string, Promise<ClassifierVerdict>>();
+          const rulesWarned = { value: false };
+          beforeHostToolCall = (toolName, args, signal) =>
+            classifier.api.checkSubagentToolCall({
+              runId: ctx.runId,
+              agent: def.name,
+              task: ctx.task,
+              context: classifier.context,
+              toolName,
+              input: args,
+              cwd: sessionCwd,
+              tool: parentToolInfoByName.get(toolName),
+              nested: false,
+              modelRegistry: ctx.deps.modelRegistry,
+              signal: AbortSignal.any([signal, ctx.signal]),
+              cache,
+              rulesWarned,
+            });
+        }
         const hostTools = createAcpHostTools(def, ctx.deps.parentTools, hostToolNames, {
           contactSupervisor: ctx.deps.contactSupervisor
             ? (message) => ctx.deps.contactSupervisor!(redact(message), { runId: ctx.runId, agent: def.name, origin: ctx.origin })
             : undefined,
+          ...(beforeHostToolCall ? { beforeHostToolCall } : {}),
         });
         toolset = new AcpHostToolset(hostTools, ctx.runId);
         await toolset.start();

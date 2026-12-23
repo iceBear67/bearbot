@@ -1,5 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { SubagentRole } from "../../shared/classifier-bridge.ts";
 import { runIdFromSubagentSessionId } from "../../shared/subagent-session.ts";
 
 /** 子代理会话与运行元数据的保留目录名（位于 agentDir 下，随持久化 profile 保留）。 */
@@ -32,6 +33,8 @@ export interface RunRecord {
   artifactPath?: string;
   /** 执行后端：pi（默认/同进程）或 acp（外部 ACP agent）。 */
   backend?: "pi" | "acp";
+  /** 继承自发起回合或工作流的权限角色；旧记录缺失时按 member 处理。 */
+  role?: SubagentRole;
   /** ACP agent 返回的会话 id，用于 session/load 或 session/resume。 */
   acpSessionId?: string;
   /** 所属工作流 ID（仅由 bearbot-workflow 派发时存在）。 */
@@ -108,6 +111,7 @@ function parseRecord(raw: unknown): RunRecord | null {
     ...(typeof value.error === "string" ? { error: value.error } : {}),
     ...(typeof value.artifactPath === "string" ? { artifactPath: value.artifactPath } : {}),
     ...(value.backend === "pi" || value.backend === "acp" ? { backend: value.backend } : {}),
+    ...(value.role === "admin" || value.role === "member" ? { role: value.role } : {}),
     ...(typeof value.acpSessionId === "string" && value.acpSessionId !== "" ? { acpSessionId: value.acpSessionId } : {}),
     ...(typeof value.workflowId === "string" && value.workflowId !== "" ? { workflowId: value.workflowId } : {}),
     ...(typeof value.workflowPhase === "string" && value.workflowPhase !== "" ? { workflowPhase: value.workflowPhase } : {}),

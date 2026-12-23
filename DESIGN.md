@@ -1512,6 +1512,7 @@ gateway 通知 message
 - 没有进行中的 `bearbot-im` 回合时（例如一个外来运行在中止之前发起的调用），按 `member` 拒绝，并记一条 `warning` 诊断。
 - 本轮角色为 `admin` 或 `system` 时直接放行。
 - classifier 处于关闭状态时，所有调用直接放行，只执行 `CLASSIFIER.md` 的回合记录与回合结束比较。
+- `bearbot-im` 同时通过 `pi.events` 上的 `bearbot-classifier:connect`（定义在 `extensions/shared/classifier-bridge.ts`）向同进程预装扩展提供 `ClassifierRuntimeApi`，供 `bearbot-subagent` 捕获当前回合的权限上下文快照（`admin` 回合为 `admin`，其余为 `member` 并附带本轮触发消息与 `CLASSIFIER.md` 状态）并对 `member` 权限子代理的每一次工具调用执行同一套裁决逻辑（记录到 `logs/agent/classifier.jsonl`，`turnId` 为 `<来源回合 id 或 subagent>/<runId>`）。classifier 处于关闭状态时，`member` 子代理的全部工具调用同样直接放行。
 
 #### 补充规则（`CLASSIFIER.md`）
 
@@ -1544,11 +1545,12 @@ gateway 通知 message
    | 工具 | 结果 |
    |---|---|
    | `im_send`、`im_edit`、`im_history`、`im_user`、`im_avatar`、`im_targets` | 放行 |
+   | `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`task_list`、`task_output`、`workflow_list`、`workflow_status` | 放行（预装扩展的只读查询工具与继承回合权限的 `subagent` 工具；`subagent_steer`、`task_run`、`task_kill`、`workflow_run`、`workflow_cancel`、`workflow_resume` 仍交给模型判断） |
    | `tool_search` | pi 自己的工具（`sourceInfo.path` 为 `builtin:tool-search`）时放行 |
    | `read`、`grep`、`find`、`ls` | pi 自己的工具（`builtin:<名称>`）时，参数 `path`（缺省为 `.`）按 pi 的规则解析（Unicode 空格、开头的 `@`、`~`、`file://`，相对路径按 cwd），经 `realpath` 后位于工作区目录内时放行，否则拒绝；`realpath` 失败（例如路径不存在）时拒绝 |
    | `write`、`edit`、`bearbot_*` | 拒绝（按名称判断） |
    | `codemode` | pi 自己的工具（`builtin:codemode`）时放行；脚本中的每个嵌套调用单独检查 |
-   | 其他工具（`bash`、扩展工具、MCP 工具，以及扩展注册的与上面同名的工具） | 交给模型判断 |
+   | 其他工具（`bash`、`im_delete`、`subagent_steer`、`task_run`、`task_kill`、`workflow_run`、`workflow_cancel`、`workflow_resume`、其他扩展工具、MCP 工具，以及扩展注册的与上面同名的工具） | 交给模型判断 |
 
 3. **补充规则的状态**：回合开始时 `CLASSIFIER.md` 不是普通文件或超过大小上限的，交给模型判断的调用一律拒绝（依据记为 `rules-file`），这个 `warning` 诊断每轮只记一次。
 4. **模型判断**，见下文。
@@ -1634,7 +1636,12 @@ gateway 通知 message
   - **元数据与恢复**：运行元数据新增可选 `backend: "pi" | "acp"` 与 `acpSessionId`（原子写入元数据；产物文件记录后端与 ACP 会话 id）。`subagent_resume` 校验后端一致；ACP 恢复每次都重新 `spawn` 外部命令并 `initialize`，然后按能力选择：声明 `sessionCapabilities.resume` 优先走 `session/resume`（重放更新被忽略），失败且当前 abort 未中止时若 `loadSession: true` 继续尝试 `session/load`（重放更新被忽略）；若能力不支持、上次未建立 ACP 会话，或恢复请求均失败，则回退新建 `session/new` 并发送 `fallback="fresh-session"` 的 `<subagent-resume>` 提示重述原任务与补充要求（失败原因脱敏后附在提示中）；前两者保留同一 `acpSessionId` 并在新进程里继续原会话，后者更新为新 `acpSessionId`。ACP agent 侧会话持久化由外部 agent 负责，宿主保存本地元数据与真实写入的占位 `.jsonl` 会话文件（仅含 session 头），因此仍可按 runId、sessionId 或该 `.jsonl` 路径定位。
   - **超时、停止与通知**：运行超时与 `subagent_stop` 调用 `session/cancel` 通知、拒绝进行中的请求并关闭子进程（宽限后 SIGKILL），状态记 `timed_out`/`stopped`、保留元数据/产物/ACP 会话 id；`stopped`/`shutdown` 仍不发完成通知，超时/成功/失败仍经 1.5s 同来源合并与 `bearbot.prompt()` 非阻塞通知父会话。派发工具立即返回 runId，ACP 会话在后台异步执行，不阻塞当前回合。
 - **隔离会话与持久化**：每次派发生成 `runId`（`sa-<时间>-<随机>`）与会话 id `subagent-<runId>`；`SessionManager.create(cwd, <agentDir>/subagent-sessions, {id, parentSession})` 创建独立持久化会话文件 `<时间>_subagent-<runId>.jsonl`（只记录子代理自己的消息，不写入主会话文件、不继承主会话历史，`parentSession` 只留下父子关联），同时在该目录写入运行元数据 `<runId>.meta.json`（`runId`、`sessionId`、`sessionFile`、`agent`、`task`、`origin`、`cwd`、状态、起止时间、轮次/工具调用/Token、恢复次数、超时、结果摘要/错误与产物路径；原子写入、0600）。`DefaultResourceLoader` 使用 `noExtensions: true`（不加载工作区扩展，避免依赖 bearbot SDK 的扩展在无网关子会话中报错）、关闭提示模板与主题，按上面的字段开关处理上下文、技能与系统提示：`inheritProjectContext` 未声明时 `agentsMd` 控制手动注入工作区 `AGENTS.md`，显式 `true` 时由 loader 加载标准项目上下文、`false` 时不加载；`inheritSkills` 为 `true` 或定义 `skills` 非空时通过 loader 的 `skillsOverride` 只保留继承技能或定义声明技能（用于生成 `<skills>` 类目）；`systemPromptMode: replace` 时 loader 使用定义正文作为自定义系统提示，`append` 时追加在默认系统提示后；`thinking` 覆盖传给 `createAgentSession` 的思考等级；工具通过上面的内建集合与 `customTools` 提供。`defaultContext: fresh` 的独立空上下文由新建 `SessionManager` 保证；模型运行时复用主会话服务注册与 API key（同 7.11）。会话文件与元数据放在 agent 配置目录下，随 profile 持久化，不进入工作区快照。
-- **非阻塞派发**：工具的 `execute` 校验定义、模型、工具选择器与并发上限（默认 8）后立即创建 `SubagentRun` 并返回 `runId`，模型回合随后在后台异步执行。任务写成 `<subagent-task run-id="…" agent="…">任务</subagent-task>`，用 `session.prompt(text, {expandPromptTemplates: false})` 运行；子代理会话内不加载 `bearbot-im` 与 `bearbot-subagent`，工具调用不经过 classifier，因此派发说明要求主会话把完整必要上下文写进 `task`。
+- **非阻塞派发与权限继承**：工具的 `execute` 校验定义、模型、工具选择器与并发上限（默认 8）后立即创建 `SubagentRun` 并返回 `runId`，模型回合随后在后台异步执行。任务写成 `<subagent-task run-id="…" agent="…">任务</subagent-task>`，用 `session.prompt(text, {expandPromptTemplates: false})` 运行；派发说明要求主会话把完整必要上下文写进 `task`。单独通过 `subagent` / `subagent_resume` 派发或恢复的子代理通过 `bearbot-classifier:connect` 继承发起回合的权限角色（`admin` 回合为 `admin`，其余为 `member`）并写入运行元数据 `RunRecord.role`（历史无此字段的记录按 `member` 处理）：
+  - `admin` 权限子代理不经过 classifier；
+  - `member` 权限的 pi 后端子代理通过 `DefaultResourceLoader` 的 `extensionFactories` 注入内联 `tool_call` 拦截扩展，把子代理内的内置工具与继承工具调用（保留父会话 `ToolInfo` 的描述与 `annotations`）全部交给 `bearbot-im` 的 classifier 检查（沿用发起回合快照的触发消息与 `CLASSIFIER.md` 状态，并实时读取管理员规则与开关）；
+  - `member` 权限下且 classifier 处于开启状态时，拒绝派发或恢复外部 ACP 后端子代理（外部进程无法接受宿主逐次工具调用检查）；若 classifier 处于关闭状态则允许运行，且宿主 MCP 回调工具同样接入 classifier 检查以便重新开启后立即生效；
+  - `subagent_steer` 不改变运行中子代理原有权限；classifier 开启且当前为 `member` 回合时，禁止对 `role = "admin"` 的运行中子代理调用 `subagent_steer` 或 `subagent_stop`，也禁止通过 `subagent_resume` 恢复 `role = "admin"` 的历史运行记录；classifier 关闭时全部放行；
+  - 通过 `bearbot-workflow` 的作用域桥接派发与恢复的子代理统一固定以 `role = "admin"` 运行（工作流编排本身属于高特权行为）。
 - **超时（默认 5 小时）**：单次运行默认超时 `18000000` ms（5 小时），不会在 30 分钟就被中止；优先级为工具参数 `timeoutMs` > 定义 `timeoutMs` > 环境变量 `BEARBOT_SUBAGENT_TIMEOUT_MS`（可在 `[agent.env]` 配置；非法值忽略并回落默认）> 默认 `18000000`。每次恢复重新计时并可使用新的 `timeoutMs`。超时触发 `session.abort()`，运行记为 `timed_out`，已产生的会话与工作区改动保留，并通过完成通知回合告知主会话可以 `subagent_resume` 继续。
 - **停止**：`subagent_stop` 接受运行中的 `runId` 或 sessionId，请求中止并记为 `stopped`（不发通知回合，主会话自己知道），会话、上下文与工作区改动保留供恢复。
 - **恢复（resume）**：
@@ -1642,7 +1649,7 @@ gateway 通知 message
   - **可恢复状态**：`failed`（模型/执行错误）、`timed_out`（超时）、`stopped`（手动停止或会话关闭中止）以及因进程崩溃/重启遗留的 `running`（主会话启动时 `reconcileStaleRuns` 会把它改成 `stopped` 并记“可恢复继续”，同时向 daemon 补发 `stopped` 事件；仍在运行的活跃 run 不受影响）。`completed` 的记录拒绝恢复（提示重新派发）。
   - **继续执行**：`subagent_resume` 用 `SessionManager.open` 打开保留的会话文件，`createAgentSession` 会以该会话已有的消息作为上下文（pi 的会话投影会自动补齐未完成的工具调用/跳过出错的中止消息），因此上下文、工作目录（取自会话头部 `cwd`）与磁盘上已完成的改动都保留。恢复时发送 `<subagent-resume run-id="…" agent="…">` 继续指令，说明原任务并要求“先依据已有消息与工具结果确认已完成步骤、不要重复已完成步骤、从上次停下的位置继续”；继续指令会重述原任务，但不重新发送 `<subagent-task>` 任务块。可选 `instruction` 追加补充要求。
   - **身份与统计**：恢复沿用同一 `runId`、`sessionId` 与 `origin`（结果仍通知原来源；原来源为空时沿用当前回合来源，或仅在显式配置 `[agent.env]` 的 `BEARBOT_SUBAGENT_NOTIFY_ORIGIN` 时使用该目标），累加轮次/工具调用/Token，`resumeCount` 加一；使用当前主会话模型与思考等级（同名定义声明 `thinking` 时以定义为准）及当前同名定义的工具配置（定义被删除时报错并列出可用定义；按次 `extraTools` 不随恢复保留），原工作目录必须仍存在。发出 `resumed` 事件让 daemon 把状态改回 `running`、清空旧错误/结果并累计恢复次数；完成后发出新的结果通知（去重键为 `runId:resumeCount`，不会被第一次运行的完成记录吞掉）。
-  - **权限与 UI**：恢复/停止只能由主会话的 `subagent_resume`/`subagent_stop` 工具发起（与普通工具调用一样经过 classifier 检查）；子代理会话不加载 `bearbot-subagent` 且工具集合中永远没有这两个工具，不能自我恢复或停止其他子代理。Web UI 展示 `failed`/`timed_out`/`stopped` 与“可恢复”标记、恢复次数、超时、会话 id、产物路径，并在详情页提示用 `subagent_resume` 传入 runId 继续；UI 自身保持只读，不新增恢复写接口。
+  - **权限与 UI**：恢复/停止只能由主会话的 `subagent_resume`/`subagent_stop` 工具发起（`subagent`、`subagent_list`、`subagent_resume`、`subagent_stop` 由 classifier 内置放行，执行层在 classifier 开启且当前为 `member` 回合时拒绝跨角色操作 `admin` 子代理；`subagent_steer` 仍交给 classifier 模型判断）；子代理会话不加载 `bearbot-subagent` 且工具集合中永远没有这些编排工具，不能自我恢复或停止其他子代理。Web UI 展示 `failed`/`timed_out`/`stopped` 与“可恢复”标记、恢复次数、超时、会话 id、产物路径，并在详情页提示用 `subagent_resume` 传入 runId 继续；UI 自身保持只读，不新增恢复写接口。
 - **进度与结果上报**：扩展通过 `POST /v1/subagents/event`（`agent.sock`，仅 agent 状态可写）向 daemon 上报 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 事件，事件携带当前轮次/工具调用/Token 统计、会话文件、产物路径、恢复次数与超时；思考与文本按 200ms/150ms 节流发送当前助手消息的累积正文，daemon 合并相邻同类事件。daemon 的 `internal/subagent.Store` 保留最近 50 次运行（含最多 500 条事件），通过 UI Hub 主题 `subagents`（列表摘要更新）与 `subagent:<runId>`（事件流）广播；`/ctl/v1/subagents` 与 `/ctl/v1/subagents/{id}`（支持可选 `afterSeq` 增量拉取与溢出/重置回退 `reset: true`）提供给 Web UI，runId 校验 `^[A-Za-z0-9._-]{1,100}$`。daemon 重启后可通过 `resumed` 事件重新创建缺失的运行记录。
 - **产物路径**：运行结束（成功、失败、超时、停止）时扩展把完整结果或错误连同元数据（定义、状态、来源、工作目录、时间、统计、恢复次数、会话 id 与文件路径、任务正文）写入 `<workspace>/subagent-out/<runId>.md`（0644，临时文件 + rename；结果超过 512KB 时保留并标注截断），通知文本与 UI 摘要都包含该相对路径。主会话收到的通知正文保留尾部并注明截断，过长结果可读产物文件获取完整内容，吸收旧 `subagent-bridge` 把不在工作区的产物复制进工作区的能力。
 - **完成通知与主回路兼容**：
@@ -1657,7 +1664,7 @@ gateway 通知 message
 
 - **沙箱执行（`src/sandbox.ts`）**：基于生产依赖 `quickjs-wasi`（3.6.2，预编译共享单个 `WebAssembly.Module`），在独立 WASM 线性内存中执行模型提交的 JavaScript 异步函数体（上限 64 KiB），启动前先同步调用 `vm.compile` 做语法预检查。沙箱内禁用 `eval()` 与 `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` 构造函数动态求值、无隐式文件/网络/进程访问，内存默认上限 32 MiB、调用帧上限 256 KiB，通过 `interruptHandler` 对每次同步微任务切片施加 2000ms 执行时限以拦截死循环；等待子代理期间挂起在 QuickJS Promise 上不占用 CPU 与宿主事件循环。
 - **阶段与动态派生接口（`src/engine.ts`）**：注入全局只读对象 `wf`（`id`、`name`、`input`、`agents()`、`phase(name, [options], fn)`、`parseJson(text)`、`truncate(text, maxChars)`、`readArtifact(path, options?)`、`sleep(ms)`、`log(msg, data?)`）及轻量 `console`。禁止阶段嵌套，所有子代理派发均在阶段回调内通过 `p.spawn(spec)`、`p.start(spec)`、`p.spawnAll(specs, { concurrency?, failFast? })`、`p.resume(runId, options?)` 完成，脚本可依据前序阶段产出动态决定新派发或恢复的子代理列表。`wf.readArtifact` 仅允许读取本工作流已产生子代理的 `subagent-out/<runId>.md` 产物文件；注入沙箱的子代理 `summary` 超过 64 KiB 时截断并标注 `summaryTruncated: true`。
-- **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`，工作流内子代理写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配）。
+- **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`，工作流编排属于高特权行为（`workflow_run`/`workflow_cancel`/`workflow_resume` 不在 classifier 内置放行名单中），其作用域内派发与恢复的子代理统一以 `admin` 权限运行，写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配）。
 - **持久化、检查点恢复与产物（`src/store.ts`）**：运行状态原子写入 `<agentDir>/workflow-runs/<workflowId>.json`（0600）；终态将完整阶段报告写入 `<workspace>/workflow-out/<workflowId>.md`（0644，上限 512 KiB），完成、失败或超时时通过 `bearbot.prompt({ role: "member", origin, text })` 唤醒主会话（手动取消与 `session_shutdown` 不发通知）。`workflow_resume` 支持按已完成阶段检查点跳过执行并复用产出、传入修正后的 `script` 或通过 `fromPhase` 指定从某阶段重跑；`session_start` 将崩溃遗留的 `running` 工作流收敛为可恢复的 `cancelled`。
 - **事件上报与 Web UI**：通过 `POST /v1/workflows/event`（`agent.sock`）上报至 daemon `internal/workflow.Store`（保留最近 50 次运行、最多 500 条带递增 `seq` 事件），经 UI Hub 广播 `workflows` 与 `workflow:<id>` 主题，供 `/ctl/v1/workflows`、`/ctl/v1/workflows/{id}` 与 Web UI 「工作流」只读页面展示并与「子代理」页面双向跳转。
 

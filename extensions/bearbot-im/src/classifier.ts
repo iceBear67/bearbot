@@ -6,6 +6,12 @@ import { StringEnum, type Api, type AssistantMessage, type Context, type Model, 
 import type { ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { InboundMessage, Role } from "../../../sdk/index.ts";
+import type {
+  ClassifierRulesState,
+  ClassifierTurnMessage,
+  ClassifierVerdict,
+  SubagentToolCheckRequest,
+} from "../../shared/classifier-bridge.ts";
 import type { AgentClient, ClassifierDecision, ClassifierTurnStart } from "./agent-client.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import type { ClassifierRule, ClassifierSettings } from "./gateway-client.ts";
@@ -15,6 +21,16 @@ import { escapeAttr, escapeText, localIso } from "./render.ts";
 export const DECIDE_TOOL_NAME = "decide";
 
 const IM_TOOLS = new Set(["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar"]);
+const PREINSTALLED_ALLOW_TOOLS = new Set([
+  "subagent",
+  "subagent_list",
+  "subagent_resume",
+  "subagent_stop",
+  "task_list",
+  "task_output",
+  "workflow_list",
+  "workflow_status",
+]);
 const PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const UNICODE_SPACES = /[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g;
 const ARGS_SUMMARY_LIMIT = 500;
@@ -60,7 +76,11 @@ export function builtinDecision(
   workspaceReal: string,
   tool: ToolInfo | undefined,
 ): BuiltinResult {
-  if (IM_TOOLS.has(toolName) || (toolName === "tool_search" && isPiTool(tool, "builtin:tool-search"))) {
+  if (
+    IM_TOOLS.has(toolName)
+    || PREINSTALLED_ALLOW_TOOLS.has(toolName)
+    || (toolName === "tool_search" && isPiTool(tool, "builtin:tool-search"))
+  ) {
     return { kind: "allow", reason: `内置规则放行 ${toolName}` };
   }
   if (PATH_TOOLS.has(toolName) && isPiTool(tool, `builtin:${toolName}`)) {
@@ -85,7 +105,7 @@ export function builtinDecision(
   return { kind: "model" };
 }
 
-export type RulesState = { kind: "none" } | { kind: "rules"; content: string } | { kind: "deny"; reason: string };
+export type RulesState = ClassifierRulesState;
 
 export function rulesFromTurnStart(start: ClassifierTurnStart, maxBytes: number): RulesState {
   if (!start.exists) return { kind: "none" };
@@ -128,8 +148,8 @@ const decideTool: Tool = {
   }),
 };
 
-export type Verdict = { kind: "decided"; decision: "allow" | "deny"; reason: string } | { kind: "failed"; error: string };
-export interface TurnMessageForClassifier { from: string; role: string; text: string }
+export type Verdict = ClassifierVerdict;
+export type TurnMessageForClassifier = ClassifierTurnMessage;
 
 export const classifierMessages = (messages: InboundMessage[]): TurnMessageForClassifier[] =>
   messages.map((m) => ({ from: `${m.sender.name} (${m.sender.id})`, role: m.sender.role, text: m.text }));
@@ -154,7 +174,7 @@ export const buildClassifierSystemPrompt = (base: string, rules: string | null):
   rules === null ? base : `${base}\n\n<workspace-rules>\n${escapeText(rules)}\n</workspace-rules>`;
 
 export async function judgeWithModel(
-  ctx: ExtensionContext,
+  ctx: Pick<ExtensionContext, "modelRegistry" | "signal">,
   model: Model<Api>,
   systemPrompt: string,
   request: string,
@@ -207,59 +227,124 @@ export class Classifier {
     }
     if (turn.role !== "member" || !this.deps.settings().enabled) return undefined;
 
+    return this.evaluateCall({
+      turnId: turn.id,
+      role: turn.role,
+      rules: turn.rules,
+      isRulesWarned: () => turn.rulesWarned,
+      markRulesWarned: () => { turn.rulesWarned = true; },
+      cache: turn.cache,
+      messages: () => turn.messages(),
+      toolName: event.toolName,
+      input: event.input as Record<string, unknown>,
+      cwd: ctx.cwd,
+      tool: this.deps.toolInfo(event.toolName),
+      nested: event.parentToolCallId !== undefined,
+      judgeCtx: ctx,
+      emitPhase: true,
+    });
+  }
+
+  async checkSubagentToolCall(req: SubagentToolCheckRequest): Promise<ToolCallEventResult | undefined> {
+    if (req.context.role === "admin" || !this.deps.settings().enabled) return undefined;
+
+    return this.evaluateCall({
+      turnId: `${req.context.sourceTurnId ?? "subagent"}/${req.runId}`,
+      role: "member",
+      rules: req.context.rules,
+      isRulesWarned: () => req.rulesWarned.value,
+      markRulesWarned: () => { req.rulesWarned.value = true; },
+      cache: req.cache,
+      messages: () => [
+        ...req.context.messages,
+        { from: `子代理 ${req.agent}（${req.runId}）`, role: "member", text: req.task },
+      ],
+      toolName: req.toolName,
+      input: req.input,
+      cwd: req.cwd,
+      tool: req.tool,
+      nested: req.nested,
+      judgeCtx: { modelRegistry: req.modelRegistry, signal: req.signal },
+      emitPhase: false,
+    });
+  }
+
+  private async evaluateCall(params: {
+    turnId: string;
+    role: Role;
+    rules: RulesState;
+    isRulesWarned: () => boolean;
+    markRulesWarned: () => void;
+    cache: Map<string, Promise<Verdict>>;
+    messages: () => TurnMessageForClassifier[];
+    toolName: string;
+    input: Record<string, unknown>;
+    cwd: string;
+    tool: ToolInfo | undefined;
+    nested: boolean;
+    judgeCtx: Pick<ExtensionContext, "modelRegistry" | "signal">;
+    emitPhase: boolean;
+  }): Promise<ToolCallEventResult | undefined> {
     const started = Date.now();
-    const input = event.input as Record<string, unknown>;
     const record = (decision: "allow" | "deny", reason: string, basis: ClassifierDecision["basis"]) => {
       const durationMs = Date.now() - started;
-      this.deps.onPhase?.(turn.id, durationMs);
-      const argsJson = JSON.stringify(input);
+      if (params.emitPhase) this.deps.onPhase?.(params.turnId, durationMs);
+      const argsJson = JSON.stringify(params.input);
       this.deps.agent.classifierDecision({
-        time: localIso(new Date()), turnId: turn.id, tool: event.toolName,
+        time: localIso(new Date()), turnId: params.turnId, tool: params.toolName,
         argsSummary: argsJson.length > ARGS_SUMMARY_LIMIT ? `${argsJson.slice(0, ARGS_SUMMARY_LIMIT)}…` : argsJson,
         decision, reason, basis, durationMs,
       }).then(undefined, (e: Error) => this.deps.diagnostics.warn("classifier-record", "classifier 判断记录没有交给 daemon", e.message));
-      return decision === "allow" ? undefined : { block: true, reason: denyReason(turn.role, reason) };
+      return decision === "allow" ? undefined : { block: true, reason: denyReason(params.role, reason) };
     };
 
-    const rule = adminRuleDecision(this.deps.settings().rules, event.toolName);
-    if (rule) return record(rule.action, `管理员规则 ${rule.pattern} ${rule.action === "allow" ? "放行" : "拒绝"} ${event.toolName}`, "admin-rule");
+    const rule = adminRuleDecision(this.deps.settings().rules, params.toolName);
+    if (rule) return record(rule.action, `管理员规则 ${rule.pattern} ${rule.action === "allow" ? "放行" : "拒绝"} ${params.toolName}`, "admin-rule");
 
-    const builtin = builtinDecision(event.toolName, input, ctx.cwd, this.deps.workspaceReal, this.deps.toolInfo(event.toolName));
+    const builtin = builtinDecision(params.toolName, params.input, params.cwd, this.deps.workspaceReal, params.tool);
     if (builtin.kind !== "model") return record(builtin.kind, builtin.reason, "builtin");
 
-    if (turn.rules.kind === "deny") {
-      if (!turn.rulesWarned) { turn.rulesWarned = true; this.deps.diagnostics.warn("classifier-rules", turn.rules.reason); }
-      return record("deny", turn.rules.reason, "rules-file");
+    if (params.rules.kind === "deny") {
+      if (!params.isRulesWarned()) { params.markRulesWarned(); this.deps.diagnostics.warn("classifier-rules", params.rules.reason); }
+      return record("deny", params.rules.reason, "rules-file");
     }
 
-    const key = `${event.toolName}\u0000${stableStringify(input)}`;
-    const cached = turn.cache.get(key);
+    const key = `${params.toolName}\u0000${stableStringify(params.input)}`;
+    const cached = params.cache.get(key);
     if (cached) {
       const v = await cached;
       if (v.kind === "decided") return record(v.decision, v.reason, "cache");
     }
-    const pending = this.judge(event, ctx, turn, input);
-    turn.cache.set(key, pending);
+    const pending = this.judge(params);
+    params.cache.set(key, pending);
     const verdict = await pending;
     if (verdict.kind === "decided") return record(verdict.decision, verdict.reason, "model");
 
-    turn.cache.delete(key);
-    if (ctx.signal?.aborted) return record("deny", "回合已被中止", "classifier-error");
-    this.deps.diagnostics.warn("classifier", `classifier 出错，拒绝了工具调用 ${event.toolName}`, verdict.error);
+    params.cache.delete(key);
+    if (params.judgeCtx.signal?.aborted) return record("deny", "回合已被中止", "classifier-error");
+    this.deps.diagnostics.warn("classifier", `classifier 出错，拒绝了工具调用 ${params.toolName}`, verdict.error);
     return record("deny", `classifier 出错（${verdict.error}）`, "classifier-error");
   }
 
-  private async judge(event: ToolCallEvent, ctx: ExtensionContext, turn: ClassifierTurn, input: Record<string, unknown>): Promise<Verdict> {
+  private async judge(params: {
+    rules: RulesState;
+    messages: () => TurnMessageForClassifier[];
+    toolName: string;
+    input: Record<string, unknown>;
+    tool: ToolInfo | undefined;
+    nested: boolean;
+    judgeCtx: Pick<ExtensionContext, "modelRegistry" | "signal">;
+  }): Promise<Verdict> {
     const { provider, modelId } = this.deps.model;
-    const model = ctx.modelRegistry.find(provider, modelId);
+    const model = params.judgeCtx.modelRegistry.find(provider, modelId);
     if (!model) return { kind: "failed", error: `模型 ${provider}/${modelId} 不在模型列表中` };
     return judgeWithModel(
-      ctx,
+      params.judgeCtx,
       model,
-      buildClassifierSystemPrompt(this.deps.systemPrompt, turn.rules.kind === "rules" ? turn.rules.content : null),
+      buildClassifierSystemPrompt(this.deps.systemPrompt, params.rules.kind === "rules" ? params.rules.content : null),
       buildClassifierRequest({
-        workspace: this.deps.workspaceReal, messages: turn.messages(), toolName: event.toolName,
-        tool: this.deps.toolInfo(event.toolName), args: input, nested: event.parentToolCallId !== undefined,
+        workspace: this.deps.workspaceReal, messages: params.messages(), toolName: params.toolName,
+        tool: params.tool, args: params.input, nested: params.nested,
       }),
       this.deps.timeoutMs,
     );

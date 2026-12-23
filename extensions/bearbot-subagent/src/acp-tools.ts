@@ -45,6 +45,12 @@ export interface AcpHostTool {
 export interface AcpHostToolCallbacks {
   /** contact_supervisor 的实现：向父会话发一条非阻塞消息。 */
   contactSupervisor?: (message: string) => Promise<void> | void;
+  /** 执行宿主扩展/MCP 工具前的权限检查钩子（member 子代理接入 classifier）。 */
+  beforeHostToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ) => Promise<{ block?: boolean; reason?: string } | undefined>;
 }
 
 export interface AcpMcpServerSelectionOptions {
@@ -137,6 +143,12 @@ export function createAcpHostTools(
       inputSchema: toInputSchema(parent.parameters),
       async execute(args, signal) {
         try {
+          if (callbacks.beforeHostToolCall) {
+            const verdict = await callbacks.beforeHostToolCall(parent.name, args, signal);
+            if (verdict?.block) {
+              return toolError(verdict.reason ?? `classifier 拒绝了工具调用 ${parent.name}`);
+            }
+          }
           const result = await parent.execute(
             `acp-${def.name}-${name}-${randomBytes(4).toString("hex")}`,
             args as never,

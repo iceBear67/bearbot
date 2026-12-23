@@ -1,4 +1,5 @@
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SubagentRole } from "../../shared/classifier-bridge.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import type { SubagentEvent } from "./report.ts";
 import type { RunRecord } from "./resume.ts";
@@ -106,6 +107,8 @@ export class ThrottledStreamEmitter {
 export interface SubagentBackendContext {
   readonly runId: string;
   readonly def: SubagentDefinition;
+  readonly task: string;
+  readonly role: SubagentRole;
   readonly origin: string;
   readonly deps: SubagentRunDeps;
   readonly promptText: string;

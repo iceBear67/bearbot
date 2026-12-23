@@ -61,4 +61,4 @@ ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`b
 - 产物文件：`<workspace>/subagent-out/<runId>.md`，超过 512 KB 时保留并标注截断。
 - 会话文件与元数据：`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`。
 - 完成通知通过 `bearbot.prompt()` 发起 `member` 回合，按 `runId:resumeCount` 去重，1.5 秒内同来源的完成或失败合并成一次。
-- 子代理会话不加载 `bearbot-im` 等扩展，也不经过 classifier。
+- 单独派发或恢复的子代理继承当前回合的角色权限：管理员回合创建的子代理不受 classifier 限制；成员回合创建的子代理受与主会话相同的 classifier 约束（classifier 开启时不允许运行外部 ACP 子代理，也不允许成员回合恢复、引导或停止管理员创建的子代理；关闭 classifier 时全部放行）。通过工作流启动的子代理均以管理员权限运行。
