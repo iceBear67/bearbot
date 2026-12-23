@@ -10,6 +10,7 @@ import {
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { acpSubagentBackend } from "./acp-backend.ts";
 import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "./backend.ts";
+import { formatAttachedFilesBlock, normalizeAttachedFiles } from "./attached-files.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import { piSubagentBackend } from "./pi-backend.ts";
 import { statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
@@ -77,6 +78,8 @@ export interface SubagentRunInit {
   onComplete: (completion: SubagentCompletion) => void;
   onSettled?: ((runId: string) => void) | null;
   timeoutMs: number;
+  /** 主代理派发时强调的相关文件路径列表；恢复时从运行记录沿用。 */
+  attachedFiles?: string[];
   /** 恢复已有运行时提供原记录、打开的会话管理器与继续指令；新运行不传。 */
   resumeRecord?: RunRecord;
   sessionManager?: SessionManager;
@@ -217,13 +220,15 @@ export function writeRunArtifact(
   }
 }
 
-function buildPrompt(def: SubagentDefinition, task: string, runId: string): string {
+function buildPrompt(def: SubagentDefinition, task: string, runId: string, attachedFiles: readonly string[]): string {
+  const attached = formatAttachedFilesBlock(attachedFiles);
   return [
     `<subagent-task run-id="${runId}" agent="${def.name}">`,
     task,
     "</subagent-task>",
     "",
     "这是独立的后台子代理任务。请直接完成并给出最终结果；不要派发其他子代理。",
+    ...(attached.length === 0 ? [] : ["", ...attached]),
   ].join("\n");
 }
 
@@ -244,6 +249,7 @@ export class SubagentRun {
   private readonly def: SubagentDefinition;
   private readonly task: string;
   private readonly origin: string;
+  private readonly attachedFiles: string[];
   private readonly deps: SubagentRunDeps;
   private readonly reporter: SubagentReporter;
   private readonly onComplete: (completion: SubagentCompletion) => void;
@@ -272,6 +278,7 @@ export class SubagentRun {
     this.backend = init.def.transport;
     this.task = init.task;
     this.origin = init.origin;
+    this.attachedFiles = normalizeAttachedFiles(init.resumeRecord?.attachedFiles ?? init.attachedFiles) ?? [];
     this.deps = init.deps;
     this.reporter = init.reporter;
     this.onComplete = init.onComplete;
@@ -304,7 +311,7 @@ export class SubagentRun {
     if (init.def.transport === "acp") {
       writeAcpSessionPlaceholder(this.sessionFile, init.deps.cwd, this.sessionId, this.startedAt, init.deps.parentSessionFile);
     }
-    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId);
+    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId, this.attachedFiles);
   }
 
   start(toolNames: string[]): void {
@@ -337,6 +344,7 @@ export class SubagentRun {
       def: this.def,
       origin: this.origin,
       deps: this.deps,
+      attachedFiles: this.attachedFiles,
       promptText: this.promptText,
       sessionManager: this.sessionManager,
       resumeRecord: this.resumeRecord,
@@ -446,6 +454,7 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRelativePath(this.runId),
+      ...(this.attachedFiles.length > 0 ? { attachedFiles: this.attachedFiles } : {}),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
       ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
       ...patch,

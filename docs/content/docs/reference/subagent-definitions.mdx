@@ -31,6 +31,10 @@ icon: FileText
 
 正文是系统提示正文，可为空。
 
+## 派发参数
+
+`subagent` 的 `attachedFiles` 是主代理强调的相关文件路径字符串数组（去掉首尾空白，拒绝空项与 NUL/换行）。列表会写入任务提示；`transport: acp` 时还会按逗号 join 到环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`（覆盖定义同名变量），并保存在运行记录中供恢复沿用。
+
 ## 工具选择器
 
 `tools`、`denyTools` 与每次派发的 `extraTools` 支持三种写法：

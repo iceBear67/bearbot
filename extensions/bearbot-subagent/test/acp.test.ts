@@ -70,6 +70,7 @@ interface TraceEvent {
   systemPrompt?: unknown;
   envHasParentSecret?: boolean;
   envHasDefinitionSecret?: boolean;
+  envAttachedFiles?: string | null;
   pid?: number;
 }
 
@@ -216,6 +217,7 @@ const beginRun = (
   task: string,
   options: {
     timeoutMs?: number;
+    attachedFiles?: string[];
     resume?: { record: RunRecord; prompt: string; instruction?: string };
   } = {},
 ): RunHandle => {
@@ -231,6 +233,7 @@ const beginRun = (
     onComplete: (result) => { completion = result; },
     onSettled: () => { settledResolve(); },
     timeoutMs: options.timeoutMs ?? 5000,
+    ...(options.attachedFiles === undefined ? {} : { attachedFiles: options.attachedFiles }),
     ...(options.resume
       ? {
         resumeRecord: options.resume.record,
@@ -697,6 +700,36 @@ describe("ACP subagent runs with mock agent", () => {
       envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"],
     });
     expect(newSession?.mcpServers?.[0]?.url).toBeUndefined();
+  });
+
+  test("passes attachedFiles to ACP env joined by comma and persists them for resume", async () => {
+    const harness = makeHarness();
+    const env = baseEnv(harness, { MOCK_ACP_RESUME: "1" });
+    const def = acpDefinition("remote-dev", env);
+    const handle = beginRun(harness, def, "检查强调文件", {
+      attachedFiles: ["src/a.ts", "docs/b.md", "config/c.toml"],
+    });
+    await handle.settled;
+    const completion = handle.completion();
+    expect(completion?.status).toBe("completed");
+    const firstTrace = readTrace(harness.tracePath).find((entry) => entry.event === "session/prompt");
+    expect(firstTrace?.envAttachedFiles).toBe("src/a.ts,docs/b.md,config/c.toml");
+    expect(firstTrace?.text).toContain("src/a.ts");
+    const record = readRunRecord(harness.sessionDir, handle.run.runId);
+    expect(record?.attachedFiles).toEqual(["src/a.ts", "docs/b.md", "config/c.toml"]);
+    expect(record?.acpSessionId).toBeTruthy();
+
+    const resumed = beginRun(harness, def, record!.task, {
+      resume: {
+        record: { ...record!, status: "failed", endedAt: Date.now() },
+        prompt: buildResumePrompt(record!, "继续"),
+      },
+    });
+    await resumed.settled;
+    expect(resumed.completion()?.status).toBe("completed");
+    const trace = readTrace(harness.tracePath).filter((entry) => entry.event === "session/prompt");
+    expect(trace.at(-1)?.envAttachedFiles).toBe("src/a.ts,docs/b.md,config/c.toml");
+    expect(trace.at(-1)?.text).toContain("src/a.ts");
   });
 
   test("does not leak parent or definition env secrets and redacts stderr on failure", async () => {

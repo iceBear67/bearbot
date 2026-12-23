@@ -139,6 +139,15 @@ describe("resume continuation prompt", () => {
     expect(prompt).toContain("不要重复已经完成的步骤");
     expect(prompt).not.toContain("<subagent-task");
     expect(buildResumePrompt({ runId: "sa-1", agent: "worker", task: "完成三步任务" }, "只处理第二步")).toContain("补充要求：只处理第二步");
+    const withFiles = buildResumePrompt({
+      runId: "sa-1",
+      agent: "worker",
+      task: "完成三步任务",
+      attachedFiles: ["src/a.ts", "docs/b.md"],
+    });
+    expect(withFiles).toContain("<attached-files>");
+    expect(withFiles).toContain("- src/a.ts");
+    expect(withFiles).toContain("- docs/b.md");
   });
 
   test("records a redacted-looking fallback reason in fresh ACP resume prompt", () => {

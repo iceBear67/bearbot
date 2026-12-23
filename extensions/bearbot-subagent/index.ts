@@ -3,6 +3,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, SessionManager, truncateHead } fr
 import { existsSync } from "node:fs";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
+import { normalizeAttachedFiles } from "./src/attached-files.ts";
 import { runIdFromSubagentSessionId } from "../shared/subagent-session.ts";
 import {
   FORBIDDEN_SUBAGENT_TOOLS,
@@ -254,6 +255,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     ctx: ExtensionToolContext,
     timeoutOverride?: number,
     extraTools: readonly string[] = [],
+    attachedFiles: readonly string[] = [],
   ): { run: SubagentRun; toolNames: string[]; timeoutMs: number } => {
     if (trial) throw new Error("试运行中不能派发子代理");
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
@@ -273,6 +275,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       def,
       task,
       origin,
+      attachedFiles: [...attachedFiles],
       deps,
       reporter,
       onComplete: enqueueCompletion,
@@ -383,13 +386,14 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "派发子代理",
-    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
+    description: "异步派发一个后台子代理执行任务，立即返回 runId，不阻塞当前回合。子代理在独立会话中运行（同进程 pi 或定义声明 transport: acp 的外部 ACP agent），完成后通过通知回合把结果发回主会话；子代理不能再派发子代理。agent 必须是 subagent_list 返回的定义名；task 是完整具体的任务说明。默认超时 5 小时，可用 timeoutMs 按次覆盖（毫秒）。attachedFiles 是主代理强调的相关文件路径数组，会写入子代理任务提示；ACP 后端另按逗号 join 到环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES。extraTools 可按次在定义允许的工具基础上追加工具名、通配模式或 mcp:<服务器> 选择器（pi 与 ACP 后端都支持；ACP 后端只追加宿主侧扩展/MCP 工具，不暴露宿主内建读写/shell 工具），仍受定义 denyTools 与禁止工具约束。可用定义与工具限制请先调用 subagent_list 查看。",
     promptSnippet: "派发、引导、恢复与停止后台子代理（subagent、subagent_list、subagent_steer、subagent_resume、subagent_stop）",
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多步子任务编排时在主会话使用 subagent 或 codemode。",
       "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
+      "主代理有需要强调的文件时传 attachedFiles（字符串数组）；pi 后端写入任务提示，ACP 后端还会按逗号 join 到环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES。",
       "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加；ACP 后端同样支持，但不会暴露宿主内建读写/shell 工具）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
       "ACP 后端子代理自带文件与 shell 工具，宿主只向它暴露定义 tools 声明的及 extraTools 按次追加的宿主侧工具和 contact_supervisor；需要多阶段开发/审查/修复时在主会话用 codemode 分阶段派发，靠完成通知继续，不要轮询等待。",
     ],
@@ -397,6 +401,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
       task: Type.String({ minLength: 1, description: "完整、可独立执行的任务说明" }),
       timeoutMs: Type.Optional(Type.Number({ description: "可选单次运行超时（毫秒，正整数）；默认 5 小时（18000000）" })),
+      attachedFiles: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+        description: "可选：主代理强调的相关文件路径列表；写入子代理任务提示，ACP 后端还会按逗号 join 到环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES",
+      })),
       extraTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         description: "可选：仅本次生效、在定义允许的工具基础上追加的工具名/通配模式/mcp:<server> 选择器数组；仍受 denyTools 与禁用工具约束",
       })),
@@ -412,6 +419,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       }
       const extraTools = normalizeToolSelectors(params.extraTools);
       if (extraTools === null) throw new Error("extraTools 必须是字符串数组");
+      const attachedFiles = normalizeAttachedFiles(params.attachedFiles);
+      if (attachedFiles === null) throw new Error("attachedFiles 必须是非空字符串数组，且每项不能包含 NUL 或换行");
       const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
       const def = agents.find((a) => a.name === agentName);
       if (!def) {
@@ -419,7 +428,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         const detail = errors.length > 0 ? `\n定义加载错误：\n${errors.join("\n")}` : "";
         throw new Error(`没有名为 ${agentName} 的子代理定义。可用：${available}${detail}`);
       }
-      const { run, toolNames, timeoutMs } = launch(def, task, ctx, params.timeoutMs, extraTools);
+      const { run, toolNames, timeoutMs } = launch(def, task, ctx, params.timeoutMs, extraTools, attachedFiles);
       const backend = def.transport === "acp" ? "（ACP 后端）" : "";
       const toolsLabel = def.transport === "acp" ? "宿主工具" : "可用工具";
       return toolResult(
