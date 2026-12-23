@@ -1,10 +1,15 @@
-# 远程 ACP 子代理开发、review 与反馈修复工作流
+---
+name: bearbot-subagent-acp
+description: 在 bearbot 中定义并编排远程 ACP 子代理时使用：编写 transport 为 acp 的子代理 markdown 定义（command/args/cwd/env、宿主工具通过 ACP 原生 mcpServers 的 HTTP 或 stdio bridge 暴露、ssh 反向转发）、用 codemode 分阶段派发开发、审查与反馈修复并由完成通知驱动、失败或超时后用 subagent_resume 恢复，以及协议与恢复限制。
+---
+
+# 远程 ACP 子代理开发、审查与反馈修复
 
 `bearbot-subagent` 支持在子代理 markdown 定义里用 `transport: acp` 把任务交给外部 ACP agent。外部命令以 `spawn(argv)` 启动（不经过 shell），宿主通过 ACP 协议驱动会话，并按 ACP v1 原生的 `session/new`/`session/load`/`session/resume` 的 `mcpServers` 声明向 agent 暴露**定义 `tools` 声明的宿主侧工具、按次 `extraTools` 追加的宿主侧工具**以及始终附带的 `contact_supervisor`。宿主工具只走 ACP 原生 `mcpServers`，不使用任何非标准旁路通道。
 
 ## 1. 定义远程开发与审查代理
 
-`<workspace>/.pi/agents/remote-dev.md`：
+`/bearbot/workspace/.pi/agents/remote-dev.md`：
 
 ```markdown
 ---
@@ -20,7 +25,7 @@ timeoutMs: 7200000
 你在远程服务器 /srv/app 上完成开发交付。只做任务要求的改动，结束时给出改动摘要、影响范围与自测结果。
 ```
 
-`<workspace>/.pi/agents/remote-reviewer.md`：
+`/bearbot/workspace/.pi/agents/remote-reviewer.md`：
 
 ```markdown
 ---
@@ -46,7 +51,7 @@ timeoutMs: 3600000
   - agent 在 `initialize` 声明 `agentCapabilities.mcpCapabilities.http: true` 时，声明 `{ "type": "http", "name": "bearbot-host", "url": "http://127.0.0.1:<端口>/mcp", "headers": [{ "name": "Authorization", "value": "Bearer <本次随机 token>" }] }`，宿主回环 HTTP 服务实现标准 MCP Streamable HTTP（`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`）。
   - 未声明 HTTP 能力时按规范回退到所有 ACP agent 必须支持的 stdio：本地/同主机命令使用 `process.execPath` 运行扩展自带的 `acp-mcp-bridge.mjs`；`command` 是 `ssh`（或 `ssh.exe`）时，宿主自动给 ssh 追加 `-R 127.0.0.1:<远端随机端口>:127.0.0.1:<宿主本地端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（通过 `BEARBOT_ACP_MCP_URL` 指向远端回环端口的 `/rpc`），远程主机需要 `PATH` 中有 `node`（18+，通过 `node:http` 访问宿主回环服务；Claude Code ACP、Gemini CLI 等 Node 环境的 ACP agent 通常满足）。这样不依赖远程主机能访问宿主的脚本路径或本机回环端口。
   - SSH 反向转发失败（端口被占用、sshd 禁止 TCP 转发等）时 ssh 因 `ExitOnForwardFailure=yes` 直接退出，运行会失败并在错误里带上 ssh stderr 与“SSH 反向转发失败”提示，不会静默缺少宿主工具。非 `ssh` 的远程包装命令（如 `sshpass`、`docker exec`）不会被自动改写，需自行保证其目标环境能访问声明的回环地址，或改为直接使用 `ssh`。
-- 真实 ACP agent 调研：ACP v1 规范规定所有 agent 必须支持 stdio MCP，HTTP 仅在 `mcpCapabilities.http` 为 `true` 时可用（SSE 已弃用，不使用）；Claude Code ACP（`@agentclientprotocol/claude-agent-acp`）接受 `session/new` 中客户端提供的 stdio/http MCP 服务器；Gemini CLI 的 ACP 模式当前声明 `mcpCapabilities.http/sse` 并接受会话 `mcpServers`，若使用不具备动态 `mcpServers` 的旧版本或其它 agent，需要把 MCP 服务器预置在 agent 自己的配置中（例如 Gemini 的 `settings.json`/`--allowed-mcp-server-names`），否则宿主工具不会出现在该 agent 的工具列表里。
+- 真实 ACP agent：ACP v1 规范规定所有 agent 必须支持 stdio MCP，HTTP 仅在 `mcpCapabilities.http` 为 `true` 时可用（SSE 已弃用，不使用）；Claude Code ACP（`@agentclientprotocol/claude-agent-acp`）接受 `session/new` 中客户端提供的 stdio/http MCP 服务器；Gemini CLI 的 ACP 模式当前声明 `mcpCapabilities.http/sse` 并接受会话 `mcpServers`，若使用不具备动态 `mcpServers` 的旧版本或其它 agent，需要把 MCP 服务器预置在 agent 自己的配置中（例如 Gemini 的 `settings.json`/`--allowed-mcp-server-names`），否则宿主工具不会出现在该 agent 的工具列表里。
 
 ## 2. 用 codemode 编排（不阻塞主会话）
 

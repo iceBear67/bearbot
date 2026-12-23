@@ -149,7 +149,11 @@ export class Bridge {
     this.gateway = new GatewayClient(config.gatewaySocket, () => this.ack.state());
     this.agent = new AgentClient(config.agentSocket);
     const skillsDir = resolve(config.extensionDir, "..", "..", "skills");
-    this.skillPaths = [join(skillsDir, "bearbot-extension-dev"), join(skillsDir, "bearbot-middleware")];
+    this.skillPaths = [
+      join(skillsDir, "bearbot-extension-dev"),
+      join(skillsDir, "bearbot-middleware"),
+      join(skillsDir, "bearbot-subagent-acp"),
+    ];
 
     const profileDir = join(dirname(config.workspaceDir), "profile");
     this.promptVars = {

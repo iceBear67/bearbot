@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { commandNames, noModelsWarning, PiRpc, repoRoot } from "./pi-rpc.ts";
 
 const skillsDir = join(repoRoot, "skills");
-const skillNames = ["bearbot-extension-dev", "bearbot-middleware", "bearbot-recovery"];
+const skillNames = ["bearbot-extension-dev", "bearbot-middleware", "bearbot-recovery", "bearbot-subagent-acp"];
 
 const roots: string[] = [];
 const processes: PiRpc[] = [];
@@ -36,7 +36,7 @@ function frontmatterDescription(name: string): string {
 }
 
 describe("自带技能", () => {
-	test("pi 的技能加载器读取三个技能，没有任何诊断", () => {
+	test("pi 的技能加载器读取全部自带技能，没有任何诊断", () => {
 		const result = loadSkillsFromDir({ dir: skillsDir, source: "test" });
 		expect(result.diagnostics).toEqual([]);
 		expect(result.skills.map((skill) => skill.name).sort()).toEqual(skillNames);

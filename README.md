@@ -20,7 +20,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |
 | recovery 扩展 | `extensions/bearbot-recovery/` | recovery agent 使用的工具：读取故障信息、提交修复报告 |
-| 自带技能 | `skills/` | `bearbot-extension-dev`、`bearbot-middleware`、`bearbot-recovery` |
+| 自带技能 | `skills/` | `bearbot-extension-dev`、`bearbot-middleware`、`bearbot-subagent-acp`、`bearbot-recovery` |
 | recovery profile 模板 | `recovery-profile/settings.json` | recovery 使用的 pi 设置 |
 | 示例配置 | `config/bearbot.example.toml` | 全部配置项与说明 |
 
@@ -352,7 +352,7 @@ timeoutMs: 7200000
 - **工具暴露**：ACP 模式把定义 `tools` 中明确声明的宿主侧工具（支持精确名、`*` 通配、`mcp:<服务器>` / `mcp:<服务器>/<工具>` 选择器）以及 `subagent` 按次传入的 `extraTools` 追加的宿主侧工具暴露给远程 agent，并始终附带 `contact_supervisor`（非阻塞地向父会话发消息）。内建工具 `read`/`write`/`bash`/`grep`/`find`/`ls`/`edit`/`powershell` 即使写在 `tools` 或 `extraTools` 里也不会暴露（远程 agent 自带），`subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search` 强制剔除，`denyTools` 照常生效。未声明 `tools` 且未传 `extraTools` 时只暴露 `contact_supervisor`。
 - **ACP 协议**：宿主实现 ACP v1 over stdio（换行分隔 JSON-RPC 2.0）：`initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`、`session/update`（`agent_thought_chunk`/`agent_message_chunk`/`tool_call`/`tool_call_update` 映射为现有进度事件）、`session/request_permission`（无人值守自动选择 `allow_once`，其次 `allow_always`，否则 cancelled）。事件流、统计、产物仍走 `POST /v1/subagents/event` 与 `subagent-out/<runId>.md`。agent 声明 `sessionCapabilities.systemPrompt` 时定义正文作为系统提示发送，否则在 prompt 前附带。宿主工具只通过 ACP v1 原生 `mcpServers` 暴露：agent 声明 `mcpCapabilities.http: true` 时在 `session/new`/`session/load`/`session/resume` 里声明 `{type:"http", name:"bearbot-host", url:"http://127.0.0.1:<端口>/mcp", headers:[Authorization Bearer 本次随机 token]}`，由宿主回环 HTTP 服务提供标准 MCP Streamable HTTP；否则按规范回退到 stdio MCP（所有 ACP agent 必须支持）。本地命令使用 `process.execPath` 运行 `acp-mcp-bridge.mjs`；`command` 是 `ssh`/`ssh.exe` 时自动追加 `-R 127.0.0.1:<远端端口>:127.0.0.1:<宿主端口>` 与 `-o ExitOnForwardFailure=yes`，并在 `mcpServers` 中注入 `node --input-type=module -e <bridge 源码>`（远程需在 `PATH` 中有 `node`（18+，使用 `node:http`）），通过 SSH 反向转发访问宿主回环 HTTP 服务；反向转发失败会以明确的 SSH 错误结束而不是静默缺少工具。Claude Code ACP 与 Gemini CLI ACP 都支持 ACP 原生 `mcpServers`（stdio/http）；不支持动态 `mcpServers` 的旧 agent 需在 agent 自身配置中预置 MCP 服务器。
 - **超时/停止/恢复/通知**：超时或 `subagent_stop` 会发送 `session/cancel` 并关闭子进程，状态记为 `timed_out`/`stopped`，保留运行元数据（含 `acpSessionId`）与产物；成功/失败/超时通知、来源合并与非阻塞唤醒与 pi 后端一致，`contact_supervisor` 则通过普通 `bearbot.prompt()` 回合通知父会话。`subagent_resume` 在 ACP agent 支持 `session/resume` 时优先使用，失败且未中止时若支持 `loadSession` 继续尝试 `session/load`（两者重放的历史更新都不重复计入统计/事件）；都不支持、原会话未建立或恢复请求均失败时回退新建 ACP 会话并在继续提示里重述原任务与补充要求（远程上下文会丢失，工作区改动保留）。ACP 稳定协议不提供累计 token 数，`totalTokens` 保持 0；需要交互式认证的 agent 需在外部命令/环境中预认证。
-- 开发 → review/verify → 反馈修复的完整 codemode 编排示例与协议限制见 [`docs/subagent-acp-workflow.md`](docs/subagent-acp-workflow.md)。
+- 开发 → review/verify → 反馈修复的完整 codemode 编排示例与协议限制见自带技能 `skills/bearbot-subagent-acp/SKILL.md`。
 
 ## 命令行
 
