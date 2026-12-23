@@ -139,7 +139,7 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	}
 	b.waitFor("restart", 60*time.Second, func() bool {
 		i, code := b.agentStatus()
-		return code == 200 && i.State == "running" && *i.PID != *info.PID
+		return code == 200 && i.State == "running" && i.PID != nil && *i.PID != *info.PID
 	})
 	if got := b.readFile(b.env.Paths.ClassifierMD); got != original {
 		t.Fatalf("CLASSIFIER.md not restored at the exit: %q", got)

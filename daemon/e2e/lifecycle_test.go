@@ -30,7 +30,7 @@ func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 	}
 	b.waitFor("restart after SIGKILL", 60*time.Second, func() bool {
 		info, code := b.agentStatus()
-		return code == 200 && info.State == "running" && *info.PID != *first.PID
+		return code == 200 && info.State == "running" && info.PID != nil && *info.PID != *first.PID
 	})
 	info, _ := b.agentStatus()
 	if info.Restarts != 1 || info.CrashesInWindow != 1 || *info.SessionID != session || info.Incident != nil {
