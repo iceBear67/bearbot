@@ -52,8 +52,8 @@ describe("dateRange helpers", () => {
   });
 
   it("generates clear copy for single day and multi-day ranges", () => {
-    expect(describeRange({ start: today, end: today }, today).heroTitle).toBe("今日 Token 与费用");
-    expect(describeRange({ start: "2026-12-17", end: today }, today).heroTitle).toBe("近 7 天 Token 与费用");
+    expect(describeRange({ start: today, end: today }, today).heroTitle).toBe("Token 与费用");
+    expect(describeRange({ start: "2026-12-17", end: today }, today).heroTitle).toBe("Token 与费用");
     expect(describeRange({ start: "2026-12-01", end: "2026-12-05" }, today).trendTitle).toBe("区间用量趋势（共 5 天）");
   });
 });

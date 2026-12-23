@@ -58,8 +58,16 @@ export async function apiRequest<T>(
 }
 
 export function formatNumber(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  const scaled = (divisor: number, suffix: string): string => {
+    const value = abs / divisor;
+    const text = value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2);
+    return `${sign}${text.includes(".") ? text.replace(/\.?0+$/, "") : text}${suffix}`;
+  };
+  if (abs >= 999_500_000) return scaled(1_000_000_000, "B");
+  if (abs >= 999_500) return scaled(1_000_000, "M");
+  if (abs >= 999.5) return scaled(1_000, "K");
   return n.toLocaleString("zh-CN");
 }
 

@@ -139,7 +139,7 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
     return {
       shortLabel: "今日",
       compactBadge: range.start,
-      heroTitle: "今日 Token 与费用",
+      heroTitle: "Token 与费用",
       pieTitle: "今日 Token 构成",
       trendTitle: "近 14 天用量趋势",
       trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
@@ -151,7 +151,7 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
     return {
       shortLabel: "昨日",
       compactBadge: range.start,
-      heroTitle: "昨日 Token 与费用",
+      heroTitle: "Token 与费用",
       pieTitle: "昨日 Token 构成",
       trendTitle: "用量趋势（截至昨日 14 天）",
       trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
@@ -163,7 +163,7 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
     return {
       shortLabel: shortStart,
       compactBadge: range.start,
-      heroTitle: `${shortStart} Token 与费用`,
+      heroTitle: "Token 与费用",
       pieTitle: `${shortStart} Token 构成`,
       trendTitle: `用量趋势（截至 ${shortStart} 的 14 天）`,
       trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
@@ -180,7 +180,7 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
   return {
     shortLabel: label,
     compactBadge: `${range.start} ~ ${range.end}`,
-    heroTitle: `${label} Token 与费用`,
+    heroTitle: "Token 与费用",
     pieTitle: `${label} Token 构成`,
     trendTitle: `区间用量趋势（共 ${days} 天）`,
     trendSubtitle: `${range.start} 至 ${range.end} 每日汇总，点击柱条可切至单日`,
