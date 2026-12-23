@@ -2489,7 +2489,8 @@ bearbot/
 └── skills/                               第 9.1 节
     ├── bearbot-extension-dev/SKILL.md
     ├── bearbot-middleware/SKILL.md
-    └── bearbot-recovery/SKILL.md
+    ├── bearbot-recovery/SKILL.md
+    └── bearbot-workflow/SKILL.md
 ```
 
 计划中的企业微信适配器放在 `packages/chat-adapter-wecom/`（`package.json`、`tsconfig.json`、`src/`、`test/`），还没有创建。
