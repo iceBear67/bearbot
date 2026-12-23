@@ -85,6 +85,28 @@ export interface AssistantUsageSummary {
   costUsd: number;
 }
 
+export interface AssistantCallSpeed {
+  outputTokens: number;
+  durationMs?: number;
+  ttftMs?: number;
+  decodeMs?: number;
+  tps?: number;
+  tpsKind?: "decode" | "overall";
+  overallTps?: number;
+}
+
+export interface AssistantSpeedSummary {
+  ttftMs?: number;
+  firstTtftMs?: number;
+  tps?: number;
+  tpsKind?: "decode" | "overall";
+  overallTps?: number;
+  outputTokens: number;
+  durationMs: number;
+  decodeMs?: number;
+  calls: AssistantCallSpeed[];
+}
+
 export type ChatItem =
   | {
       id: string;
@@ -103,6 +125,7 @@ export type ChatItem =
       steps: AssistantStep[];
       usage?: AssistantUsageSummary;
       durationMs?: number;
+      speed?: AssistantSpeedSummary;
       stopReason?: string;
       errorMessage?: string;
     }
@@ -328,8 +351,9 @@ function mergeUsage(a?: AssistantUsageSummary, b?: AssistantUsageSummary): Assis
 }
 
 export function parseSessionEvents(events: Array<Record<string, unknown>>): ParsedSessionResult {
-  // Collect latest context_edit replacements keyed by targetId.
+  // Collect latest context_edit replacements keyed by targetId and timing records keyed by messageTimestamp.
   const edits = new Map<string, { omitted: boolean; content?: unknown }>();
+  const timingsByTimestamp = new Map<number, number[]>();
   for (const entry of events) {
     if (entry.type === "context_edit" && typeof entry.targetId === "string") {
       if (entry.replacement === null) {
@@ -337,11 +361,33 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
       } else if (entry.replacement && typeof entry.replacement === "object" && "content" in entry.replacement) {
         edits.set(entry.targetId, { omitted: false, content: (entry.replacement as { content: unknown }).content });
       }
+    } else if (
+      entry.type === "custom" &&
+      entry.customType === "bearbot-telemetry:timing" &&
+      entry.data &&
+      typeof entry.data === "object"
+    ) {
+      const data = entry.data as Record<string, unknown>;
+      const msgTs =
+        typeof data.messageTimestamp === "number" && Number.isFinite(data.messageTimestamp)
+          ? data.messageTimestamp
+          : null;
+      const ttft =
+        typeof data.ttftMs === "number" && Number.isFinite(data.ttftMs) && data.ttftMs >= 0 ? data.ttftMs : null;
+      if (msgTs !== null && ttft !== null) {
+        const queue = timingsByTimestamp.get(msgTs);
+        if (queue) queue.push(ttft);
+        else timingsByTimestamp.set(msgTs, [ttft]);
+      }
     }
   }
 
   const items: ChatItem[] = [];
   const toolIndex = new Map<string, Extract<AssistantStep, { kind: "tool" }>>();
+  const rawCallsByItem = new Map<
+    Extract<ChatItem, { kind: "assistant" }>,
+    Array<{ outputTokens: number; durationMs?: number; ttftMs?: number }>
+  >();
   let hasSessionHeader = false;
 
   const lastAssistantItem = (): Extract<ChatItem, { kind: "assistant" }> | null => {
@@ -464,10 +510,12 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
     }
 
     if (type !== "message" || !entry.message || typeof entry.message !== "object") {
+      const entryType =
+        type === "custom" && typeof entry.customType === "string" ? `custom · ${entry.customType}` : type;
       items.push({
         id: entryId,
         kind: "internal",
-        entryType: type,
+        entryType,
         timestamp: ts,
         preview: JSON.stringify(entry).slice(0, 300),
       });
@@ -526,11 +574,29 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
       }
 
       const usage = parseUsage(msg.usage);
-      const durationMs = typeof msg.durationMs === "number" ? msg.durationMs : undefined;
+      const durationMs =
+        typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs >= 0
+          ? msg.durationMs
+          : undefined;
+      let ttftMs: number | undefined;
+      if (typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)) {
+        const queue = timingsByTimestamp.get(msg.timestamp);
+        if (queue && queue.length > 0) {
+          ttftMs = queue.shift();
+        }
+      }
+      if (ttftMs !== undefined && durationMs !== undefined) {
+        ttftMs = Math.min(ttftMs, durationMs);
+      }
       const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
       const errorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
       const provider = typeof msg.provider === "string" ? msg.provider : undefined;
       const model = typeof msg.model === "string" ? msg.model : undefined;
+      const callTiming = {
+        outputTokens: usage?.output ?? 0,
+        durationMs,
+        ttftMs,
+      };
 
       const existing = lastAssistantItem();
       if (existing) {
@@ -544,8 +610,11 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
         if (stopReason) existing.stopReason = stopReason;
         if (errorMessage) existing.errorMessage = errorMessage;
         if (msgTs !== undefined) existing.timestamp = msgTs;
+        const calls = rawCallsByItem.get(existing);
+        if (calls) calls.push(callTiming);
+        else rawCallsByItem.set(existing, [callTiming]);
       } else {
-        items.push({
+        const item: Extract<ChatItem, { kind: "assistant" }> = {
           id: entryId,
           kind: "assistant",
           timestamp: msgTs,
@@ -556,7 +625,9 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
           durationMs,
           stopReason,
           errorMessage,
-        });
+        };
+        items.push(item);
+        rawCallsByItem.set(item, [callTiming]);
       }
       continue;
     }
@@ -664,6 +735,110 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
       timestamp: msgTs,
       preview: JSON.stringify(entry).slice(0, 300),
     });
+  }
+
+  for (const [assistantItem, rawCalls] of rawCallsByItem) {
+    const calls: AssistantCallSpeed[] = [];
+    const ttfts: number[] = [];
+    let timedOutputTokens = 0;
+    let timedDurationMs = 0;
+    let timedDecodeMs = 0;
+    let allTimedHaveTtft = true;
+    let timedCallCount = 0;
+
+    for (const raw of rawCalls) {
+      const clampedTtft =
+        raw.ttftMs !== undefined && raw.durationMs !== undefined
+          ? Math.min(raw.ttftMs, raw.durationMs)
+          : raw.ttftMs;
+      if (clampedTtft !== undefined) {
+        ttfts.push(clampedTtft);
+      }
+
+      const hasTimedOutput = raw.outputTokens > 0 && raw.durationMs !== undefined && raw.durationMs > 0;
+      if (hasTimedOutput) {
+        const dur = raw.durationMs!;
+        const overallTps = raw.outputTokens / (dur / 1000);
+        timedCallCount += 1;
+        timedOutputTokens += raw.outputTokens;
+        timedDurationMs += dur;
+        if (clampedTtft !== undefined) {
+          const decodeMs = Math.max(0, dur - clampedTtft);
+          timedDecodeMs += decodeMs;
+          if (raw.outputTokens > 1 && decodeMs > 0) {
+            calls.push({
+              outputTokens: raw.outputTokens,
+              durationMs: dur,
+              ttftMs: clampedTtft,
+              decodeMs,
+              tps: raw.outputTokens / (decodeMs / 1000),
+              tpsKind: "decode",
+              overallTps,
+            });
+          } else {
+            calls.push({
+              outputTokens: raw.outputTokens,
+              durationMs: dur,
+              ttftMs: clampedTtft,
+              tps: overallTps,
+              tpsKind: "overall",
+              overallTps,
+            });
+          }
+        } else {
+          allTimedHaveTtft = false;
+          calls.push({
+            outputTokens: raw.outputTokens,
+            durationMs: dur,
+            tps: overallTps,
+            tpsKind: "overall",
+            overallTps,
+          });
+        }
+      } else if (clampedTtft !== undefined) {
+        calls.push({
+          outputTokens: raw.outputTokens,
+          durationMs: raw.durationMs,
+          ttftMs: clampedTtft,
+        });
+      }
+    }
+
+    const ttftMs =
+      ttfts.length > 0 ? Math.round(ttfts.reduce((sum, v) => sum + v, 0) / ttfts.length) : undefined;
+    const firstTtftMs = ttfts.length > 0 ? ttfts[0] : undefined;
+    const overallTps =
+      timedCallCount > 0 && timedOutputTokens > 0 && timedDurationMs > 0
+        ? timedOutputTokens / (timedDurationMs / 1000)
+        : undefined;
+
+    let tps: number | undefined;
+    let tpsKind: "decode" | "overall" | undefined;
+    let decodeMs: number | undefined;
+    if (overallTps !== undefined) {
+      if (allTimedHaveTtft && timedOutputTokens > 1 && timedDecodeMs > 0) {
+        decodeMs = timedDecodeMs;
+        tps = timedOutputTokens / (timedDecodeMs / 1000);
+        tpsKind = "decode";
+      } else {
+        tps = overallTps;
+        tpsKind = "overall";
+      }
+    }
+
+    if (ttftMs !== undefined || tps !== undefined) {
+      assistantItem.speed = {
+        ttftMs,
+        firstTtftMs,
+        tps,
+        tpsKind,
+        overallTps,
+        outputTokens: timedOutputTokens,
+        durationMs: timedDurationMs,
+        decodeMs,
+        calls,
+      };
+    }
   }
 
   return { items, hasSessionHeader };

@@ -1,12 +1,63 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, Ban, Bot, Check, Clock, Coins, Copy } from "lucide-react";
+import { AlertTriangle, Ban, Bot, Check, Clock, Coins, Copy, Timer, Zap } from "lucide-react";
 import { formatMs, formatNumber, formatTime } from "../../api/client";
 import { MarkdownContent } from "./MarkdownContent";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallCard } from "./ToolCallCard";
-import type { ChatItem, SessionImage } from "./parseSession";
+import type { AssistantSpeedSummary, ChatItem, SessionImage } from "./parseSession";
 
 type AssistantItem = Extract<ChatItem, { kind: "assistant" }>;
+
+function formatTps(tps: number): string {
+  return tps >= 100 ? `${Math.round(tps)} tok/s` : `${tps.toFixed(1)} tok/s`;
+}
+
+function buildTtftTooltip(speed: AssistantSpeedSummary): string {
+  const callsWithTtft = speed.calls.filter((c) => c.ttftMs !== undefined);
+  if (callsWithTtft.length <= 1) {
+    return `首字延迟 ${formatMs(speed.ttftMs!)}`;
+  }
+  const lines = [
+    `${callsWithTtft.length} 次请求平均首字延迟 ${formatMs(speed.ttftMs!)}（首次 ${formatMs(speed.firstTtftMs!)}）`,
+  ];
+  callsWithTtft.forEach((c, idx) => {
+    lines.push(`#${idx + 1}：${formatMs(c.ttftMs!)}`);
+  });
+  return lines.join("\n");
+}
+
+function buildTpsTooltip(speed: AssistantSpeedSummary): string {
+  const timedCalls = speed.calls.filter((c) => c.tps !== undefined && c.durationMs !== undefined);
+  const lines: string[] = [];
+  if (speed.tpsKind === "decode" && speed.decodeMs !== undefined && speed.overallTps !== undefined) {
+    if (timedCalls.length > 1) {
+      lines.push(
+        `${timedCalls.length} 次请求平均解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs)} 解码）· 整体 ${formatTps(speed.overallTps)}`,
+      );
+    } else {
+      lines.push(
+        `解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs)} 解码）· 整体 ${formatTps(speed.overallTps)}（含首字延迟 ${formatMs(speed.ttftMs!)}，总耗时 ${formatMs(speed.durationMs)}）`,
+      );
+    }
+  } else if (timedCalls.length > 1) {
+    lines.push(
+      `${timedCalls.length} 次请求整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`,
+    );
+  } else {
+    lines.push(
+      `整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`,
+    );
+  }
+  if (timedCalls.length > 1) {
+    timedCalls.forEach((c, idx) => {
+      const durText =
+        c.tpsKind === "decode" && c.decodeMs !== undefined ? `${formatMs(c.decodeMs)} 解码` : formatMs(c.durationMs!);
+      const ttftText = c.ttftMs !== undefined ? `，TTFT ${formatMs(c.ttftMs)}` : "";
+      lines.push(`#${idx + 1}：${formatTps(c.tps!)}（${formatNumber(c.outputTokens)} tok / ${durText}${ttftText}）`);
+    });
+  }
+  return lines.join("\n");
+}
 
 interface AssistantMessageViewProps {
   item: AssistantItem;
@@ -130,9 +181,27 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
             )}
             {modelLabel && <span className="font-mono">{modelLabel}</span>}
             {item.durationMs !== undefined && item.durationMs > 0 && (
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums" title="模型累计耗时">
                 <Clock className="h-3 w-3" />
                 {formatMs(item.durationMs)}
+              </span>
+            )}
+            {item.speed?.ttftMs !== undefined && (
+              <span
+                className="inline-flex items-center gap-1 font-mono tabular-nums"
+                title={buildTtftTooltip(item.speed)}
+              >
+                <Timer className="h-3 w-3" />
+                TTFT {formatMs(item.speed.ttftMs)}
+              </span>
+            )}
+            {item.speed?.tps !== undefined && (
+              <span
+                className="inline-flex items-center gap-1 font-mono tabular-nums"
+                title={buildTpsTooltip(item.speed)}
+              >
+                <Zap className="h-3 w-3" />
+                {formatTps(item.speed.tps)}
               </span>
             )}
             {item.usage && (

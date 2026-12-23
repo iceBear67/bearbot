@@ -142,6 +142,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
    - 订阅 `session_start`、`model_select`、`thinking_level_select`、`session_compact`、`message_end`：
    - 记录当前 `provider`、`modelId`、`thinkingLevel`、上下文窗口占用（通过 `ctx.getContextUsage()` 获取 `tokens`、`contextWindow`、`percent`）。
    - 在每条 assistant 消息结束（`message_end`）时读取 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens`、`cost.total` 等），上报至 `POST /v1/telemetry/usage`。
+   - 同时跟踪每条 assistant 消息首个流式增量事件（`thinking_delta`、`text_delta`、`toolcall_delta`，无增量时退至首个内容块开始事件）的到达时刻，相对 `message.timestamp` 计算首字延迟 `ttftMs`（并约束在 `0..durationMs` 范围内），在 `message_end` 时通过 `pi.appendEntry("bearbot-telemetry:timing", { messageTimestamp, ttftMs })` 持久化到会话 JSONL（不进入模型上下文）。
 2. **回合各阶段耗时**：
    - 结合 pi 生命周期钩子（`before_agent_start`、`agent_start`、`turn_start`、`message_start`、`message_end`、`tool_execution_start`、`tool_execution_end`、`turn_end`、`agent_settled`）与 `bearbot-im` 通过 `pi.events` 发出的内部阶段计时事件（`bearbot:telemetry:phase`），采集每个回合的 7 项耗时（毫秒）：
      - `totalMs`（总耗时）
@@ -281,7 +282,7 @@ ui/
   3. **Pi 主会话（Main Session）**：
      - 顶部会话操作条：模型与思考等级、实时阶段徽标，以及快捷操作（新建会话、压缩会话、重启 Agent、事件流抽屉）；
      - 底部状态与控制胶囊条：实时活动状态（思考中 / 生成回复 / 执行工具 / 空闲与来源讨论串）、上下文窗口使用率进度条（已用 Token / 窗口上限）、系统与内部消息显隐开关，以及中止当前回合或手动刷新按钮；
-     - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）。
+     - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）；每条助手消息底部除模型、耗时与 Token/费用外，还展示首字延迟（`TTFT`）与输出速度（`tok/s`，存在 `bearbot-telemetry:timing` 时按扣除 TTFT 的解码耗时计算，缺少 TTFT 的历史消息按整体模型耗时计算；同一回合多轮工具调用合并为一条消息时汇总各次请求并支持悬停查看逐次明细）。
   4. **子代理（Subagents）**：卡片列表展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、可恢复与恢复次数标记、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径与会话 id，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` 主题实时刷新。
   5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看。
   6. **日志与审计（Audit & Logs）**：
