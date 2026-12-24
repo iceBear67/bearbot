@@ -244,7 +244,8 @@ export function writeRunArtifact(
 }
 
 function buildPrompt(def: SubagentDefinition, task: string, runId: string, attachedFiles: readonly string[]): string {
-  const attached = formatAttachedFilesBlock(attachedFiles);
+  // ACP 后端不把 attachedFiles 写进提示词，改由环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES 传给外部 agent 自行处理
+  const attached = def.transport === "acp" ? [] : formatAttachedFilesBlock(attachedFiles);
   return [
     `<subagent-task run-id="${runId}" agent="${def.name}">`,
     task,

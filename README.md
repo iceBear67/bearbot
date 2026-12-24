@@ -303,7 +303,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 
 ### 后台子代理
 
-主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。`subagent` 参数为 `agent`、`task`、`timeoutMs`、`attachedFiles` 与 `extraTools`：`attachedFiles` 是字符串数组，表示主代理强调的相关文件路径，写入子代理任务提示；`transport: acp` 时还会把列表按逗号 join 后加入环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`。`extraTools` 是字符串数组（工具名、`*` 通配模式或 `mcp:<服务器>` 选择器），仅本次生效，在定义允许的工具基础上追加，但仍受定义 `denyTools` 与禁用工具约束，且每次都在同一进程内按父会话工具注册表解析。
+主会话通过 `subagent` 工具异步派发后台子代理，调用立即返回 `runId`，不阻塞当前回合；子代理在独立会话中运行，完成后通过通知回合把结果发回主会话。子代理不能再派发子代理；需要多步编排时在主会话使用 `codemode` 或直接多次派发。`subagent_list` 列出可用定义与可恢复运行。`subagent` 参数为 `agent`、`task`、`timeoutMs`、`attachedFiles` 与 `extraTools`：`attachedFiles` 是字符串数组，表示主代理强调的相关文件路径；pi 后端写入子代理任务提示，`transport: acp` 时把列表按逗号 join 后加入环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`（不写进提示词，交由 ACP agent 自行处理）。`extraTools` 是字符串数组（工具名、`*` 通配模式或 `mcp:<服务器>` 选择器），仅本次生效，在定义允许的工具基础上追加，但仍受定义 `denyTools` 与禁用工具约束，且每次都在同一进程内按父会话工具注册表解析。
 
 定义文件为 `<workspace>/.pi/agents/*.md`（同名覆盖 `<agentDir>/agents/*.md` 的全局定义），格式为 YAML frontmatter + 系统提示正文：
 

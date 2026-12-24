@@ -278,9 +278,10 @@ export function reconcileStaleRuns(sessionDir: string, activeRunIds: ReadonlySet
 }
 
 /** 恢复时发给同一会话的继续指令：依靠会话历史保留上下文，明确要求不重复已完成步骤。 */
-export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles">, instruction?: string): string {
+export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles" | "backend">, instruction?: string): string {
   const extra = instruction?.trim() ?? "";
-  const attached = formatAttachedFilesBlock(record.attachedFiles ?? []);
+  // ACP 后端的恢复提示同样不带 attachedFiles，交给环境变量处理
+  const attached = record.backend === "acp" ? [] : formatAttachedFilesBlock(record.attachedFiles ?? []);
   return [
     `<subagent-resume run-id="${record.runId}" agent="${record.agent}">`,
     `原任务：${record.task}`,
