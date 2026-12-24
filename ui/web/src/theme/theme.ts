@@ -97,48 +97,27 @@ export interface ChartPalette {
 }
 
 export function getChartPalette(resolved: ResolvedTheme): ChartPalette {
+  const dark = resolved === "dark";
   const scheme = getAppScheme(resolved);
   const primary = hexFromArgb(scheme.primary);
   const tertiary = hexFromArgb(scheme.tertiary);
-  const grid = hexFromArgb(scheme.outlineVariant);
   const axisText = hexFromArgb(scheme.onSurfaceVariant);
-  const tooltipBg = hexFromArgb(
-    resolved === "dark" ? scheme.surfaceContainerHigh : scheme.surfaceContainerLowest,
-  );
-  const tooltipText = hexFromArgb(scheme.onSurface);
+  const amber = dark ? "#FFB951" : "#C77700";
 
-  if (resolved === "dark") {
-    return {
-      input: primary,
-      output: tertiary,
-      cacheRead: "#6DD58C",
-      cacheWrite: "#FFB951",
-      cost: primary,
-      messages: tertiary,
-      p50: primary,
-      p90: "#FFB951",
-      grid,
-      axisText,
-      tooltipBg,
-      tooltipBorder: "transparent",
-      tooltipText,
-      tooltipMuted: axisText,
-    };
-  }
   return {
     input: primary,
     output: tertiary,
-    cacheRead: "#146C2E",
-    cacheWrite: "#C77700",
+    cacheRead: dark ? "#6DD58C" : "#146C2E",
+    cacheWrite: amber,
     cost: primary,
     messages: tertiary,
     p50: primary,
-    p90: "#C77700",
-    grid,
+    p90: amber,
+    grid: hexFromArgb(scheme.outlineVariant),
     axisText,
-    tooltipBg,
+    tooltipBg: hexFromArgb(dark ? scheme.surfaceContainerHigh : scheme.surfaceContainerLowest),
     tooltipBorder: "transparent",
-    tooltipText,
+    tooltipText: hexFromArgb(scheme.onSurface),
     tooltipMuted: axisText,
   };
 }

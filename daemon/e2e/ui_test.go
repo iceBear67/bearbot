@@ -203,23 +203,26 @@ func waitUIReady(t *testing.T, baseURL string) {
 	}
 }
 
-func TestWebUIPasskeyEndToEnd(t *testing.T) {
-	t.Parallel()
+func startUIBed(t *testing.T, host string, passkey bool) (*bed, string, int) {
+	t.Helper()
 	uiBin := sharedUIBinary(t)
 	port := pickFreePort(t)
-	listen := fmt.Sprintf("127.0.0.1:%d", port)
-	baseURL := fmt.Sprintf("http://localhost:%d", port)
-
+	baseURL := fmt.Sprintf("http://%s:%d", host, port)
 	b := newBed(t, func(e *testenv.Env, cfg *testenv.Config) {
 		e.InstallUIBinary(t, uiBin)
 		cfg.UIEnabled = true
-		cfg.UIListen = listen
+		cfg.UIListen = fmt.Sprintf("127.0.0.1:%d", port)
 		cfg.UIBaseURL = baseURL
-		cfg.UIPasskey = true
+		cfg.UIPasskey = passkey
 	})
-	b.start()
-	b.waitState("running", 60*time.Second)
+	b.startRunning(false)
 	waitUIReady(t, baseURL)
+	return b, baseURL, port
+}
+
+func TestWebUIPasskeyEndToEnd(t *testing.T) {
+	t.Parallel()
+	b, baseURL, port := startUIBed(t, "localhost", true)
 
 	// 1. Check GET / redirects with 307 to /ui
 	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -388,21 +391,7 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 
 func TestWebUITokenOnlyMode(t *testing.T) {
 	t.Parallel()
-	uiBin := sharedUIBinary(t)
-	port := pickFreePort(t)
-	listen := fmt.Sprintf("127.0.0.1:%d", port)
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-
-	b := newBed(t, func(e *testenv.Env, cfg *testenv.Config) {
-		e.InstallUIBinary(t, uiBin)
-		cfg.UIEnabled = true
-		cfg.UIListen = listen
-		cfg.UIBaseURL = baseURL
-		cfg.UIPasskey = false
-	})
-	b.start()
-	b.waitState("running", 60*time.Second)
-	waitUIReady(t, baseURL)
+	b, baseURL, _ := startUIBed(t, "127.0.0.1", false)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}

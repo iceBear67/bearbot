@@ -1,10 +1,10 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ModelRegistry, ModelRuntime, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { startDecisionSocket } from "../../shared/test-helpers.ts";
 import { AgentClient, type ClassifierDecision } from "../src/agent-client.ts";
 import {
   adminRuleDecision,
@@ -277,19 +277,7 @@ describe("subagent tool call classification", () => {
   test("enforces member rules, honors admin role and classifier off, and logs decisions", async () => {
     const sockDir = tempDir("bbim-cls-sub-");
     const sockPath = join(sockDir, "agent.sock");
-    const recorded: ClassifierDecision[] = [];
-    const server: Server = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        if (req.method === "POST" && req.url === "/v1/classifier/decisions") {
-          recorded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as ClassifierDecision);
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end("{}");
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const { recorded, close } = await startDecisionSocket<ClassifierDecision>(sockPath);
     try {
       const settings: ClassifierSettings = { enabled: true, rules: [] };
       const diagnostics = new Diagnostics(join(sockDir, "diagnostics.jsonl"));
@@ -402,7 +390,7 @@ describe("subagent tool call classification", () => {
       expect(recorded.length).toBeGreaterThanOrEqual(5);
       expect(recorded.every((item) => item.turnId === "turn-42/sa-test-1")).toBe(true);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await close();
     }
   });
 });

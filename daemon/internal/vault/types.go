@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -179,20 +181,6 @@ func pathAllowed(prefixes []string, requestPath string) bool {
 	return false
 }
 
-func validHeaderToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
-			return false
-		}
-	}
-	return true
-}
-
 func validNonControl(s string) bool {
 	if s == "" {
 		return false
@@ -206,21 +194,50 @@ func validNonControl(s string) bool {
 }
 
 func NormalizePlacements(placements []string) ([]string, error) {
-	return dedupeSorted(placements, func(raw string) (string, error) {
+	norm, _, err := parsePlacements(placements)
+	return norm, err
+}
+
+type placementFlags struct {
+	all, headerAll, queryAll, basic, bearer, path, body bool
+	headers, queries                                    map[string]struct{}
+}
+
+func parsePlacements(placements []string) ([]string, placementFlags, error) {
+	f := placementFlags{headers: make(map[string]struct{}), queries: make(map[string]struct{})}
+	norm, err := dedupeSorted(placements, func(raw string) (string, error) {
 		switch {
 		case raw == "":
 			return "", errors.New("替换位置不能为空")
-		case raw == "header:*", raw == "authorization:basic", raw == "authorization:bearer", raw == "query:*", raw == "path", raw == "body":
+		case raw == "header:*":
+			f.headerAll = true
+			return raw, nil
+		case raw == "authorization:basic":
+			f.basic = true
+			return raw, nil
+		case raw == "authorization:bearer":
+			f.bearer = true
+			return raw, nil
+		case raw == "query:*":
+			f.queryAll = true
+			return raw, nil
+		case raw == "path":
+			f.path = true
+			return raw, nil
+		case raw == "body":
+			f.body = true
 			return raw, nil
 		case strings.HasPrefix(raw, "header:"):
 			name := raw[len("header:"):]
 			if name == "" {
 				return "", fmt.Errorf("替换位置 %q 缺少请求头名称", raw)
 			}
-			if !validHeaderToken(name) {
+			if !httpguts.ValidHeaderFieldName(name) {
 				return "", fmt.Errorf("替换位置 %q 的请求头名称不合法", raw)
 			}
-			return "header:" + strings.ToLower(name), nil
+			lower := strings.ToLower(name)
+			f.headers[lower] = struct{}{}
+			return "header:" + lower, nil
 		case strings.HasPrefix(raw, "query:"):
 			name := raw[len("query:"):]
 			if name == "" {
@@ -229,47 +246,19 @@ func NormalizePlacements(placements []string) ([]string, error) {
 			if !validNonControl(name) {
 				return "", fmt.Errorf("替换位置 %q 的查询参数名称不合法", raw)
 			}
+			f.queries[name] = struct{}{}
 			return raw, nil
 		default:
 			return "", fmt.Errorf("不支持的替换位置 %q", raw)
 		}
 	})
-}
-
-type placementFlags struct {
-	all, headerAll, queryAll, basic, bearer, path, body bool
-	headers, queries                                    map[string]struct{}
-}
-
-func compilePlacements(normalized []string) (placementFlags, error) {
-	f := placementFlags{headers: make(map[string]struct{}), queries: make(map[string]struct{})}
-	if len(normalized) == 0 {
+	if err != nil {
+		return nil, placementFlags{}, err
+	}
+	if len(norm) == 0 {
 		f.all = true
-		return f, nil
 	}
-	for _, p := range normalized {
-		switch {
-		case p == "header:*":
-			f.headerAll = true
-		case strings.HasPrefix(p, "header:"):
-			f.headers[p[len("header:"):]] = struct{}{}
-		case p == "authorization:basic":
-			f.basic = true
-		case p == "authorization:bearer":
-			f.bearer = true
-		case p == "query:*":
-			f.queryAll = true
-		case strings.HasPrefix(p, "query:"):
-			f.queries[p[len("query:"):]] = struct{}{}
-		case p == "path":
-			f.path = true
-		case p == "body":
-			f.body = true
-		default:
-			return placementFlags{}, fmt.Errorf("不支持的替换位置 %q", p)
-		}
-	}
-	return f, nil
+	return norm, f, nil
 }
 
 func (f placementFlags) allowsHeader() bool { return f.all || f.headerAll || len(f.headers) > 0 }

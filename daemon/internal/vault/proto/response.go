@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"slices"
 	"strconv"
 	"strings"
@@ -157,9 +158,9 @@ func (ex *upstreamExchange) close() {
 }
 
 func (s *Server) executeUpstream(ctx context.Context, dst Addr, in *incomingRequest) (*upstreamExchange, int) {
-	plan, err := s.buildUpstreamRequest(ctx, dst, in)
-	if err != nil {
-		return nil, statusFromError(err, http.StatusInternalServerError)
+	plan, errStatus := s.buildUpstreamRequest(ctx, dst, in)
+	if errStatus != 0 {
+		return nil, errStatus
 	}
 	s.auditReplaced(plan.host, plan.replaced)
 	resp, err := plan.transport.RoundTrip(plan.outReq)
@@ -235,7 +236,7 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 		method: req.Method, rawPath: rawInfo.rawPath, rawQuery: rawInfo.rawQuery,
 		headers: req.Header, contentLength: req.ContentLength,
 		chunked: len(req.TransferEncoding) > 0,
-		body:    &deadlineReadCloser{rc: req.Body, conn: conn, timeout: s.idleTimeout},
+		body:    &deadlineReadCloser{rc: req.Body, conn: conn, timeout: defaultIdleTimeout},
 		trailer: req.Trailer, upgrade: isUpgradeRequest(req.Header),
 		onContinue: onContinue, expectContinue: expectContinue,
 	})
@@ -275,22 +276,27 @@ func (s *Server) handleH1Request(parentCtx context.Context, conn net.Conn, br *b
 	}
 	if ex.bodyAllowed {
 		var bodyDst io.Writer = bw
-		flush := bw.Flush
-		var cw *chunkedWriter
+		var cw io.WriteCloser
 		if chunkedFraming {
-			cw = &chunkedWriter{w: bw}
-			bodyDst, flush = cw, cw.Flush
+			cw = httputil.NewChunkedWriter(bw)
+			bodyDst = cw
 		}
-		trailers, err := s.writeResponseBody(bodyDst, flush, ex, cancelReq)
+		trailers, err := s.writeResponseBody(bodyDst, bw.Flush, ex, cancelReq)
 		if err != nil {
 			return h1Result{}, err
 		}
 		if cw != nil {
-			err = cw.finish(trailers)
-		} else {
-			err = bw.Flush()
+			if err := cw.Close(); err != nil {
+				return h1Result{}, err
+			}
+			if err := writeSortedHeaders(bw, trailers, false); err != nil {
+				return h1Result{}, err
+			}
+			if _, err := bw.WriteString("\r\n"); err != nil {
+				return h1Result{}, err
+			}
 		}
-		if err != nil {
+		if err := bw.Flush(); err != nil {
 			return h1Result{}, err
 		}
 	}
@@ -360,15 +366,14 @@ func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Rea
 	}
 	if isSSE {
 		// Bounded memory while still matching long credentials across reads.
-		br := bufio.NewReaderSize(decoded, max(32*1024, s.maxSSEEventSize))
-		blank := true
-		for {
+		br := bufio.NewReaderSize(decoded, max(32*1024, defaultMaxSSEEventSize))
+		for blank := true; ; {
 			frag, rerr := br.ReadSlice('\n')
 			if len(frag) > 0 {
 				if _, werr := cleaner.Write(frag); werr != nil {
 					return werr
 				}
-				if slices.ContainsFunc(frag, func(b byte) bool { return b != '\r' && b != '\n' }) {
+				if blank && slices.ContainsFunc(frag, func(b byte) bool { return b != '\r' && b != '\n' }) {
 					blank = false
 				}
 				if perr := push(); perr != nil {

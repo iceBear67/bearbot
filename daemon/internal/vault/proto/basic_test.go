@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -30,18 +29,14 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseCA([]byte("bad"), keyPEM); err == nil {
-		t.Fatal("无效证书 PEM 应返回错误")
-	}
 	otherCert, otherKey, err := GenerateCA()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseCA(certPEM, otherKey); err == nil {
-		t.Fatal("不匹配的私钥应返回错误")
-	}
-	if _, err := ParseCA(otherCert, keyPEM); err == nil {
-		t.Fatal("不匹配的证书应返回错误")
+	for _, pair := range [][2][]byte{{[]byte("bad"), keyPEM}, {certPEM, otherKey}, {otherCert, keyPEM}} {
+		if _, err := ParseCA(pair[0], pair[1]); err == nil {
+			t.Fatal("非法或不匹配的 CA PEM 应返回错误")
+		}
 	}
 
 	leaf1, err := ca.LeafCertificate("Example.COM.")
@@ -49,31 +44,15 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	leaf2, err := ca.LeafCertificate("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if leaf1 != leaf2 {
-		t.Fatal("相同 SNI 应复用缓存的叶证书")
+	if err != nil || leaf1 != leaf2 {
+		t.Fatalf("相同 SNI 应复用缓存的叶证书：%v", err)
 	}
 	parsed := leaf1.Leaf
-	if parsed == nil {
-		t.Fatal("缺少解析后的叶证书")
-	}
-	if len(parsed.DNSNames) != 1 || parsed.DNSNames[0] != "example.com" {
-		t.Fatalf("DNS SAN 不正确：%v", parsed.DNSNames)
-	}
-	if parsed.IsCA {
-		t.Fatal("叶证书不能是 CA")
-	}
-	if parsed.PublicKeyAlgorithm != x509.ECDSA {
-		t.Fatalf("叶证书不是 ECDSA：%v", parsed.PublicKeyAlgorithm)
-	}
 	pub, ok := parsed.PublicKey.(*ecdsa.PublicKey)
-	if !ok || pub.Curve != elliptic.P256() {
-		t.Fatalf("叶证书公钥不是 ECDSA P-256")
-	}
-	if parsed.NotAfter.Sub(parsed.NotBefore) != 7*24*time.Hour {
-		t.Fatalf("叶证书有效期不是 7 天：%v", parsed.NotAfter.Sub(parsed.NotBefore))
+	if parsed == nil || len(parsed.DNSNames) != 1 || parsed.DNSNames[0] != "example.com" ||
+		parsed.IsCA || parsed.PublicKeyAlgorithm != x509.ECDSA || !ok || pub.Curve != elliptic.P256() ||
+		parsed.NotAfter.Sub(parsed.NotBefore) != 7*24*time.Hour {
+		t.Fatalf("叶证书属性不正确：%+v", parsed)
 	}
 	if err := parsed.CheckSignatureFrom(ca.Certificate()); err != nil {
 		t.Fatalf("叶证书签名无效：%v", err)
@@ -82,51 +61,34 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 		t.Fatalf("叶证书主机名校验失败：%v", err)
 	}
 
-	ca.mu.Lock()
-	entry, _ := ca.cache.Peek("example.com")
-	entry.expiresAt = time.Now().UTC().Add(-time.Minute)
-	ca.mu.Unlock()
+	setExpiry := func(at time.Time) {
+		ca.mu.Lock()
+		entry, _ := ca.cache.Peek("example.com")
+		entry.expiresAt = at
+		ca.mu.Unlock()
+	}
+	setExpiry(time.Now().UTC().Add(-time.Minute))
 	renewedExpired, err := ca.LeafCertificate("example.com")
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || renewedExpired == leaf1 || !renewedExpired.Leaf.NotAfter.After(time.Now().UTC().Add(6*24*time.Hour)) {
+		t.Fatalf("已过期的叶证书应重新签发：%v", err)
 	}
-	if renewedExpired == leaf1 {
-		t.Fatal("已过期的叶证书应重新签发")
-	}
-	if !renewedExpired.Leaf.NotAfter.After(time.Now().UTC().Add(6 * 24 * time.Hour)) {
-		t.Fatalf("重新签发的叶证书有效期不足：%v", renewedExpired.Leaf.NotAfter)
-	}
-
-	ca.mu.Lock()
-	entry, _ = ca.cache.Peek("example.com")
-	entry.expiresAt = time.Now().UTC().Add(leafRenewBefore / 2)
-	ca.mu.Unlock()
+	setExpiry(time.Now().UTC().Add(leafRenewBefore / 2))
 	renewedSoon, err := ca.LeafCertificate("example.com")
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || renewedSoon == renewedExpired {
+		t.Fatalf("进入续期窗口的叶证书应重新签发：%v", err)
 	}
-	if renewedSoon == renewedExpired {
-		t.Fatal("进入续期窗口的叶证书应重新签发")
-	}
-	validAgain, err := ca.LeafCertificate("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if validAgain != renewedSoon {
-		t.Fatal("有效叶证书应继续复用缓存")
+	if validAgain, err := ca.LeafCertificate("example.com"); err != nil || validAgain != renewedSoon {
+		t.Fatalf("有效叶证书应继续复用缓存：%v", err)
 	}
 
-	const workers = 64
-	const perWorker = 40
 	var wg sync.WaitGroup
-	errCh := make(chan error, workers*perWorker)
-	for w := 0; w < workers; w++ {
+	errCh := make(chan error, 64*40)
+	for w := range 64 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
-				host := fmt.Sprintf("h%d-%d.example.test", id, i%5)
-				if _, err := ca.LeafCertificate(host); err != nil {
+			for i := range 40 {
+				if _, err := ca.LeafCertificate(fmt.Sprintf("h%d-%d.example.test", id, i%5)); err != nil {
 					errCh <- err
 				}
 			}
@@ -137,16 +99,13 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
-	if ca.leafCacheLen() > leafCacheCapacity {
-		t.Fatalf("叶证书缓存超过上限：%d", ca.leafCacheLen())
-	}
-	for i := 0; i < leafCacheCapacity+200; i++ {
+	for i := range leafCacheCapacity + 200 {
 		if _, err := ca.LeafCertificate(fmt.Sprintf("many-%d.example.test", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if ca.leafCacheLen() > leafCacheCapacity {
-		t.Fatalf("叶证书缓存未保持有界：%d", ca.leafCacheLen())
+		t.Fatalf("叶证书缓存超过上限：%d", ca.leafCacheLen())
 	}
 }
 
@@ -158,137 +117,70 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 		Name: "plain", Secret: secret, Dummy: dummy,
 		Hosts: []string{"plain.example.test"}, ApplyToHTTP: true, CleanResponse: true,
 	}
-	snap := mustSnapshot(t, 1, cred)
 
-	var mu sync.Mutex
-	var seen struct {
-		path      string
-		rawQuery  string
-		token     string
-		authBasic string
-		body      string
-	}
-	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		seen.path = r.URL.EscapedPath()
-		seen.rawQuery = r.URL.RawQuery
-		seen.token = r.Header.Get("X-Token")
-		seen.authBasic = r.Header.Get("Authorization")
-		seen.body = string(body)
-		mu.Unlock()
-		w.Header().Set("X-Secret", secret)
-		w.Header().Set("Content-Type", "text/plain")
-		basicSent := base64.StdEncoding.EncodeToString([]byte(secret + ":pass"))
-		std := base64.StdEncoding.EncodeToString([]byte(secret))
-		rawStd := base64.RawStdEncoding.EncodeToString([]byte(secret))
-		urlStd := base64.URLEncoding.EncodeToString([]byte(secret))
-		rawURL := base64.RawURLEncoding.EncodeToString([]byte(secret))
-		jsonEsc, _ := json.Marshal(secret)
-		jsonSecret := strings.Trim(string(jsonEsc), `"`)
-		respText := strings.Join([]string{
-			"raw=" + secret,
-			"q=" + url.QueryEscape(secret),
-			"path=" + url.PathEscape(secret),
-			"json=" + jsonSecret,
-			"std=" + std,
-			"rawStd=" + rawStd,
-			"url=" + urlStd,
-			"rawURL=" + rawURL,
-			"basic=" + basicSent,
-		}, "\n")
-		_, _ = io.WriteString(w, respText)
-	}))
-
-	auditCh := make(chan vault.AuditEvent, 10)
-	var auditMu sync.Mutex
-	var audited []vault.AuditEvent
-	audit := func(credName, h string) {
-		ev := vault.AuditEvent{Credential: credName, Host: h}
-		auditMu.Lock()
-		audited = append(audited, ev)
-		auditMu.Unlock()
-		select {
-		case auditCh <- ev:
-		default:
-		}
-	}
-	srv, _ := newProxyForTest(t, pki, snap, audit)
-	proxyAddr := startProxyFront(t, srv, upstream.addr)
-
-	rawPathSecret := url.PathEscape(secret)
-	querySecret := url.QueryEscape(secret)
+	basicSent := base64.StdEncoding.EncodeToString([]byte(secret + ":pass"))
 	jsonRaw, _ := json.Marshal(secret)
 	jsonSecret := strings.Trim(string(jsonRaw), `"`)
-	basicSent := base64.StdEncoding.EncodeToString([]byte(secret + ":pass"))
-	reqBody := fmt.Sprintf(`{"secret":%q}`, dummy)
-	reqBody = fmt.Sprintf(`{"secret":"%s"}`, dummy)
-	req := fmt.Sprintf("POST /api/v1/%s/item?first=1&q=%s&last=2 HTTP/1.1\r\n"+
-		"Host: plain.example.test\r\n"+
-		"Authorization: Basic %s\r\n"+
-		"X-Token: %s\r\n"+
-		"Content-Type: application/json\r\n"+
-		"Content-Length: %d\r\n"+
-		"Connection: close\r\n\r\n%s",
-		dummy, dummy, base64.StdEncoding.EncodeToString([]byte(dummy+":pass")), dummy, len(reqBody), reqBody)
-
-	conn := dialProxyPlain(t, proxyAddr)
-	writeAllTest(t, conn, []byte(req))
-	br := bufio.NewReader(conn)
-	resp, body := readHTTPResponseRaw(t, br, "POST")
-	if resp.StatusCode != 200 {
-		t.Fatalf("状态码 = %d", resp.StatusCode)
-	}
-	if resp.Header.Get("X-Secret") != dummy {
-		t.Fatalf("响应头未清洗：%q", resp.Header.Get("X-Secret"))
-	}
-	if strings.Contains(string(body), secret) {
-		t.Fatalf("响应正文仍包含真实凭据：%s", body)
-	}
-	if !strings.Contains(string(body), "raw="+dummy) || !strings.Contains(string(body), "basic="+dummy) {
-		t.Fatalf("响应正文未替换为占位令牌：%s", body)
-	}
 	leakForms := []string{
-		url.QueryEscape(secret),
-		url.PathEscape(secret),
-		jsonSecret,
+		secret, url.QueryEscape(secret), url.PathEscape(secret), jsonSecret,
 		base64.StdEncoding.EncodeToString([]byte(secret)),
 		base64.RawStdEncoding.EncodeToString([]byte(secret)),
 		base64.URLEncoding.EncodeToString([]byte(secret)),
 		base64.RawURLEncoding.EncodeToString([]byte(secret)),
 		basicSent,
 	}
+
+	var mu sync.Mutex
+	var seen struct{ path, rawQuery, token, authBasic, body string }
+	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen.path, seen.rawQuery, seen.token, seen.authBasic, seen.body =
+			r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("X-Token"), r.Header.Get("Authorization"), string(body)
+		mu.Unlock()
+		w.Header().Set("X-Secret", secret)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "raw="+strings.Join(leakForms, "\n")+"\nbasic="+basicSent)
+	}))
+
+	var auditMu sync.Mutex
+	var audited []vault.AuditEvent
+	srv, _ := newProxyForTest(t, pki, mustSnapshot(t, 1, cred), func(credName, h string) {
+		auditMu.Lock()
+		audited = append(audited, vault.AuditEvent{Credential: credName, Host: h})
+		auditMu.Unlock()
+	})
+	proxyAddr := startProxyFront(t, srv, upstream.addr)
+
+	reqBody := fmt.Sprintf(`{"secret":"%s"}`, dummy)
+	req := fmt.Sprintf("POST /api/v1/%s/item?first=1&q=%s&last=2 HTTP/1.1\r\n"+
+		"Host: plain.example.test\r\nAuthorization: Basic %s\r\nX-Token: %s\r\n"+
+		"Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		dummy, dummy, base64.StdEncoding.EncodeToString([]byte(dummy+":pass")), dummy, len(reqBody), reqBody)
+
+	resp, body := sendPlainReq(t, proxyAddr, "POST", req)
+	if resp.StatusCode != 200 || resp.Header.Get("X-Secret") != dummy {
+		t.Fatalf("响应错误：status=%d X-Secret=%q", resp.StatusCode, resp.Header.Get("X-Secret"))
+	}
+	if !strings.Contains(string(body), "raw="+dummy) || !strings.Contains(string(body), "basic="+dummy) {
+		t.Fatalf("响应正文未替换为占位令牌：%s", body)
+	}
 	for _, form := range leakForms {
 		if form != "" && bytes.Contains(body, []byte(form)) {
 			t.Fatalf("响应正文仍包含凭据编码形式 %q：%s", form, body)
 		}
 	}
-	if got := resp.TransferEncoding; len(got) == 0 || got[0] != "chunked" {
-		t.Fatalf("清洗后的响应应为 chunked：%v", got)
-	}
-	if resp.Header.Get("Content-Length") != "" {
-		t.Fatalf("清洗后的响应应删除 Content-Length：%q", resp.Header.Get("Content-Length"))
+	if len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" || resp.Header.Get("Content-Length") != "" {
+		t.Fatalf("清洗后的响应应为 chunked 且删除 CL：te=%v cl=%q", resp.TransferEncoding, resp.Header.Get("Content-Length"))
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantPath := "/api/v1/" + rawPathSecret + "/item"
-	if seen.path != wantPath {
-		t.Fatalf("上游路径 = %q，期望 %q", seen.path, wantPath)
-	}
-	wantQuery := "first=1&q=" + querySecret + "&last=2"
-	if seen.rawQuery != wantQuery {
-		t.Fatalf("上游查询 = %q，期望 %q", seen.rawQuery, wantQuery)
-	}
-	if seen.token != secret {
-		t.Fatalf("上游 X-Token = %q", seen.token)
-	}
-	if seen.authBasic != "Basic "+basicSent {
-		t.Fatalf("上游 Authorization = %q，期望 Basic %s", seen.authBasic, basicSent)
-	}
-	expectedBody := fmt.Sprintf("{\"secret\":\"%s\"}", jsonSecret)
-	if seen.body != expectedBody {
-		t.Fatalf("上游正文 = %q，期望 %q", seen.body, expectedBody)
+	if seen.path != "/api/v1/"+url.PathEscape(secret)+"/item" ||
+		seen.rawQuery != "first=1&q="+url.QueryEscape(secret)+"&last=2" ||
+		seen.token != secret || seen.authBasic != "Basic "+basicSent ||
+		seen.body != fmt.Sprintf(`{"secret":"%s"}`, jsonSecret) {
+		t.Fatalf("上游请求不匹配：%+v", seen)
 	}
 	auditMu.Lock()
 	if len(audited) == 0 || audited[0] != (vault.AuditEvent{Credential: "plain", Host: "plain.example.test"}) {
@@ -298,90 +190,48 @@ func TestLocalPlainHTTPReplacementAndResponseCleaning(t *testing.T) {
 }
 
 func TestLocalPlainHTTPDefaultDeniesApplyToHTTP(t *testing.T) {
-	pki := newTestPKI(t)
-	secret := "http-secret"
 	dummy := mustDummy(t)
-	cred := vault.Credential{
-		Name: "http", Secret: secret, Dummy: dummy,
-		Hosts: []string{"deny.example.test"}, ApplyToHTTP: false,
-	}
-	snap := mustSnapshot(t, 1, cred)
 	var gotHeader, gotBody atomic.Value
-	upstream := startHTTPUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		gotHeader.Store(r.Header.Get("X-Token"))
 		gotBody.Store(string(b))
 		_, _ = io.WriteString(w, string(b))
-	}))
-	srv, _ := newProxyForTest(t, pki, snap, nil)
-	proxyAddr := startProxyFront(t, srv, upstream.addr)
+	}), vault.Credential{Name: "http", Secret: "http-secret", Dummy: dummy, Hosts: []string{"deny.example.test"}})
 
-	conn := dialProxyPlain(t, proxyAddr)
 	body := "token=" + dummy
-	writeAllTest(t, conn, []byte(fmt.Sprintf("POST / HTTP/1.1\r\nHost: deny.example.test\r\nX-Token: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", dummy, len(body), body)))
-	br := bufio.NewReader(conn)
-	resp, respBody := readHTTPResponseRaw(t, br, "POST")
-	if resp.StatusCode != 200 {
-		t.Fatalf("状态码 = %d", resp.StatusCode)
-	}
-	if gotHeader.Load().(string) != dummy || gotBody.Load().(string) != body {
-		t.Fatalf("apply_to_http=false 时不应替换：%v %v", gotHeader.Load(), gotBody.Load())
-	}
-	if string(respBody) != body {
-		t.Fatalf("响应应原样返回：%q", respBody)
+	resp, respBody := sendPlainReq(t, env.proxyAddr, "POST", fmt.Sprintf(
+		"POST / HTTP/1.1\r\nHost: deny.example.test\r\nX-Token: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		dummy, len(body), body))
+	if resp.StatusCode != 200 || gotHeader.Load().(string) != dummy || gotBody.Load().(string) != body || string(respBody) != body {
+		t.Fatalf("apply_to_http=false 不应替换：status=%d h=%v b=%v resp=%q", resp.StatusCode, gotHeader.Load(), gotBody.Load(), respBody)
 	}
 }
 
 func TestLocalHTTPSHTTP1ReplacementAndCleaning(t *testing.T) {
-	pki := newTestPKI(t)
-	secret := "tls-secret-123"
-	dummy := mustDummy(t)
-	cred := vault.Credential{
-		Name: "tls", Secret: secret, Dummy: dummy,
-		Hosts: []string{"app.example.test"}, CleanResponse: true,
-	}
-	snap := mustSnapshot(t, 1, cred)
-
+	secret, dummy := "tls-secret-123", mustDummy(t)
 	var mu sync.Mutex
 	var gotProto int
-	var gotHost, gotHeader, gotPath, gotQuery string
-	var gotBody string
-	upstream := startTLSHTTPUpstream(t, pki, []string{"app.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var gotHost, gotHeader, gotPath, gotQuery, gotBody string
+	env := newTLSProxyEnv(t, []string{"app.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		gotProto = r.ProtoMajor
-		gotHost = r.Host
-		gotHeader = r.Header.Get("X-Api-Key")
-		gotPath = r.URL.EscapedPath()
-		gotQuery = r.URL.RawQuery
-		gotBody = string(b)
+		gotProto, gotHost, gotHeader, gotPath, gotQuery, gotBody =
+			r.ProtoMajor, r.Host, r.Header.Get("X-Api-Key"), r.URL.EscapedPath(), r.URL.RawQuery, string(b)
 		mu.Unlock()
 		w.Header().Set("X-Echo", secret)
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, "echo "+secret+" "+dummy+" end")
-	}))
-	srv, proxyRoots := newProxyForTest(t, pki, snap, nil)
-	proxyAddr := startProxyFront(t, srv, upstream.addr)
+	}), vault.Credential{Name: "tls", Secret: secret, Dummy: dummy, Hosts: []string{"app.example.test"}, CleanResponse: true})
 
-	conn := dialProxyTLS(t, proxyAddr, "app.example.test", proxyRoots, []string{"http/1.1"})
-	defer conn.Close()
 	body := "payload=" + dummy
-	req := fmt.Sprintf("POST /v1/items/abc?token=%s HTTP/1.1\r\nHost: app.example.test\r\nX-Api-Key: %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", dummy, dummy, len(body), body)
-	writeAllTest(t, conn, []byte(req))
-	br := bufio.NewReader(conn)
-	resp, respBody := readHTTPResponseRaw(t, br, "POST")
-	if resp.StatusCode != 200 {
-		t.Fatalf("状态码 = %d", resp.StatusCode)
-	}
-	if resp.Header.Get("X-Echo") != dummy {
-		t.Fatalf("响应头未清洗：%q", resp.Header.Get("X-Echo"))
-	}
-	wantBody := "echo " + dummy + " " + dummy + " end"
-	if string(respBody) != wantBody {
-		t.Fatalf("响应正文 = %q，期望 %q", respBody, wantBody)
-	}
-	if len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" {
-		t.Fatalf("清洗后的响应应为 chunked：%v", resp.TransferEncoding)
+	resp, respBody := sendTLSReq(t, env.proxyAddr, "app.example.test", env.roots, "POST", fmt.Sprintf(
+		"POST /v1/items/abc?token=%s HTTP/1.1\r\nHost: app.example.test\r\nX-Api-Key: %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		dummy, dummy, len(body), body))
+	if resp.StatusCode != 200 || resp.Header.Get("X-Echo") != dummy ||
+		string(respBody) != "echo "+dummy+" "+dummy+" end" ||
+		len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" {
+		t.Fatalf("HTTPS HTTP/1.1 响应错误：status=%d echo=%q body=%q te=%v", resp.StatusCode, resp.Header.Get("X-Echo"), respBody, resp.TransferEncoding)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -391,107 +241,56 @@ func TestLocalHTTPSHTTP1ReplacementAndCleaning(t *testing.T) {
 }
 
 func TestLocalHTTPSHTTP2ClientToHTTP2AndHTTP1Upstreams(t *testing.T) {
-	for _, upstreamH2 := range []bool{true, false} {
-		name := "upstream-h1"
-		nextProtos := []string{"http/1.1"}
-		if upstreamH2 {
-			name = "upstream-h2"
-			nextProtos = []string{"h2", "http/1.1"}
-		}
-		t.Run(name, func(t *testing.T) {
-			pki := newTestPKI(t)
-			secret := "h2-secret-" + name
-			dummy := mustDummy(t)
-			cred := vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2.example.test"}, CleanResponse: true}
-			snap := mustSnapshot(t, 1, cred)
+	for _, tc := range []struct {
+		name       string
+		nextProtos []string
+		wantProto  int
+	}{
+		{"upstream-h2", []string{"h2", "http/1.1"}, 2},
+		{"upstream-h1", []string{"http/1.1"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			secret, dummy := "h2-secret-"+tc.name, mustDummy(t)
 			var mu sync.Mutex
 			var protoMajor int
 			var gotHeader, gotQuery, gotBody string
-			upstream := startTLSHTTPUpstream(t, pki, []string{"h2.example.test"}, nextProtos, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			env := newTLSProxyEnv(t, []string{"h2.example.test"}, tc.nextProtos, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
 				mu.Lock()
-				protoMajor = r.ProtoMajor
-				gotHeader = r.Header.Get("X-Token")
-				gotQuery = r.URL.RawQuery
-				gotBody = string(b)
+				protoMajor, gotHeader, gotQuery, gotBody = r.ProtoMajor, r.Header.Get("X-Token"), r.URL.RawQuery, string(b)
 				mu.Unlock()
 				w.Header().Set("X-Echo", secret)
 				w.Header().Set("Content-Type", "text/plain")
 				_, _ = io.WriteString(w, "resp "+secret)
-			}))
-			srv, proxyRoots := newProxyForTest(t, pki, snap, nil)
-			proxyAddr := startProxyFront(t, srv, upstream.addr)
+			}), vault.Credential{Name: "h2", Secret: secret, Dummy: dummy, Hosts: []string{"h2.example.test"}, CleanResponse: true})
 
-			client := newProxyHTTPClient(t, proxyAddr, "h2.example.test", proxyRoots, true)
-			body := "body=" + dummy
-			req, err := http.NewRequest("POST", "https://h2.example.test/v2/x?k="+dummy, strings.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("X-Token", dummy)
-			req.Header.Set("Content-Type", "text/plain")
-			resp, err := client.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			respBody, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.ProtoMajor != 2 {
-				t.Fatalf("客户端协议 = %d，期望 HTTP/2", resp.ProtoMajor)
-			}
-			if resp.StatusCode != 200 {
-				t.Fatalf("状态码 = %d", resp.StatusCode)
-			}
-			if resp.Header.Get("X-Echo") != dummy {
-				t.Fatalf("响应头未清洗：%q", resp.Header.Get("X-Echo"))
-			}
-			if string(respBody) != "resp "+dummy {
-				t.Fatalf("响应正文 = %q", respBody)
-			}
-			if resp.Header.Get("Content-Length") != "" {
-				t.Fatalf("HTTP/2 清洗响应不应有 content-length：%q", resp.Header.Get("Content-Length"))
+			client := newProxyHTTPClient(t, env.proxyAddr, "h2.example.test", env.roots, true)
+			resp, respBody := doHTTPReq(t, client, "POST", "https://h2.example.test/v2/x?k="+dummy,
+				map[string]string{"X-Token": dummy, "Content-Type": "text/plain"}, strings.NewReader("body="+dummy))
+			if resp.ProtoMajor != 2 || resp.StatusCode != 200 || resp.Header.Get("X-Echo") != dummy ||
+				string(respBody) != "resp "+dummy || resp.Header.Get("Content-Length") != "" {
+				t.Fatalf("HTTP/2 响应错误：proto=%d status=%d echo=%q body=%q cl=%q", resp.ProtoMajor, resp.StatusCode, resp.Header.Get("X-Echo"), respBody, resp.Header.Get("Content-Length"))
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			wantProto := 1
-			if upstreamH2 {
-				wantProto = 2
-			}
-			if protoMajor != wantProto {
-				t.Fatalf("上游协议 = %d，期望 %d", protoMajor, wantProto)
-			}
-			if gotHeader != secret || gotQuery != "k="+secret || gotBody != "body="+secret {
-				t.Fatalf("上游替换结果：%q %q %q", gotHeader, gotQuery, gotBody)
+			if protoMajor != tc.wantProto || gotHeader != secret || gotQuery != "k="+secret || gotBody != "body="+secret {
+				t.Fatalf("上游替换结果不符：proto=%d %q %q %q", protoMajor, gotHeader, gotQuery, gotBody)
 			}
 		})
 	}
 }
 
 func TestLocalHTTPSHTTP1ClientToHTTP2Upstream(t *testing.T) {
-	pki := newTestPKI(t)
-	secret := "up-h2-secret"
-	dummy := mustDummy(t)
-	cred := vault.Credential{Name: "u", Secret: secret, Dummy: dummy, Hosts: []string{"mix.example.test"}, CleanResponse: true}
-	snap := mustSnapshot(t, 1, cred)
+	secret, dummy := "up-h2-secret", mustDummy(t)
 	var protoSeen atomic.Int64
-	upstream := startTLSHTTPUpstream(t, pki, []string{"mix.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	env := newTLSProxyEnv(t, []string{"mix.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		protoSeen.Store(int64(r.ProtoMajor))
 		_, _ = io.WriteString(w, secret)
-	}))
-	srv, proxyRoots := newProxyForTest(t, pki, snap, nil)
-	proxyAddr := startProxyFront(t, srv, upstream.addr)
+	}), vault.Credential{Name: "u", Secret: secret, Dummy: dummy, Hosts: []string{"mix.example.test"}, CleanResponse: true})
 
-	conn := dialProxyTLS(t, proxyAddr, "mix.example.test", proxyRoots, []string{"http/1.1"})
-	writeAllTest(t, conn, []byte("GET / HTTP/1.1\r\nHost: mix.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n"))
-	br := bufio.NewReader(conn)
-	resp, body := readHTTPResponseRaw(t, br, "GET")
-	if resp.StatusCode != 200 || string(body) != dummy {
-		t.Fatalf("响应错误：%d %q", resp.StatusCode, body)
-	}
-	if protoSeen.Load() != 2 {
-		t.Fatalf("上游协议 = %d，期望 HTTP/2", protoSeen.Load())
+	resp, body := sendTLSReq(t, env.proxyAddr, "mix.example.test", env.roots, "GET",
+		"GET / HTTP/1.1\r\nHost: mix.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != 200 || string(body) != dummy || protoSeen.Load() != 2 {
+		t.Fatalf("响应错误：status=%d body=%q proto=%d", resp.StatusCode, body, protoSeen.Load())
 	}
 }

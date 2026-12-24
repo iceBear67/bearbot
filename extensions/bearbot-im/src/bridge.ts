@@ -5,12 +5,11 @@ import type {
   ExtensionAPI, ExtensionContext, ProjectTrustEventResult, SessionCompactEvent, SessionShutdownEvent,
 } from "@earendil-works/pi-coding-agent";
 import type {
-  ActionEvent, BearbotApi, BearbotConnectRequest, Binding,
+  ActionEvent, BearbotApi, Binding,
   InboundMessage, InboundMiddleware, OutboundMiddleware, OutboundReply, UserProfile,
 } from "../../../sdk/index.ts";
 import {
   BEARBOT_CLASSIFIER_CONNECT_EVENT,
-  type ClassifierConnectRequest,
   type ClassifierRuntimeApi,
   type SubagentClassifierContext,
 } from "../../shared/classifier-bridge.ts";
@@ -490,70 +489,66 @@ export class Bridge {
   }
 
 
-  connectExtension(generation: number, data: unknown): void {
-    const req = data as Partial<BearbotConnectRequest> | null;
+  private handleConnect<T>(
+    generation: number,
+    data: unknown,
+    eventName: string,
+    versionLabel: string,
+    staleMessage: (name: string) => string,
+    create: (name: string, live: () => void) => T,
+  ): void {
+    const req = data as Partial<{ apiVersion: unknown; name: unknown; resolve: (api: T) => void }> | null;
     if (!req || typeof req !== "object" || typeof req.resolve !== "function" || typeof req.name !== "string" || req.name === "") {
-      this.diagnostics.warn("sdk", "收到格式不正确的 bearbot:connect 请求");
+      this.diagnostics.warn("sdk", `收到格式不正确的 ${eventName} 请求`);
       return;
     }
     if (req.apiVersion !== 1) {
-      this.diagnostics.err(`extension:${req.name}`, `扩展 ${req.name} 请求的 API 版本 ${String(req.apiVersion)} 不受支持（支持 1）`);
-      return;
-    }
-    req.resolve(this.createApi(generation, req.name));
-  }
-
-  connectClassifier(generation: number, data: unknown): void {
-    const req = data as Partial<ClassifierConnectRequest> | null;
-    if (!req || typeof req !== "object" || typeof req.resolve !== "function" || typeof req.name !== "string" || req.name === "") {
-      this.diagnostics.warn("sdk", "收到格式不正确的 bearbot-classifier:connect 请求");
-      return;
-    }
-    if (req.apiVersion !== 1) {
-      this.diagnostics.err(`extension:${req.name}`, `扩展 ${req.name} 请求的 classifier API 版本 ${String(req.apiVersion)} 不受支持（支持 1）`);
+      this.diagnostics.err(`extension:${req.name}`, `扩展 ${req.name} 请求的 ${versionLabel} ${String(req.apiVersion)} 不受支持（支持 1）`);
       return;
     }
     const name = req.name;
     const live = () => {
-      if (this.staleGenerations.has(generation)) {
-        throw new Error(`扩展 ${name} 使用的 classifier API 已经失效（会话已替换）：请在 session_shutdown 中停止后台工作`);
-      }
+      if (this.staleGenerations.has(generation)) throw new Error(staleMessage(name));
     };
-    const api: ClassifierRuntimeApi = {
-      apiVersion: 1,
-      captureCurrentContext: (): SubagentClassifierContext => {
-        live();
-        const t = this.dispatcher.turn;
-        if (t && t.role === "admin") {
-          return { role: "admin", sourceTurnId: t.id, messages: [], rules: { kind: "none" } };
-        }
-        return {
-          role: "member",
-          sourceTurnId: t?.id ?? null,
-          messages: t?.classifier ? [...t.classifier.messages()] : [],
-          rules: t?.classifier ? t.classifier.rules : { kind: "none" },
-        };
-      },
-      isEnabled: () => {
-        live();
-        return this.classifierSettings.enabled;
-      },
-      checkSubagentToolCall: (checkReq) => {
-        live();
-        return this.classifier.checkSubagentToolCall(checkReq);
-      },
-    };
-    req.resolve(api);
+    req.resolve(create(name, live));
   }
 
-  private createApi(generation: number, name: string): BearbotApi {
+  connectExtension(generation: number, data: unknown): void {
+    this.handleConnect<BearbotApi>(
+      generation, data, CONNECT_EVENT, "API 版本",
+      (name) => `扩展 ${name} 使用的 bearbot API 已经失效（会话已替换）：请在 session_shutdown 中停止定时器与其他后台工作`,
+      (name, live) => this.createApi(generation, name, live),
+    );
+  }
+
+  connectClassifier(generation: number, data: unknown): void {
+    this.handleConnect<ClassifierRuntimeApi>(
+      generation, data, BEARBOT_CLASSIFIER_CONNECT_EVENT, "classifier API 版本",
+      (name) => `扩展 ${name} 使用的 classifier API 已经失效（会话已替换）：请在 session_shutdown 中停止后台工作`,
+      (_name, live) => ({
+        apiVersion: 1,
+        captureCurrentContext: (): SubagentClassifierContext => {
+          live();
+          const t = this.dispatcher.turn;
+          if (t && t.role === "admin") {
+            return { role: "admin", sourceTurnId: t.id, messages: [], rules: { kind: "none" } };
+          }
+          return {
+            role: "member",
+            sourceTurnId: t?.id ?? null,
+            messages: t?.classifier ? [...t.classifier.messages()] : [],
+            rules: t?.classifier ? t.classifier.rules : { kind: "none" },
+          };
+        },
+        isEnabled: () => { live(); return this.classifierSettings.enabled; },
+        checkSubagentToolCall: (checkReq) => { live(); return this.classifier.checkSubagentToolCall(checkReq); },
+      }),
+    );
+  }
+
+  private createApi(generation: number, name: string, live: () => void): BearbotApi {
     const owner: Owner = { name, generation };
     const trial = this.config.trial;
-    const live = () => {
-      if (this.staleGenerations.has(generation)) {
-        throw new Error(`扩展 ${name} 使用的 bearbot API 已经失效（会话已替换）：请在 session_shutdown 中停止定时器与其他后台工作`);
-      }
-    };
     const guard = (method: string) => { live(); assertNotTrial(trial, method); };
     const reg = <T>(r: Registry<T>) => (fn: T) => { live(); return r.add(fn, 0, owner); };
     const mw = <T>(r: Registry<T>) => (fn: T, options: { order: number }) => {

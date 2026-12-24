@@ -6,24 +6,11 @@ import readline from "node:readline";
 const url = process.env.BEARBOT_ACP_MCP_URL ?? "";
 const token = process.env.BEARBOT_ACP_MCP_TOKEN ?? "";
 
-const send = (message) => {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
-};
-
 const forwardToHost = (payload) => new Promise((resolve, reject) => {
-  if (url === "" || token === "") {
-    reject(new Error("missing bridge env"));
-    return;
-  }
+  if (!url || !token) { reject(new Error("missing bridge env")); return; }
   let target;
-  try {
-    target = new URL(url);
-  } catch (error) {
-    reject(error);
-    return;
-  }
-  const requester = target.protocol === "https:" ? httpsRequest : httpRequest;
-  const req = requester(target, {
+  try { target = new URL(url); } catch (error) { reject(error); return; }
+  const req = (target.protocol === "https:" ? httpsRequest : httpRequest)(target, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -32,18 +19,12 @@ const forwardToHost = (payload) => new Promise((resolve, reject) => {
     },
   }, (res) => {
     const chunks = [];
-    res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
     res.on("error", reject);
     res.on("end", () => {
       const status = res.statusCode ?? 0;
-      if (status === 202 || status === 204) {
-        resolve(null);
-        return;
-      }
-      if (status < 200 || status >= 300) {
-        reject(new Error(`host bridge HTTP ${status}`));
-        return;
-      }
+      if (status === 202 || status === 204) { resolve(null); return; }
+      if (status < 200 || status >= 300) { reject(new Error(`host bridge HTTP ${status}`)); return; }
       const body = Buffer.concat(chunks).toString("utf8").trim();
       resolve(body === "" ? null : body);
     });
@@ -54,30 +35,21 @@ const forwardToHost = (payload) => new Promise((resolve, reject) => {
   req.end(payload);
 });
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
   const trimmed = line.trim();
-  if (trimmed === "") return;
+  if (!trimmed) return;
   let message;
-  try {
-    message = JSON.parse(trimmed);
-  } catch {
-    return;
-  }
-  if (message === null || typeof message !== "object") return;
-  void forwardToHost(trimmed)
-    .then((responseText) => {
-      if (responseText !== null) process.stdout.write(`${responseText}\n`);
-    })
-    .catch((error) => {
+  try { message = JSON.parse(trimmed); } catch { return; }
+  if (!message || typeof message !== "object") return;
+  void forwardToHost(trimmed).then(
+    (responseText) => { if (responseText !== null) process.stdout.write(`${responseText}\n`); },
+    (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
       if (message.id !== undefined) {
-        send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
-        return;
+        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: msg } })}\n`);
+      } else {
+        try { process.stderr.write(`bearbot-host bridge error: ${msg}\n`); } catch { /* ignore */ }
       }
-      try {
-        process.stderr.write(`bearbot-host bridge error: ${error instanceof Error ? error.message : String(error)}\n`);
-      } catch {
-        // ignore
-      }
-    });
+    },
+  );
 });

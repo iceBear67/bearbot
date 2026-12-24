@@ -31,8 +31,6 @@ func (e *PythonMismatchError) Error() string {
 	return e.Reason + "\n请执行以下命令重建 Python 虚拟环境：\n  " + RebuildCommand
 }
 
-type Package struct{ Name, Version string }
-
 func (u *Users) RunSpec(who User, path string, args, env []string, dir string, timeout time.Duration) proc.RunSpec {
 	return proc.RunSpec{Path: path, Args: args, Env: env, Dir: dir, Credential: u.Credential(who), Timeout: timeout}
 }

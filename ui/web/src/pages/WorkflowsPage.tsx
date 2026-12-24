@@ -1,13 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Bot, Code2, GitBranch, RefreshCw } from "lucide-react";
 import { Button, LoadingIndicator } from "material/react";
-import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
+import { apiRequest, formatNumber, formatTime } from "../api/client";
 import type { WorkflowEvent, WorkflowPhase, WorkflowRun, WorkflowSummary } from "../api/types";
-import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
+import { useWSTopic, type WSEvent } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { iconHtml } from "../components/iconHtml";
-import { TonalCard } from "../components/TonalCard";
 import { useNowTick } from "../components/session/useNowTick";
+import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
+import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
 
 const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
   [...items].sort((a, b) => {
@@ -17,35 +20,24 @@ const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
     return (b.startedAt ?? 0) - (a.startedAt ?? 0);
   });
 
-const statusLabel: Record<string, string> = {
-  running: "运行中",
-  completed: "已完成",
-  failed: "失败",
-  timed_out: "超时",
-  cancelled: "已取消",
-};
-
-function compareEvents(a: WorkflowEvent, b: WorkflowEvent): number {
-  if (a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) return a.seq - b.seq;
-  return a.ts - b.ts;
-}
+const WF_TRUTHY_KEYS = ["name", "origin", "model", "script"] as const;
+const WF_DEFINED_KEYS = ["resumeCount", "timeoutMs", "maxSubagents", "subagentCount", "turns", "toolCalls", "totalTokens"] as const;
 
 function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun {
   const existingIdx = event.seq !== undefined ? run.events.findIndex((item) => item.seq === event.seq) : -1;
   const events =
     existingIdx >= 0
       ? run.events.map((item, idx) => (idx === existingIdx ? event : item))
-      : [...run.events.slice(-499), event].sort(compareEvents);
+      : [...run.events.slice(-499), event].sort(compareSeqEvents);
 
   const phases: WorkflowPhase[] = run.phases.map((p) => ({ ...p, subagents: [...p.subagents] }));
   const upsertPhase = (): WorkflowPhase => {
     const key = event.phaseKey || event.phase || "phase";
-    const name = event.phase || key;
     const found = phases.find((p) => p.key === key);
     if (found) return found;
     const created: WorkflowPhase = {
       key,
-      name,
+      name: event.phase || key,
       index: event.phaseIndex ?? phases.length,
       status: "running",
       startedAt: event.ts || Date.now(),
@@ -55,90 +47,50 @@ function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun
     return created;
   };
 
-  const next: WorkflowRun = {
-    ...run,
-    phases,
-    events,
-    lastEventAt: event.ts || Date.now(),
-    eventCount: events.length,
-  };
-
-  if (event.name) next.name = event.name;
-  if (event.origin) next.origin = event.origin;
-  if (event.model) next.model = event.model;
-  if (event.script) next.script = event.script;
+  const next: WorkflowRun = { ...run, phases, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
+  for (const k of WF_TRUTHY_KEYS) {
+    if (event[k]) next[k] = event[k];
+  }
   if (event.artifactPath && event.kind !== "subagent_linked") next.artifactPath = event.artifactPath;
-  if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
-  if (event.timeoutMs !== undefined) next.timeoutMs = event.timeoutMs;
-  if (event.maxSubagents !== undefined) next.maxSubagents = event.maxSubagents;
-  if (event.subagentCount !== undefined) next.subagentCount = event.subagentCount;
-  if (event.turns !== undefined) next.turns = event.turns;
-  if (event.toolCalls !== undefined) next.toolCalls = event.toolCalls;
-  if (event.totalTokens !== undefined) next.totalTokens = event.totalTokens;
+  for (const k of WF_DEFINED_KEYS) {
+    if (event[k] !== undefined) (next as unknown as Record<string, unknown>)[k] = event[k];
+  }
 
   if (event.kind === "started" || event.kind === "resumed") {
-    next.status = "running";
-    next.endedAt = undefined;
-    next.error = undefined;
-    next.result = undefined;
-    next.resumable = false;
-    next.currentPhase = undefined;
-    next.phases = [];
+    Object.assign(next, { status: "running", endedAt: undefined, error: undefined, result: undefined, resumable: false, currentPhase: undefined, phases: [] });
   } else if (event.kind === "phase_started") {
     const ph = upsertPhase();
-    ph.status = "running";
-    ph.endedAt = undefined;
-    ph.error = undefined;
+    Object.assign(ph, { status: "running", endedAt: undefined, error: undefined });
     next.currentPhase = ph.name;
-  } else if (event.kind === "phase_completed") {
+  } else if (event.kind === "phase_completed" || event.kind === "phase_failed") {
     const ph = upsertPhase();
-    ph.status = "completed";
+    ph.status = event.kind === "phase_completed" ? "completed" : event.phaseStatus || "failed";
     ph.endedAt = event.ts || Date.now();
-    if (event.phaseOutput) ph.output = event.phaseOutput;
+    if (event.kind === "phase_completed" && event.phaseOutput) ph.output = event.phaseOutput;
+    if (event.kind === "phase_failed" && event.error) ph.error = event.error;
     if (next.currentPhase === ph.name) next.currentPhase = undefined;
-  } else if (event.kind === "phase_failed") {
+  } else if (event.kind === "subagent_linked" && event.runId) {
     const ph = upsertPhase();
-    ph.status = event.phaseStatus || "failed";
-    ph.endedAt = event.ts || Date.now();
-    if (event.error) ph.error = event.error;
-    if (next.currentPhase === ph.name) next.currentPhase = undefined;
-  } else if (event.kind === "subagent_linked") {
-    const ph = upsertPhase();
-    if (event.runId) {
-      const idx = ph.subagents.findIndex((sa) => sa.runId === event.runId);
-      if (idx >= 0) {
-        const cur = ph.subagents[idx];
-        ph.subagents[idx] = {
-          ...cur,
-          agent: event.agent || cur.agent,
-          label: event.label ?? cur.label,
-          status: event.subagentStatus || cur.status,
-          artifactPath: event.artifactPath ?? cur.artifactPath,
-          error: event.error ?? cur.error,
-          updatedAt: event.ts || Date.now(),
-        };
-      } else {
-        ph.subagents.push({
-          runId: event.runId,
-          agent: event.agent || "unknown",
-          label: event.label,
-          status: event.subagentStatus || "running",
-          artifactPath: event.artifactPath,
-          error: event.error,
-          updatedAt: event.ts || Date.now(),
-        });
-      }
-    }
-  } else if (
-    event.kind === "completed" ||
-    event.kind === "failed" ||
-    event.kind === "timed_out" ||
-    event.kind === "cancelled"
-  ) {
-    next.status = event.kind;
-    next.endedAt = event.ts || Date.now();
-    next.currentPhase = undefined;
-    next.resumable = event.resumable ?? event.kind !== "completed";
+    const idx = ph.subagents.findIndex((sa) => sa.runId === event.runId);
+    const cur = idx >= 0 ? ph.subagents[idx] : undefined;
+    const rec = {
+      runId: event.runId,
+      agent: event.agent || cur?.agent || "unknown",
+      label: event.label ?? cur?.label,
+      status: event.subagentStatus || cur?.status || "running",
+      artifactPath: event.artifactPath ?? cur?.artifactPath,
+      error: event.error ?? cur?.error,
+      updatedAt: event.ts || Date.now(),
+    };
+    if (idx >= 0) ph.subagents[idx] = rec;
+    else ph.subagents.push(rec);
+  } else if (event.kind === "completed" || event.kind === "failed" || event.kind === "timed_out" || event.kind === "cancelled") {
+    Object.assign(next, {
+      status: event.kind,
+      endedAt: event.ts || Date.now(),
+      currentPhase: undefined,
+      resumable: event.resumable ?? event.kind !== "completed",
+    });
     if (event.result !== undefined) next.result = event.result;
     if (event.error !== undefined) next.error = event.error;
   }
@@ -162,13 +114,8 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
   const nowMs = useNowTick(1000);
   const [runs, setRuns] = useState<WorkflowSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(initialWorkflowId ?? null);
-  const [detail, setDetail] = useState<WorkflowRun | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
   const [showScript, setShowScript] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const loadReqIdRef = useRef(0);
-  const detailRef = useRef<WorkflowRun | null>(null);
-  detailRef.current = detail;
 
   useEffect(() => {
     if (initialWorkflowId) {
@@ -183,61 +130,28 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
       setRuns(sortWorkflows(res.runs ?? []));
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
   }, []);
 
-  const loadDetail = useCallback(async (id: string, silent = false, incremental = false) => {
-    const reqId = ++loadReqIdRef.current;
-    if (!silent) setLoadingDetail(true);
-    try {
-      const current = detailRef.current;
-      let afterSeq: number | null = null;
-      if (incremental && current && current.id === id && current.events.length > 0) {
-        const lastSeq = current.events.reduce((max, ev) => (ev.seq !== undefined && ev.seq > max ? ev.seq : max), 0);
-        if (lastSeq > 0) afterSeq = lastSeq;
-      }
-      const query = afterSeq !== null ? `?afterSeq=${afterSeq}` : "";
-      const res = await apiRequest<{ run: WorkflowRun; reset?: boolean }>(
-        `/workflows/${encodeURIComponent(id)}${query}`,
-      );
-      if (reqId !== loadReqIdRef.current) return;
-      setDetail((prev) => {
-        if (!res.run) return prev;
-        const normalized: WorkflowRun = {
-          ...res.run,
-          phases: res.run.phases ?? [],
-          events: res.run.events ?? [],
-        };
-        if (!res.reset && prev && prev.id === normalized.id) {
-          const bySeq = new Map<string, WorkflowEvent>();
-          for (const ev of prev.events) bySeq.set(ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}`, ev);
-          for (const ev of normalized.events) bySeq.set(ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}`, ev);
-          normalized.events = [...bySeq.values()].sort(compareEvents);
-        }
-        return normalized;
-      });
-      setError(null);
-    } catch (e) {
-      if (reqId !== loadReqIdRef.current) return;
-      if (!silent) setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (!silent && reqId === loadReqIdRef.current) setLoadingDetail(false);
-    }
-  }, []);
+  const { detail, loadingDetail, loadDetail } = useRunDetailStream<WorkflowRun, WorkflowEvent>({
+    selectedId,
+    endpointBase: "/workflows",
+    wsPrefix: "workflow",
+    eventRunId: (ev) => ev.workflowId,
+    eventKey: (ev) => (ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}`),
+    normalize: (run) => ({ ...run, phases: run.phases ?? [], events: run.events ?? [] }),
+    applyEvent: applyWorkflowEvent,
+    onListRefresh: () => void loadList(),
+    onSelectChange: (id) => {
+      if (!id) setShowScript(false);
+    },
+    onError: setError,
+  });
 
   useEffect(() => {
     void loadList();
   }, [loadList]);
-
-  useEffect(() => {
-    if (!selectedId) {
-      setDetail(null);
-      setShowScript(false);
-      return;
-    }
-    void loadDetail(selectedId);
-  }, [selectedId, loadDetail]);
 
   const onListEvent = useCallback((ev: WSEvent) => {
     const payload = ev.data as { kind?: string; run?: WorkflowSummary } | null;
@@ -252,24 +166,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
     });
   }, []);
 
-  const onDetailEvent = useCallback((ev: WSEvent) => {
-    const payload = ev.data as { kind?: string; event?: WorkflowEvent } | null;
-    if (payload?.kind !== "event" || !payload.event) return;
-    const item = payload.event;
-    setDetail((prev) => {
-      if (!prev || prev.id !== item.workflowId) return prev;
-      return applyWorkflowEvent(prev, item);
-    });
-  }, []);
-
   useWSTopic("workflows", onListEvent);
-  useWSTopic(selectedId ? `workflow:${selectedId}` : null, onDetailEvent);
-  useWSReconnect(
-    useCallback(() => {
-      void loadList();
-      if (selectedId) void loadDetail(selectedId, true, true);
-    }, [loadList, loadDetail, selectedId]),
-  );
 
   const selected = useMemo<WorkflowSummary | null>(() => {
     if (!selectedId) return null;
@@ -281,12 +178,6 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
     () => (detail?.events ?? []).filter((ev) => ev.kind === "log"),
     [detail?.events],
   );
-
-  const formatElapsed = (run: WorkflowSummary): string => {
-    if (!run.startedAt) return "—";
-    const end = run.endedAt && run.endedAt > 0 ? run.endedAt : nowMs;
-    return formatMs(Math.max(0, end - run.startedAt));
-  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-md-surface">
@@ -309,7 +200,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
               <h2 className="truncate text-sm font-semibold text-md-on-surface">
                 {selected ? `${selected.name}（${selected.id}）` : "工作流"}
               </h2>
-              {selected && <StatusBadge value={selected.status} label={statusLabel[selected.status] ?? selected.status} />}
+              {selected && <StatusBadge value={selected.status} />}
             </div>
             {!selected && (
               <p className="mt-0.5 text-xs text-md-on-surface-variant">
@@ -343,11 +234,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
         </div>
       </div>
 
-      {error && (
-        <div className="mx-4 mt-3 rounded-2xl bg-md-error-container px-3.5 py-2.5 text-xs text-md-on-error-container">
-          {error}
-        </div>
-      )}
+      {error && <AlertBanner className="mx-4 mt-3 px-3.5">{error}</AlertBanner>}
 
       {!selectedId ? (
         <div className="flex-1 overflow-y-auto p-3 sm:p-4">
@@ -366,16 +253,8 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                   key={run.id}
                   tone="container"
                   interactive
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedId(run.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedId(run.id);
-                    }
-                  }}
-                  className="w-full rounded-[24px]!"
+                  {...cardActivateProps(() => setSelectedId(run.id))}
+                  className="w-full"
                 >
                   <div className="flex h-full flex-col gap-2.5 text-left">
                     <div className="flex items-center justify-between gap-2">
@@ -383,7 +262,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                         <GitBranch className="h-4 w-4 shrink-0 text-md-primary" />
                         <span className="truncate">{run.name || run.id}</span>
                       </span>
-                      <StatusBadge value={run.status} label={statusLabel[run.status] ?? run.status} />
+                      <StatusBadge value={run.status} />
                     </div>
                     <div className="text-xs text-md-on-surface-variant">
                       {run.currentPhase
@@ -400,7 +279,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                           可恢复
                         </span>
                       )}
-                      <span className="ml-auto font-mono opacity-80">{formatElapsed(run)}</span>
+                      <span className="ml-auto font-mono opacity-80">{formatElapsed(run, nowMs)}</span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-[10px] text-md-on-surface-variant/75">
                       <span className="truncate font-mono">{run.id}</span>
@@ -433,7 +312,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
               <span>轮次：{selected.turns}</span>
               <span>工具：{selected.toolCalls}</span>
               <span>Tokens：{formatNumber(selected.totalTokens)}</span>
-              <span>耗时：{formatElapsed(selected)}</span>
+              <span>耗时：{formatElapsed(selected, nowMs)}</span>
               {(selected.resumeCount ?? 0) > 0 && <span>恢复次数：{selected.resumeCount}</span>}
               {selected.artifactPath && (
                 <span>
@@ -504,7 +383,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                           <span className="font-mono text-[11px] text-md-on-surface-variant">
                             {phase.startedAt ? formatTime(phase.startedAt) : "—"}
                           </span>
-                          <StatusBadge value={phase.status} label={statusLabel[phase.status] ?? phase.status} />
+                          <StatusBadge value={phase.status} />
                         </div>
                       </div>
 

@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -13,10 +12,7 @@ import (
 const gzipMinBytes = 1024
 
 func isLongOperation(daemonPath string) bool {
-	path := daemonPath
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
-	}
+	path, _, _ := strings.Cut(daemonPath, "?")
 	switch path {
 	case "/ctl/v1/diagnostics/check", "/ctl/v1/repair", "/ctl/v1/resume", "/ctl/v1/rollback", "/ctl/v1/session/action", "/ctl/v1/agent/restart":
 		return true
@@ -26,28 +22,21 @@ func isLongOperation(daemonPath string) bool {
 }
 
 func acceptsGzip(r *http.Request) bool {
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
+	for part := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
+		enc, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
 			continue
 		}
-		encoding, params, hasParams := strings.Cut(part, ";")
-		if !strings.EqualFold(strings.TrimSpace(encoding), "gzip") {
-			continue
-		}
-		if !hasParams {
-			return true
-		}
-		qZero := false
-		for _, param := range strings.Split(params, ";") {
-			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+		disabled := false
+		for p := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(p, "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
-					qZero = true
+					disabled = true
 				}
 			}
 		}
-		if !qZero {
+		if !disabled {
 			return true
 		}
 	}
@@ -80,16 +69,11 @@ func writeProxyJSON(w http.ResponseWriter, r *http.Request, status int, raw []by
 }
 
 func (s *Server) proxyToDaemon(w http.ResponseWriter, r *http.Request, method, daemonPath string, body io.Reader, noStore bool) {
-	var (
-		status int
-		data   []byte
-		err    error
-	)
+	do := s.ctl.DoRaw
 	if isLongOperation(daemonPath) {
-		status, data, err = s.ctl.DoRawLong(r.Context(), method, daemonPath, body)
-	} else {
-		status, data, err = s.ctl.DoRaw(r.Context(), method, daemonPath, body)
+		do = s.ctl.DoRawLong
 	}
+	status, data, err := do(r.Context(), method, daemonPath, body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "无法连接 bearbotd："+err.Error())
 		return
@@ -97,24 +81,9 @@ func (s *Server) proxyToDaemon(w http.ResponseWriter, r *http.Request, method, d
 	writeProxyJSON(w, r, status, data, noStore)
 }
 
-func (s *Server) proxySimple(daemonPath string, noStore bool) http.HandlerFunc {
+func (s *Server) proxyPassThrough(noStore bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		target := daemonPath
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
-		}
-		var body io.Reader
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodDelete {
-			body = io.LimitReader(r.Body, 4<<20)
-		}
-		s.proxyToDaemon(w, r, r.Method, target, body, noStore)
-	}
-}
-
-func (s *Server) proxyWithParam(paramName, prefix, suffix string, noStore bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		val := url.PathEscape(r.PathValue(paramName))
-		target := prefix + val + suffix
+		target := "/ctl" + strings.TrimPrefix(r.URL.EscapedPath(), "/ui/api")
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}

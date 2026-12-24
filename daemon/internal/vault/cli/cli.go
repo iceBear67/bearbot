@@ -43,19 +43,17 @@ func vaultUpdateBody(cmd *cobra.Command, name string) (map[string]any, error) {
 			body[spec.key] = []string{}
 		}
 	}
-	if flags.Changed("apply-to-http") {
-		value, err := flags.GetBool("apply-to-http")
-		if err != nil {
-			return nil, err
+	for _, bf := range []struct{ flag, key string }{
+		{"apply-to-http", "applyToHttp"},
+		{"clean-response", "cleanResponse"},
+	} {
+		if flags.Changed(bf.flag) {
+			value, err := flags.GetBool(bf.flag)
+			if err != nil {
+				return nil, err
+			}
+			body[bf.key] = value
 		}
-		body["applyToHttp"] = value
-	}
-	if flags.Changed("clean-response") {
-		value, err := flags.GetBool("clean-response")
-		if err != nil {
-			return nil, err
-		}
-		body["cleanResponse"] = value
 	}
 	if len(body) == 1 {
 		return nil, errors.New("没有指定要修改的项")

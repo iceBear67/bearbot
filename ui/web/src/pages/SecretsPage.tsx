@@ -14,11 +14,15 @@ import {
 import { apiRequest, formatTime } from "../api/client";
 import type { VaultAuditStatus, VaultCredential, VaultHostEntry, VaultRuntimeInfo, VaultStatus } from "../api/types";
 import { useWSTopic, type WSEvent } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { iconHtml } from "../components/iconHtml";
 import { Pagination } from "../components/Pagination";
+import { ResponsiveTable } from "../components/ResponsiveTable";
 import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { paginate } from "../utils/pagination";
 
 const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
@@ -32,6 +36,36 @@ const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
 const PRESET_PLACEMENT_SET = new Set(PRESET_PLACEMENTS.map((p) => p.value));
 const AUDIT_PAGE_SIZE = 20;
 
+interface CredentialForm {
+  name: string;
+  secret: string;
+  hosts: string;
+  paths: string;
+  placements: string[];
+  headerNames: string;
+  queryNames: string;
+  applyHTTP: boolean;
+  cleanResponse: boolean;
+}
+
+const EMPTY_FORM: CredentialForm = {
+  name: "",
+  secret: "",
+  hosts: "",
+  paths: "",
+  placements: [],
+  headerNames: "",
+  queryNames: "",
+  applyHTTP: false,
+  cleanResponse: false,
+};
+
+const parseLines = (s: string): string[] =>
+  s
+    .split(/[\n,]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+
 export const SecretsPage: React.FC = () => {
   const [tab, setTab] = useState<"credentials" | "audit">("credentials");
   const [vaultEnabled, setVaultEnabled] = useState(true);
@@ -40,7 +74,7 @@ export const SecretsPage: React.FC = () => {
   const [creds, setCreds] = useState<VaultCredential[]>([]);
   const [search, setSearch] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [copiedDummy, setCopiedDummy] = useState<string | null>(null);
+  const { copiedKey: copiedDummy, copy: copyDummy } = useCopyFeedback<string>(1500);
 
   // Audit usage state
   const [auditEntries, setAuditEntries] = useState<VaultHostEntry[]>([]);
@@ -54,15 +88,7 @@ export const SecretsPage: React.FC = () => {
 
   // SideSheet for add/edit
   const [drawerMode, setDrawerMode] = useState<null | "add" | "edit">(null);
-  const [formName, setFormName] = useState("");
-  const [formSecret, setFormSecret] = useState("");
-  const [formHosts, setFormHosts] = useState("");
-  const [formPaths, setFormPaths] = useState("");
-  const [formPlacements, setFormPlacements] = useState<string[]>([]);
-  const [formHeaderNames, setFormHeaderNames] = useState("");
-  const [formQueryNames, setFormQueryNames] = useState("");
-  const [formApplyHTTP, setFormApplyHTTP] = useState(false);
-  const [formCleanResponse, setFormCleanResponse] = useState(false);
+  const [form, setForm] = useState<CredentialForm>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
 
   // Rotate / Delete / Reveal states
@@ -71,6 +97,8 @@ export const SecretsPage: React.FC = () => {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<{ name: string; secret: string; hideAt: number } | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
+
+  const patchForm = (patch: Partial<CredentialForm>) => setForm((prev) => ({ ...prev, ...patch }));
 
   const load = useCallback(async () => {
     try {
@@ -90,7 +118,7 @@ export const SecretsPage: React.FC = () => {
       setStatus(list.status);
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
   }, []);
 
@@ -101,7 +129,7 @@ export const SecretsPage: React.FC = () => {
       setAuditStatus(res.audit);
       setAuditErr(null);
     } catch (e) {
-      setAuditErr(e instanceof Error ? e.message : String(e));
+      setAuditErr(errMsg(e));
     }
   }, []);
 
@@ -110,9 +138,7 @@ export const SecretsPage: React.FC = () => {
   }, [load]);
 
   useEffect(() => {
-    if (vaultEnabled && tab === "audit") {
-      void loadAudit();
-    }
+    if (vaultEnabled && tab === "audit") void loadAudit();
   }, [vaultEnabled, tab, loadAudit]);
 
   useWSTopic(
@@ -141,89 +167,63 @@ export const SecretsPage: React.FC = () => {
   }, [revealed]);
 
   const openAdd = () => {
-    setFormName("");
-    setFormSecret("");
-    setFormHosts("");
-    setFormPaths("");
-    setFormPlacements([]);
-    setFormHeaderNames("");
-    setFormQueryNames("");
-    setFormApplyHTTP(false);
-    setFormCleanResponse(false);
+    setForm(EMPTY_FORM);
     setDrawerMode("add");
   };
 
   const openEdit = (c: VaultCredential) => {
-    const raw = c.placements ?? [];
     const presets: string[] = [];
     const headerNames: string[] = [];
     const queryNames: string[] = [];
-    for (const p of raw) {
-      if (PRESET_PLACEMENT_SET.has(p)) {
-        presets.push(p);
-      } else if (p.startsWith("header:")) {
-        headerNames.push(p.slice("header:".length));
-      } else if (p.startsWith("query:")) {
-        queryNames.push(p.slice("query:".length));
-      }
+    for (const p of c.placements ?? []) {
+      if (PRESET_PLACEMENT_SET.has(p)) presets.push(p);
+      else if (p.startsWith("header:")) headerNames.push(p.slice("header:".length));
+      else if (p.startsWith("query:")) queryNames.push(p.slice("query:".length));
     }
-    setFormName(c.name);
-    setFormSecret("");
-    setFormHosts((c.hosts ?? []).join("\n"));
-    setFormPaths((c.pathPrefixes ?? []).join("\n"));
-    setFormPlacements(presets);
-    setFormHeaderNames(headerNames.join("\n"));
-    setFormQueryNames(queryNames.join("\n"));
-    setFormApplyHTTP(c.applyToHttp);
-    setFormCleanResponse(Boolean(c.cleanResponse));
+    setForm({
+      name: c.name,
+      secret: "",
+      hosts: (c.hosts ?? []).join("\n"),
+      paths: (c.pathPrefixes ?? []).join("\n"),
+      placements: presets,
+      headerNames: headerNames.join("\n"),
+      queryNames: queryNames.join("\n"),
+      applyHTTP: c.applyToHttp,
+      cleanResponse: Boolean(c.cleanResponse),
+    });
     setDrawerMode("edit");
   };
-
-  const parseLines = (s: string): string[] =>
-    s
-      .split(/[\n,]/)
-      .map((x) => x.trim())
-      .filter(Boolean);
 
   const saveDrawer = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError(null);
     try {
-      const hosts = parseLines(formHosts);
-      const pathPrefixes = parseLines(formPaths);
-      const headerPlacements = parseLines(formHeaderNames).map((h) => `header:${h.toLowerCase()}`);
-      const queryPlacements = parseLines(formQueryNames).map((q) => `query:${q}`);
-      const placements = Array.from(new Set([...formPlacements, ...headerPlacements, ...queryPlacements]));
+      const ruleBody = {
+        hosts: parseLines(form.hosts),
+        pathPrefixes: parseLines(form.paths),
+        placements: Array.from(
+          new Set([
+            ...form.placements,
+            ...parseLines(form.headerNames).map((h) => `header:${h.toLowerCase()}`),
+            ...parseLines(form.queryNames).map((q) => `query:${q}`),
+          ]),
+        ),
+        applyToHttp: form.applyHTTP,
+        cleanResponse: form.cleanResponse,
+      };
       if (drawerMode === "add") {
         await apiRequest("/vault/credentials", {
           method: "POST",
-          body: {
-            name: formName.trim(),
-            secret: formSecret,
-            hosts,
-            pathPrefixes,
-            placements,
-            applyToHttp: formApplyHTTP,
-            cleanResponse: formCleanResponse,
-          },
+          body: { name: form.name.trim(), secret: form.secret, ...ruleBody },
         });
       } else {
-        await apiRequest(`/vault/credentials/${encodeURIComponent(formName)}`, {
-          method: "PUT",
-          body: {
-            hosts,
-            pathPrefixes,
-            placements,
-            applyToHttp: formApplyHTTP,
-            cleanResponse: formCleanResponse,
-          },
-        });
+        await apiRequest(`/vault/credentials/${encodeURIComponent(form.name)}`, { method: "PUT", body: ruleBody });
       }
       setDrawerMode(null);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errMsg(err));
     } finally {
       setSaving(false);
     }
@@ -234,14 +234,12 @@ export const SecretsPage: React.FC = () => {
     try {
       const res = await apiRequest<{ name: string; secret: string }>(
         `/vault/credentials/${encodeURIComponent(name)}/reveal`,
-        {
-          method: "POST",
-        },
+        { method: "POST" },
       );
       setNowMs(Date.now());
       setRevealed({ name: res.name, secret: res.secret, hideAt: Date.now() + 15_000 });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errMsg(err));
     }
   };
 
@@ -257,7 +255,7 @@ export const SecretsPage: React.FC = () => {
       setRotateSecret("");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errMsg(err));
     } finally {
       setSaving(false);
     }
@@ -271,7 +269,7 @@ export const SecretsPage: React.FC = () => {
       setDeleteTarget(null);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errMsg(err));
     } finally {
       setSaving(false);
     }
@@ -285,7 +283,7 @@ export const SecretsPage: React.FC = () => {
       setAuditPage(1);
       await loadAudit();
     } catch (e) {
-      setAuditErr(e instanceof Error ? e.message : String(e));
+      setAuditErr(errMsg(e));
     } finally {
       setClearingAudit(false);
     }
@@ -399,7 +397,7 @@ export const SecretsPage: React.FC = () => {
 
       {tab === "audit" ? (
         <div className="space-y-3">
-          <TonalCard tone="low" className="w-full rounded-[24px]!">
+          <TonalCard tone="low" className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
                 <StatusBadge
@@ -463,15 +461,11 @@ export const SecretsPage: React.FC = () => {
             </div>
           </TonalCard>
 
-          {auditErr && (
-            <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
-              {auditErr}
-            </div>
-          )}
+          {auditErr && <AlertBanner>{auditErr}</AlertBanner>}
 
           {auditView === "grouped" ? (
             groupedAudit.length === 0 ? (
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <TonalCard tone="low" className="w-full">
                 <div className="py-8 text-center text-xs text-md-on-surface-variant">
                   暂无凭据使用记录（仅记录实际替换了凭据的域名）
                 </div>
@@ -479,7 +473,7 @@ export const SecretsPage: React.FC = () => {
             ) : (
               <div className="space-y-3">
                 {groupedAudit.map((group) => (
-                  <TonalCard key={group.credential} tone="low" className="w-full rounded-[24px]!">
+                  <TonalCard key={group.credential} tone="low" className="w-full">
                     <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
                       <div className="flex items-center gap-2">
                         <KeyRound className="h-3.5 w-3.5 text-md-primary" />
@@ -518,67 +512,25 @@ export const SecretsPage: React.FC = () => {
             )
           ) : (
             <>
-              {/* Mobile flat audit cards */}
-              <div className="space-y-2.5 md:hidden">
-                {filteredAudit.length === 0 ? (
-                  <TonalCard tone="low" className="w-full rounded-[24px]!">
-                    <div className="py-6 text-center text-xs text-md-on-surface-variant">
-                      暂无凭据使用记录（仅记录实际替换了凭据的域名）
+              <ResponsiveTable
+                rows={filteredAudit.length === 0 ? [] : auditPageData.items}
+                rowKey={(entry, idx) => `${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
+                emptyText="暂无凭据使用记录（仅记录实际替换了凭据的域名）"
+                renderCard={(entry) => (
+                  <div className="space-y-1 text-xs">
+                    <div className="font-mono font-semibold text-md-on-surface">{entry.credential}</div>
+                    <div className="break-all font-mono text-md-on-surface-variant">{entry.host}</div>
+                    <div className="font-mono text-[11px] text-md-on-surface-variant/80">
+                      {formatTime(entry.lastSeenAt * 1000)}
                     </div>
-                  </TonalCard>
-                ) : (
-                  auditPageData.items.map((entry, idx) => (
-                    <TonalCard
-                      key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
-                      tone="low"
-                      className="w-full rounded-[24px]!"
-                    >
-                      <div className="space-y-1 text-xs">
-                        <div className="font-mono font-semibold text-md-on-surface">{entry.credential}</div>
-                        <div className="break-all font-mono text-md-on-surface-variant">{entry.host}</div>
-                        <div className="font-mono text-[11px] text-md-on-surface-variant/80">
-                          {formatTime(entry.lastSeenAt * 1000)}
-                        </div>
-                      </div>
-                    </TonalCard>
-                  ))
+                  </div>
                 )}
-              </div>
-
-              {/* Desktop flat audit table */}
-              <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="text-md-on-surface-variant">
-                      <th className="px-3 py-2.5 font-medium">凭据名称</th>
-                      <th className="px-3 py-2.5 font-medium">访问域名</th>
-                      <th className="px-3 py-2.5 font-medium">最近使用时间</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-md-outline-variant/30">
-                    {filteredAudit.length === 0 ? (
-                      <tr>
-                        <td colSpan={3} className="px-3 py-8 text-center text-md-on-surface-variant">
-                          暂无凭据使用记录（仅记录实际替换了凭据的域名）
-                        </td>
-                      </tr>
-                    ) : (
-                      auditPageData.items.map((entry, idx) => (
-                        <tr
-                          key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
-                          className="transition-colors hover:bg-md-surface-container/70"
-                        >
-                          <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{entry.credential}</td>
-                          <td className="px-3 py-3 font-mono text-md-on-surface">{entry.host}</td>
-                          <td className="px-3 py-3 font-mono text-md-on-surface-variant">
-                            {formatTime(entry.lastSeenAt * 1000)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </TonalCard>
+                columns={[
+                  { header: "凭据名称", tdClassName: "font-mono font-semibold text-md-on-surface", render: (e) => e.credential },
+                  { header: "访问域名", tdClassName: "font-mono text-md-on-surface", render: (e) => e.host },
+                  { header: "最近使用时间", tdClassName: "font-mono text-md-on-surface-variant", render: (e) => formatTime(e.lastSeenAt * 1000) },
+                ]}
+              />
               <Pagination
                 page={auditPageData.page}
                 totalPages={auditPageData.totalPages}
@@ -602,7 +554,7 @@ export const SecretsPage: React.FC = () => {
       ) : (
         <div className="space-y-4">
           {/* Status Banner */}
-          <TonalCard tone="low" className="w-full rounded-[24px]!">
+          <TonalCard tone="low" className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
                 <StatusBadge value={runtime?.ready ? "ready" : runtime?.running ? "starting" : "stopped"} />
@@ -626,11 +578,7 @@ export const SecretsPage: React.FC = () => {
             </div>
           </TonalCard>
 
-          {error && (
-            <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
-              {error}
-            </div>
-          )}
+          {error && <AlertBanner>{error}</AlertBanner>}
 
           {revealed && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-md-warning-container p-4 text-md-on-warning-container">
@@ -649,7 +597,7 @@ export const SecretsPage: React.FC = () => {
           )}
 
           {/* Search + Credentials */}
-          <TonalCard tone="low" className="w-full rounded-[24px]!">
+          <TonalCard tone="low" className="w-full">
             <div className="mb-3 w-full sm:max-w-sm">
               <Search
                 placeholder="搜索凭据名称、占位令牌或主机..."
@@ -659,188 +607,156 @@ export const SecretsPage: React.FC = () => {
               />
             </div>
 
-            {/* Mobile credential cards */}
-            <div className="space-y-3 md:hidden">
-              {filtered.length === 0 ? (
-                <div className="py-8 text-center text-xs text-md-on-surface-variant">暂无凭据记录</div>
-              ) : (
-                filtered.map((c) => (
-                  <div key={c.name} className="space-y-2.5 rounded-2xl bg-md-surface-container p-3.5 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-sm font-semibold text-md-on-surface">{c.name}</div>
-                        <div className="mt-1 flex items-center gap-1.5">
-                          <code className="truncate rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
-                            {c.dummy}
-                          </code>
-                          <IconButton
-                            variant="standard"
-                            size="xs"
-                            icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
-                            ariaLabel="复制占位令牌"
-                            title="复制占位令牌"
-                            onClick={async () => {
-                              await navigator.clipboard.writeText(c.dummy);
-                              setCopiedDummy(c.name);
-                              window.setTimeout(() => setCopiedDummy(null), 1500);
-                            }}
-                          />
-                        </div>
+            <ResponsiveTable
+              rows={filtered}
+              rowKey={(c) => c.name}
+              layout="embedded"
+              mobileListClassName="space-y-3 md:hidden"
+              emptyText="暂无凭据记录"
+              renderCard={(c) => (
+                <div className="space-y-2.5 rounded-2xl bg-md-surface-container p-3.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-sm font-semibold text-md-on-surface">{c.name}</div>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <code className="truncate rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
+                          {c.dummy}
+                        </code>
+                        <IconButton
+                          variant="standard"
+                          size="xs"
+                          icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
+                          ariaLabel="复制占位令牌"
+                          title="复制占位令牌"
+                          onClick={() => void copyDummy(c.dummy, c.name)}
+                        />
                       </div>
-                      <span className="shrink-0 font-mono text-[10px] text-md-on-surface-variant">
-                        {formatTime(c.updatedAt)}
-                      </span>
                     </div>
-                    <div className="space-y-1 text-[11px] text-md-on-surface-variant">
-                      <div className="break-all">
-                        主机：<span className="font-mono text-md-on-surface">{c.hosts?.length ? c.hosts.join(", ") : "所有主机"}</span>
-                      </div>
-                      <div className="break-all">路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                    <span className="shrink-0 font-mono text-[10px] text-md-on-surface-variant">
+                      {formatTime(c.updatedAt)}
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-[11px] text-md-on-surface-variant">
+                    <div className="break-all">
+                      主机：<span className="font-mono text-md-on-surface">{c.hosts?.length ? c.hosts.join(", ") : "所有主机"}</span>
+                    </div>
+                    <div className="break-all">路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                    <div>
+                      位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <Button variant="tonal" size="xs" icon={iconHtml(Eye, 14)} onClick={() => void handleReveal(c.name)}>
+                      明文
+                    </Button>
+                    <Button variant="tonal" size="xs" icon={iconHtml(Pencil, 14)} onClick={() => openEdit(c)}>
+                      编辑
+                    </Button>
+                    <Button
+                      variant="tonal"
+                      size="xs"
+                      icon={iconHtml(RefreshCw, 14)}
+                      onClick={() => {
+                        setRotateTarget(c.name);
+                        setRotateSecret("");
+                      }}
+                    >
+                      轮换
+                    </Button>
+                    <Button
+                      variant="tonal"
+                      size="xs"
+                      icon={iconHtml(Trash2, 14)}
+                      className="mtrl-danger-button"
+                      onClick={() => setDeleteTarget(c.name)}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                </div>
+              )}
+              columns={[
+                { header: "名称", tdClassName: "font-mono font-semibold text-md-on-surface", render: (c) => c.name },
+                {
+                  header: "占位令牌",
+                  render: (c) => (
+                    <div className="inline-flex items-center gap-1">
+                      <code className="rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
+                        {c.dummy}
+                      </code>
+                      <IconButton
+                        variant="standard"
+                        size="xs"
+                        icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
+                        ariaLabel="复制占位令牌"
+                        title="复制占位令牌"
+                        onClick={() => void copyDummy(c.dummy, c.name)}
+                      />
+                    </div>
+                  ),
+                },
+                {
+                  header: "主机限制",
+                  tdClassName: "font-mono text-[11px] text-md-on-surface-variant",
+                  render: (c) => (c.hosts?.length ? c.hosts.join(", ") : "所有主机"),
+                },
+                {
+                  header: "路径 / 位置",
+                  tdClassName: "text-[11px] text-md-on-surface-variant",
+                  render: (c) => (
+                    <>
+                      <div>路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
                       <div>
                         位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
                       </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      <Button variant="tonal" size="xs" icon={iconHtml(Eye, 14)} onClick={() => void handleReveal(c.name)}>
-                        明文
-                      </Button>
-                      <Button variant="tonal" size="xs" icon={iconHtml(Pencil, 14)} onClick={() => openEdit(c)}>
-                        编辑
-                      </Button>
-                      <Button
-                        variant="tonal"
+                    </>
+                  ),
+                },
+                {
+                  header: "更新时间",
+                  tdClassName: "font-mono text-[11px] text-md-on-surface-variant",
+                  render: (c) => formatTime(c.updatedAt),
+                },
+                {
+                  header: "操作",
+                  thClassName: "text-right",
+                  tdClassName: "text-right",
+                  render: (c) => (
+                    <div className="inline-flex items-center gap-0.5">
+                      <IconButton variant="standard" size="xs" icon={iconHtml(Eye, 15)} ariaLabel="查看明文" title="查看明文" onClick={() => void handleReveal(c.name)} />
+                      <IconButton variant="standard" size="xs" icon={iconHtml(Pencil, 15)} ariaLabel="编辑规则" title="编辑规则" onClick={() => openEdit(c)} />
+                      <IconButton
+                        variant="standard"
                         size="xs"
-                        icon={iconHtml(RefreshCw, 14)}
+                        icon={iconHtml(RefreshCw, 15)}
+                        ariaLabel="轮换密钥"
+                        title="轮换密钥"
                         onClick={() => {
                           setRotateTarget(c.name);
                           setRotateSecret("");
                         }}
-                      >
-                        轮换
-                      </Button>
-                      <Button
-                        variant="tonal"
+                      />
+                      <IconButton
+                        variant="standard"
                         size="xs"
-                        icon={iconHtml(Trash2, 14)}
+                        icon={iconHtml(Trash2, 15)}
+                        ariaLabel="删除"
+                        title="删除"
                         className="mtrl-danger-button"
                         onClick={() => setDeleteTarget(c.name)}
-                      >
-                        删除
-                      </Button>
+                      />
                     </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* Desktop credentials table */}
-            <div className="hidden overflow-x-auto md:block">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="text-md-on-surface-variant">
-                    <th className="px-3 py-2.5 font-medium">名称</th>
-                    <th className="px-3 py-2.5 font-medium">占位令牌</th>
-                    <th className="px-3 py-2.5 font-medium">主机限制</th>
-                    <th className="px-3 py-2.5 font-medium">路径 / 位置</th>
-                    <th className="px-3 py-2.5 font-medium">更新时间</th>
-                    <th className="px-3 py-2.5 text-right font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-md-outline-variant/30">
-                  {filtered.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-3 py-8 text-center text-md-on-surface-variant">
-                        暂无凭据记录
-                      </td>
-                    </tr>
-                  ) : (
-                    filtered.map((c) => (
-                      <tr key={c.name} className="transition-colors hover:bg-md-surface-container/70">
-                        <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{c.name}</td>
-                        <td className="px-3 py-3">
-                          <div className="inline-flex items-center gap-1">
-                            <code className="rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
-                              {c.dummy}
-                            </code>
-                            <IconButton
-                              variant="standard"
-                              size="xs"
-                              icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
-                              ariaLabel="复制占位令牌"
-                              title="复制占位令牌"
-                              onClick={async () => {
-                                await navigator.clipboard.writeText(c.dummy);
-                                setCopiedDummy(c.name);
-                                window.setTimeout(() => setCopiedDummy(null), 1500);
-                              }}
-                            />
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 font-mono text-[11px] text-md-on-surface-variant">
-                          {c.hosts?.length ? c.hosts.join(", ") : "所有主机"}
-                        </td>
-                        <td className="px-3 py-3 text-[11px] text-md-on-surface-variant">
-                          <div>路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
-                          <div>
-                            位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 font-mono text-[11px] text-md-on-surface-variant">
-                          {formatTime(c.updatedAt)}
-                        </td>
-                        <td className="px-3 py-3 text-right">
-                          <div className="inline-flex items-center gap-0.5">
-                            <IconButton
-                              variant="standard"
-                              size="xs"
-                              icon={iconHtml(Eye, 15)}
-                              ariaLabel="查看明文"
-                              title="查看明文"
-                              onClick={() => void handleReveal(c.name)}
-                            />
-                            <IconButton
-                              variant="standard"
-                              size="xs"
-                              icon={iconHtml(Pencil, 15)}
-                              ariaLabel="编辑规则"
-                              title="编辑规则"
-                              onClick={() => openEdit(c)}
-                            />
-                            <IconButton
-                              variant="standard"
-                              size="xs"
-                              icon={iconHtml(RefreshCw, 15)}
-                              ariaLabel="轮换密钥"
-                              title="轮换密钥"
-                              onClick={() => {
-                                setRotateTarget(c.name);
-                                setRotateSecret("");
-                              }}
-                            />
-                            <IconButton
-                              variant="standard"
-                              size="xs"
-                              icon={iconHtml(Trash2, 15)}
-                              ariaLabel="删除"
-                              title="删除"
-                              className="mtrl-danger-button"
-                              onClick={() => setDeleteTarget(c.name)}
-                            />
-                          </div>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  ),
+                },
+              ]}
+            />
           </TonalCard>
 
           {/* Add/Edit Material SideSheet */}
           <SideSheet
             modal
             open={drawerMode !== null}
-            headline={drawerMode === "add" ? "新增凭据" : `编辑规则：${formName}`}
+            headline={drawerMode === "add" ? "新增凭据" : `编辑规则：${form.name}`}
             width={448}
             onClose={() => setDrawerMode(null)}
           >
@@ -852,18 +768,18 @@ export const SecretsPage: React.FC = () => {
                     required
                     label="凭据名称"
                     placeholder="例如 openai_api_key"
-                    value={formName}
+                    value={form.name}
                     className="w-full"
-                    onInput={(e) => setFormName(e.detail.value)}
+                    onInput={(e) => patchForm({ name: e.detail.value })}
                   />
                   <TextField
                     variant="filled"
                     required
                     type="password"
                     label="真实密钥"
-                    value={formSecret}
+                    value={form.secret}
                     className="w-full"
-                    onInput={(e) => setFormSecret(e.detail.value)}
+                    onInput={(e) => patchForm({ secret: e.detail.value })}
                   />
                 </>
               )}
@@ -872,18 +788,18 @@ export const SecretsPage: React.FC = () => {
                 label="允许的主机后缀（每行一个，留空表示所有主机）"
                 rows={3}
                 placeholder="api.openai.com"
-                value={formHosts}
+                value={form.hosts}
                 className="w-full"
-                onInput={(e) => setFormHosts(e.detail.value)}
+                onInput={(e) => patchForm({ hosts: e.detail.value })}
               />
               <TextField
                 variant="filled"
                 label="路径前缀（每行一个，留空表示所有路径）"
                 rows={2}
                 placeholder="/v1/"
-                value={formPaths}
+                value={form.paths}
                 className="w-full"
-                onInput={(e) => setFormPaths(e.detail.value)}
+                onInput={(e) => patchForm({ paths: e.detail.value })}
               />
 
               <div className="space-y-2">
@@ -892,12 +808,15 @@ export const SecretsPage: React.FC = () => {
                   {PRESET_PLACEMENTS.map((p) => (
                     <Checkbox
                       key={p.value}
-                      checked={formPlacements.includes(p.value)}
+                      checked={form.placements.includes(p.value)}
                       onChange={(e) => {
                         const checked = e.detail.checked;
-                        setFormPlacements((prev) =>
-                          checked ? Array.from(new Set([...prev, p.value])) : prev.filter((x) => x !== p.value),
-                        );
+                        setForm((prev) => ({
+                          ...prev,
+                          placements: checked
+                            ? Array.from(new Set([...prev.placements, p.value]))
+                            : prev.placements.filter((x) => x !== p.value),
+                        }));
                       }}
                     >
                       <span className="font-mono text-xs">{p.label}</span>
@@ -910,28 +829,28 @@ export const SecretsPage: React.FC = () => {
                     label="指定请求头（每行一个）"
                     rows={2}
                     placeholder="Authorization"
-                    value={formHeaderNames}
+                    value={form.headerNames}
                     className="w-full"
-                    onInput={(e) => setFormHeaderNames(e.detail.value)}
+                    onInput={(e) => patchForm({ headerNames: e.detail.value })}
                   />
                   <TextField
                     variant="filled"
                     label="指定查询参数（每行一个）"
                     rows={2}
                     placeholder="api_key"
-                    value={formQueryNames}
+                    value={form.queryNames}
                     className="w-full"
-                    onInput={(e) => setFormQueryNames(e.detail.value)}
+                    onInput={(e) => patchForm({ queryNames: e.detail.value })}
                   />
                 </div>
               </div>
 
               <div className="space-y-3 rounded-2xl bg-md-surface-container p-3.5">
-                <Switch checked={formApplyHTTP} onChange={(e) => setFormApplyHTTP(e.detail.checked)}>
+                <Switch checked={form.applyHTTP} onChange={(e) => patchForm({ applyHTTP: e.detail.checked })}>
                   允许在明文 HTTP 请求中替换
                 </Switch>
                 <div>
-                  <Switch checked={formCleanResponse} onChange={(e) => setFormCleanResponse(e.detail.checked)}>
+                  <Switch checked={form.cleanResponse} onChange={(e) => patchForm({ cleanResponse: e.detail.checked })}>
                     清洗 HTTP 响应中回显的真实凭据
                   </Switch>
                   <p className="mt-1 text-[11px] leading-relaxed text-md-on-surface-variant">

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"bearbot/daemon/internal/pirpc"
+	"bearbot/daemon/internal/runstore"
 	"bearbot/daemon/internal/telemetry"
 )
 
@@ -26,6 +27,38 @@ type recoveryLiveEntry struct {
 	lastThinkMs int64
 	lastTextMs  int64
 	toolStarts  map[string]int64
+}
+
+func (e *recoveryLiveEntry) resetBuffers(clearTools bool) {
+	e.thinkingBuf = ""
+	e.responseBuf = ""
+	e.lastThinkMs = 0
+	e.lastTextMs = 0
+	if clearTools {
+		clear(e.toolStarts)
+	}
+}
+
+func appendThrottledDelta(buf *string, lastMs *int64, delta string, maxLen int, ts int64) (string, bool) {
+	if delta == "" {
+		return "", false
+	}
+	*buf += delta
+	if len([]rune(*buf)) > maxLen*2 {
+		*buf = runstore.TruncateTailRunes(*buf, maxLen)
+	}
+	if *lastMs > 0 && ts-*lastMs < recoveryLiveThrottleMs {
+		return "", false
+	}
+	*lastMs = ts
+	return runstore.TruncateTailRunes(*buf, maxLen), true
+}
+
+type piLiveMessage struct {
+	Role     string          `json:"role"`
+	Content  json.RawMessage `json:"content"`
+	Provider string          `json:"provider"`
+	Model    string          `json:"model"`
 }
 
 type RecoveryLiveTracker struct {
@@ -72,60 +105,33 @@ func (t *RecoveryLiveTracker) HandleEvent(incidentID string, ev pirpc.Event) (te
 
 	var out telemetry.LiveEvent
 	switch ev.Type {
-	case "recovery_start":
-		e.thinkingBuf = ""
-		e.responseBuf = ""
-		e.lastThinkMs = 0
-		e.lastTextMs = 0
-		clear(e.toolStarts)
+	case "recovery_start", "agent_start":
+		e.resetBuffers(true)
 		out = telemetry.LiveEvent{TS: ts, Kind: "state", Phase: "thinking", ThreadID: incidentID}
 
 	case "recovery_stop", "agent_settled":
-		e.thinkingBuf = ""
-		e.responseBuf = ""
-		e.lastThinkMs = 0
-		e.lastTextMs = 0
-		clear(e.toolStarts)
+		e.resetBuffers(true)
 		out = telemetry.LiveEvent{TS: ts, Kind: "state", Phase: "idle", ThreadID: incidentID}
-
-	case "agent_start":
-		e.thinkingBuf = ""
-		e.responseBuf = ""
-		e.lastThinkMs = 0
-		e.lastTextMs = 0
-		clear(e.toolStarts)
-		out = telemetry.LiveEvent{TS: ts, Kind: "state", Phase: "thinking", ThreadID: incidentID}
 
 	case "message_start":
 		var payload struct {
-			Message struct {
-				Role     string          `json:"role"`
-				Content  json.RawMessage `json:"content"`
-				Provider string          `json:"provider"`
-				Model    string          `json:"model"`
-			} `json:"message"`
+			Message piLiveMessage `json:"message"`
 		}
 		if json.Unmarshal(ev.Raw, &payload) != nil {
 			return telemetry.LiveEvent{}, false
 		}
 		switch payload.Message.Role {
 		case "user":
-			e.thinkingBuf = ""
-			e.responseBuf = ""
-			e.lastThinkMs = 0
-			e.lastTextMs = 0
+			e.resetBuffers(false)
 			out = telemetry.LiveEvent{
 				TS:       ts,
 				Kind:     "message",
 				Role:     "user",
 				ThreadID: incidentID,
-				Text:     truncateRunesAPI(extractPiText(payload.Message.Content), recoveryLiveUserMaxLen),
+				Text:     runstore.TruncateRunes(extractPiText(payload.Message.Content), recoveryLiveUserMaxLen),
 			}
 		case "assistant":
-			e.thinkingBuf = ""
-			e.responseBuf = ""
-			e.lastThinkMs = 0
-			e.lastTextMs = 0
+			e.resetBuffers(false)
 			out = telemetry.LiveEvent{
 				TS:       ts,
 				Kind:     "state",
@@ -151,57 +157,24 @@ func (t *RecoveryLiveTracker) HandleEvent(incidentID string, ev pirpc.Event) (te
 		sub := payload.AssistantMessageEvent
 		switch sub.Type {
 		case "thinking_delta":
-			if sub.Delta == "" {
+			text, ok := appendThrottledDelta(&e.thinkingBuf, &e.lastThinkMs, sub.Delta, recoveryLiveThinkingMaxLen, ts)
+			if !ok {
 				return telemetry.LiveEvent{}, false
 			}
-			e.thinkingBuf += sub.Delta
-			if len([]rune(e.thinkingBuf)) > recoveryLiveThinkingMaxLen*2 {
-				r := []rune(e.thinkingBuf)
-				e.thinkingBuf = string(r[len(r)-recoveryLiveThinkingMaxLen:])
-			}
-			if e.lastThinkMs > 0 && ts-e.lastThinkMs < recoveryLiveThrottleMs {
-				return telemetry.LiveEvent{}, false
-			}
-			e.lastThinkMs = ts
-			out = telemetry.LiveEvent{
-				TS:       ts,
-				Kind:     "thinking",
-				Phase:    "thinking",
-				ThreadID: incidentID,
-				Text:     truncateTailRunesAPI(e.thinkingBuf, recoveryLiveThinkingMaxLen),
-			}
+			out = telemetry.LiveEvent{TS: ts, Kind: "thinking", Phase: "thinking", ThreadID: incidentID, Text: text}
 		case "text_delta":
-			if sub.Delta == "" {
+			text, ok := appendThrottledDelta(&e.responseBuf, &e.lastTextMs, sub.Delta, recoveryLiveTextMaxLen, ts)
+			if !ok {
 				return telemetry.LiveEvent{}, false
 			}
-			e.responseBuf += sub.Delta
-			if len([]rune(e.responseBuf)) > recoveryLiveTextMaxLen*2 {
-				r := []rune(e.responseBuf)
-				e.responseBuf = string(r[len(r)-recoveryLiveTextMaxLen:])
-			}
-			if e.lastTextMs > 0 && ts-e.lastTextMs < recoveryLiveThrottleMs {
-				return telemetry.LiveEvent{}, false
-			}
-			e.lastTextMs = ts
-			out = telemetry.LiveEvent{
-				TS:       ts,
-				Kind:     "text_delta",
-				Phase:    "responding",
-				ThreadID: incidentID,
-				Text:     truncateTailRunesAPI(e.responseBuf, recoveryLiveTextMaxLen),
-			}
+			out = telemetry.LiveEvent{TS: ts, Kind: "text_delta", Phase: "responding", ThreadID: incidentID, Text: text}
 		default:
 			return telemetry.LiveEvent{}, false
 		}
 
 	case "message_end":
 		var payload struct {
-			Message struct {
-				Role     string          `json:"role"`
-				Content  json.RawMessage `json:"content"`
-				Provider string          `json:"provider"`
-				Model    string          `json:"model"`
-			} `json:"message"`
+			Message piLiveMessage `json:"message"`
 		}
 		if json.Unmarshal(ev.Raw, &payload) != nil || payload.Message.Role != "assistant" {
 			return telemetry.LiveEvent{}, false
@@ -213,7 +186,7 @@ func (t *RecoveryLiveTracker) HandleEvent(incidentID string, ev pirpc.Event) (te
 			Kind:     "message",
 			Role:     "assistant",
 			ThreadID: incidentID,
-			Text:     truncateRunesAPI(extractPiText(payload.Message.Content), recoveryLiveTextMaxLen),
+			Text:     runstore.TruncateRunes(extractPiText(payload.Message.Content), recoveryLiveTextMaxLen),
 			Provider: payload.Message.Provider,
 			ModelID:  payload.Message.Model,
 		}
@@ -235,7 +208,7 @@ func (t *RecoveryLiveTracker) HandleEvent(incidentID string, ev pirpc.Event) (te
 			ThreadID:    incidentID,
 			ToolCallID:  payload.ToolCallID,
 			ToolName:    payload.ToolName,
-			ArgsSummary: truncateRunesAPI(strings.TrimSpace(string(payload.Args)), recoveryLiveSummaryMaxLen),
+			ArgsSummary: runstore.TruncateRunes(strings.TrimSpace(string(payload.Args)), recoveryLiveSummaryMaxLen),
 		}
 
 	case "tool_execution_end":
@@ -270,7 +243,7 @@ func (t *RecoveryLiveTracker) HandleEvent(incidentID string, ev pirpc.Event) (te
 			ToolName:      payload.ToolName,
 			DurationMs:    &dur,
 			IsError:       &isErr,
-			ResultPreview: truncateRunesAPI(summarizePiResult(payload.Result), recoveryLiveResultMaxLen),
+			ResultPreview: runstore.TruncateRunes(summarizePiResult(payload.Result), recoveryLiveResultMaxLen),
 		}
 
 	default:
@@ -320,20 +293,4 @@ func summarizePiResult(raw json.RawMessage) string {
 		}
 	}
 	return strings.TrimSpace(string(raw))
-}
-
-func truncateRunesAPI(s string, maxLen int) string {
-	r := []rune(s)
-	if len(r) <= maxLen {
-		return s
-	}
-	return string(r[:maxLen])
-}
-
-func truncateTailRunesAPI(s string, maxLen int) string {
-	r := []rune(s)
-	if len(r) <= maxLen {
-		return s
-	}
-	return string(r[len(r)-maxLen:])
 }

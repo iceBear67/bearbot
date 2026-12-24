@@ -1,4 +1,4 @@
-import { closeSync, constants, readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { QQAdapter } from "@amatsuka/chat-adapter-qq";
 import { SlackAdapter } from "@chat-adapter/slack";
@@ -10,7 +10,7 @@ import type { MessageLog } from "./message-log.ts";
 import { GatewayQQAdapter, type Platforms } from "./platforms.ts";
 import { formatQQOutboundMentions, qqMentionLookup } from "./qq-mentions.ts";
 import type { Repo } from "./repo.ts";
-import { openNoFollow, type OpenedFile } from "./safe-open.ts";
+import { readNoFollow } from "./safe-open.ts";
 import type { AttachmentType, OutboundPayload, WireAttachment } from "./types.ts";
 
 export const TELEGRAM_TEXT_LIMIT = 4096;
@@ -173,26 +173,18 @@ export class Outbound {
     const workspace = realpathSync(this.workspaceDir);
     const absolute = isAbsolute(path) ? path : resolve(workspace, path);
     const inWorkspace = (p: string): boolean => p === workspace || p.startsWith(workspace + sep);
-    let real: string;
     try {
-      real = realpathSync(absolute);
+      const real = realpathSync(absolute);
+      if (!inWorkspace(real)) throw new OutboundError(`文件不在工作区目录内：${path}`);
+      return readNoFollow(real, (opened) => {
+        if (!inWorkspace(opened.path)) throw new OutboundError(`文件不在工作区目录内：${path}`);
+        if (!opened.stats.isFile()) throw new OutboundError(`不是普通文件：${path}`);
+        const filename = name || basename(absolute);
+        return { data: readFileSync(opened.fd), filename, mimeType: mime.getType(filename) ?? undefined };
+      });
     } catch (e) {
+      if (e instanceof OutboundError) throw e;
       throw new OutboundError(`无法读取文件 ${path}：${(e as Error).message}`);
-    }
-    if (!inWorkspace(real)) throw new OutboundError(`文件不在工作区目录内：${path}`);
-    let opened: OpenedFile;
-    try {
-      opened = openNoFollow(real, constants.O_RDONLY);
-    } catch (e) {
-      throw new OutboundError(`无法读取文件 ${path}：${(e as Error).message}`);
-    }
-    try {
-      if (!inWorkspace(opened.path)) throw new OutboundError(`文件不在工作区目录内：${path}`);
-      if (!opened.stats.isFile()) throw new OutboundError(`不是普通文件：${path}`);
-      const filename = name || basename(absolute);
-      return { data: readFileSync(opened.fd), filename, mimeType: mime.getType(filename) ?? undefined };
-    } finally {
-      closeSync(opened.fd);
     }
   }
 

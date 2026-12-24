@@ -23,22 +23,8 @@ func TestRecoveryTurnError(t *testing.T) {
 	} else if !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Fatalf("connect 127.0.0.1:9: %v", err)
 	}
-	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": false}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b := newBed(t, func(e *testenv.Env, c *testenv.Config) { writeRecoveryOverride(t, e, retryDisabled) })
+	b.startRunning(true)
 	b.ext("boom.ts", factoryThrowExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -89,31 +75,17 @@ func TestRecoveryTurnError(t *testing.T) {
 func TestRecoveryReportFixed(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "30s"
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	boom := b.ext("boom.ts", factoryThrowExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
 	}
 	b.waitState("repairing", 60*time.Second)
 	id := b.state().OpenIncident.ID
-	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
-		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
-	})
+	b.waitRecoveryLog(id, "=== 提示结束 ===", 60*time.Second)
 
 	info, code := b.agentStatus()
 	if code != 200 || info.State != "repairing" || info.Incident == nil || info.Incident.ID != id {
@@ -185,23 +157,11 @@ func TestRecoveryReportFixed(t *testing.T) {
 func TestRecoveryAttemptsExhausted(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "8s"
 		c.RecoveryAttempts = 2
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b.startRunning(true)
 	b.ext("boom.ts", factoryThrowExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -210,9 +170,7 @@ func TestRecoveryAttemptsExhausted(t *testing.T) {
 	id := b.state().OpenIncident.ID
 	report := map[string]any{"status": "fixed", "summary": "以为修好了", "changed_files": []string{}, "lesson": "先运行 recovery_check"}
 	for n, marker := range []string{"快照仓库：git --git-dir=", "第 1 次修复（快照 incident/" + id + "/attempt-1）没有通过 daemon 的检查"} {
-		b.waitFor("prompt "+marker, 60*time.Second, func() bool {
-			return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), marker)
-		})
+		b.waitRecoveryLog(id, marker, 60*time.Second)
 		var accepted map[string]any
 		if code := b.call("POST", "/v1/recovery/report", report, &accepted); code != 200 {
 			t.Fatalf("report %d: %d %v", n+1, code, accepted)
@@ -247,23 +205,11 @@ export default function (_pi: ExtensionAPI) {
 func TestRecoveryStartFailureNewProcess(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "8s"
 		c.RecoveryAttempts = 2
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b.startRunning(true)
 	ext := b.ext("outside.ts", throwOutsideTrialExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "outside the trial") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -271,16 +217,11 @@ func TestRecoveryStartFailureNewProcess(t *testing.T) {
 	b.waitState("repairing", 60*time.Second)
 	id := b.state().OpenIncident.ID
 	report := map[string]any{"status": "fixed", "summary": "检查通过了", "changed_files": []string{}, "lesson": "试运行与正式启动不同"}
-	waitPrompt := func(marker string) {
-		b.waitFor("prompt "+marker, 90*time.Second, func() bool {
-			return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), marker)
-		})
-	}
-	waitPrompt("快照仓库：git --git-dir=")
+	b.waitRecoveryLog(id, "快照仓库：git --git-dir=", 90*time.Second)
 	if code := b.call("POST", "/v1/recovery/report", report, nil); code != 200 {
 		t.Fatalf("first report: %d", code)
 	}
-	waitPrompt("通过了检查，但 agent 进程启动失败")
+	b.waitRecoveryLog(id, "通过了检查，但 agent 进程启动失败", 90*time.Second)
 	if err := os.Remove(ext); err != nil {
 		t.Fatal(err)
 	}
@@ -310,22 +251,10 @@ func TestRecoveryStartFailureNewProcess(t *testing.T) {
 func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "3s"
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	b.ext("boom.ts", factoryThrowExtension)
 	if _, _, code := b.cli("restart"); code != 0 {
 		t.Fatal("restart failed")
@@ -355,30 +284,17 @@ func TestRecoveryTimeoutAndCannotFix(t *testing.T) {
 func TestRepairContinuesAfterRestart(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "12s"
 	})
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 	b.ext("boom.ts", factoryThrowExtension)
 	if _, _, code := b.cli("restart"); code != 0 {
 		t.Fatal("restart failed")
 	}
 	b.waitState("repairing", 60*time.Second)
 	id := b.state().OpenIncident.ID
-	b.waitFor("first prompt", 60*time.Second, func() bool {
-		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
-	})
+	b.waitRecoveryLog(id, "=== 提示结束 ===", 60*time.Second)
 	start := time.Now()
 	d.Stop(t)
 	if exit := d.Process().Exit(); !exit.Success() || time.Since(start) > 30*time.Second {
@@ -435,33 +351,13 @@ func lastPrompt(log string) string {
 	return log[start:end]
 }
 
-func recoveryOverride(t *testing.T, e *testenv.Env, retry bool) {
-	t.Helper()
-	dir := e.Paths.RecoveryOverrideDir
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	retrySettings := `{"enabled": false}`
-	if retry {
-		retrySettings = `{"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}`
-	}
-	settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": ` + retrySettings + `}`
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		recoveryOverride(t, e, true)
+		writeRecoveryOverride(t, e, retrySlow)
 		c.RecoveryTimeout = "8s"
 	})
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	ext := b.ext("outside.ts", throwOutsideTrialExtension)
 	b.apply("启动时抛出异常的扩展", "apply/1")
 	b.waitState("repairing", 90*time.Second)
@@ -469,9 +365,7 @@ func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 		t.Fatalf("deliver.applied during the repair: %+v", st.Deliver.Applied)
 	}
 	id := b.state().OpenIncident.ID
-	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
-		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
-	})
+	b.waitRecoveryLog(id, "=== 提示结束 ===", 60*time.Second)
 	if err := os.Remove(ext); err != nil {
 		t.Fatal(err)
 	}
@@ -487,10 +381,8 @@ func TestAppliedNotConfirmedAfterRepair(t *testing.T) {
 
 func TestRollbackFailureWithOpenIncident(t *testing.T) {
 	t.Parallel()
-	b := newBed(t, func(e *testenv.Env, c *testenv.Config) { recoveryOverride(t, e, false) })
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b := newBed(t, func(e *testenv.Env, c *testenv.Config) { writeRecoveryOverride(t, e, retryDisabled) })
+	d := b.startRunning(true)
 	dep := b.env.Paths.WorkspaceDir + "/.pi/extensions/dep"
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/index.ts", goodExtension)
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "workspace:*"}}`+"\n")
@@ -536,65 +428,38 @@ func TestRollbackFailureWithOpenIncident(t *testing.T) {
 	}
 }
 
-func TestResumeInterruptsRepairing(t *testing.T) {
-	t.Parallel()
+func startRepairingWithBoomRemoved(t *testing.T) (*bed, string) {
+	t.Helper()
 	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 2000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeRecoveryOverride(t, e, retryShort)
 		c.RecoveryTimeout = "30s"
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b.startRunning(true)
 	boom := b.ext("boom.ts", factoryThrowExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
 	}
 	b.waitState("repairing", 60*time.Second)
 	id := b.state().OpenIncident.ID
-	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
-		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
-	})
+	b.waitRecoveryLog(id, "=== 提示结束 ===", 60*time.Second)
 	if err := os.Remove(boom); err != nil {
 		t.Fatal(err)
 	}
+	return b, id
+}
 
-	type cliRes struct {
-		out, stderr string
-		code        int
-	}
-	res1 := make(chan cliRes, 1)
-	go func() {
-		out, stderr, code := b.cli("resume")
-		res1 <- cliRes{out, stderr, code}
-	}()
-
+func TestResumeInterruptsRepairing(t *testing.T) {
+	t.Parallel()
+	b, id := startRepairingWithBoomRemoved(t)
+	res1 := b.cliAsync("resume")
 	b.waitState("resuming", 30*time.Second)
-	b.waitFor("steer logged", 30*time.Second, func() bool {
-		return strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== daemon 发送 steer")
-	})
+	b.waitRecoveryLog(id, "=== daemon 发送 steer", 30*time.Second)
 
 	// 并发二次 resume 合并等待同一次恢复结果。
-	res2 := make(chan cliRes, 1)
-	go func() {
-		out, stderr, code := b.cli("resume")
-		res2 <- cliRes{out, stderr, code}
-	}()
-
-	r1 := <-res1
-	r2 := <-res2
-	for i, r := range []cliRes{r1, r2} {
-		if r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
-			t.Fatalf("resume #%d: code=%d out=%q stderr=%q", i+1, r.code, r.out, r.stderr)
+	res2 := b.cliAsync("resume")
+	for i, r := range []cliResult{<-res1, <-res2} {
+		if r.err != nil || r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
+			t.Fatalf("resume #%d: err=%v code=%d out=%q stderr=%q", i+1, r.err, r.code, r.out, r.errOut)
 		}
 	}
 
@@ -620,52 +485,10 @@ func TestResumeInterruptsRepairing(t *testing.T) {
 
 func TestResumeInterruptsRepairingEvenAfterCannotFixReport(t *testing.T) {
 	t.Parallel()
-	b := newBed(t, func(e *testenv.Env, c *testenv.Config) {
-		dir := e.Paths.RecoveryOverrideDir
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 2000}}`
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		c.RecoveryTimeout = "30s"
-	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
-	boom := b.ext("boom.ts", factoryThrowExtension)
-	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 重启失败") {
-		t.Fatalf("restart: %d %s %s", code, out, stderr)
-	}
-	b.waitState("repairing", 60*time.Second)
-	id := b.state().OpenIncident.ID
-	b.waitFor("prompt sent to recovery", 60*time.Second, func() bool {
-		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== 提示结束 ===")
-	})
-	if err := os.Remove(boom); err != nil {
-		t.Fatal(err)
-	}
-
-	res := make(chan struct {
-		out, stderr string
-		code        int
-	}, 1)
-	go func() {
-		out, stderr, code := b.cli("resume")
-		res <- struct {
-			out, stderr string
-			code        int
-		}{out, stderr, code}
-	}()
-
+	b, id := startRepairingWithBoomRemoved(t)
+	res := b.cliAsync("resume")
 	b.waitState("resuming", 30*time.Second)
-	b.waitFor("steer logged", 30*time.Second, func() bool {
-		return strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), "=== daemon 发送 steer")
-	})
+	b.waitRecoveryLog(id, "=== daemon 发送 steer", 30*time.Second)
 
 	// 在 resuming 中间状态下 recovery 上报 cannot_fix，daemon 仍切换为 resume。
 	var accepted map[string]any
@@ -675,8 +498,8 @@ func TestResumeInterruptsRepairingEvenAfterCannotFixReport(t *testing.T) {
 	}
 
 	r := <-res
-	if r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
-		t.Fatalf("resume: code=%d out=%q stderr=%q", r.code, r.out, r.stderr)
+	if r.err != nil || r.code != 0 || !strings.Contains(r.out, "已提交快照 resume/1，agent 已启动，进入观察期") {
+		t.Fatalf("resume: err=%v code=%d out=%q stderr=%q", r.err, r.code, r.out, r.errOut)
 	}
 	b.waitState("running", 60*time.Second)
 	b.waitFor("incident closed", 30*time.Second, func() bool { return b.state().OpenIncident == nil })

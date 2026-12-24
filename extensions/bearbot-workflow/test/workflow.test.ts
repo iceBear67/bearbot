@@ -1,59 +1,31 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  SessionManager,
-  type AgentToolResult,
-  type ExtensionAPI,
-  type ExtensionError,
-  type ExtensionFactory,
-  type ExtensionToolContext,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
-  BEARBOT_CONNECT_EVENT,
   BEARBOT_WORKFLOW_SUBMIT_EVENT,
   submitWorkflow,
-  type BearbotApi,
-  type BearbotConnectRequest,
   type PromptRequest,
-  type TurnInfo,
   type WorkflowSubmitHandle,
   type WorkflowSubmitRequest,
 } from "../../../sdk/index.ts";
 import { Type } from "typebox";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import {
+  captureTools,
+  createBearbotHarness,
+  createTestScope,
+  createToolCaller,
+  startExtensionSession,
+  waitFor,
+} from "../../shared/test-helpers.ts";
 import bearbotWorkflow from "../index.ts";
 import { readWorkflowRecord, workflowStoreDir, writeWorkflowRecord, type WorkflowRecord } from "../src/store.ts";
 
 const ACP_WORKER = fileURLToPath(new URL("./test-acp-worker.mjs", import.meta.url));
-const tempDirs: string[] = [];
-const savedEnv: Record<string, string | undefined> = {};
-
-function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-function setEnv(key: string, value: string | undefined): void {
-  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
-  if (value === undefined) delete process.env[key];
-  else process.env[key] = value;
-}
-
-afterEach(() => {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  for (const [k, v] of Object.entries(savedEnv)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
-  }
-  for (const k of Object.keys(savedEnv)) delete savedEnv[k];
-});
+const scope = createTestScope();
+afterEach(() => scope.cleanup());
 
 interface TestHarness {
   workspace: string;
@@ -74,7 +46,7 @@ async function createWorkflowHarness(options: {
   maxWorkflows?: number;
   withWorkflowExtension?: boolean;
 } = {}): Promise<TestHarness> {
-  const root = makeTempDir("bb-wf-");
+  const root = scope.tempDir("bb-wf-");
   const workspace = join(root, "workspace");
   const agentDir = join(root, "agent");
   mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
@@ -96,134 +68,46 @@ async function createWorkflowHarness(options: {
     "utf8",
   );
 
-  setEnv("PI_CODING_AGENT_DIR", agentDir);
-  setEnv("BEARBOT_WORKSPACE_DIR", workspace);
-  setEnv("BEARBOT_TRIAL", options.trial ? "1" : undefined);
-  setEnv("BEARBOT_WORKFLOW_MAX_RUNS", options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows));
-  setEnv("BEARBOT_AGENT_SOCKET", "");
+  scope.setEnvs({
+    PI_CODING_AGENT_DIR: agentDir,
+    BEARBOT_WORKSPACE_DIR: workspace,
+    BEARBOT_TRIAL: options.trial ? "1" : undefined,
+    BEARBOT_WORKFLOW_MAX_RUNS: options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows),
+    BEARBOT_AGENT_SOCKET: "",
+  });
 
-  const prompts: PromptRequest[] = [];
-  const diagnostics: { level: "error" | "warning"; message: string; detail?: string }[] = [];
-  const turnStartListeners: ((turn: TurnInfo) => void)[] = [];
   const registeredTools = new Map<string, ToolDefinition>();
   let callerPi!: ExtensionAPI;
+  const harness = createBearbotHarness({
+    workspace,
+    trial: options.trial,
+    setup: (pi) => {
+      pi.registerTool({
+        name: "host_deferred_ping",
+        label: "延迟加载宿主工具",
+        description: "测试非工具上下文提交工作流时通过 prepareLoadout 捕获 deferred 工具",
+        exposure: "deferred",
+        parameters: Type.Object({}),
+        async execute() {
+          return { content: [{ type: "text", text: "pong" }], details: undefined };
+        },
+      });
+    },
+  });
 
-  const bearbotHarness: ExtensionFactory = (pi: ExtensionAPI) => {
-    const api: BearbotApi = {
-      apiVersion: 1,
-      workspace: { dir: workspace },
-      trial: options.trial === true,
-      onMessage: () => () => {},
-      onAction: () => () => {},
-      onTurnStart: (listener) => {
-        turnStartListeners.push(listener);
-        return () => {
-          const i = turnStartListeners.indexOf(listener);
-          if (i >= 0) turnStartListeners.splice(i, 1);
-        };
-      },
-      onTurnEnd: () => () => {},
-      onBindingsChange: () => () => {},
-      use: () => () => {},
-      useOutbound: () => () => {},
-      prompt: async (req) => {
-        prompts.push(req);
-      },
-      post: async () => ({ ref: "test|1", held: false }),
-      edit: async () => {},
-      delete: async () => {},
-      react: async () => {},
-      history: async () => [],
-      user: async () => null,
-      avatar: async () => null,
-      bindings: () => [],
-      isAdmin: () => true,
-      diagnostic: (entry) => {
-        diagnostics.push(entry);
-      },
-    };
-    pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
-      (data as BearbotConnectRequest).resolve(api);
-    });
-    pi.registerTool({
-      name: "host_deferred_ping",
-      label: "延迟加载宿主工具",
-      description: "测试非工具上下文提交工作流时通过 prepareLoadout 捕获 deferred 工具",
-      exposure: "deferred",
-      parameters: Type.Object({}),
-      async execute() {
-        return { content: [{ type: "text", text: "pong" }], details: undefined };
-      },
-    });
-  };
-
-  const callerHarness: ExtensionFactory = (pi: ExtensionAPI) => {
-    callerPi = pi;
-  };
-
-  const captureTools = (factory: ExtensionFactory): ExtensionFactory => (pi: ExtensionAPI) => {
-    const origRegister = pi.registerTool.bind(pi);
-    pi.registerTool = ((def: ToolDefinition) => {
-      registeredTools.set(def.name, def);
-      return origRegister(def);
-    }) as ExtensionAPI["registerTool"];
-    return factory(pi);
-  };
-
-  const extensionFactories = [
-    { name: "bearbot-harness", factory: bearbotHarness },
-    { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
-    ...(options.withWorkflowExtension === false ? [] : [{ name: "bearbot-workflow", factory: captureTools(bearbotWorkflow) }]),
-    { name: "caller-harness", factory: callerHarness },
-  ];
-
-  const loader = new DefaultResourceLoader({
+  const { session, errors } = await startExtensionSession({
     cwd: workspace,
     agentDir,
-    extensionFactories,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
+    extensionFactories: [
+      { name: "bearbot-harness", factory: harness.factory },
+      { name: "bearbot-subagent", factory: captureTools(registeredTools, bearbotSubagent) },
+      ...(options.withWorkflowExtension === false ? [] : [{ name: "bearbot-workflow", factory: captureTools(registeredTools, bearbotWorkflow) }]),
+      { name: "caller-harness", factory: (pi: ExtensionAPI) => { callerPi = pi; } },
+    ],
   });
-  await loader.reload();
-
-  const { session } = await createAgentSession({
-    cwd: workspace,
-    agentDir,
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
-  });
-  const errors: ExtensionError[] = [];
-  await session.bindExtensions({ onError: (err) => errors.push(err) });
   expect(errors).toEqual([]);
 
-  const triggerTurnStart = (origin: string, role: "admin" | "member" = "admin"): void => {
-    const turn: TurnInfo = { origin, role, senders: [], messages: [] };
-    for (const listener of turnStartListeners) listener(turn);
-  };
-
-  const callTool = async (
-    name: string,
-    params: Record<string, unknown>,
-    sessionIdOverride?: string,
-  ): Promise<AgentToolResult<unknown>> => {
-    const def = registeredTools.get(name);
-    if (!def) throw new Error(`未注册工具：${name}`);
-    const fakeCtx = {
-      cwd: workspace,
-      model: undefined,
-      modelRegistry: undefined,
-      thinkingLevel: "off",
-      tools: [],
-      sessionManager: {
-        getSessionId: () => sessionIdOverride ?? session.sessionManager.getSessionId(),
-        getSessionFile: () => session.sessionManager.getSessionFile(),
-      },
-    } as unknown as ExtensionToolContext;
-    return await def.execute("tc-1", params, undefined, undefined, fakeCtx);
-  };
-
+  const { callTool } = createToolCaller({ tools: registeredTools, cwd: workspace, session });
   let shutdownEmitted = false;
   let disposed = false;
   const emitShutdown = async (): Promise<void> => {
@@ -234,13 +118,13 @@ async function createWorkflowHarness(options: {
   return {
     workspace,
     agentDir,
-    prompts,
-    diagnostics,
+    prompts: harness.prompts,
+    diagnostics: harness.diagnostics,
     tools: registeredTools,
     callerPi,
     callTool,
     submit: (request) => submitWorkflow(callerPi, request),
-    triggerTurnStart,
+    triggerTurnStart: (origin, role = "admin") => harness.triggerTurnStart({ origin, role, senders: [], messages: [] }),
     emitShutdown,
     shutdown: async () => {
       if (disposed) return;
@@ -249,16 +133,6 @@ async function createWorkflowHarness(options: {
       session.dispose();
     },
   };
-}
-
-async function waitFor<T>(fn: () => T | undefined | null | false, label: string, timeoutMs = 10_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const v = fn();
-    if (v) return v;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`等待超时：${label}`);
 }
 
 describe("bearbot-workflow", () => {
@@ -556,7 +430,7 @@ describe("bearbot-workflow", () => {
   });
 
   test("reconciles stale running workflow records on session_start", async () => {
-    const root = makeTempDir("bb-wf-stale-");
+    const root = scope.tempDir("bb-wf-stale-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -605,60 +479,23 @@ describe("bearbot-workflow", () => {
       logs: [],
     });
 
-    setEnv("PI_CODING_AGENT_DIR", agentDir);
-    setEnv("BEARBOT_WORKSPACE_DIR", workspace);
-    setEnv("BEARBOT_TRIAL", undefined);
-    setEnv("BEARBOT_AGENT_SOCKET", "");
+    scope.setEnvs({
+      PI_CODING_AGENT_DIR: agentDir,
+      BEARBOT_WORKSPACE_DIR: workspace,
+      BEARBOT_TRIAL: undefined,
+      BEARBOT_AGENT_SOCKET: "",
+    });
 
-    const harness: ExtensionFactory = (pi: ExtensionAPI) => {
-      pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
-        (data as BearbotConnectRequest).resolve({
-          apiVersion: 1,
-          workspace: { dir: workspace },
-          trial: false,
-          onMessage: () => () => {},
-          onAction: () => () => {},
-          onTurnStart: () => () => {},
-          onTurnEnd: () => () => {},
-          onBindingsChange: () => () => {},
-          use: () => () => {},
-          useOutbound: () => () => {},
-          prompt: async () => {},
-          post: async () => ({ ref: "test|1", held: false }),
-          edit: async () => {},
-          delete: async () => {},
-          react: async () => {},
-          history: async () => [],
-          user: async () => null,
-          avatar: async () => null,
-          bindings: () => [],
-          isAdmin: () => true,
-          diagnostic: () => {},
-        });
-      });
-    };
-
-    const loader = new DefaultResourceLoader({
+    const harness = createBearbotHarness({ workspace });
+    const { session } = await startExtensionSession({
       cwd: workspace,
       agentDir,
       extensionFactories: [
-        { name: "bearbot-harness", factory: harness },
+        { name: "bearbot-harness", factory: harness.factory },
         { name: "bearbot-subagent", factory: bearbotSubagent },
         { name: "bearbot-workflow", factory: bearbotWorkflow },
       ],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
     });
-    await loader.reload();
-    const { session } = await createAgentSession({
-      cwd: workspace,
-      agentDir,
-      resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(),
-    });
-    await session.bindExtensions({});
     try {
       const rec = readWorkflowRecord(storeDir, "wf-stale-1")!;
       expect(existsSync(join(storeDir, "wf-stale-1.json"))).toBe(true);
@@ -773,7 +610,7 @@ describe("bearbot-workflow", () => {
   });
 
   test("falls back to member role for legacy or invalid workflow records", () => {
-    const root = makeTempDir("bb-wf-legacy-");
+    const root = scope.tempDir("bb-wf-legacy-");
     const storeDir = workflowStoreDir(join(root, "agent"), join(root, "workspace"));
     mkdirSync(storeDir, { recursive: true });
     const base = {

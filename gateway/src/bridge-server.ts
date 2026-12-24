@@ -1,5 +1,5 @@
-import { closeSync, constants, readFileSync, realpathSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { readFileSync, realpathSync } from "node:fs";
+import type { Socket } from "node:net";
 import { join } from "node:path";
 import { isCardElement, type CardElement } from "chat";
 import { z } from "zod";
@@ -14,8 +14,8 @@ import { OutboundError, parseRef, type LoadedFile, type Outbound } from "./outbo
 import type { Platforms } from "./platforms.ts";
 import type { UserProfiles } from "./profiles.ts";
 import type { Repo } from "./repo.ts";
-import { APP_ERROR, INVALID_PARAMS, JsonRpcConnection, RpcError, closeServer, listenUnix, nonEmptyString, parseParams, type RequestHandler } from "./rpc.ts";
-import { openNoFollow, type OpenedFile } from "./safe-open.ts";
+import { APP_ERROR, INVALID_PARAMS, JsonRpcConnection, RpcError, UnixServer, nonEmptyString, parseParams, type RequestHandler } from "./rpc.ts";
+import { readNoFollow } from "./safe-open.ts";
 import { isoLocal } from "./time.ts";
 import type { InboundPayload, OutboundPayload, TurnInfo, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
@@ -34,7 +34,7 @@ const identitySchema = z.object({ identity: nonEmptyString });
 type Active = { conn: JsonRpcConnection; sentSeq: number };
 
 export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
-  private readonly server: Server;
+  private readonly unix: UnixServer;
   private readonly connections = new Set<JsonRpcConnection>();
   private active: Active | null = null;
 
@@ -50,18 +50,17 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       logger: PinoLogger;
     },
   ) {
-    this.server = createServer((socket) => this.accept(socket));
+    this.unix = new UnixServer("gateway.sock", deps.cfg.gatewaySocket, 0o660, deps.logger, (socket) => this.accept(socket), deps.cfg.socketGroupGid);
   }
 
-  async listen(): Promise<void> {
-    const { cfg, logger } = this.deps;
-    await listenUnix(this.server, cfg.gatewaySocket, 0o660, cfg.socketGroupGid);
-    logger.info({ socket: cfg.gatewaySocket }, "gateway.sock listening");
+  listen(): Promise<void> {
+    return this.unix.listen();
   }
 
-  async close(): Promise<void> {
-    for (const c of this.connections) c.destroy();
-    await closeServer(this.server);
+  close(): Promise<void> {
+    return this.unix.close(() => {
+      for (const c of this.connections) c.destroy();
+    });
   }
 
   bindingsChanged(): void {
@@ -329,32 +328,19 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
     const { cfg, logger } = this.deps;
     if (a.type !== "image" || !a.path || a.error !== undefined || a.size === undefined || a.size > cfg.imageMaxBytes) return a;
     // The agent can write the inbox: only the regular file at the saved path is read, never a symlink target.
-    let expected: string;
     try {
-      expected = join(realpathSync(cfg.workspaceDir), a.path);
-    } catch (e) {
-      logger.warn({ path: a.path, err: e }, "failed to resolve workspace directory for image replay");
-      return { ...a, error: errorText(e) };
-    }
-    let opened: OpenedFile;
-    try {
-      opened = openNoFollow(expected, constants.O_RDONLY);
+      const expected = join(realpathSync(cfg.workspaceDir), a.path);
+      return readNoFollow(expected, (opened) => {
+        if (opened.path !== expected || !opened.stats.isFile()) return { ...a, error: INBOX_FILE_REPLACED };
+        if (opened.stats.size > cfg.imageMaxBytes) return a;
+        return { ...a, data: readFileSync(opened.fd).toString("base64") };
+      });
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") return { ...a, error: "文件已不存在" };
       if (code === "ELOOP" || code === "ENXIO" || code === "EISDIR") return { ...a, error: INBOX_FILE_REPLACED };
-      logger.warn({ path: a.path, code, err: e }, "failed to open inbox image");
+      logger.warn({ path: a.path, code, err: e }, "failed to read inbox image");
       return { ...a, error: errorText(e) };
-    }
-    try {
-      if (opened.path !== expected || !opened.stats.isFile()) return { ...a, error: INBOX_FILE_REPLACED };
-      if (opened.stats.size > cfg.imageMaxBytes) return a;
-      return { ...a, data: readFileSync(opened.fd).toString("base64") };
-    } catch (e) {
-      logger.warn({ path: a.path, err: e }, "failed to read inbox image");
-      return { ...a, error: errorText(e) };
-    } finally {
-      closeSync(opened.fd);
     }
   }
 

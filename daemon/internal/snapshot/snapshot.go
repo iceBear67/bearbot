@@ -678,19 +678,25 @@ func (r *Repo) diffStat(ctx context.Context, from, to string, paths ...string) (
 	return strings.TrimRight(string(out), "\n"), err
 }
 
-func (r *Repo) DiffStat(ctx context.Context, ref, ref2 string) (string, error) {
+func (r *Repo) resolveDiffEndpoints(ctx context.Context, ref, ref2 string) (from, to, fromName, toName string, err error) {
 	c1, err := r.Resolve(ctx, ref)
 	if err != nil {
-		return "", err
+		return "", "", "", "", err
 	}
-	from, to, fromName, toName := c1, "", ref, ref2
 	if ref2 == "" {
 		p, _, err := r.revParse(ctx, c1+"^")
 		if err != nil {
-			return "", err
+			return "", "", "", "", err
 		}
-		from, to, fromName, toName = cmp.Or(p, emptyTree), c1, ref+"^", ref
-	} else if to, err = r.Resolve(ctx, ref2); err != nil {
+		return cmp.Or(p, emptyTree), c1, ref + "^", ref, nil
+	}
+	c2, err := r.Resolve(ctx, ref2)
+	return c1, c2, ref, ref2, err
+}
+
+func (r *Repo) DiffStat(ctx context.Context, ref, ref2 string) (string, error) {
+	from, to, fromName, toName, err := r.resolveDiffEndpoints(ctx, ref, ref2)
+	if err != nil {
 		return "", err
 	}
 	stat, err := r.diffStat(ctx, from, to)
@@ -704,18 +710,8 @@ func (r *Repo) DiffStat(ctx context.Context, ref, ref2 string) (string, error) {
 }
 
 func (r *Repo) DiffUnified(ctx context.Context, ref, ref2 string) (string, error) {
-	c1, err := r.Resolve(ctx, ref)
+	from, to, _, _, err := r.resolveDiffEndpoints(ctx, ref, ref2)
 	if err != nil {
-		return "", err
-	}
-	from, to := c1, ""
-	if ref2 == "" {
-		p, _, err := r.revParse(ctx, c1+"^")
-		if err != nil {
-			return "", err
-		}
-		from, to = cmp.Or(p, emptyTree), c1
-	} else if to, err = r.Resolve(ctx, ref2); err != nil {
 		return "", err
 	}
 	out, err := r.run(ctx, "diff", "--no-color", "--unified=3", "--end-of-options", from, to)

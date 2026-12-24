@@ -1,4 +1,4 @@
-import { createServer, type Server, type Socket } from "node:net";
+import type { Socket } from "node:net";
 import { z } from "zod";
 import type { AgentState } from "./agent-state.ts";
 import type { ChangeNotifier, DaemonClient } from "./commands.ts";
@@ -7,40 +7,15 @@ import type { PinoLogger } from "./log.ts";
 import type { MessageLog, MessageRow, ThreadAggregate } from "./message-log.ts";
 import type { Outbound } from "./outbound.ts";
 import type { Platforms } from "./platforms.ts";
+import { qqDisplayNameFromLog } from "./qq-mentions.ts";
 import { CONSOLE_OPERATOR, platformOf, type Repo } from "./repo.ts";
-import { APP_ERROR, JsonRpcConnection, RpcError, closeServer, listenUnix, nonEmptyString, parseParams, type RequestHandler } from "./rpc.ts";
-import { isoLocal } from "./time.ts";
+import { APP_ERROR, JsonRpcConnection, RpcError, UnixServer, nonEmptyString, parseParams, type RequestHandler } from "./rpc.ts";
+import { isoLocal, raceTimeout } from "./time.ts";
 import type { Tokens } from "./tokens.ts";
-import { AGENT_WIRE_STATES, type InboundPayload, type OutboundPayload } from "./types.ts";
+import { AGENT_WIRE_STATES, type InboundPayload } from "./types.ts";
 
 function formatThreadMessage(row: MessageRow) {
-  if (row.direction === "in") {
-    const p = row.payload as InboundPayload;
-    return {
-      seq: row.seq,
-      direction: row.direction,
-      kind: row.kind,
-      threadId: row.threadId,
-      channelId: row.channelId,
-      messageId: row.messageId,
-      createdAt: row.createdAt,
-      quoteId: row.quoteId,
-      platform: p.platform,
-      channel: p.channel,
-      sender: p.sender,
-      time: p.time,
-      text: p.text,
-      edited: p.edited,
-      trigger: p.trigger,
-      mentionsBot: p.mentionsBot,
-      replyTo: p.replyTo ?? null,
-      command: p.command ?? null,
-      reaction: p.reaction ?? null,
-      attachments: p.attachments ?? [],
-    };
-  }
-  const p = row.payload as OutboundPayload;
-  return {
+  const base = {
     seq: row.seq,
     direction: row.direction,
     kind: row.kind,
@@ -49,35 +24,48 @@ function formatThreadMessage(row: MessageRow) {
     messageId: row.messageId,
     createdAt: row.createdAt,
     quoteId: row.quoteId,
-    platform: p.platform,
-    channel: p.channel,
+    platform: row.payload.platform,
+    channel: row.payload.channel,
+    text: row.payload.text,
+    attachments: row.payload.attachments ?? [],
+  };
+  if (row.direction === "in") {
+    const p = row.payload as InboundPayload;
+    return {
+      ...base,
+      sender: p.sender,
+      time: p.time,
+      edited: p.edited,
+      trigger: p.trigger,
+      mentionsBot: p.mentionsBot,
+      replyTo: p.replyTo ?? null,
+      command: p.command ?? null,
+      reaction: p.reaction ?? null,
+    };
+  }
+  return {
+    ...base,
     sender: { id: "bot", name: "bearbot", role: "admin", isBot: true },
     time: isoLocal(new Date(row.createdAt)),
-    text: p.text,
     edited: false,
     trigger: false,
     mentionsBot: false,
     replyTo: null,
     command: null,
     reaction: null,
-    attachments: p.attachments ?? [],
   };
 }
 
 const CHANNEL_NAME_RESOLVE_TIMEOUT_MS = 3000;
 
-function qqC2cNameFromLog(channelId: string, log: MessageLog): string | null {
-  if (!channelId.startsWith("qq:c2c/")) return null;
-  const openId = channelId.slice("qq:c2c/".length);
-  if (openId === "") return null;
-  const sender = log.lastSender(`qq:${openId}`);
-  return sender && sender.name !== "" && sender.name !== openId ? sender.name : null;
-}
-
 function cachedPlatformChannelName(platform: string, channelId: string, platforms: Platforms, log: MessageLog): string | null {
-  if (platform === "qq") return platforms.qq?.cachedChannelName(channelId) ?? qqC2cNameFromLog(channelId, log);
-  if (platform === "slack") return platforms.slack?.cachedChannelName(channelId) ?? null;
-  return null;
+  if (platform === "qq") {
+    const cached = platforms.qq?.cachedChannelName(channelId) ?? null;
+    if (cached !== null) return cached;
+    const openId = channelId.startsWith("qq:c2c/") ? channelId.slice("qq:c2c/".length) : "";
+    return openId !== "" ? qqDisplayNameFromLog(openId, log) : null;
+  }
+  return platform === "slack" ? (platforms.slack?.cachedChannelName(channelId) ?? null) : null;
 }
 
 async function resolveMissingChannelNames(
@@ -94,15 +82,7 @@ async function resolveMissingChannelNames(
   for (const agg of aggs) {
     const b = repo.binding(agg.channelId);
     const platform = b?.platform ?? platformOf(agg.channelId);
-    const lastPayloadName =
-      agg.lastRow === null
-        ? null
-        : agg.lastRow.direction === "in"
-          ? ((agg.lastRow.payload as InboundPayload).channel.name ?? null)
-          : ((agg.lastRow.payload as OutboundPayload).channel.name ?? null);
-
-    if (b?.channelName) continue;
-    if (lastPayloadName) continue;
+    if (b?.channelName || agg.lastRow?.payload.channel.name) continue;
 
     let cached = cachedNames.get(agg.channelId);
     if (cached === undefined) {
@@ -124,25 +104,13 @@ async function resolveMissingChannelNames(
       adapter.refreshChannelName(channelId).then((resolved) => {
         if (resolved !== null) {
           cachedNames.set(channelId, resolved);
-          if (repo.setBindingChannelNameIfNull(channelId, resolved)) {
-            bindingsUpdated = true;
-          }
+          if (repo.setBindingChannelNameIfNull(channelId, resolved)) bindingsUpdated = true;
         }
       }),
     );
   }
 
-  if (tasks.size > 0) {
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      Promise.all(tasks.values()),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, CHANNEL_NAME_RESOLVE_TIMEOUT_MS);
-        timer.unref();
-      }),
-    ]).finally(() => clearTimeout(timer));
-  }
-
+  if (tasks.size > 0) await raceTimeout(Promise.all(tasks.values()), CHANNEL_NAME_RESOLVE_TIMEOUT_MS, () => undefined);
   if (bindingsUpdated) notifier.bindingsChanged();
   return cachedNames;
 }
@@ -156,43 +124,20 @@ function formatThreadSummary(
 ) {
   const b = repo.binding(agg.channelId);
   const lastRow = agg.lastRow;
-  let platform = b?.platform ?? platformOf(agg.channelId);
-  let channelName = b?.channelName ?? null;
-  let isDM = false;
-  let lastText = "";
-  let lastSenderName = "";
-  let lastDirection: "in" | "out" | null = null;
-  if (lastRow) {
-    lastDirection = lastRow.direction;
-    if (lastRow.direction === "in") {
-      const p = lastRow.payload as InboundPayload;
-      platform = p.platform || platform;
-      channelName = channelName ?? p.channel.name ?? null;
-      isDM = p.channel.isDM;
-      lastText = p.text;
-      lastSenderName = p.sender.name;
-    } else {
-      const p = lastRow.payload as OutboundPayload;
-      platform = p.platform || platform;
-      channelName = channelName ?? p.channel.name ?? null;
-      isDM = p.channel.isDM;
-      lastText = p.text;
-      lastSenderName = "bearbot";
-    }
-  }
+  const p = lastRow?.payload;
+  const platform = p?.platform || b?.platform || platformOf(agg.channelId);
+  let channelName = b?.channelName ?? p?.channel.name ?? null;
   if (channelName === null) {
-    if (cachedNames?.has(agg.channelId)) {
-      channelName = cachedNames.get(agg.channelId) ?? null;
-    } else {
-      channelName = cachedPlatformChannelName(platform, agg.channelId, platforms, log);
-    }
+    channelName = cachedNames?.has(agg.channelId)
+      ? (cachedNames.get(agg.channelId) ?? null)
+      : cachedPlatformChannelName(platform, agg.channelId, platforms, log);
   }
   return {
     threadId: agg.threadId,
     channelId: agg.channelId,
     platform,
     channelName,
-    isDM,
+    isDM: p?.channel.isDM ?? false,
     bound: b !== undefined,
     trigger: b?.trigger ?? null,
     replyMode: b?.replyMode ?? null,
@@ -202,14 +147,14 @@ function formatThreadSummary(
     inboundCount: agg.inboundCount,
     outboundCount: agg.outboundCount,
     messageCount: agg.messageCount,
-    lastDirection,
-    lastSenderName,
-    lastText: lastText.slice(0, 200),
+    lastDirection: lastRow?.direction ?? null,
+    lastSenderName: !lastRow ? "" : lastRow.direction === "in" ? (lastRow.payload as InboundPayload).sender.name : "bearbot",
+    lastText: (p?.text ?? "").slice(0, 200),
   };
 }
 
 export class CtlServer implements DaemonClient {
-  private readonly server: Server;
+  private readonly unix: UnixServer;
   private conn: JsonRpcConnection | null = null;
 
   constructor(
@@ -226,17 +171,15 @@ export class CtlServer implements DaemonClient {
       logger: PinoLogger;
     },
   ) {
-    this.server = createServer((socket) => this.accept(socket));
+    this.unix = new UnixServer("gateway-ctl.sock", deps.cfg.ctlSocket, 0o600, deps.logger, (socket) => this.accept(socket));
   }
 
-  async listen(): Promise<void> {
-    await listenUnix(this.server, this.deps.cfg.ctlSocket, 0o600);
-    this.deps.logger.info({ socket: this.deps.cfg.ctlSocket }, "gateway-ctl.sock listening");
+  listen(): Promise<void> {
+    return this.unix.listen();
   }
 
-  async close(): Promise<void> {
-    this.conn?.destroy();
-    await closeServer(this.server);
+  close(): Promise<void> {
+    return this.unix.close(() => this.conn?.destroy());
   }
 
   async request(method: string, params: object): Promise<unknown> {

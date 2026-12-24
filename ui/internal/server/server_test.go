@@ -216,6 +216,31 @@ func TestRoutingRedirectCSRFAndWebSocketRevocation(t *testing.T) {
 		t.Fatalf("auth overview = %d", resp.StatusCode)
 	}
 
+	// Internal daemon endpoints and unlisted methods remain blocked (404).
+	for _, tc := range []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/ui/api/v1/events"},
+		{http.MethodGet, "/ui/api/v1/logs/stream"},
+		{http.MethodGet, "/ui/api/v1/auth/challenge"},
+		{http.MethodDelete, "/ui/api/v1/overview"},
+	} {
+		r, _ := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+		r.AddCookie(sessionCookie)
+		if tc.method != http.MethodGet {
+			r.Header.Set("X-Bearbot-UI", "1")
+			r.Header.Set("Origin", "http://localhost:18080")
+		}
+		if res, err := noRedirect.Do(r); err != nil {
+			t.Fatal(err)
+		} else {
+			res.Body.Close()
+			if res.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s = %d, want 404", tc.method, tc.path, res.StatusCode)
+			}
+		}
+	}
+
 	// WebSocket subscribe & event push
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ui/api/v1/ws"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

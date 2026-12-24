@@ -1,39 +1,24 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
-  createAgentSession,
-  DefaultResourceLoader,
-  ModelRegistry,
-  ModelRuntime,
-  SessionManager,
-  type AgentToolResult,
-  type ExtensionAPI,
-  type ExtensionToolContext,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import { BEARBOT_CONNECT_EVENT, type BearbotApi, type BearbotConnectRequest, type PromptRequest, type TurnInfo } from "../../../sdk/index.ts";
-import { BEARBOT_CLASSIFIER_CONNECT_EVENT, type ClassifierConnectRequest, type ClassifierRuntimeApi } from "../../shared/classifier-bridge.ts";
+  captureTools,
+  createBearbotHarness,
+  createTestModelRegistry,
+  createTestScope,
+  createToolCaller,
+  startExtensionSession,
+  startJsonHttpServer,
+  waitFor,
+  writeOpenAITextSse,
+} from "../../shared/test-helpers.ts";
 import bearbotSubagent from "../index.ts";
 import { formatModelRef, normalizeModelSpec, resolveModelFromRegistry, resolveSubagentModel } from "../src/model.ts";
 import { readRunRecord, subagentSessionDir } from "../src/resume.ts";
 
-const cleanups: Array<() => Promise<void> | void> = [];
-
-afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) {
-    await fn();
-  }
-});
-
-function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+const scope = createTestScope();
+afterEach(() => scope.cleanup());
 
 interface RecordedRequest {
   provider: string;
@@ -48,106 +33,29 @@ async function startMultiModelServer(options: { failFirst?: boolean } = {}): Pro
 }> {
   const requests: RecordedRequest[] = [];
   let failedOnce = false;
-
-  const sendSse = (res: ServerResponse, model: string, content: string): void => {
-    const now = Math.floor(Date.now() / 1000);
-    res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
-      connection: "close",
-    });
-    const chunks = [
-      {
-        id: `chatcmpl-${requests.length}`,
-        object: "chat.completion.chunk",
-        created: now,
-        model,
-        choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
-      },
-      {
-        id: `chatcmpl-${requests.length}`,
-        object: "chat.completion.chunk",
-        created: now,
-        model,
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      },
-    ];
-    for (const chunk of chunks) {
-      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  const server = await startJsonHttpServer((req, res, body) => {
+    const provider = /^\/([^/]+)\/v1\//.exec(req.url ?? "")?.[1] ?? "unknown";
+    const parsed = JSON.parse(body) as { model?: string; messages?: Array<{ role?: string; content?: unknown }> };
+    const model = parsed.model ?? "";
+    const lastUser = [...(parsed.messages ?? [])].reverse().find((m) => m.role === "user");
+    const userText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "");
+    requests.push({ provider, model, userText, messages: parsed.messages ?? [] });
+    if (options.failFirst && !failedOnce) {
+      failedOnce = true;
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "simulated first failure" } }));
+      return;
     }
-    res.write("data: [DONE]\n\n");
-    res.end();
-  };
-
-  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const bodyChunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => bodyChunks.push(c));
-    req.on("end", () => {
-      const match = /^\/([^/]+)\/v1\//.exec(req.url ?? "");
-      const provider = match?.[1] ?? "unknown";
-      const parsed = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as {
-        model?: string;
-        messages?: Array<{ role?: string; content?: unknown }>;
-      };
-      const model = parsed.model ?? "";
-      const lastUser = [...(parsed.messages ?? [])].reverse().find((m) => m.role === "user");
-      const userText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "");
-      requests.push({ provider, model, userText, messages: parsed.messages ?? [] });
-      if (options.failFirst && !failedOnce) {
-        failedOnce = true;
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: "simulated first failure" } }));
-        return;
-      }
-      sendSse(res, model, `MODEL_REPLY:${provider}/${model}`);
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  const port = (server.address() as AddressInfo).port;
-  return {
-    baseUrlFor: (provider: string) => `http://127.0.0.1:${port}/${provider}/v1`,
-    requests,
-  };
+    writeOpenAITextSse(res, `chatcmpl-${requests.length}`, model, `MODEL_REPLY:${provider}/${model}`);
+  }, scope);
+  return { baseUrlFor: server.baseUrlFor, requests };
 }
 
-async function createMultiModelRegistry(baseUrlFor: (provider: string) => string): Promise<ModelRegistry> {
-  const runtime = await ModelRuntime.create({ allowModelNetwork: false });
-  const modelDef = (id: string) => ({
-    id,
-    name: id,
-    reasoning: false,
-    input: ["text"] as ("text" | "image")[],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 32_000,
-    maxTokens: 2048,
+function createMultiModelRegistry(baseUrlFor: (provider: string) => string) {
+  return createTestModelRegistry({
+    alpha: { baseUrl: baseUrlFor("alpha"), models: ["main-model", "def-model", "shared-model"] },
+    beta: { baseUrl: baseUrlFor("beta"), models: ["override/v2", "unique-fast", "shared-model"] },
   });
-
-  runtime.registerProvider("alpha", {
-    baseUrl: baseUrlFor("alpha"),
-    apiKey: "alpha-key",
-    api: "openai-completions",
-    models: [modelDef("main-model"), modelDef("def-model"), modelDef("shared-model")],
-  });
-  runtime.registerProvider("beta", {
-    baseUrl: baseUrlFor("beta"),
-    apiKey: "beta-key",
-    api: "openai-completions",
-    models: [modelDef("override/v2"), modelDef("unique-fast"), modelDef("shared-model")],
-  });
-  await runtime.refresh({ allowNetwork: false });
-  return new ModelRegistry(runtime);
-}
-
-async function waitFor<T>(fn: () => T | undefined | null | false, label: string, timeoutMs = 15_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const v = fn();
-    if (v) return v;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`等待超时：${label}`);
 }
 
 describe("bearbot-subagent model resolution", () => {
@@ -239,7 +147,7 @@ describe("bearbot-subagent model resolution", () => {
     const registry = await createMultiModelRegistry(server.baseUrlFor);
     const mainModel = registry.find("alpha", "main-model")!;
 
-    const root = makeTempDir("bearbot-subagent-model-");
+    const root = scope.tempDir("bearbot-subagent-model-");
     const workspace = join(root, "ws");
     const agentDir = join(root, "agent");
     mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
@@ -258,113 +166,27 @@ describe("bearbot-subagent model resolution", () => {
       ].join("\n"),
     );
 
-    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-    const prevWorkspace = process.env.BEARBOT_WORKSPACE_DIR;
-    const prevSocket = process.env.BEARBOT_AGENT_SOCKET;
-    const prevTrial = process.env.BEARBOT_TRIAL;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    process.env.BEARBOT_WORKSPACE_DIR = workspace;
-    process.env.BEARBOT_AGENT_SOCKET = "";
-    process.env.BEARBOT_TRIAL = "0";
-    cleanups.push(() => {
-      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-      if (prevWorkspace === undefined) delete process.env.BEARBOT_WORKSPACE_DIR; else process.env.BEARBOT_WORKSPACE_DIR = prevWorkspace;
-      if (prevSocket === undefined) delete process.env.BEARBOT_AGENT_SOCKET; else process.env.BEARBOT_AGENT_SOCKET = prevSocket;
-      if (prevTrial === undefined) delete process.env.BEARBOT_TRIAL; else process.env.BEARBOT_TRIAL = prevTrial;
+    scope.setEnvs({
+      PI_CODING_AGENT_DIR: agentDir,
+      BEARBOT_WORKSPACE_DIR: workspace,
+      BEARBOT_AGENT_SOCKET: "",
+      BEARBOT_TRIAL: "0",
     });
 
-    const prompts: PromptRequest[] = [];
-    const turnListeners: Array<(t: TurnInfo) => void> = [];
     const tools = new Map<string, ToolDefinition>();
-
-    const harnessExt = (pi: ExtensionAPI): void => {
-      pi.events.on(BEARBOT_CONNECT_EVENT, (raw: unknown) => {
-        const req = raw as BearbotConnectRequest;
-        const api: BearbotApi = {
-          apiVersion: 1,
-          workspace: { dir: workspace },
-          trial: false,
-          onMessage: () => () => {},
-          onTurnStart: (cb: (t: TurnInfo) => void) => { turnListeners.push(cb); return () => {}; },
-          onTurnEnd: () => () => {},
-          onBindingsChange: () => () => {},
-          onAction: () => () => {},
-          use: () => () => {},
-          useOutbound: () => () => {},
-          prompt: async (p: PromptRequest) => { prompts.push(p); },
-          post: async () => ({ ref: "test|1", held: false }),
-          edit: async () => {},
-          delete: async () => {},
-          react: async () => {},
-          history: async () => [],
-          user: async () => null,
-          avatar: async () => null,
-          bindings: () => [],
-          isAdmin: () => true,
-          diagnostic: () => {},
-        };
-        req.resolve(api);
-      });
-      pi.events.on(BEARBOT_CLASSIFIER_CONNECT_EVENT, (raw: unknown) => {
-        const req = raw as ClassifierConnectRequest;
-        const api: ClassifierRuntimeApi = {
-          apiVersion: 1,
-          isEnabled: () => false,
-          captureCurrentContext: () => ({ role: "admin", sourceTurnId: "t-1", messages: [], rules: { kind: "none" } }),
-          checkSubagentToolCall: async () => undefined,
-        };
-        req.resolve(api);
-      });
-    };
-
-    const captureTools = (factory: (pi: ExtensionAPI) => void) => (pi: ExtensionAPI) => {
-      const orig = pi.registerTool.bind(pi);
-      pi.registerTool = ((def: ToolDefinition) => {
-        tools.set(def.name, def);
-        return orig(def);
-      }) as ExtensionAPI["registerTool"];
-      return factory(pi);
-    };
-
-    const loader = new DefaultResourceLoader({
+    const harness = createBearbotHarness({ workspace, classifier: "disabled" });
+    const { session } = await startExtensionSession({
       cwd: workspace,
       agentDir,
       extensionFactories: [
-        { name: "harness", factory: harnessExt },
-        { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
+        { name: "harness", factory: harness.factory },
+        { name: "bearbot-subagent", factory: captureTools(tools, bearbotSubagent) },
       ],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
+      scope,
     });
-    await loader.reload();
-
-    const { session } = await createAgentSession({
-      cwd: workspace,
-      agentDir,
-      resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(),
-    });
-    cleanups.push(() => session.dispose());
-    await session.bindExtensions({});
-    for (const cb of turnListeners) cb({ origin: "telegram:-10088", role: "admin", senders: [], messages: [] });
-
-    const callTool = async (name: string, params: Record<string, unknown>): Promise<AgentToolResult<unknown>> => {
-      const tool = tools.get(name)!;
-      const ctx = {
-        cwd: workspace,
-        model: mainModel,
-        modelRegistry: registry,
-        thinkingLevel: "off",
-        tools: [],
-        sessionManager: {
-          getSessionId: () => session.sessionManager.getSessionId(),
-          getSessionFile: () => session.sessionManager.getSessionFile(),
-        },
-      } as unknown as ExtensionToolContext;
-      return await tool.execute("tc-1", params, undefined, undefined, ctx);
-    };
+    harness.triggerTurnStart({ origin: "telegram:-10088", role: "admin", senders: [], messages: [] });
+    const prompts = harness.prompts;
+    const { callTool } = createToolCaller({ tools, cwd: workspace, session, model: mainModel, modelRegistry: registry });
 
     // 1) subagent_list 展示定义模型。
     const listRes = await callTool("subagent_list", {});

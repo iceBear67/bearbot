@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
-import { request } from "node:http";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type ExtensionAPI, formatSize, truncateHead, truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
 import { Value } from "typebox/value";
+import { unixHttpRequest } from "../shared/daemon-socket.ts";
+import { textToolResult } from "../shared/runtime-utils.ts";
 
 const recoveryRules = readFileSync(new URL("./prompt/recovery.md", import.meta.url), "utf8");
 const DEFAULT_LOG_LINES = 200;
@@ -26,22 +27,8 @@ const requireEnv = (name: string): string => {
 async function callDaemon<T extends TSchema>(
 	socketPath: string, method: "GET" | "POST", path: string, body: object | undefined, signal: AbortSignal | undefined, schema: T,
 ): Promise<Static<T>> {
-	const payload = body === undefined ? undefined : JSON.stringify(body);
-	const reply = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-		const headers = payload === undefined ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) };
-		const req = request({ socketPath, method, path, headers, signal }, (res) => {
-			(async () => {
-				res.setEncoding("utf8");
-				let text = "";
-				for await (const chunk of res) text += chunk;
-				if (res.statusCode === undefined) reject(new Error(`agent.sock 对 ${method} ${path} 的响应没有状态码`));
-				else resolve({ status: res.statusCode, body: text });
-			})().catch(reject);
-		});
-		req.on("error", reject);
-		if (payload !== undefined) req.write(payload);
-		req.end();
-	});
+	const reply = await unixHttpRequest({ socketPath, method, path, body, signal });
+	if (reply.status === undefined) throw new Error(`agent.sock 对 ${method} ${path} 的响应没有状态码`);
 	let parsed: unknown;
 	try { parsed = JSON.parse(reply.body); }
 	catch (cause) { throw new Error(`daemon 对 ${method} ${path} 的响应（HTTP ${reply.status}）不是 JSON：${reply.body}`, { cause }); }
@@ -51,8 +38,6 @@ async function callDaemon<T extends TSchema>(
 	if (!Value.Check(schema, parsed)) throw new Error(`daemon 对 ${method} ${path} 的响应不符合约定：${reply.body}`);
 	return parsed;
 }
-
-const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: undefined });
 
 function limitOutput(text: string, whereComplete?: string): string {
 	const opts = { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES };
@@ -72,7 +57,7 @@ export default function bearbotRecovery(pi: ExtensionAPI): void {
 	const add = <T extends TSchema>(
 		name: string, label: string, description: string, promptSnippet: string, parameters: T,
 		execute: (params: Static<T>, signal: AbortSignal | undefined) => Promise<string>,
-	) => pi.registerTool({ name, label, description, promptSnippet, parameters, execute: async (_id, params, signal) => textResult(await execute(params, signal)) });
+	) => pi.registerTool({ name, label, description, promptSnippet, parameters, execute: async (_id, params, signal) => textToolResult(await execute(params, signal)) });
 
 	add(
 		"recovery_logs", "recovery logs",

@@ -22,22 +22,19 @@ const (
 )
 
 func parseContentEncoding(header http.Header) (contentCoding, bool) {
-	var values []string
+	var single string
 	for _, v := range header.Values("Content-Encoding") {
-		for _, part := range strings.Split(v, ",") {
+		for part := range strings.SplitSeq(v, ",") {
 			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
-				values = append(values, t)
+				if single != "" {
+					return 0, false
+				}
+				single = t
 			}
 		}
 	}
-	if len(values) == 0 {
-		return codingIdentity, true
-	}
-	if len(values) != 1 {
-		return 0, false
-	}
-	switch values[0] {
-	case "identity":
+	switch single {
+	case "", "identity":
 		return codingIdentity, true
 	case "gzip":
 		return codingGzip, true

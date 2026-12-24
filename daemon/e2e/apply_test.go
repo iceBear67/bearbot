@@ -65,8 +65,7 @@ type checkReport struct {
 func TestCheckAndApply(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.waitFor("last-good at init", 30*time.Second, func() bool {
 		info, _ := b.agentStatus()
 		return info.LastGood != nil && *info.LastGood == "init"

@@ -172,13 +172,6 @@ func runBuffer(src []byte, makeWriter func(io.Writer) (flushWriter, error)) ([]b
 	return buf.Bytes(), nil
 }
 
-func runStream(w flushWriter, src io.Reader, bufSize int) error {
-	if _, err := io.CopyBuffer(w, src, make([]byte, bufSize)); err != nil {
-		return err
-	}
-	return w.Flush()
-}
-
 type ReplacePair struct {
 	Dummy string
 	Value []byte
@@ -187,13 +180,6 @@ type ReplacePair struct {
 
 // StreamReplacer retains at most the longest token length minus one byte between writes.
 type StreamReplacer struct{ *streamScanner }
-
-func (r *StreamReplacer) Replaced() *ReplacedSet {
-	if r == nil || r.streamScanner == nil {
-		return nil
-	}
-	return r.rec
-}
 
 func resolvePair(snap *Snapshot, pair ReplacePair) (*compiledCredential, error) {
 	if pair.snap != nil && pair.snap != snap {
@@ -255,14 +241,6 @@ func (m *Matcher) ReplaceBytes(src []byte, pairs []ReplacePair, replaced *Replac
 
 func ReplaceBytes(src []byte, pairs []ReplacePair, replaced *ReplacedSet) ([]byte, error) {
 	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return NewStreamReplacer(dst, pairs, replaced) })
-}
-
-func ReplaceStream(dst io.Writer, src io.Reader, pairs []ReplacePair, replaced *ReplacedSet) error {
-	r, err := NewStreamReplacer(dst, pairs, replaced)
-	if err != nil {
-		return err
-	}
-	return runStream(r, src, defaultChunkSize)
 }
 
 type basicPattern struct{ sent, dummy string }
@@ -455,10 +433,6 @@ type Cleaner struct {
 	syncedVersion uint64
 }
 
-func NewCleaner(dst io.Writer, replaced *ReplacedSet) (*Cleaner, error) {
-	return NewCleanerWithPotential(dst, replaced, nil)
-}
-
 func NewCleanerWithPotential(dst io.Writer, replaced, potential *ReplacedSet) (*Cleaner, error) {
 	if dst == nil {
 		return nil, errors.New("响应清洗的输出不能为空")
@@ -505,13 +479,5 @@ func (c *Cleaner) Flush() error {
 func (c *Cleaner) BufferSize() int { return c.bufferSize }
 
 func CleanBytes(src []byte, replaced *ReplacedSet) ([]byte, error) {
-	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return NewCleaner(dst, replaced) })
-}
-
-func CleanStream(dst io.Writer, src io.Reader, replaced *ReplacedSet) error {
-	c, err := NewCleaner(dst, replaced)
-	if err != nil {
-		return err
-	}
-	return runStream(c, src, c.BufferSize())
+	return runBuffer(src, func(dst io.Writer) (flushWriter, error) { return NewCleanerWithPotential(dst, replaced, nil) })
 }

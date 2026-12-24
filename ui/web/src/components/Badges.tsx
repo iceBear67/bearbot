@@ -1,43 +1,22 @@
 import React from "react";
 
+const tone = (cls: string, keys: string[]): Record<string, string> =>
+  Object.fromEntries(keys.map((k) => [k, cls]));
+
 const STATE_STYLES: Record<string, string> = {
-  running: "bg-md-info-container text-md-on-info-container",
-  connected: "bg-md-success-container text-md-on-success-container",
-  ready: "bg-md-success-container text-md-on-success-container",
-  closed: "bg-md-success-container text-md-on-success-container",
-  allow: "bg-md-success-container text-md-on-success-container",
-  completed: "bg-md-success-container text-md-on-success-container",
-
-  idle: "bg-md-surface-container-highest text-md-on-surface-variant",
-  disabled: "bg-md-surface-container-highest text-md-on-surface-variant",
-
-  starting: "bg-md-info-container text-md-on-info-container",
-  connecting: "bg-md-info-container text-md-on-info-container",
-  responding: "bg-md-info-container text-md-on-info-container",
-  resuming: "bg-md-info-container text-md-on-info-container",
-
-  thinking: "bg-md-tertiary-container text-md-on-tertiary-container",
-  compacting: "bg-md-tertiary-container text-md-on-tertiary-container",
-
-  tool_running: "bg-md-warning-container text-md-on-warning-container",
-  draining: "bg-md-warning-container text-md-on-warning-container",
-  restarting: "bg-md-warning-container text-md-on-warning-container",
-  probation: "bg-md-warning-container text-md-on-warning-container",
-  repairing: "bg-md-warning-container text-md-on-warning-container",
-  rolling_back: "bg-md-warning-container text-md-on-warning-container",
-  timed_out: "bg-md-warning-container text-md-on-warning-container",
-
-  maintenance: "bg-md-error-container text-md-on-error-container",
-  incident: "bg-md-error-container text-md-on-error-container",
-  error: "bg-md-error-container text-md-on-error-container",
-  failed: "bg-md-error-container text-md-on-error-container",
-  deny: "bg-md-error-container text-md-on-error-container",
-  stopped: "bg-md-error-container text-md-on-error-container",
-  cancelled: "bg-md-error-container text-md-on-error-container",
-  disconnected: "bg-md-error-container text-md-on-error-container",
+  ...tone("bg-md-success-container text-md-on-success-container", ["connected", "ready", "closed", "allow", "completed"]),
+  ...tone("bg-md-surface-container-highest text-md-on-surface-variant", ["idle", "disabled"]),
+  ...tone("bg-md-info-container text-md-on-info-container", ["running", "starting", "connecting", "responding", "resuming"]),
+  ...tone("bg-md-tertiary-container text-md-on-tertiary-container", ["thinking", "compacting"]),
+  ...tone("bg-md-warning-container text-md-on-warning-container", [
+    "tool_running", "draining", "restarting", "probation", "repairing", "rolling_back", "timed_out",
+  ]),
+  ...tone("bg-md-error-container text-md-on-error-container", [
+    "maintenance", "incident", "error", "failed", "deny", "stopped", "cancelled", "disconnected",
+  ]),
 };
 
-const STATE_LABELS: Record<string, string> = {
+export const STATE_LABELS: Record<string, string> = {
   running: "运行中",
   starting: "启动中",
   draining: "排空中",

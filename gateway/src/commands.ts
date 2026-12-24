@@ -10,7 +10,7 @@ import type { Outbound } from "./outbound.ts";
 import { GatewayQQAdapter, GatewaySlackAdapter, type Platforms } from "./platforms.ts";
 import { CONSOLE_CHANNEL, CONSOLE_OPERATOR, type BindingRow, type Repo } from "./repo.ts";
 import { RpcError } from "./rpc.ts";
-import { localDateTime } from "./time.ts";
+import { localDateTime, raceTimeout } from "./time.ts";
 import type { Interrupt, PlatformStatus, ReplyMode, StatusInfo, Trigger } from "./types.ts";
 
 export interface DaemonClient {
@@ -128,6 +128,10 @@ function oneOf<T extends string>(key: string, value: string, allowed: readonly T
   return value as T;
 }
 
+function rejectExtra(args: readonly string[], allowed = 0): void {
+  if (args.length > allowed) throw new CommandError(`多余的参数：${args.slice(allowed).join(" ")}`);
+}
+
 const describeBinding = (b: BindingRow): string =>
   `trigger=${b.trigger}${b.trigger === "prefix" ? `，prefix=${b.prefix}` : ""}，reply=${b.replyMode}，interrupt=${b.interrupt}`;
 
@@ -200,13 +204,10 @@ export class Commands {
     if (sub !== "compact" && sub !== "repair" && p.repeated !== null) {
       throw new CommandError(`参数 --${p.repeated} 只能给一次`);
     }
-    const noExtra = (allowed: number): void => {
-      if (rest.length > allowed) throw new CommandError(`多余的参数：${rest.slice(allowed).join(" ")}`);
-    };
     const check = (allowed?: number): void => {
       const bad = Object.keys(p.options)[0] ?? p.missing;
       if (bad != null) throw new CommandError(`/bb ${sub} 不接受参数 --${bad}`);
-      if (allowed !== undefined) noExtra(allowed);
+      if (allowed !== undefined) rejectExtra(rest, allowed);
     };
 
     if (sub === undefined || sub === "help") return HELP_TEXT;
@@ -220,7 +221,7 @@ export class Commands {
         check(0);
         return this.here(ctx);
       case "attach":
-        noExtra(0);
+        rejectExtra(rest);
         return this.attach(ctx, p.options, p.missing);
       case "detach":
         check(1);
@@ -289,14 +290,7 @@ export class Commands {
     if (trigger === "prefix" && !prefix) throw new CommandError("trigger 为 prefix 时需要用 --prefix 指定前缀");
     let channelName = ctx.channelName ?? existing?.channelName ?? null;
     if (channelName === null && (ctx.adapter instanceof GatewayQQAdapter || ctx.adapter instanceof GatewaySlackAdapter)) {
-      let timer: NodeJS.Timeout | undefined;
-      channelName = await Promise.race([
-        ctx.adapter.refreshChannelName(ctx.threadId),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), 3000);
-          timer.unref();
-        }),
-      ]).finally(() => clearTimeout(timer));
+      channelName = await raceTimeout(ctx.adapter.refreshChannelName(ctx.threadId), 3000, () => null);
     }
     repo.putBinding({
       channelId: ctx.channelId,
@@ -383,12 +377,12 @@ export class Commands {
   private async snapshot(rest: string[]): Promise<string> {
     const [action, ref, ref2, ...extra] = rest;
     if (action === "list") {
-      if (rest.length > 1) throw new CommandError(`多余的参数：${rest.slice(1).join(" ")}`);
+      rejectExtra(rest, 1);
       return this.daemonText("snapshot.list", {});
     }
     if (action === "diff") {
       if (ref === undefined) throw new CommandError("用法：/bb snapshot diff <引用> [引用]");
-      if (extra.length > 0) throw new CommandError(`多余的参数：${extra.join(" ")}`);
+      rejectExtra(extra);
       return this.daemonText("snapshot.diff", ref2 === undefined ? { ref } : { ref, ref2 });
     }
     throw new CommandError("用法：/bb snapshot list 或 /bb snapshot diff <引用> [引用]");
@@ -397,10 +391,10 @@ export class Commands {
   private admin(ctx: CommandContext, rest: string[]): string {
     const { repo, notifier } = this.deps;
     const [action, target, ...extra] = rest;
-    if (extra.length > 0) throw new CommandError(`多余的参数：${extra.join(" ")}`);
+    rejectExtra(extra);
     switch (action) {
       case "list": {
-        if (target !== undefined) throw new CommandError(`多余的参数：${target}`);
+        rejectExtra(rest, 1);
         const rows = repo.adminInfos().map((a) => {
           const name = a.displayName ? `（${a.displayName}）` : "";
           return a.builtin
@@ -438,7 +432,7 @@ export class Commands {
     const [action, ...patterns] = rest;
     switch (action) {
       case "status": {
-        if (patterns.length > 0) throw new CommandError(`多余的参数：${patterns.join(" ")}`);
+        rejectExtra(patterns);
         const info = repo.classifier();
         const setting = repo.classifierSetting();
         const source = setting
@@ -453,7 +447,7 @@ export class Commands {
       }
       case "on":
       case "off":
-        if (patterns.length > 0) throw new CommandError(`多余的参数：${patterns.join(" ")}`);
+        rejectExtra(patterns);
         repo.setClassifierEnabled(action === "on", ctx.sender.identity);
         notifier.classifierChanged();
         return action === "on" ? "classifier 已开启" : "classifier 已关闭";

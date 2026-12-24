@@ -1,27 +1,15 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { parseConfig } from "../src/config.ts";
-import { openDb, type Db } from "../src/db/index.ts";
 import { createLogger, toChatLogger } from "../src/log.ts";
-import { MessageLog } from "../src/message-log.ts";
 import { Platforms } from "../src/platforms.ts";
 import { qqAvatarUrl, UserProfiles } from "../src/profiles.ts";
 import type { InboundPayload } from "../src/types.ts";
+import { createInProcessGateway, makeTestConfig, PNG, type InProcessGateway } from "./helpers.ts";
 
-const PNG = Buffer.from(
-  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082",
-  "hex",
-);
-
-let root: string;
-let db: Db;
-let log: MessageLog;
-let platforms: Platforms;
-let profiles: UserProfiles;
+let gw: InProcessGateway;
 let server: Server;
-let apiBase = "";
 const calls: string[] = [];
 const chats: Record<string, unknown> = {};
 
@@ -32,47 +20,24 @@ beforeAll(async () => {
   if (address === null || typeof address === "string") {
     throw new Error("fake Bot API did not bind");
   }
-  apiBase = `http://127.0.0.1:${address.port}`;
-  process.env.TELEGRAM_API_BASE_URL = apiBase;
-
-  root = mkdtempSync("/tmp/bbprof");
-  mkdirSync(join(root, "ws"));
-  const cfg = parseConfig(
-    "profiles",
-    JSON.stringify({
-      logLevel: "error",
-      userName: "bearbot",
-      gatewaySocket: join(root, "gw.sock"),
-      ctlSocket: join(root, "ctl.sock"),
-      socketGroupGid: process.getgid!(),
-      database: join(root, "gateway.db"),
-      consoleFilesDir: join(root, "console-files"),
-      workspaceDir: join(root, "ws"),
-      tokenTtlMs: 600000,
-      replayWindowMs: 600000,
-      messageRetentionMs: 2592000000,
-      attachmentTimeoutMs: 60000,
-      imageMaxBytes: 5242880,
-      maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
-      classifierEnabledDefault: true,
+  process.env.TELEGRAM_API_BASE_URL = `http://127.0.0.1:${address.port}`;
+  gw = await createInProcessGateway({
+    prefix: "/tmp/bbprof",
+    name: "profiles",
+    running: false,
+    withChat: false,
+    config: {
       platforms: {
         telegram: { botToken: "123456:offline-test-token" },
         qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true },
       },
-    }),
-  );
-  const logger = createLogger("silent");
-  db = openDb(cfg.database);
-  log = new MessageLog(db);
-  platforms = new Platforms(cfg, logger, toChatLogger(logger));
-  profiles = new UserProfiles({ cfg, platforms, log, logger });
+    },
+  });
 });
 
 afterAll(async () => {
-  await platforms.stopReceiving();
-  db.$client.close();
+  await gw.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  rmSync(root, { recursive: true, force: true });
   delete process.env.TELEGRAM_API_BASE_URL;
 });
 
@@ -126,13 +91,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
 test("telegram: the profile comes from getChat, the avatar from getUserProfilePhotos", async () => {
   chats["123"] = { id: 123, type: "private", first_name: "Alice", last_name: "Chen", username: "alice" };
-  const info = await profiles.info("telegram:123");
+  const info = await gw.profiles.info("telegram:123");
   expect(info).toEqual({ identity: "telegram:123", userId: "123", fullName: "Alice Chen", userName: "alice", isBot: false });
 
-  const avatar = await profiles.avatar("telegram:123");
+  const avatar = await gw.profiles.avatar("telegram:123");
   expect(avatar).toMatchObject({ identity: "telegram:123", mimeType: "image/png", size: PNG.length });
   expect(avatar!.path).toMatch(/^inbox\/\d{4}-\d{2}-\d{2}\/telegram:123-avatar\.png$/);
-  expect(readFileSync(join(root, "ws", avatar!.path)).equals(PNG)).toBe(true);
+  expect(readFileSync(join(gw.root, "ws", avatar!.path)).equals(PNG)).toBe(true);
   expect(calls).toContain(`/bot123456:offline-test-token/getUserProfilePhotos`);
   expect(calls).toContain("file body");
 });
@@ -145,16 +110,16 @@ test("telegram: telegram:chat:<id> is a group, its avatar is the chat photo", as
     username: "test_group",
     photo: { small_file_id: "s", big_file_id: "b" },
   };
-  const info = await profiles.info("telegram:chat:-100123");
+  const info = await gw.profiles.info("telegram:chat:-100123");
   expect(info).toEqual({ identity: "telegram:chat:-100123", userId: "-100123", fullName: "测试群", userName: "test_group", isBot: false });
 
-  const avatar = await profiles.avatar("telegram:chat:-100123");
+  const avatar = await gw.profiles.avatar("telegram:chat:-100123");
   expect(avatar).toMatchObject({ identity: "telegram:chat:-100123", mimeType: "image/png", size: PNG.length });
 });
 
 test("telegram: a user without a profile photo gets null, even when getChat has the chat photo", async () => {
   chats["456"] = { id: 456, type: "private", first_name: "Bob", photo: { small_file_id: "s", big_file_id: "b" } };
-  expect(await profiles.avatar("telegram:456")).toBeNull();
+  expect(await gw.profiles.avatar("telegram:456")).toBeNull();
 });
 
 test("telegram: a chat the bot does not know falls back to the name in message_log", async () => {
@@ -172,10 +137,10 @@ test("telegram: a chat the bot does not know falls back to the name in message_l
     attachments: [],
     trigger: true,
   };
-  log.insertInbound({ kind: "message", threadId: payload.thread, channelId: "telegram:-100999", messageId: payload.id, payload, createdAt: Date.now(), quoteId: null });
+  gw.log.insertInbound({ kind: "message", threadId: payload.thread, channelId: "telegram:-100999", messageId: payload.id, payload, createdAt: Date.now(), quoteId: null });
 
-  expect(await profiles.info("telegram:999")).toEqual({ identity: "telegram:999", userId: "999", fullName: "Bob", userName: "Bob", isBot: false });
-  expect(await profiles.avatar("telegram:999")).toBeNull();
+  expect(await gw.profiles.info("telegram:999")).toEqual({ identity: "telegram:999", userId: "999", fullName: "Bob", userName: "Bob", isBot: false });
+  expect(await gw.profiles.avatar("telegram:999")).toBeNull();
 });
 
 test("qq: no profile interface, message_log gives the name; the avatar URL is the qlogo workaround", async () => {
@@ -193,9 +158,9 @@ test("qq: no profile interface, message_log gives the name; the avatar URL is th
     attachments: [],
     trigger: true,
   };
-  log.insertInbound({ kind: "message", threadId: payload.thread, channelId: "qq:group/G1", messageId: payload.id, payload, createdAt: Date.now(), quoteId: null });
+  gw.log.insertInbound({ kind: "message", threadId: payload.thread, channelId: "qq:group/G1", messageId: payload.id, payload, createdAt: Date.now(), quoteId: null });
 
-  expect(await profiles.info("qq:MEMBER_OPENID")).toEqual({
+  expect(await gw.profiles.info("qq:MEMBER_OPENID")).toEqual({
     identity: "qq:MEMBER_OPENID",
     userId: "MEMBER_OPENID",
     fullName: "小明",
@@ -206,31 +171,15 @@ test("qq: no profile interface, message_log gives the name; the avatar URL is th
 });
 
 test("console: the builtin admin has no platform lookup and no avatar", async () => {
-  const cfg = parseConfig(
-    "profiles-console",
-    JSON.stringify({
-      logLevel: "error",
-      userName: "bearbot",
-      gatewaySocket: join(root, "gw2.sock"),
-      ctlSocket: join(root, "ctl2.sock"),
-      socketGroupGid: process.getgid!(),
-      database: join(root, "gateway2.db"),
-      consoleFilesDir: join(root, "console-files"),
-      workspaceDir: join(root, "ws"),
-      tokenTtlMs: 600000,
-      replayWindowMs: 600000,
-      messageRetentionMs: 2592000000,
-      attachmentTimeoutMs: 60000,
-      imageMaxBytes: 5242880,
-      maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
-      classifierEnabledDefault: true,
-      platforms: {},
-      console: { inputFd: 3, outputFd: 4 },
-    }),
-  );
+  const cfg = makeTestConfig(gw.root, "profiles-console", {
+    gatewaySocket: join(gw.root, "gw2.sock"),
+    ctlSocket: join(gw.root, "ctl2.sock"),
+    database: join(gw.root, "gateway2.db"),
+    console: { inputFd: 3, outputFd: 4 },
+  });
   const logger = createLogger("silent");
   const consolePlatforms = new Platforms(cfg, logger, toChatLogger(logger));
-  const consoleProfiles = new UserProfiles({ cfg, platforms: consolePlatforms, log, logger });
+  const consoleProfiles = new UserProfiles({ cfg, platforms: consolePlatforms, log: gw.log, logger });
   expect(await consoleProfiles.info("console:operator")).toEqual({
     identity: "console:operator",
     userId: "operator",

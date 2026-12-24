@@ -235,7 +235,7 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	rt.mu.Lock()
 	rt.manager = m
 	rt.mu.Unlock()
-	rt.endpoint = newControlEndpoint(nil, discardSlog(), rt.handleReady)
+	rt.endpoint = newControlEndpoint(nil, discardSlog())
 
 	var mu sync.Mutex
 	failUpdate := false
@@ -273,7 +273,7 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 			mu.Lock()
 			closedHosts = append(closedHosts, append([]string(nil), params.Hosts...))
 			mu.Unlock()
-			return AckResult{OK: true}, nil
+			return struct{}{}, nil
 		default:
 			return nil, &jsonrpc2.Error{Code: CodeMethodNotFound, Message: "not found"}
 		}
@@ -284,11 +284,11 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	defer daemonConn.Close()
 
 	rt.mu.Lock()
-	rt.active = &controlConn{conn: daemonConn, readyCh: make(chan struct{})}
+	rt.active = daemonConn
 	rt.ready = true
 	rt.mu.Unlock()
 
-	res, err := m.Add("cred1", "sec-1", []string{"a.example.test"}, nil, nil, false)
+	res, err := m.AddWithOptions("cred1", "sec-1", []string{"a.example.test"}, nil, nil, false, false)
 	if err != nil || !res.Synced {
 		t.Fatalf("Add cred1 = %+v, %v", res, err)
 	}
@@ -296,7 +296,7 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	mu.Lock()
 	failUpdate = true
 	mu.Unlock()
-	res, err = m.Update("cred1", []string{"b.example.test"}, nil, nil, false)
+	res, err = m.UpdateFieldsWithOptions("cred1", ptr([]string{"b.example.test"}), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Update cred1: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	failUpdate = false
 	mu.Unlock()
 
-	res, err = m.Add("cred2", "sec-2", []string{"a.example.test"}, nil, nil, false)
+	res, err = m.AddWithOptions("cred2", "sec-2", []string{"a.example.test"}, nil, nil, false, false)
 	if err != nil || !res.Synced {
 		t.Fatalf("Add cred2 = %+v, %v", res, err)
 	}
@@ -323,7 +323,7 @@ func TestRuntimeConfirmedSnapshotOnRemoveAfterSyncFailure(t *testing.T) {
 	blockUpdate = true
 	failUpdate = true
 	mu.Unlock()
-	res, err = m.Update("cred2", []string{"c.example.test"}, nil, nil, false)
+	res, err = m.UpdateFieldsWithOptions("cred2", ptr([]string{"c.example.test"}), nil, nil, nil, nil)
 	if err != nil || res.SyncErr == nil {
 		t.Fatalf("expected Update timeout, got %+v, %v", res, err)
 	}
@@ -378,7 +378,7 @@ func TestRuntimeClearHostsOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	rt.endpoint = newControlEndpoint(audit, discardSlog(), rt.handleReady)
+	rt.endpoint = newControlEndpoint(audit, discardSlog())
 	if err := audit.Report(testAuditEvents([]string{"offline.example.com"})); err != nil {
 		t.Fatal(err)
 	}

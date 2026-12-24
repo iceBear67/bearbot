@@ -178,6 +178,8 @@ func TestStoreFilePermissionChecks(t *testing.T) {
 	}
 }
 
+func ptr[T any](v T) *T { return &v }
+
 func TestStoreCRUDAndPersistence(t *testing.T) {
 	path := testDBPath(t, "vault.db")
 	store, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true})
@@ -185,7 +187,7 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	now1 := time.Unix(1700000000, 0).UTC()
-	v, err := store.Add("alpha", "s3cr3t", []string{"API.Example.com.", "example.com"}, []string{"/api/", "/"}, []string{"header:Authorization", "body"}, true, now1)
+	v, err := store.AddWithOptions("alpha", "s3cr3t", []string{"API.Example.com.", "example.com"}, []string{"/api/", "/"}, []string{"header:Authorization", "body"}, true, false, now1)
 	if err != nil {
 		t.Fatalf("Add alpha: %v", err)
 	}
@@ -193,7 +195,7 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 		t.Fatalf("version = %d, want 1", v)
 	}
 	now2 := time.Unix(1700000100, 0).UTC()
-	v, err = store.Add("beta", "b3ta", nil, nil, nil, false, now2)
+	v, err = store.AddWithOptions("beta", "b3ta", nil, nil, nil, false, false, now2)
 	if err != nil {
 		t.Fatalf("Add beta: %v", err)
 	}
@@ -229,7 +231,7 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 	}
 
 	now3 := time.Unix(1700000200, 0).UTC()
-	v, err = store.Update("alpha", nil, nil, nil, false, now3)
+	v, err = store.UpdateFieldsWithOptions("alpha", ptr([]string(nil)), ptr([]string(nil)), ptr([]string(nil)), ptr(false), nil, now3)
 	if err != nil {
 		t.Fatalf("Update alpha: %v", err)
 	}
@@ -334,63 +336,49 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 	}
 	defer store.Close()
 	now := time.Unix(1700000000, 0).UTC()
-	if v, err := store.Add("base", "secret", nil, nil, []string{"body"}, false, now); err != nil || v != 1 {
+	if v, err := store.AddWithOptions("base", "secret", nil, nil, []string{"body"}, false, false, now); err != nil || v != 1 {
 		t.Fatalf("Add base = %d, %v", v, err)
 	}
 	checkVersion := func(want int64) {
 		t.Helper()
-		got, err := store.Version()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != want {
-			t.Fatalf("version = %d, want %d", got, want)
+		if got, err := store.Version(); err != nil || got != want {
+			t.Fatalf("version = %d (err=%v), want %d", got, err, want)
 		}
 	}
 	checkVersion(1)
 
-	if _, err := store.Add("base", "other", nil, nil, nil, false, now); err == nil {
-		t.Fatal("duplicate name accepted")
+	for _, tc := range []struct {
+		name, secret         string
+		hosts, paths, places []string
+		desc                 string
+	}{
+		{"base", "other", nil, nil, nil, "duplicate name"},
+		{"badhost", "s", []string{"bad host"}, nil, nil, "bad host"},
+		{"badpath", "s", nil, []string{"api"}, nil, "bad path"},
+		{"badplace", "s", nil, nil, []string{"cookie"}, "bad placement"},
+		{"hdrnl", "line1\nline2", nil, nil, nil, "newline secret with empty placements"},
+		{"hdrnl2", "line1\rline2", nil, nil, []string{"header:X-Test"}, "CR secret with header placement"},
+		{"hdrnul", "a\x00b", nil, nil, []string{"header:*"}, "NUL secret with header:*"},
+	} {
+		if _, err := store.AddWithOptions(tc.name, tc.secret, tc.hosts, tc.paths, tc.places, false, false, now); err == nil {
+			t.Fatalf("%s accepted", tc.desc)
+		}
+		checkVersion(1)
 	}
-	checkVersion(1)
-	if _, err := store.Add("badhost", "s", []string{"bad host"}, nil, nil, false, now); err == nil {
-		t.Fatal("bad host accepted")
-	}
-	checkVersion(1)
-	if _, err := store.Add("badpath", "s", nil, []string{"api"}, nil, false, now); err == nil {
-		t.Fatal("bad path accepted")
-	}
-	checkVersion(1)
-	if _, err := store.Add("badplace", "s", nil, nil, []string{"cookie"}, false, now); err == nil {
-		t.Fatal("bad placement accepted")
-	}
-	checkVersion(1)
-	if _, err := store.Add("hdrnl", "line1\nline2", nil, nil, nil, false, now); err == nil {
-		t.Fatal("newline secret accepted with empty placements")
-	}
-	checkVersion(1)
-	if _, err := store.Add("hdrnl2", "line1\rline2", nil, nil, []string{"header:X-Test"}, false, now); err == nil {
-		t.Fatal("CR secret accepted with header placement")
-	}
-	checkVersion(1)
-	if _, err := store.Add("hdrnul", "a\x00b", nil, nil, []string{"header:*"}, false, now); err == nil {
-		t.Fatal("NUL secret accepted with header:*")
-	}
-	checkVersion(1)
 
-	v, err := store.Add("nl", "line1\nline2", nil, nil, []string{"body"}, false, now)
+	v, err := store.AddWithOptions("nl", "line1\nline2", nil, nil, []string{"body"}, false, false, now)
 	if err != nil || v != 2 {
 		t.Fatalf("Add nl = %d, %v", v, err)
 	}
-	if _, err := store.Update("nl", nil, nil, []string{"header:X-Test"}, false, now); err == nil {
+	if _, err := store.UpdateFieldsWithOptions("nl", nil, nil, ptr([]string{"header:X-Test"}), nil, nil, now); err == nil {
 		t.Fatal("Update allowed header placement with newline secret")
 	}
 	checkVersion(2)
-	if _, err := store.Update("nl", nil, nil, nil, false, now); err == nil {
+	if _, err := store.UpdateFieldsWithOptions("nl", nil, nil, ptr([]string(nil)), nil, nil, now); err == nil {
 		t.Fatal("Update to empty placements allowed header placement with newline secret")
 	}
 	checkVersion(2)
-	v, err = store.Update("nl", []string{"api.example.com"}, []string{"/v1"}, []string{"query:q"}, true, now)
+	v, err = store.UpdateFieldsWithOptions("nl", ptr([]string{"api.example.com"}), ptr([]string{"/v1"}), ptr([]string{"query:q"}), ptr(true), nil, now)
 	if err != nil || v != 3 {
 		t.Fatalf("Update nl = %d, %v", v, err)
 	}
@@ -407,7 +395,7 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 		t.Fatalf("nl secret not rotated: %q", nl.Secret)
 	}
 
-	v, err = store.Add("hdr", "safe", nil, nil, []string{"header:X-Test"}, false, now)
+	v, err = store.AddWithOptions("hdr", "safe", nil, nil, []string{"header:X-Test"}, false, false, now)
 	if err != nil || v != 5 {
 		t.Fatalf("Add hdr = %d, %v", v, err)
 	}
@@ -421,7 +409,7 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 		t.Fatalf("failed rotate changed secret to %q", hdr.Secret)
 	}
 
-	if _, err := store.Update("missing", nil, nil, nil, false, now); err == nil {
+	if _, err := store.UpdateFieldsWithOptions("missing", nil, nil, nil, nil, nil, now); err == nil {
 		t.Fatal("Update missing credential succeeded")
 	}
 	if _, err := store.Rotate("missing", "s", now); err == nil {
@@ -441,10 +429,10 @@ func TestStoreEmptyAndLongSecrets(t *testing.T) {
 	}
 	now := time.Unix(1700000000, 0).UTC()
 	longSecret := strings.Repeat("bbv1_long-secret-", 8000)
-	if v, err := store.Add("empty", "", nil, nil, nil, false, now); err != nil || v != 1 {
+	if v, err := store.AddWithOptions("empty", "", nil, nil, nil, false, false, now); err != nil || v != 1 {
 		t.Fatalf("Add empty secret = %d, %v", v, err)
 	}
-	if v, err := store.Add("long", longSecret, nil, nil, []string{"body"}, false, now); err != nil || v != 2 {
+	if v, err := store.AddWithOptions("long", longSecret, nil, nil, []string{"body"}, false, false, now); err != nil || v != 2 {
 		t.Fatalf("Add long secret = %d, %v", v, err)
 	}
 	snap, err := store.LoadSnapshot()
@@ -488,7 +476,7 @@ func TestStorePathWithSpacesAndURICharacters(t *testing.T) {
 		t.Fatalf("OpenStore special path: %v", err)
 	}
 	now := time.Unix(1700000000, 0).UTC()
-	if _, err := store.Add("a", "secret", nil, nil, nil, false, now); err != nil {
+	if _, err := store.AddWithOptions("a", "secret", nil, nil, nil, false, false, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

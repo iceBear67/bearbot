@@ -15,6 +15,7 @@ COPY package.json package-lock.json ./
 COPY gateway/package.json gateway/
 RUN npm ci
 COPY gateway/ gateway/
+COPY packages/ packages/
 RUN npm run build -w gateway \
  && npm prune --omit=dev
 
@@ -67,6 +68,7 @@ COPY --from=node-build /src/gateway/dist /opt/bearbot/gateway/dist
 COPY --from=node-build /src/gateway/package.json /opt/bearbot/gateway/package.json
 COPY --from=node-build /src/gateway/drizzle /opt/bearbot/gateway/drizzle
 COPY extensions/ /opt/bearbot/extensions/
+COPY packages/ /opt/bearbot/packages/
 COPY sdk/ /opt/bearbot/sdk/
 COPY skills/ /opt/bearbot/skills/
 COPY recovery-profile/ /opt/bearbot/recovery-profile/

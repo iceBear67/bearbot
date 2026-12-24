@@ -111,8 +111,8 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody any, o
 	return status, data, nil
 }
 
-func (c *Client) StreamEvents(ctx context.Context, onEvent func(Event), onOpen ...func()) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://bearbotd/ctl/v1/events", nil)
+func (c *Client) streamNDJSON(ctx context.Context, path string, maxLineBytes int, onOpen []func(), onLine func([]byte)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://bearbotd"+path, nil)
 	if err != nil {
 		return err
 	}
@@ -129,19 +129,22 @@ func (c *Client) StreamEvents(ctx context.Context, onEvent func(Event), onOpen .
 		fn()
 	}
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
 	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+		if line := bytes.TrimSpace(scanner.Bytes()); len(line) > 0 {
+			onLine(line)
 		}
-		var ev Event
-		if err := json.Unmarshal(line, &ev); err != nil {
-			continue
-		}
-		onEvent(ev)
 	}
 	return scanner.Err()
+}
+
+func (c *Client) StreamEvents(ctx context.Context, onEvent func(Event), onOpen ...func()) error {
+	return c.streamNDJSON(ctx, "/ctl/v1/events", 4*1024*1024, onOpen, func(line []byte) {
+		var ev Event
+		if json.Unmarshal(line, &ev) == nil {
+			onEvent(ev)
+		}
+	})
 }
 
 func (c *Client) StreamLog(ctx context.Context, target string, n int, onLine func(string)) error {
@@ -151,32 +154,39 @@ func (c *Client) StreamLog(ctx context.Context, target string, n int, onLine fun
 	} else {
 		q.Set("tail", "0")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://bearbotd/ctl/v1/logs/stream?"+q.Encode(), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.streamClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return &APIError{Status: resp.StatusCode, Body: body}
-	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	return c.streamNDJSON(ctx, "/ctl/v1/logs/stream?"+q.Encode(), 2*1024*1024, nil, func(line []byte) {
 		var rec struct {
 			Line *string `json:"line"`
 		}
 		if json.Unmarshal(line, &rec) == nil && rec.Line != nil {
 			onLine(*rec.Line)
 		}
+	})
+}
+
+// ReconnectLoop runs a blocking stream function with exponential backoff (500ms..10s)
+// until ctx is cancelled or onRetry returns false.
+func ReconnectLoop(ctx context.Context, resetAfter time.Duration, run func() error, onRetry func(backoff time.Duration, err error) bool) {
+	backoff := 500 * time.Millisecond
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := run()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) >= resetAfter {
+			backoff = 500 * time.Millisecond
+		}
+		if !onRetry(backoff, err) {
+			return
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		backoff = min(backoff*2, 10*time.Second)
 	}
-	return scanner.Err()
 }

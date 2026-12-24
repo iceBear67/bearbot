@@ -1,153 +1,41 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  type ExtensionAPI,
-  type ExtensionError,
-  type ExtensionFactory,
-  SessionManager,
-} from "@earendil-works/pi-coding-agent";
 import { afterAll, describe, expect, test } from "vitest";
-import {
-  BEARBOT_CONNECT_EVENT,
-  type BearbotApi,
-  type BearbotConnectRequest,
-  type PromptRequest,
-  type TurnInfo,
-} from "../../../sdk/index.ts";
 import bearbotIm from "../../bearbot-im/index.ts";
 import { agentEnv } from "../../bearbot-im/test/helpers.ts";
+import {
+  createBearbotHarness,
+  createTestScope,
+  startExtensionSession,
+  waitFor as waitUntil,
+} from "../../shared/test-helpers.ts";
 import bearbotTaskMonitor from "../index.ts";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
+afterAll(() => scope.cleanup());
 
-function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterAll(() => {
-  for (const dir of tempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-interface RecordedSession {
-  prompts: PromptRequest[];
-  diagnostics: { level: "error" | "warning"; message: string; detail?: string }[];
-  triggerTurnStart: (turn: TurnInfo) => void;
-  triggerTurnEnd: () => void;
-  session: Awaited<ReturnType<typeof createAgentSession>>["session"];
-  errors: ExtensionError[];
-}
-
-async function createTestSession(workspace: string, agentDir: string): Promise<RecordedSession> {
-  const prompts: PromptRequest[] = [];
-  const diagnostics: { level: "error" | "warning"; message: string; detail?: string }[] = [];
-  const turnStartListeners: ((turn: TurnInfo) => void)[] = [];
-  const turnEndListeners: ((turn: TurnInfo, result: { text: string; aborted: boolean; error?: string }) => void)[] = [];
-
-  const harness: ExtensionFactory = (pi: ExtensionAPI) => {
-    const api: BearbotApi = {
-      apiVersion: 1,
-      workspace: { dir: workspace },
-      trial: false,
-      onMessage: () => () => {},
-      onAction: () => () => {},
-      onTurnStart: (listener) => {
-        turnStartListeners.push(listener);
-        return () => {
-          const idx = turnStartListeners.indexOf(listener);
-          if (idx >= 0) turnStartListeners.splice(idx, 1);
-        };
-      },
-      onTurnEnd: (listener) => {
-        turnEndListeners.push(listener);
-        return () => {
-          const idx = turnEndListeners.indexOf(listener);
-          if (idx >= 0) turnEndListeners.splice(idx, 1);
-        };
-      },
-      onBindingsChange: () => () => {},
-      use: () => () => {},
-      useOutbound: () => () => {},
-      prompt: async (req) => {
-        prompts.push(req);
-      },
-      post: async () => ({ ref: "test|1", held: false }),
-      edit: async () => {},
-      delete: async () => {},
-      react: async () => {},
-      history: async () => [],
-      user: async () => null,
-      avatar: async () => null,
-      bindings: () => [],
-      isAdmin: () => false,
-      diagnostic: (entry) => {
-        diagnostics.push(entry);
-      },
-    };
-    pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
-      const req = data as BearbotConnectRequest;
-      req.resolve(api);
-    });
-  };
-
-  const loader = new DefaultResourceLoader({
+async function createTestSession(workspace: string, agentDir: string) {
+  const harness = createBearbotHarness({ workspace, isAdmin: () => false });
+  const { session, errors } = await startExtensionSession({
     cwd: workspace,
     agentDir,
     extensionFactories: [
-      { name: "harness", factory: harness },
+      { name: "harness", factory: harness.factory },
       { name: "bearbot-task-monitor", factory: bearbotTaskMonitor },
     ],
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
   });
-  await loader.reload();
-
-  const { session } = await createAgentSession({
-    cwd: workspace,
-    agentDir,
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
-  });
-  const errors: ExtensionError[] = [];
-  await session.bindExtensions({ onError: (err) => errors.push(err) });
-
-  return {
-    prompts,
-    diagnostics,
-    triggerTurnStart: (turn) => {
-      for (const fn of turnStartListeners) fn(turn);
-    },
-    triggerTurnEnd: () => {
-      const dummy: TurnInfo = { origin: "", role: "member", senders: [], messages: [] };
-      for (const fn of turnEndListeners) fn(dummy, { text: "", aborted: false });
-    },
-    session,
-    errors,
-  };
+  return { ...harness, session, errors };
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error("waitFor timed out");
+  await waitUntil(predicate, "waitFor timed out", timeoutMs);
 }
 
 function toolText(result: { content: { type: string; text?: string }[] }): string {
   return result.content.map((c) => c.text ?? "").join("\n");
 }
 
-function getTool(session: RecordedSession["session"], name: string) {
+function getTool(session: Awaited<ReturnType<typeof createTestSession>>["session"], name: string) {
   const tool = session.agent.state.tools.find((t) => t.name === name);
   if (!tool) throw new Error(`tool ${name} not registered`);
   return tool;
@@ -155,7 +43,7 @@ function getTool(session: RecordedSession["session"], name: string) {
 
 describe("bearbot-task-monitor", () => {
   test("loads cleanly alongside bearbot-im in trial mode and rejects task_run", async () => {
-    const root = makeTempDir("bbtm-trial-");
+    const root = scope.tempDir("bbtm-trial-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -165,27 +53,14 @@ describe("bearbot-task-monitor", () => {
     const prevTrial = process.env.BEARBOT_TRIAL;
     Object.assign(process.env, agentEnv(root, workspace, { BEARBOT_TRIAL: "1" }));
     try {
-      const loader = new DefaultResourceLoader({
+      const { session, errors } = await startExtensionSession({
         cwd: workspace,
         agentDir,
         extensionFactories: [
           { name: "bearbot-im", factory: bearbotIm },
           { name: "bearbot-task-monitor", factory: bearbotTaskMonitor },
         ],
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
       });
-      await loader.reload();
-      const { session } = await createAgentSession({
-        cwd: workspace,
-        agentDir,
-        resourceLoader: loader,
-        sessionManager: SessionManager.inMemory(),
-      });
-      const errors: ExtensionError[] = [];
-      await session.bindExtensions({ onError: (err) => errors.push(err) });
       expect(errors).toEqual([]);
       const names = session.agent.state.tools.map((t) => t.name);
       expect(names).toContain("task_run");
@@ -209,7 +84,7 @@ describe("bearbot-task-monitor", () => {
   });
 
   test("inherits admin role from the originating admin turn and preserves output/status", async () => {
-    const root = makeTempDir("bbtm-run-");
+    const root = scope.tempDir("bbtm-run-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -258,7 +133,7 @@ describe("bearbot-task-monitor", () => {
   });
 
   test("wakes agent with failed status on non-zero exit and timed_out on timeout", async () => {
-    const root = makeTempDir("bbtm-fail-");
+    const root = scope.tempDir("bbtm-fail-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -291,7 +166,7 @@ describe("bearbot-task-monitor", () => {
   });
 
   test("falls back to member role for member/system turns and when no turn is active", async () => {
-    const root = makeTempDir("bbtm-role-fallback-");
+    const root = scope.tempDir("bbtm-role-fallback-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -326,7 +201,7 @@ describe("bearbot-task-monitor", () => {
   });
 
   test("failure and timeout wake paths keep the role recorded at task creation", async () => {
-    const root = makeTempDir("bbtm-role-inherit-");
+    const root = scope.tempDir("bbtm-role-inherit-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
@@ -373,7 +248,7 @@ describe("bearbot-task-monitor", () => {
   });
 
   test("task_kill stops a running task without waking the agent", async () => {
-    const root = makeTempDir("bbtm-kill-");
+    const root = scope.tempDir("bbtm-kill-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });

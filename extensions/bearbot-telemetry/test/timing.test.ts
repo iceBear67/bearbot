@@ -9,6 +9,7 @@ import {
   tempDir,
   TEST_DIR as IM_TEST_DIR,
 } from "../../bearbot-im/test/helpers.ts";
+import { listenServer, startJsonHttpServer } from "../../shared/test-helpers.ts";
 import { parseSessionEvents } from "../../../ui/web/src/components/session/parseSession.ts";
 
 const TELEMETRY_EXTENSION_DIR = resolve(IM_TEST_DIR, "..", "..", "bearbot-telemetry");
@@ -16,25 +17,12 @@ const TELEMETRY_EXTENSION_DIR = resolve(IM_TEST_DIR, "..", "..", "bearbot-teleme
 afterAll(removeTempDirs);
 
 const runningProcs: RpcProcess[] = [];
-const runningServers: Server[] = [];
+const closeCallbacks: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   for (const proc of runningProcs.splice(0)) await proc.stop();
-  for (const srv of runningServers.splice(0)) {
-    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
-  }
+  for (const close of closeCallbacks.splice(0)) await close();
 });
-
-function listenServer(server: Server, target: string | number): Promise<void> {
-  return new Promise((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    if (typeof target === "string") {
-      server.listen(target, () => resolveListen());
-    } else {
-      server.listen(target, "127.0.0.1", () => resolveListen());
-    }
-  });
-}
 
 describe("bearbot-telemetry TTFT capture in real pi", () => {
   test("persists bearbot-telemetry:timing entry in session JSONL and parses into TTFT and decode TPS", async () => {
@@ -48,7 +36,7 @@ describe("bearbot-telemetry TTFT capture in real pi", () => {
     mkdirSync(join(root, "home"), { recursive: true });
 
     const agentSock = join(root, "agent.sock");
-    const sockServer = createHttpServer((req, res) => {
+    const sockServer: Server = createHttpServer((req, res) => {
       req.resume();
       req.on("end", () => {
         res.writeHead(200, { "content-type": "application/json" });
@@ -56,52 +44,44 @@ describe("bearbot-telemetry TTFT capture in real pi", () => {
       });
     });
     await listenServer(sockServer, agentSock);
-    runningServers.push(sockServer);
+    closeCallbacks.push(() => new Promise<void>((resolveClose) => sockServer.close(() => resolveClose())));
 
-    const llmServer = createHttpServer((req, res) => {
-      req.resume();
-      req.on("end", async () => {
-        // Simulate prefill latency before emitting the first token chunk.
-        await new Promise((r) => setTimeout(r, 80));
-        res.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        const chunk1 = {
-          id: "chatcmpl-1",
-          object: "chat.completion.chunk",
-          created: Math.floor(Date.now() / 1000),
-          model: "local-test",
-          choices: [{ index: 0, delta: { role: "assistant", content: "Hello" }, finish_reason: null }],
-        };
-        res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
-
-        await new Promise((r) => setTimeout(r, 80));
-        const chunk2 = {
-          id: "chatcmpl-1",
-          object: "chat.completion.chunk",
-          created: Math.floor(Date.now() / 1000),
-          model: "local-test",
-          choices: [{ index: 0, delta: { content: " world!" }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 12, completion_tokens: 20, total_tokens: 32 },
-        };
-        res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
+    const llmServer = await startJsonHttpServer(async (_req, res) => {
+      // Simulate prefill latency before emitting the first token chunk.
+      await new Promise((r) => setTimeout(r, 80));
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
       });
+      res.write(`data: ${JSON.stringify({
+        id: "chatcmpl-1",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "local-test",
+        choices: [{ index: 0, delta: { role: "assistant", content: "Hello" }, finish_reason: null }],
+      })}\n\n`);
+
+      await new Promise((r) => setTimeout(r, 80));
+      res.write(`data: ${JSON.stringify({
+        id: "chatcmpl-1",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "local-test",
+        choices: [{ index: 0, delta: { content: " world!" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 12, completion_tokens: 20, total_tokens: 32 },
+      })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
     });
-    await listenServer(llmServer, 0);
-    runningServers.push(llmServer);
-    const addr = llmServer.address();
-    if (!addr || typeof addr === "string") throw new Error("unexpected llmServer address");
+    closeCallbacks.push(llmServer.close);
 
     writeFileSync(
       join(agentDir, "models.json"),
       JSON.stringify({
         providers: {
           localtest: {
-            baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+            baseUrl: llmServer.baseUrl,
             api: "openai-completions",
             apiKey: "test-key",
             models: [{ id: "local-test" }],

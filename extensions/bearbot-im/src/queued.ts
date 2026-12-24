@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage } from "../../../sdk/index.ts";
+import { completeSingleTurn } from "../../shared/runtime-utils.ts";
 import { assistantText, renderObservedLine, SenderIdDisplay } from "./render.ts";
 
 
@@ -20,13 +21,13 @@ export async function summarizeQueued(
   timeoutMs: number,
 ): Promise<QueuedSummary> {
   if (!ctx.model) return { kind: "failed", error: "agent 当前没有选择模型" };
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const message = await ctx.modelRegistry.complete(
-    ctx.model,
-    { systemPrompt, messages: [{ role: "user", content: [{ type: "text", text: buildQueuedSummaryRequest(queued, refDate) }], timestamp: Date.now() }] },
-    { signal: timeout, maxTokens: 2048 },
-  );
-  if (timeout.aborted) return { kind: "failed", error: `模型超过 ${timeoutMs} 毫秒没有给出摘要` };
+  const { message, timedOut } = await completeSingleTurn(ctx.modelRegistry, ctx.model, {
+    systemPrompt,
+    text: buildQueuedSummaryRequest(queued, refDate),
+    timeoutMs,
+    options: { maxTokens: 2048 },
+  });
+  if (timedOut) return { kind: "failed", error: `模型超过 ${timeoutMs} 毫秒没有给出摘要` };
   if (message.stopReason === "error" || message.stopReason === "aborted") {
     return { kind: "failed", error: message.errorMessage ?? `模型调用以 ${message.stopReason} 结束` };
   }

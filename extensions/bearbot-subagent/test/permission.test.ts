@@ -1,45 +1,32 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  ModelRegistry,
-  ModelRuntime,
-  SessionManager,
-  type AgentToolResult,
-  type ExtensionAPI,
-  type ExtensionError,
-  type ExtensionFactory,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
-import {
-  BEARBOT_CONNECT_EVENT,
-  type BearbotApi,
-  type BearbotConnectRequest,
-  type PromptRequest,
-  type TurnInfo,
-} from "../../../sdk/index.ts";
 import { AgentClient, type ClassifierDecision } from "../../bearbot-im/src/agent-client.ts";
 import { Classifier } from "../../bearbot-im/src/classifier.ts";
 import { Diagnostics } from "../../bearbot-im/src/diagnostics.ts";
 import type { ClassifierSettings } from "../../bearbot-im/src/gateway-client.ts";
-import {
-  BEARBOT_CLASSIFIER_CONNECT_EVENT,
-  type ClassifierConnectRequest,
-  type ClassifierRuntimeApi,
-  type SubagentClassifierContext,
-} from "../../shared/classifier-bridge.ts";
+import type { ClassifierRuntimeApi, SubagentClassifierContext } from "../../shared/classifier-bridge.ts";
 import {
   SUBAGENT_CONNECT_EVENT,
   type SubagentConnectRequest,
   type SubagentRuntimeApi,
 } from "../../shared/subagent-bridge.ts";
 import { subagentSessionId } from "../../shared/subagent-session.ts";
+import {
+  captureTools,
+  createBearbotHarness,
+  createTestModelRegistry,
+  createTestScope,
+  createToolCaller,
+  startDecisionSocket,
+  startExtensionSession,
+  startJsonHttpServer,
+  waitFor,
+  writeOpenAISse,
+  writeOpenAITextSse,
+} from "../../shared/test-helpers.ts";
 import bearbotSubagent from "../index.ts";
 import type { SubagentDefinition } from "../src/definitions.ts";
 import { SubagentReporter } from "../src/report.ts";
@@ -47,44 +34,8 @@ import { readRunRecord, subagentSessionDir, writeRunRecord, type RunRecord } fro
 import { SubagentRun, type SubagentCompletion } from "../src/runner.ts";
 
 const MOCK_ACP_AGENT = fileURLToPath(new URL("./mock-acp-agent.mjs", import.meta.url));
-const dirs: string[] = [];
-const cleanups: Array<() => Promise<void> | void> = [];
-const savedEnv: Record<string, string | undefined> = {};
-
-const temp = (prefix = "bb-subagent-perm-"): string => {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  dirs.push(dir);
-  return dir;
-};
-
-const setEnv = (key: string, value: string | undefined): void => {
-  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
-  if (value === undefined) delete process.env[key];
-  else process.env[key] = value;
-};
-
-
-async function waitFor<T>(fn: () => T | undefined | null | false, label: string, timeoutMs = 6000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = fn();
-    if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`等待超时：${label}`);
-}
-
-afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) {
-    await fn();
-  }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  for (const key of Object.keys(savedEnv)) delete savedEnv[key];
-});
+const scope = createTestScope();
+afterEach(() => scope.cleanup());
 
 interface PlannedToolCall {
   id: string;
@@ -98,129 +49,52 @@ async function startScriptedOpenAIServer(plan: {
 }): Promise<{ baseUrl: string; toolResults: Array<{ toolCallId: string; content: string }> }> {
   let requests = 0;
   const toolResults: Array<{ toolCallId: string; content: string }> = [];
-
-  const sendSse = (res: ServerResponse, chunks: unknown[]): void => {
-    res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
-      connection: "close",
-    });
-    for (const chunk of chunks) {
-      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-    }
-    res.write("data: [DONE]\n\n");
-    res.end();
-  };
-
-  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const bodyChunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => bodyChunks.push(c));
-    req.on("end", () => {
-      const parsed = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as {
-        messages?: Array<{ role?: string; tool_call_id?: string; content?: unknown }>;
-      };
-      requests += 1;
-      const now = Math.floor(Date.now() / 1000);
-      if (requests === 1) {
-        const deltaCalls = plan.toolCalls.map((call, index) => ({
-          index,
-          id: call.id,
-          type: "function",
-          function: {
-            name: call.name,
-            arguments: JSON.stringify(call.arguments),
-          },
-        }));
-        sendSse(res, [
-          {
-            id: `chatcmpl-${requests}`,
-            object: "chat.completion.chunk",
-            created: now,
-            model: "local-test-model",
-            choices: [{ index: 0, delta: { role: "assistant", tool_calls: deltaCalls }, finish_reason: null }],
-          },
-          {
-            id: `chatcmpl-${requests}`,
-            object: "chat.completion.chunk",
-            created: now,
-            model: "local-test-model",
-            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-          },
-        ]);
-        return;
-      }
-
-      for (const msg of parsed.messages ?? []) {
-        if (msg.role === "tool" && typeof msg.tool_call_id === "string") {
-          const text = typeof msg.content === "string"
-            ? msg.content
-            : JSON.stringify(msg.content);
-          toolResults.push({ toolCallId: msg.tool_call_id, content: text });
-        }
-      }
-      sendSse(res, [
+  const server = await startJsonHttpServer((_req, res, body) => {
+    const parsed = JSON.parse(body) as { messages?: Array<{ role?: string; tool_call_id?: string; content?: unknown }> };
+    requests += 1;
+    const now = Math.floor(Date.now() / 1000);
+    if (requests === 1) {
+      const deltaCalls = plan.toolCalls.map((call, index) => ({
+        index,
+        id: call.id,
+        type: "function",
+        function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+      }));
+      writeOpenAISse(res, [
         {
           id: `chatcmpl-${requests}`,
           object: "chat.completion.chunk",
           created: now,
           model: "local-test-model",
-          choices: [{ index: 0, delta: { role: "assistant", content: "DONE" }, finish_reason: null }],
+          choices: [{ index: 0, delta: { role: "assistant", tool_calls: deltaCalls }, finish_reason: null }],
         },
         {
           id: `chatcmpl-${requests}`,
           object: "chat.completion.chunk",
           created: now,
           model: "local-test-model",
-          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
         },
       ]);
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  const port = (server.address() as AddressInfo).port;
-  return { baseUrl: `http://127.0.0.1:${port}/v1`, toolResults };
-}
-
-async function startDecisionSocket(sockPath: string): Promise<ClassifierDecision[]> {
-  const recorded: ClassifierDecision[] = [];
-  const server: Server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      if (req.method === "POST" && req.url === "/v1/classifier/decisions") {
-        recorded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as ClassifierDecision);
+      return;
+    }
+    for (const msg of parsed.messages ?? []) {
+      if (msg.role === "tool" && typeof msg.tool_call_id === "string") {
+        toolResults.push({
+          toolCallId: msg.tool_call_id,
+          content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+        });
       }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end("{}");
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  return recorded;
+    }
+    writeOpenAITextSse(res, `chatcmpl-${requests}`, "local-test-model", "DONE");
+  }, scope);
+  return { baseUrl: server.baseUrl, toolResults };
 }
 
 async function createLocalModel(baseUrl: string) {
-  const runtime = await ModelRuntime.create({ allowModelNetwork: false });
-  runtime.registerProvider("localtest", {
-    baseUrl,
-    apiKey: "test-key",
-    api: "openai-completions",
-    models: [
-      {
-        id: "local-test-model",
-        name: "Local Test Model",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32_000,
-        maxTokens: 2048,
-      },
-    ],
+  const modelRegistry = await createTestModelRegistry({
+    localtest: { baseUrl, apiKey: "test-key", models: ["local-test-model"] },
   });
-  await runtime.refresh({ allowNetwork: false });
-  const modelRegistry = new ModelRegistry(runtime);
   const model = modelRegistry.find("localtest", "local-test-model");
   if (!model) throw new Error("未能注册本地测试模型");
   return { model, modelRegistry };
@@ -249,7 +123,7 @@ const piDef = (patch: Partial<SubagentDefinition> = {}): SubagentDefinition => (
 
 describe("pi subagent inherited permission enforcement", () => {
   test("member pi subagent enforces workspace read and blocks outside read/write when classifier is enabled, and allows all when classifier is off or role is admin", async () => {
-    const root = temp();
+    const root = scope.tempDir("bb-subagent-perm-");
     const workspace = join(root, "workspace");
     const outside = join(root, "profile");
     const agentDir = join(root, "agent");
@@ -262,7 +136,7 @@ describe("pi subagent inherited permission enforcement", () => {
     writeFileSync(secretFile, "SECRET_TOKEN");
 
     const sockPath = join(root, "agent.sock");
-    const decisions = await startDecisionSocket(sockPath);
+    const { recorded: decisions } = await startDecisionSocket<ClassifierDecision>(sockPath, scope);
     const settings: ClassifierSettings = { enabled: true, rules: [] };
     const diagnostics = new Diagnostics(join(root, "diagnostics.jsonl"));
     const classifier = new Classifier({
@@ -362,14 +236,16 @@ describe("pi subagent inherited permission enforcement", () => {
 
 describe("bearbot-subagent extension role inheritance, cross-role guards and workflow admin scope", () => {
   async function createExtensionHarness() {
-    const root = temp("bb-subagent-ext-");
+    const root = scope.tempDir("bb-subagent-ext-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
     mkdirSync(agentDir, { recursive: true });
-    setEnv("PI_CODING_AGENT_DIR", agentDir);
-    setEnv("BEARBOT_WORKSPACE_DIR", workspace);
-    setEnv("BEARBOT_TRIAL", undefined);
+    scope.setEnvs({
+      PI_CODING_AGENT_DIR: agentDir,
+      BEARBOT_WORKSPACE_DIR: workspace,
+      BEARBOT_TRIAL: undefined,
+    });
 
     const acpHoldPath = join(workspace, ".pi", "agents", "acp-hold.md");
     writeFileSync(acpHoldPath, [
@@ -425,7 +301,7 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     let currentRole: "admin" | "member" = "admin";
     let classifierEnabled = true;
     const sockPath = join(root, "agent.sock");
-    await startDecisionSocket(sockPath);
+    await startDecisionSocket<ClassifierDecision>(sockPath, scope);
     const settings: ClassifierSettings = { enabled: true, rules: [] };
     const diagnostics = new Diagnostics(join(root, "diagnostics.jsonl"));
     const classifier = new Classifier({
@@ -441,43 +317,12 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     });
 
     const registeredTools = new Map<string, ToolDefinition>();
-    const prompts: PromptRequest[] = [];
-    const turnStartListeners: Array<(turn: TurnInfo) => void> = [];
     let subagentRuntime: SubagentRuntimeApi | undefined;
 
-    const bearbotHarness: ExtensionFactory = (pi: ExtensionAPI) => {
-      const api: BearbotApi = {
-        apiVersion: 1,
-        workspace: { dir: workspace },
-        trial: false,
-        onMessage: () => () => {},
-        onAction: () => () => {},
-        onTurnStart: (listener) => {
-          turnStartListeners.push(listener);
-          return () => {
-            const idx = turnStartListeners.indexOf(listener);
-            if (idx >= 0) turnStartListeners.splice(idx, 1);
-          };
-        },
-        onTurnEnd: () => () => {},
-        onBindingsChange: () => () => {},
-        use: () => () => {},
-        useOutbound: () => () => {},
-        prompt: async (request) => {
-          prompts.push(request);
-        },
-        post: async () => ({ ref: "test|1", held: false }),
-        edit: async () => {},
-        delete: async () => {},
-        react: async () => {},
-        history: async () => [],
-        user: async () => null,
-        avatar: async () => null,
-        bindings: () => [],
-        isAdmin: () => currentRole === "admin",
-        diagnostic: () => {},
-      };
-      const classifierApi: ClassifierRuntimeApi = {
+    const harness = createBearbotHarness({
+      workspace,
+      isAdmin: () => currentRole === "admin",
+      classifier: {
         apiVersion: 1,
         captureCurrentContext: () => ({
           role: currentRole,
@@ -487,23 +332,8 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
         }),
         isEnabled: () => classifierEnabled,
         checkSubagentToolCall: (req) => classifier.checkSubagentToolCall(req),
-      };
-      pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
-        (data as BearbotConnectRequest).resolve(api);
-      });
-      pi.events.on(BEARBOT_CLASSIFIER_CONNECT_EVENT, (data: unknown) => {
-        (data as ClassifierConnectRequest).resolve(classifierApi);
-      });
-    };
-
-    const captureTools = (factory: ExtensionFactory): ExtensionFactory => (pi: ExtensionAPI) => {
-      const origRegister = pi.registerTool.bind(pi);
-      pi.registerTool = ((def: ToolDefinition) => {
-        registeredTools.set(def.name, def);
-        return origRegister(def);
-      }) as ExtensionAPI["registerTool"];
-      return factory(pi);
-    };
+      },
+    });
 
     const scopeConsumer: ExtensionFactory = (pi: ExtensionAPI) => {
       pi.on("session_start", () => {
@@ -516,60 +346,28 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       });
     };
 
-    const loader = new DefaultResourceLoader({
+    const { session, errors } = await startExtensionSession({
       cwd: workspace,
       agentDir,
       extensionFactories: [
-        { name: "bearbot-harness", factory: bearbotHarness },
-        { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
+        { name: "bearbot-harness", factory: harness.factory },
+        { name: "bearbot-subagent", factory: captureTools(registeredTools, bearbotSubagent) },
         { name: "scope-consumer", factory: scopeConsumer },
       ],
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
+      scope,
     });
-    await loader.reload();
-
-    const { session } = await createAgentSession({
-      cwd: workspace,
-      agentDir,
-      resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(),
-    });
-    cleanups.push(() => session.dispose());
-    const errors: ExtensionError[] = [];
-    await session.bindExtensions({ onError: (err) => errors.push(err) });
     expect(errors).toEqual([]);
 
     const setTurn = (role: "admin" | "member") => {
       currentRole = role;
-      const turn: TurnInfo = { origin: "telegram:1", role, senders: [], messages: [] };
-      for (const fn of turnStartListeners) fn(turn);
+      harness.triggerTurnStart({ origin: "telegram:1", role, senders: [], messages: [] });
     };
-
-    const toolCtx = () => ({
-      cwd: workspace,
-      model: undefined,
-      modelRegistry: undefined,
-      thinkingLevel: "off",
-      tools: [],
-      sessionManager: {
-        getSessionId: () => session.sessionManager.getSessionId(),
-        getSessionFile: () => session.sessionManager.getSessionFile(),
-      },
-    }) as never;
-
-    const callTool = async (name: string, params: Record<string, unknown>): Promise<AgentToolResult<unknown>> => {
-      const def = registeredTools.get(name);
-      if (!def) throw new Error(`未注册工具：${name}`);
-      return def.execute("tc-1", params as never, undefined, undefined, toolCtx());
-    };
+    const { toolCtx, callTool } = createToolCaller({ tools: registeredTools, cwd: workspace, session });
 
     return {
       workspace,
       agentDir,
-      prompts,
+      prompts: harness.prompts,
       setTurn,
       setClassifierEnabled: (enabled: boolean) => { classifierEnabled = enabled; },
       callTool,

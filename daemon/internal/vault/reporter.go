@@ -23,7 +23,6 @@ type AuditReporterOptions struct {
 	Now                  func() time.Time
 	RetryInitial         time.Duration
 	RetryMax             time.Duration
-	Report               func(ctx context.Context, events []AuditEvent) error
 	ReportWithGeneration func(ctx context.Context, events []AuditEvent, generation uint64) error
 	InitialGeneration    uint64
 }
@@ -39,14 +38,14 @@ type AuditReporter struct {
 	inflight     context.CancelFunc
 	inflightDone chan struct{}
 
-	wake, reset, stop, done chan struct{}
-	rootCtx                 context.Context
-	cancel                  context.CancelFunc
-	closeOnce               sync.Once
+	wake, reset, done chan struct{}
+	rootCtx           context.Context
+	cancel            context.CancelFunc
+	closeOnce         sync.Once
 }
 
 func NewAuditReporter(opts AuditReporterOptions) (*AuditReporter, error) {
-	if opts.Report == nil && opts.ReportWithGeneration == nil {
+	if opts.ReportWithGeneration == nil {
 		return nil, errors.New("审计上报回调不能为空")
 	}
 	if opts.Now == nil {
@@ -66,8 +65,7 @@ func NewAuditReporter(opts AuditReporterOptions) (*AuditReporter, error) {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	r := &AuditReporter{
 		opts: opts, lru: lruCache, generation: opts.InitialGeneration,
-		wake: make(chan struct{}, 1), reset: make(chan struct{}, 1),
-		stop: make(chan struct{}), done: make(chan struct{}),
+		wake: make(chan struct{}, 1), reset: make(chan struct{}, 1), done: make(chan struct{}),
 		rootCtx: rootCtx, cancel: cancel,
 	}
 	go r.loop()
@@ -133,16 +131,9 @@ func (r *AuditReporter) requeueFailed(events []AuditEvent, generation uint64) bo
 	return true
 }
 
-func (r *AuditReporter) Clear()                              { r.clear(nil) }
-func (r *AuditReporter) ClearToGeneration(generation uint64) { r.clear(&generation) }
-
-func (r *AuditReporter) clear(nextGen *uint64) {
+func (r *AuditReporter) ClearToGeneration(generation uint64) {
 	r.mu.Lock()
-	if nextGen != nil {
-		r.generation = *nextGen
-	} else {
-		r.generation++
-	}
+	r.generation = generation
 	r.lru.Purge()
 	r.queue = nil
 	cancel, done := r.inflight, r.inflightDone
@@ -171,7 +162,6 @@ func (r *AuditReporter) Close() error {
 			cancel()
 		}
 		r.cancel()
-		close(r.stop)
 		<-r.done
 	})
 	return nil
@@ -180,31 +170,7 @@ func (r *AuditReporter) Close() error {
 func (r *AuditReporter) loop() {
 	defer close(r.done)
 	backoff := r.opts.RetryInitial
-	var retryTimer *time.Timer
-	var retryC <-chan time.Time
-	clearTimer := func() {
-		if retryTimer != nil {
-			retryTimer.Stop()
-			retryTimer = nil
-		}
-		retryC = nil
-	}
-	defer clearTimer()
-
 	for {
-		if retryC != nil {
-			select {
-			case <-r.stop:
-				return
-			case <-r.reset:
-				clearTimer()
-				backoff = r.opts.RetryInitial
-			case <-r.wake:
-			case <-retryC:
-				retryTimer, retryC = nil, nil
-			}
-			continue
-		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
@@ -216,7 +182,7 @@ func (r *AuditReporter) loop() {
 			case <-r.wake:
 			case <-r.reset:
 				backoff = r.opts.RetryInitial
-			case <-r.stop:
+			case <-r.rootCtx.Done():
 				return
 			}
 			continue
@@ -227,12 +193,7 @@ func (r *AuditReporter) loop() {
 		r.inflight, r.inflightDone = cancel, inflightDone
 		r.mu.Unlock()
 
-		var err error
-		if r.opts.ReportWithGeneration != nil {
-			err = r.opts.ReportWithGeneration(ctx, events, generation)
-		} else {
-			err = r.opts.Report(ctx, events)
-		}
+		err := r.opts.ReportWithGeneration(ctx, events, generation)
 		cancel()
 
 		r.mu.Lock()
@@ -247,12 +208,16 @@ func (r *AuditReporter) loop() {
 			backoff = r.opts.RetryInitial
 			continue
 		}
-		if retryTimer == nil {
-			retryTimer = time.NewTimer(backoff)
-		} else {
-			retryTimer.Reset(backoff)
-		}
-		retryC = retryTimer.C
+		timer := time.NewTimer(backoff)
 		backoff = min(backoff*2, r.opts.RetryMax)
+		select {
+		case <-r.rootCtx.Done():
+			timer.Stop()
+			return
+		case <-r.reset:
+			timer.Stop()
+			backoff = r.opts.RetryInitial
+		case <-timer.C:
+		}
 	}
 }

@@ -31,6 +31,7 @@ export async function buildDaemon(dir: string): Promise<string> {
 const SYMLINKS: [string, string][] = [
   ["/opt/bearbot/gateway", "@gateway"],
   ["/opt/bearbot/extensions", "@extensions"],
+  ["/opt/bearbot/packages", "@packages"],
   ["/opt/bearbot/sdk", "@sdk"],
   ["/opt/bearbot/skills", "@skills"],
   ["/opt/bearbot/recovery-profile", "@recovery-profile"],

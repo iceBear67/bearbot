@@ -55,18 +55,6 @@ type RuntimeInfo struct {
 	LastExit  string     `json:"lastExit,omitempty"`
 }
 
-type acceptedConn struct {
-	nc  *net.UnixConn
-	pid int
-}
-
-type controlConn struct {
-	conn        *jsonrpc2.Conn
-	readyCh     chan struct{}
-	ready       bool
-	readyParams ReadyParams
-}
-
 type Runtime struct {
 	paths layout.Paths
 	users *layout.Users
@@ -75,26 +63,26 @@ type Runtime struct {
 	genCA func() ([]byte, []byte, error)
 	vlog  *proc.LogWriter
 
-	mu                                                                sync.Mutex
-	startCalled, started, stopped, ready                              bool
-	ipv6Available, tableInstalled, trustWritten                       bool
-	starts, restarts                                                  int
-	lastExit                                                          string
-	readyAt                                                           time.Time
-	process                                                           *proc.Process
-	active                                                            *controlConn
-	manager                                                           *Manager
-	confirmedSnap                                                     *Snapshot
-	endpoint                                                          *controlEndpoint
-	auditObserver                                                     func()
-	ctlLn                                                             *net.UnixListener
-	caCertPEM, caKeyPEM                                               []byte
-	ctx                                                               context.Context
-	cancel                                                            context.CancelFunc
-	accepted                                                          chan acceptedConn
-	acceptDone, supervisorDone, resyncDone, pushSem, resyncCh, stopCh chan struct{}
-	stopOnce                                                          sync.Once
-	stopErr                                                           error
+	mu                                            sync.Mutex
+	startCalled, started, stopped, ready          bool
+	ipv6Available, tableInstalled, trustWritten   bool
+	starts, restarts                              int
+	lastExit                                      string
+	readyAt                                       time.Time
+	process                                       *proc.Process
+	active                                        *jsonrpc2.Conn
+	manager                                       *Manager
+	confirmedSnap                                 *Snapshot
+	endpoint                                      *controlEndpoint
+	auditObserver                                 func()
+	ctlLn                                         *net.UnixListener
+	caCertPEM, caKeyPEM                           []byte
+	ctx                                           context.Context
+	cancel                                        context.CancelFunc
+	stopParent                                    func() bool
+	supervisorDone, resyncDone, pushSem, resyncCh chan struct{}
+	stopOnce                                      sync.Once
+	stopErr                                       error
 }
 
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
@@ -109,13 +97,14 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Runtime{
 		paths: opts.Paths, users: opts.Users, cfg: opts.Config, log: opts.Logger, genCA: opts.GenerateCA,
 		vlog:     proc.NewLogWriter(opts.Paths.VaultLog, vaultLogRingLines),
-		accepted: make(chan acceptedConn, 4),
+		ctx:      ctx,
+		cancel:   cancel,
 		pushSem:  make(chan struct{}, 1),
 		resyncCh: make(chan struct{}, 1),
-		stopCh:   make(chan struct{}),
 	}, nil
 }
 
@@ -198,17 +187,6 @@ func (r *Runtime) launch(slot *chan struct{}, fn func()) {
 	}()
 }
 
-func checkIPv6Unchanged(want bool, changedMsg string) error {
-	now, err := netfilter.IPv6Available()
-	if err != nil {
-		return fmt.Errorf("检测 IPv6 状态失败：%w", err)
-	}
-	if now != want {
-		return errors.New(changedMsg)
-	}
-	return nil
-}
-
 func (r *Runtime) validateStartPrereqs() error {
 	if err := r.users.ValidateVault(); err != nil {
 		return err
@@ -234,10 +212,7 @@ func (r *Runtime) validateStartPrereqs() error {
 	return nil
 }
 
-func (r *Runtime) installNetfilter(ipv6 bool) error {
-	if err := checkIPv6Unchanged(ipv6, "vault 启动期间 IPv6 可用状态发生变化"); err != nil {
-		return err
-	}
+func (r *Runtime) installNetfilter() error {
 	if err := netfilter.Install(netfilter.Config{
 		SkUID:             r.users.Bearbot.UID,
 		InterceptTCPPorts: append([]int{}, r.cfg.Vault.InterceptTCPPorts...),
@@ -249,9 +224,6 @@ func (r *Runtime) installNetfilter(ipv6 bool) error {
 	r.mu.Lock()
 	r.tableInstalled = true
 	r.mu.Unlock()
-	if err := checkIPv6Unchanged(ipv6, "安装 nftables 规则期间 IPv6 可用状态发生变化"); err != nil {
-		return err
-	}
 	if exists, err := netfilter.Exists(); err != nil {
 		return fmt.Errorf("检查 nftables 表失败：%w", err)
 	} else if !exists {
@@ -262,9 +234,6 @@ func (r *Runtime) installNetfilter(ipv6 bool) error {
 }
 
 func (r *Runtime) Start(ctx context.Context) (retErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if !r.cfg.Vault.Enabled {
 		return r.CleanupDisabled()
 	}
@@ -278,6 +247,9 @@ func (r *Runtime) Start(ctx context.Context) (retErr error) {
 		return errors.New("凭据库运行时已经启动过")
 	}
 	r.startCalled = true
+	if ctx != nil && ctx.Done() != nil {
+		r.stopParent = context.AfterFunc(ctx, r.cancel)
+	}
 	r.mu.Unlock()
 
 	success := false
@@ -302,11 +274,10 @@ func (r *Runtime) Start(ctx context.Context) (retErr error) {
 	if err := r.validateStartPrereqs(); err != nil {
 		return err
 	}
-	r.ctx, r.cancel = context.WithCancel(ctx)
-	if err := ensureOwnedDir(r.paths.VaultDir, 0o750, r.users.Root.UID, r.users.VaultGroup, r.users); err != nil {
+	if err := r.ensureDir(r.paths.VaultDir, 0o750, r.users.VaultGroup); err != nil {
 		return err
 	}
-	if err := ensureOwnedDir(r.paths.VaultCADir, 0o755, r.users.Root.UID, r.users.Root.GID, r.users); err != nil {
+	if err := r.ensureDir(r.paths.VaultCADir, 0o755, r.users.Root.GID); err != nil {
 		return err
 	}
 	if err := r.prepareVaultLog(); err != nil {
@@ -351,16 +322,14 @@ func (r *Runtime) Start(ctx context.Context) (retErr error) {
 	if err := r.listenControl(); err != nil {
 		return err
 	}
-	r.endpoint = newControlEndpoint(audit, r.log, r.handleReady)
+	r.endpoint = newControlEndpoint(audit, r.log)
 	r.endpoint.onAuditChange = r.notifyAuditChange
-	ln := r.ctlLn
-	r.launch(&r.acceptDone, func() { r.acceptLoop(ln) })
 
 	p, appliedVersion, err := r.startAndInitChild()
 	if err != nil {
 		return err
 	}
-	if err := r.installNetfilter(ipv6); err != nil {
+	if err := r.installNetfilter(); err != nil {
 		return err
 	}
 	if err := r.installTrust(); err != nil {
@@ -399,16 +368,16 @@ func (r *Runtime) stopInternal() error {
 
 	r.mu.Lock()
 	r.stopped = true
-	close(r.stopCh)
-	cancel, ctlLn, active := r.cancel, r.ctlLn, r.active
-	supervisorDone, resyncDone, acceptDone := r.supervisorDone, r.resyncDone, r.acceptDone
+	stopParent, ctlLn, active := r.stopParent, r.ctlLn, r.active
+	supervisorDone, resyncDone := r.supervisorDone, r.resyncDone
 	process, manager := r.process, r.manager
-	r.active, r.ready = nil, false
+	r.stopParent, r.active, r.ready = nil, nil, false
 	r.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	if stopParent != nil {
+		stopParent()
 	}
+	r.cancel()
 	if ctlLn != nil {
 		_ = ctlLn.Close()
 	}
@@ -420,28 +389,24 @@ func (r *Runtime) stopInternal() error {
 
 	r.mu.Lock()
 	remaining, leftover := r.process, r.active
-	r.process, r.active, r.ready, r.readyAt, r.ctlLn = nil, nil, false, time.Time{}, nil
 	tableInstalled, trustWritten := r.tableInstalled, r.trustWritten
+	r.process, r.active, r.ready, r.readyAt, r.ctlLn = nil, nil, false, time.Time{}, nil
 	r.tableInstalled, r.trustWritten = false, false
 	r.mu.Unlock()
 
 	if remaining != nil && remaining != process && !remaining.Exited() {
 		addErr("终止 bearbot-vault 失败", remaining.Terminate(r.termGrace()))
 	}
-	for _, cc := range []*controlConn{active, leftover} {
-		if cc != nil && cc.conn != nil {
-			_ = cc.conn.Close()
+	for _, conn := range []*jsonrpc2.Conn{active, leftover} {
+		if conn != nil {
+			_ = conn.Close()
 		}
 	}
-	for _, ch := range []chan struct{}{resyncDone, acceptDone} {
-		if ch != nil {
-			<-ch
-		}
+	if resyncDone != nil {
+		<-resyncDone
 	}
 	if ctlLn != nil {
-		if err := removeIfExists(r.paths.VaultCtlSock); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, removeIfExists(r.paths.VaultCtlSock))
 	}
 	if tableInstalled && !r.users.Rootless {
 		if err := netfilter.Remove(); err != nil {
@@ -452,9 +417,7 @@ func (r *Runtime) stopInternal() error {
 	}
 	if trustWritten {
 		removed, err := removeTrustFiles(r.paths)
-		if err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, err)
 		if removed && !r.users.Rootless && os.Geteuid() == 0 {
 			addErr("恢复系统证书包失败", runUpdateCACertificatesCommand(r.paths, true))
 		}
@@ -491,23 +454,14 @@ func (r *Runtime) stopChildProcess(p *proc.Process) {
 	r.mu.Unlock()
 }
 
-func (r *Runtime) isStopping() bool {
-	select {
-	case <-r.stopCh:
-		return true
-	default:
-		return false
-	}
-}
-
-func (r *Runtime) readyConn() (*controlConn, error) {
+func (r *Runtime) readyConn() (*jsonrpc2.Conn, error) {
 	r.mu.Lock()
-	cc, ready := r.active, r.ready
+	conn, ready := r.active, r.ready
 	r.mu.Unlock()
-	if cc == nil || cc.conn == nil || !ready {
+	if conn == nil || !ready {
 		return nil, errors.New("vault 未连接或尚未就绪")
 	}
-	return cc, nil
+	return conn, nil
 }
 
 func (r *Runtime) listenControl() error {
@@ -534,49 +488,62 @@ func (r *Runtime) listenControl() error {
 	return nil
 }
 
-func (r *Runtime) acceptLoop(ln *net.UnixListener) {
+func (r *Runtime) acceptChildConn(p *proc.Process) (*net.UnixConn, error) {
+	r.mu.Lock()
+	ln := r.ctlLn
+	r.mu.Unlock()
+	if ln == nil {
+		return nil, errors.New("控制 socket 未就绪")
+	}
+	if err := ln.SetDeadline(time.Now().Add(vaultStartTimeout)); err != nil {
+		return nil, fmt.Errorf("设置控制 socket 超时失败：%w", err)
+	}
+	defer func() { _ = ln.SetDeadline(time.Time{}) }()
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-done:
+			return
+		case <-p.Done():
+		case <-r.ctx.Done():
+		}
+		_ = ln.SetDeadline(time.Now())
+	}()
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+
 	for {
 		nc, err := ln.AcceptUnix()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) || r.isStopping() || (r.ctx != nil && r.ctx.Err() != nil) {
-				return
+			if r.ctx.Err() != nil {
+				return nil, errRuntimeStopping
 			}
-			r.log.Error("vault control socket accept failed", "err", err)
-			if !r.waitBackoff(100 * time.Millisecond) {
-				return
+			select {
+			case <-p.Done():
+				return nil, fmt.Errorf("bearbot-vault 在连接控制 socket 之前退出（%s）", p.Exit())
+			default:
 			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return nil, fmt.Errorf("bearbot-vault 在 %s 内没有连接控制 socket", vaultStartTimeout)
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return nil, errRuntimeStopping
+			}
+			return nil, fmt.Errorf("接受 vault 控制连接失败：%w", err)
+		}
+		ucred, err := peerCredentials(nc)
+		if err != nil || ucred.Uid != r.users.Vault.UID || int(ucred.Pid) != p.PID() {
+			r.log.Warn("vault control connection rejected", "err", err)
+			_ = nc.Close()
 			continue
 		}
-		go r.handleAcceptedConn(nc)
-	}
-}
-
-func (r *Runtime) handleAcceptedConn(nc *net.UnixConn) {
-	ucred, err := peerCredentials(nc)
-	if err != nil {
-		r.log.Warn("vault control connection rejected", "err", err)
-		nc.Close()
-		return
-	}
-	r.mu.Lock()
-	process, wantUID := r.process, r.users.Vault.UID
-	pid := 0
-	if process != nil && !process.Exited() {
-		pid = process.PID()
-	}
-	r.mu.Unlock()
-	if pid == 0 || ucred.Uid != wantUID || int(ucred.Pid) != pid {
-		r.log.Warn("vault control connection rejected", "uid", ucred.Uid, "pid", ucred.Pid,
-			"expectedUid", wantUID, "expectedPid", pid)
-		nc.Close()
-		return
-	}
-	select {
-	case r.accepted <- acceptedConn{nc: nc, pid: pid}:
-	case <-r.stopCh:
-		nc.Close()
-	case <-r.ctx.Done():
-		nc.Close()
+		return nc, nil
 	}
 }
 
@@ -631,51 +598,15 @@ func (r *Runtime) startChild() (*proc.Process, error) {
 	return p, nil
 }
 
-func (r *Runtime) handleReady(conn *jsonrpc2.Conn, params ReadyParams) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cc := r.active
-	switch {
-	case cc == nil || cc.conn != conn:
-		return errors.New("就绪报告来自非当前控制连接")
-	case cc.ready:
-		return errors.New("重复的就绪报告")
-	case params.ListenPort != config.VaultListenPort:
-		return fmt.Errorf("vault 监听端口 %d 与预期 %d 不一致", params.ListenPort, config.VaultListenPort)
-	case params.IPv6Available != r.ipv6Available:
-		return errors.New("vault 的 IPv6 监听决策与 daemon 不一致")
-	}
-	cc.ready, cc.readyParams = true, params
-	close(cc.readyCh)
-	return nil
-}
-
 func (r *Runtime) waitAndInitChild(p *proc.Process) (int64, error) {
-	deadline := time.NewTimer(vaultStartTimeout)
-	defer deadline.Stop()
-	var accepted *acceptedConn
-	for accepted == nil {
-		select {
-		case a := <-r.accepted:
-			if a.pid != p.PID() {
-				a.nc.Close()
-				continue
-			}
-			accepted = &a
-		case <-p.Done():
-			return 0, fmt.Errorf("bearbot-vault 在连接控制 socket 之前退出（%s）", p.Exit())
-		case <-r.stopCh:
-			return 0, errRuntimeStopping
-		case <-deadline.C:
-			return 0, fmt.Errorf("bearbot-vault 在 %s 内没有连接控制 socket", vaultStartTimeout)
-		}
+	nc, err := r.acceptChildConn(p)
+	if err != nil {
+		return 0, err
 	}
-
-	conn := jsonrpc2.NewConn(r.ctx, jsonrpc2.NewPlainObjectStream(accepted.nc),
+	conn := jsonrpc2.NewConn(r.ctx, jsonrpc2.NewPlainObjectStream(nc),
 		jsonrpc2.AsyncHandler(r.endpoint), jsonrpc2.SetLogger(slogPrintf{r.log}))
-	cc := &controlConn{conn: conn, readyCh: make(chan struct{})}
 	r.mu.Lock()
-	r.active, r.ready = cc, false
+	r.active, r.ready = conn, false
 	m, ipv6 := r.manager, r.ipv6Available
 	certPEM, keyPEM := string(r.caCertPEM), string(r.caKeyPEM)
 	r.mu.Unlock()
@@ -683,7 +614,7 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (int64, error) {
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			r.dropActive(cc)
+			r.dropActive(conn)
 		}
 	}()
 	if m == nil {
@@ -705,24 +636,21 @@ func (r *Runtime) waitAndInitChild(p *proc.Process) (int64, error) {
 	}
 	callCtx, cancel := context.WithTimeout(r.ctx, vaultStartTimeout)
 	defer cancel()
-	var res SnapshotResult
+	var res InitResult
 	if err := conn.Call(callCtx, MethodInit, params, &res); err != nil {
 		return 0, fmt.Errorf("vault 初始化失败：%w", err)
 	}
-	if res.Version != snap.Version() {
+	switch {
+	case res.Version != snap.Version():
 		return 0, fmt.Errorf("vault 初始化确认版本 %d 与发送版本 %d 不一致", res.Version, snap.Version())
-	}
-	select {
-	case <-cc.readyCh:
-	default:
-		return 0, errors.New("vault 在报告就绪之前完成了初始化")
-	}
-	if cc.readyParams.Version != snap.Version() {
-		return 0, fmt.Errorf("vault 就绪版本 %d 与快照版本 %d 不一致", cc.readyParams.Version, snap.Version())
+	case res.ListenPort != config.VaultListenPort:
+		return 0, fmt.Errorf("vault 监听端口 %d 与预期 %d 不一致", res.ListenPort, config.VaultListenPort)
+	case res.IPv6Available != ipv6:
+		return 0, errors.New("vault 的 IPv6 监听决策与 daemon 不一致")
 	}
 	r.mu.Lock()
 	r.confirmedSnap = snap
-	if r.active == cc {
+	if r.active == conn {
 		r.ready, r.readyAt = true, time.Now()
 	}
 	r.mu.Unlock()
@@ -744,17 +672,17 @@ func (r *Runtime) startAndInitChild() (*proc.Process, int64, error) {
 	return p, version, nil
 }
 
-func (r *Runtime) dropActive(cc *controlConn) {
+func (r *Runtime) dropActive(conn *jsonrpc2.Conn) {
 	r.mu.Lock()
-	if cc == nil {
-		cc = r.active
+	if conn == nil {
+		conn = r.active
 	}
-	if cc != nil && r.active == cc {
+	if conn != nil && r.active == conn {
 		r.active, r.ready = nil, false
 	}
 	r.mu.Unlock()
-	if cc != nil && cc.conn != nil {
-		_ = cc.conn.Close()
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -764,7 +692,7 @@ func (r *Runtime) waitBackoff(d time.Duration) bool {
 	select {
 	case <-timer.C:
 		return true
-	case <-r.stopCh:
+	case <-r.ctx.Done():
 		return false
 	}
 }
@@ -773,21 +701,21 @@ func (r *Runtime) supervise(p *proc.Process) {
 	backoff := vaultBackoffInitial
 	for {
 		r.mu.Lock()
-		cc := r.active
+		conn := r.active
 		r.mu.Unlock()
 		var disconnect <-chan struct{}
-		if cc != nil && cc.conn != nil {
-			disconnect = cc.conn.DisconnectNotify()
+		if conn != nil {
+			disconnect = conn.DisconnectNotify()
 		}
 		select {
-		case <-r.stopCh:
+		case <-r.ctx.Done():
 			r.stopChildProcess(p)
-			r.dropActive(cc)
+			r.dropActive(conn)
 			return
 		case <-p.Done():
 		case <-disconnect:
 			r.log.Warn("vault control connection lost; terminating bearbot-vault", "pid", p.PID())
-			r.dropActive(cc)
+			r.dropActive(conn)
 			if err := p.Terminate(r.termGrace()); err != nil {
 				r.log.Error("terminate bearbot-vault", "err", err)
 			}
@@ -800,14 +728,14 @@ func (r *Runtime) supervise(p *proc.Process) {
 		if r.process == p {
 			r.process = nil
 		}
-		if r.active == cc {
+		if r.active == conn {
 			r.active = nil
 		}
 		r.mu.Unlock()
-		if cc != nil && cc.conn != nil {
-			_ = cc.conn.Close()
+		if conn != nil {
+			_ = conn.Close()
 		}
-		if r.isStopping() {
+		if r.ctx.Err() != nil {
 			return
 		}
 		r.log.Error("bearbot-vault exited unexpectedly", "pid", p.PID(), "exit", exit.String(),
@@ -822,7 +750,7 @@ func (r *Runtime) supervise(p *proc.Process) {
 			backoff = min(backoff*2, vaultBackoffMax)
 			p2, version, err := r.startAndInitChild()
 			if err != nil {
-				if errors.Is(err, errRuntimeStopping) || r.isStopping() {
+				if errors.Is(err, errRuntimeStopping) || r.ctx.Err() != nil {
 					return
 				}
 				r.log.Error("restart bearbot-vault failed", "err", err)
@@ -841,33 +769,37 @@ func (r *Runtime) supervise(p *proc.Process) {
 	}
 }
 
-func (r *Runtime) withPushLock(ctx context.Context, fn func() error) error {
+func (r *Runtime) pushSnapshot(ctx context.Context, snap *Snapshot) error {
+	if r.ctx.Err() != nil {
+		return errRuntimeStopping
+	}
 	select {
 	case r.pushSem <- struct{}{}:
 		defer func() { <-r.pushSem }()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return fn()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func (r *Runtime) sendSnapshot(ctx context.Context, snap *Snapshot) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if m := r.Manager(); m != nil && snap.Version() < m.Version() {
+	m := r.Manager()
+	resync := snap == nil
+	if resync {
+		if m == nil {
+			return errors.New("凭据管理器未初始化")
+		}
+		snap = m.Snapshot()
+	}
+	if m != nil && snap.Version() < m.Version() {
 		notifyChannel(r.resyncCh)
 		return fmt.Errorf("快照版本 %d 已过期，当前版本为 %d", snap.Version(), m.Version())
 	}
-	cc, err := r.readyConn()
+	conn, err := r.readyConn()
 	if err != nil {
 		return err
 	}
 	var res SnapshotResult
-	if err := cc.conn.Call(ctx, MethodSnapshotUpdate, SnapshotUpdateParams{Snapshot: snapshotData(snap)}, &res); err != nil {
+	if err := conn.Call(ctx, MethodSnapshotUpdate, SnapshotUpdateParams{Snapshot: snapshotData(snap)}, &res); err != nil {
 		return fmt.Errorf("同步凭据快照失败：%w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -880,30 +812,14 @@ func (r *Runtime) sendSnapshot(ctx context.Context, snap *Snapshot) error {
 	r.mu.Lock()
 	r.confirmedSnap = snap
 	r.mu.Unlock()
-	if m := r.Manager(); m != nil && snap.Version() < m.Version() {
+	if m != nil && snap.Version() < m.Version() {
 		notifyChannel(r.resyncCh)
 		return fmt.Errorf("快照版本 %d 已落后于当前版本 %d", snap.Version(), m.Version())
 	}
-	return nil
-}
-
-func (r *Runtime) pushCurrentSnapshot() error {
-	if r.isStopping() {
-		return errRuntimeStopping
-	}
-	ctx, cancel := context.WithTimeout(r.ctx, vaultControlCallTimeout)
-	defer cancel()
-	return r.withPushLock(ctx, func() error {
-		m := r.Manager()
-		if m == nil {
-			return errors.New("凭据管理器未初始化")
-		}
-		snap := m.Snapshot()
-		if err := r.sendSnapshot(ctx, snap); err != nil {
-			return err
-		}
+	if resync {
 		return m.NoteVaultSynced(snap.Version())
-	})
+	}
+	return nil
 }
 
 func (r *Runtime) resyncLoop() {
@@ -911,20 +827,23 @@ func (r *Runtime) resyncLoop() {
 	for {
 		select {
 		case <-r.resyncCh:
-		case <-r.stopCh:
+		case <-r.ctx.Done():
 			return
 		}
-		for !r.isStopping() {
+		for r.ctx.Err() == nil {
 			m := r.Manager()
 			if m == nil || m.Status().Synced {
 				backoff = vaultSyncRetryInitial
 				break
 			}
-			if err := r.pushCurrentSnapshot(); err != nil {
+			ctx, cancel := context.WithTimeout(r.ctx, vaultControlCallTimeout)
+			err := r.pushSnapshot(ctx, nil)
+			cancel()
+			if err != nil {
 				r.log.Warn("credential snapshot resync failed", "err", err)
 				timer := time.NewTimer(backoff)
 				select {
-				case <-r.stopCh:
+				case <-r.ctx.Done():
 					timer.Stop()
 					return
 				case <-r.resyncCh:
@@ -941,13 +860,13 @@ func (r *Runtime) resyncLoop() {
 }
 
 func (r *Runtime) syncSnapshot(ctx context.Context, snap *Snapshot) error {
-	if r.isStopping() {
+	if r.ctx.Err() != nil {
 		return errRuntimeStopping
 	}
 	if snap == nil {
 		return errors.New("凭据快照为空")
 	}
-	if err := r.withPushLock(ctx, func() error { return r.sendSnapshot(ctx, snap) }); err != nil {
+	if err := r.pushSnapshot(ctx, snap); err != nil {
 		r.log.Warn("credential snapshot sync failed", "version", snap.Version(), "err", err)
 		notifyChannel(r.resyncCh)
 		return err
@@ -977,15 +896,18 @@ func (r *Runtime) handleRemove(name string, version int64) {
 }
 
 func (r *Runtime) closeIdleConnections(hosts []string) error {
-	cc, err := r.readyConn()
+	conn, err := r.readyConn()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, vaultControlCallTimeout)
 	defer cancel()
-	return CallAck(ctx, cc.conn, MethodCloseIdleConnections, CloseIdleConnectionsParams{
+	if err := conn.Call(ctx, MethodCloseIdleConnections, CloseIdleConnectionsParams{
 		Hosts: append([]string{}, hosts...),
-	}, "通知 vault 关闭空闲上游连接失败", "vault 未确认关闭空闲上游连接")
+	}, nil); err != nil {
+		return fmt.Errorf("通知 vault 关闭空闲上游连接失败：%w", err)
+	}
+	return nil
 }
 
 func (r *Runtime) clearHosts(ctx context.Context) error {
@@ -994,23 +916,22 @@ func (r *Runtime) clearHosts(ctx context.Context) error {
 	if r.endpoint != nil {
 		auditGen, commitClear = r.endpoint.beginHostsClear()
 	}
-	cc, err := r.readyConn()
+	conn, err := r.readyConn()
 	if err != nil {
 		r.log.Warn("vault not connected during hosts clear; clearing audit database locally", "generation", auditGen)
 		commitClear(true)
 		return nil
 	}
-	if err := CallAck(ctx, cc.conn, MethodHostsClear, HostsClearParams{AuditGeneration: auditGen},
-		"通知 vault 清空主机上报状态失败", "vault 未确认清空主机上报状态"); err != nil {
+	if err := conn.Call(ctx, MethodHostsClear, HostsClearParams{AuditGeneration: auditGen}, nil); err != nil {
 		commitClear(false)
-		return err
+		return fmt.Errorf("通知 vault 清空主机上报状态失败：%w", err)
 	}
 	commitClear(true)
 	return nil
 }
 
 func (r *Runtime) prepareVaultLog() error {
-	if err := ensureOwnedDir(filepath.Dir(r.paths.VaultLog), 0o755, r.users.Root.UID, r.users.Root.GID, r.users); err != nil {
+	if err := r.ensureDir(filepath.Dir(r.paths.VaultLog), 0o755, r.users.Root.GID); err != nil {
 		return err
 	}
 	fd, err := unix.Open(r.paths.VaultLog,
@@ -1033,26 +954,15 @@ func (r *Runtime) prepareVaultLog() error {
 	return nil
 }
 
-func ensureOwnedDir(path string, mode os.FileMode, uid, gid uint32, users *layout.Users) error {
-	info, err := os.Lstat(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fmt.Errorf("创建目录 %s 失败：%w", filepath.Dir(path), err)
-		}
-		if err := os.Mkdir(path, 0o700); err != nil {
-			return fmt.Errorf("创建目录 %s 失败：%w", path, err)
-		}
-	case err != nil:
-		return fmt.Errorf("无法访问 %s：%w", path, err)
-	case !info.IsDir():
-		return fmt.Errorf("%s 必须是目录，实际不是目录", path)
+func (r *Runtime) ensureDir(path string, mode os.FileMode, gid uint32) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("创建目录 %s 失败：%w", filepath.Dir(path), err)
 	}
-	if err := users.ChownIDs(path, uid, gid); err != nil {
+	if _, err := layout.EnsureDir(layout.DirSpec{Path: path, Owner: layout.OwnerRoot, Mode: mode}, r.users); err != nil {
 		return err
 	}
-	if err := os.Chmod(path, mode); err != nil {
-		return fmt.Errorf("修改目录 %s 的权限失败：%w", path, err)
+	if gid != r.users.Root.GID {
+		return r.users.ChownIDs(path, r.users.Root.UID, gid)
 	}
 	return nil
 }
@@ -1068,7 +978,7 @@ func hasEffectiveCapability(capability int) (bool, error) {
 }
 
 func (r *Runtime) writeTrustFile(path string, data []byte) error {
-	if err := ensureOwnedDir(filepath.Dir(path), 0o755, r.users.Root.UID, r.users.Root.GID, r.users); err != nil {
+	if err := r.ensureDir(filepath.Dir(path), 0o755, r.users.Root.GID); err != nil {
 		return err
 	}
 	return writeRootOwnedFileAtomic(path, data, 0o644, r.users)
@@ -1103,12 +1013,10 @@ func writeRootOwnedFileAtomic(path string, data []byte, mode os.FileMode, users 
 	if err != nil {
 		return fmt.Errorf("创建 %s 的临时文件失败：%w", path, err)
 	}
-	name, closed := tmp.Name(), false
+	name := tmp.Name()
 	defer func() {
-		if !closed {
-			_ = tmp.Close()
-		}
 		if retErr != nil {
+			_ = tmp.Close()
 			_ = os.Remove(name)
 		}
 	}()
@@ -1124,7 +1032,6 @@ func writeRootOwnedFileAtomic(path string, data []byte, mode os.FileMode, users 
 	if err := tmp.Chmod(mode); err != nil {
 		return fmt.Errorf("修改 %s 的权限失败：%w", path, err)
 	}
-	closed = true
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("写入 %s 失败：%w", path, err)
 	}
@@ -1154,22 +1061,17 @@ func removeTrustFiles(paths layout.Paths) (bool, error) {
 }
 
 func runUpdateCACertificatesCommand(paths layout.Paths, fresh bool) error {
-	var bin string
+	bin := ""
 	for dir := range strings.SplitSeq(layout.RootPATH, ":") {
 		if dir == "" {
 			continue
 		}
 		candidate := filepath.Join(dir, "update-ca-certificates")
-		info, err := os.Stat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("检查命令 %s 失败：%w", candidate, err)
-		}
-		if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 			bin = candidate
 			break
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("检查命令 %s 失败：%w", candidate, err)
 		}
 	}
 	if bin == "" {

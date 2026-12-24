@@ -1,7 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
+import {
+  ConcurrencyLimiter,
+  errorMessage,
+  formatTimeout,
+  parsePositiveInt,
+} from "../../shared/runtime-utils.ts";
 import type {
   ScopedSubagentController,
   SubagentBridgeCompletion,
@@ -34,11 +41,12 @@ import {
   writeWorkflowRecord,
   type PhaseRecord,
   type PhaseSubagentRef,
-  type WorkflowLogEntry,
   type WorkflowRecord,
   type WorkflowRole,
   type WorkflowStatus,
 } from "./store.ts";
+
+export { parsePositiveInt, formatTimeout as formatWorkflowTimeout };
 
 export const DEFAULT_WORKFLOW_TIMEOUT_MS = 18_000_000;
 export const WORKFLOW_TIMEOUT_ENV = "BEARBOT_WORKFLOW_TIMEOUT_MS";
@@ -54,67 +62,30 @@ const DEFAULT_ARTIFACT_READ_BYTES = 64 * 1024;
 const MAX_ARTIFACT_READ_BYTES = 128 * 1024;
 const NOTIFY_RESULT_MAX_BYTES = 12_000;
 
-export function parsePositiveInt(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isSafeInteger(value) && value > 0 ? value : null;
-  }
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    const parsed = Number(value.trim());
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-  }
-  return null;
-}
-
 export function resolveWorkflowTimeoutMs(override?: number, envValue: string | undefined = process.env[WORKFLOW_TIMEOUT_ENV]): number {
   if (override !== undefined) {
     const parsed = parsePositiveInt(override);
     if (parsed === null) throw new Error("timeoutMs 必须是正整数（毫秒）");
     return parsed;
   }
-  const fromEnv = parsePositiveInt(envValue);
-  if (fromEnv !== null) return fromEnv;
-  return DEFAULT_WORKFLOW_TIMEOUT_MS;
-}
-
-export function formatWorkflowTimeout(ms: number): string {
-  if (ms % 3_600_000 === 0) return `${ms / 3_600_000} 小时`;
-  if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
-  if (ms % 1000 === 0) return `${ms / 1000} 秒`;
-  return `${ms} 毫秒`;
+  return parsePositiveInt(envValue) ?? DEFAULT_WORKFLOW_TIMEOUT_MS;
 }
 
 export function parseJsonFromText(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed === "") throw new Error("wf.parseJson 收到空文本，无法解析 JSON");
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // 尝试提取 Markdown 代码块中的 JSON。
+  const candidates: string[] = [trimmed];
+  for (const match of trimmed.matchAll(/```(?:json|JSON)?\s*\n([\s\S]*?)```/g)) {
+    const block = match[1]?.trim();
+    if (block) candidates.push(block);
   }
-  const fenceRegex = /```(?:json|JSON)?\s*\n([\s\S]*?)```/g;
-  for (const match of trimmed.matchAll(fenceRegex)) {
-    const candidate = match[1]?.trim();
-    if (!candidate) continue;
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // 继续尝试下一个代码块。
-    }
-  }
-  const firstObj = trimmed.indexOf("{");
-  const firstArr = trimmed.indexOf("[");
-  const starts = [firstObj, firstArr].filter((i) => i >= 0).sort((a, b) => a - b);
+  const starts = [trimmed.indexOf("{"), trimmed.indexOf("[")].filter((i) => i >= 0).sort((a, b) => a - b);
   for (const start of starts) {
-    const open = trimmed[start];
-    const close = open === "{" ? "}" : "]";
-    const end = trimmed.lastIndexOf(close);
-    if (end > start) {
-      try {
-        return JSON.parse(trimmed.slice(start, end + 1));
-      } catch {
-        // 继续尝试另一对括号。
-      }
-    }
+    const end = trimmed.lastIndexOf(trimmed[start] === "{" ? "}" : "]");
+    if (end > start) candidates.push(trimmed.slice(start, end + 1));
+  }
+  for (const candidate of candidates) {
+    try { return JSON.parse(candidate); } catch { /* 继续尝试下一个候选片段 */ }
   }
   const preview = trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed;
   throw new Error(`wf.parseJson 无法从文本中提取合法 JSON（内容预览：${preview}）`);
@@ -128,8 +99,7 @@ function truncateUtf8(text: string, maxBytes: number): { content: string; trunca
 
 function truncateChars(text: string, maxChars: number): string {
   if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.floor(maxChars))}…`;
+  return text.length <= maxChars ? text : `${text.slice(0, Math.floor(maxChars))}…`;
 }
 
 function sanitizeSerializable(value: unknown, maxBytes: number, label: string): unknown {
@@ -138,66 +108,12 @@ function sanitizeSerializable(value: unknown, maxBytes: number, label: string): 
   try {
     serialized = JSON.stringify(value);
   } catch (error) {
-    throw new Error(`${label}必须可 JSON 序列化：${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${label}必须可 JSON 序列化：${errorMessage(error)}`);
   }
   if (serialized === undefined) return null;
   const bytes = Buffer.byteLength(serialized, "utf8");
-  if (bytes > maxBytes) {
-    throw new Error(`${label}序列化后大小为 ${bytes} 字节，超过上限 ${maxBytes} 字节`);
-  }
+  if (bytes > maxBytes) throw new Error(`${label}序列化后大小为 ${bytes} 字节，超过上限 ${maxBytes} 字节`);
   return JSON.parse(serialized) as unknown;
-}
-
-class ConcurrencyLimiter {
-  private active = 0;
-  private readonly waiters: Array<{ resolve: () => void; reject: (err: Error) => void; cleanup: () => void }> = [];
-
-  constructor(private readonly limit: number) {}
-
-  async run<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
-    await this.acquire(signal);
-    try {
-      return await fn();
-    } finally {
-      this.release();
-    }
-  }
-
-  private acquire(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
-      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("已取消"));
-    }
-    if (this.active < this.limit) {
-      this.active += 1;
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve, reject) => {
-      const onAbort = (): void => {
-        const idx = this.waiters.indexOf(waiter);
-        if (idx >= 0) this.waiters.splice(idx, 1);
-        waiter.cleanup();
-        reject(signal.reason instanceof Error ? signal.reason : new Error("已取消"));
-      };
-      const waiter = {
-        resolve,
-        reject,
-        cleanup: () => signal.removeEventListener("abort", onAbort),
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      this.waiters.push(waiter);
-    });
-  }
-
-  private release(): void {
-    this.active = Math.max(0, this.active - 1);
-    while (this.active < this.limit && this.waiters.length > 0) {
-      const next = this.waiters.shift();
-      if (!next) break;
-      this.active += 1;
-      next.cleanup();
-      next.resolve();
-    }
-  }
 }
 
 export interface WorkflowCompletion {
@@ -249,16 +165,7 @@ export interface WorkflowRunInit {
 
 export class WorkflowRun {
   readonly workflowId: string;
-  readonly name: string;
-  readonly origin: string;
-  readonly role: WorkflowRole;
-  readonly model: string | undefined;
-  readonly timeoutMs: number;
-  readonly maxSubagents: number;
-  readonly maxConcurrency: number;
-  private readonly script: string;
-  private readonly input: unknown;
-  private readonly cwd: string;
+  private readonly record: WorkflowRecord;
   private readonly workspaceDir: string;
   private readonly storeDir: string;
   private readonly ctx: SubagentRuntimeContext;
@@ -269,104 +176,96 @@ export class WorkflowRun {
   private readonly sandboxOptions: WorkflowRunInit["sandboxOptions"];
   private readonly abortController = new AbortController();
   private readonly concurrencyLimiter: ConcurrencyLimiter;
-  private readonly startedAt: number;
-  private readonly resumeCount: number;
   private readonly checkpointByKey = new Map<string, PhaseRecord>();
   private readonly phaseOccurrence = new Map<string, number>();
   private readonly allowedArtifacts = new Set<string>();
-  private readonly phases: PhaseRecord[] = [];
-  private readonly logs: WorkflowLogEntry[] = [];
   private activePhase: PhaseRecord | null = null;
-  private subagentCount: number;
-  private turns: number;
-  private toolCalls: number;
-  private totalTokens: number;
-  private status: WorkflowStatus = "running";
   private stopKind: "timed_out" | "cancelled" | null = null;
   private stopReason: string | null = null;
   private timeoutTimer: NodeJS.Timeout | null = null;
   private completed = false;
   private disposed = false;
-  private result: unknown = undefined;
-  private errorMessage: string | undefined = undefined;
   private finalCompletion: WorkflowCompletion | null = null;
   private donePromise: Promise<WorkflowCompletion> | null = null;
 
   constructor(init: WorkflowRunInit) {
-    this.workflowId = init.resumeRecord?.workflowId ?? `wf-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
-    this.name = init.name;
-    this.script = init.script;
-    this.input = init.input;
-    this.model = init.model;
-    this.origin = init.origin;
-    this.role = init.role ?? init.resumeRecord?.role ?? "member";
-    this.cwd = init.cwd;
+    const workflowId = init.resumeRecord?.workflowId ?? `wf-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    this.workflowId = workflowId;
     this.workspaceDir = init.workspaceDir;
     this.storeDir = init.storeDir;
     this.ctx = init.ctx;
     this.reporter = init.reporter;
     this.onComplete = init.onComplete ?? null;
     this.onSettled = init.onSettled ?? null;
-    this.timeoutMs = init.timeoutMs;
-    this.maxSubagents = init.maxSubagents;
-    this.maxConcurrency = init.maxConcurrency;
     this.sandboxOptions = init.sandboxOptions;
-    this.concurrencyLimiter = new ConcurrencyLimiter(this.maxConcurrency);
-    this.startedAt = init.resumeRecord?.startedAt ?? Date.now();
-    this.resumeCount = init.resumeRecord ? init.resumeRecord.resumeCount + 1 : 0;
-    this.subagentCount = 0;
-    this.turns = 0;
-    this.toolCalls = 0;
-    this.totalTokens = 0;
+    this.concurrencyLimiter = new ConcurrencyLimiter(init.maxConcurrency);
+
+    this.record = {
+      workflowId,
+      name: init.name,
+      origin: init.origin,
+      role: init.role ?? init.resumeRecord?.role ?? "member",
+      cwd: init.cwd,
+      script: init.script,
+      ...(init.input === undefined ? {} : { input: init.input }),
+      ...(init.model === undefined ? {} : { model: init.model }),
+      status: "running",
+      startedAt: init.resumeRecord?.startedAt ?? now,
+      updatedAt: now,
+      timeoutMs: init.timeoutMs,
+      maxSubagents: init.maxSubagents,
+      maxConcurrency: init.maxConcurrency,
+      resumeCount: init.resumeRecord ? init.resumeRecord.resumeCount + 1 : 0,
+      subagentCount: 0,
+      turns: 0,
+      toolCalls: 0,
+      totalTokens: 0,
+      phases: [],
+      logs: init.resumeRecord ? init.resumeRecord.logs.slice(-MAX_STORED_LOGS).map((e) => ({ ...e })) : [],
+      artifactPath: workflowArtifactRelativePath(workflowId),
+    };
 
     const seedRunIds = init.resumeRecord ? collectWorkflowRunIds(init.resumeRecord) : [];
-    this.scope = init.scopeFactory(this.workflowId, seedRunIds);
+    this.scope = init.scopeFactory(workflowId, seedRunIds);
 
     if (init.resumeRecord) {
-      for (const entry of init.resumeRecord.logs.slice(-MAX_STORED_LOGS)) {
-        this.logs.push({ ...entry });
-      }
       let cut = false;
       const fromPhase = init.fromPhase?.trim();
       for (const prev of init.resumeRecord.phases) {
-        for (const sa of prev.subagents) {
-          if (sa.artifactPath) this.allowedArtifacts.add(sa.artifactPath);
-        }
-        if (fromPhase && (prev.key === fromPhase || prev.name === fromPhase)) {
-          cut = true;
-        }
-        if (!cut) {
-          this.checkpointByKey.set(prev.key, prev);
-        }
+        for (const sa of prev.subagents) if (sa.artifactPath) this.allowedArtifacts.add(sa.artifactPath);
+        if (fromPhase && (prev.key === fromPhase || prev.name === fromPhase)) cut = true;
+        if (!cut) this.checkpointByKey.set(prev.key, prev);
       }
     }
   }
 
   start(): Promise<WorkflowCompletion> {
     if (this.donePromise) return this.donePromise;
+    const rec = this.record;
     this.persist();
-    this.reporter.publish(this.event(this.resumeCount > 0 ? "resumed" : "started", {
-      name: this.name,
-      origin: this.origin,
-      ...(this.model ? { model: this.model } : {}),
-      script: this.script,
-      timeoutMs: this.timeoutMs,
-      maxSubagents: this.maxSubagents,
-      artifactPath: workflowArtifactRelativePath(this.workflowId),
-      ...(this.resumeCount > 0 ? { resumeCount: this.resumeCount } : {}),
+    this.reporter.publish(this.event(rec.resumeCount > 0 ? "resumed" : "started", {
+      name: rec.name,
+      origin: rec.origin,
+      ...(rec.model ? { model: rec.model } : {}),
+      script: rec.script,
+      timeoutMs: rec.timeoutMs,
+      maxSubagents: rec.maxSubagents,
+      artifactPath: rec.artifactPath,
+      ...(rec.resumeCount > 0 ? { resumeCount: rec.resumeCount } : {}),
     }));
 
     this.timeoutTimer = setTimeout(() => {
-      this.requestStop("timed_out", `工作流超过 ${formatWorkflowTimeout(this.timeoutMs)}（${this.timeoutMs}ms）未完成`);
-    }, this.timeoutMs);
+      this.requestStop("timed_out", `工作流超过 ${formatTimeout(rec.timeoutMs)}（${rec.timeoutMs}ms）未完成`);
+    }, rec.timeoutMs);
     this.timeoutTimer.unref?.();
 
     const host: WorkflowHostBindings = {
-      id: this.workflowId,
-      name: this.name,
-      input: this.input,
-      model: this.model ?? null,
-      agents: async (): Promise<SubagentBridgeDefinition[]> => this.scope.listDefinitions(this.cwd).agents,
+      id: rec.workflowId,
+      name: rec.name,
+      input: rec.input,
+      model: rec.model ?? null,
+      agents: async (): Promise<SubagentBridgeDefinition[]> => this.scope.listDefinitions(rec.cwd).agents,
       runPhase: (name, options, executor) => this.runPhase(name, options, executor),
       parseJson: (text) => parseJsonFromText(text),
       truncate: (text, maxChars) => truncateChars(text, maxChars),
@@ -376,7 +275,7 @@ export class WorkflowRun {
     };
 
     this.donePromise = executeWorkflowScript({
-      script: this.script,
+      script: rec.script,
       host,
       signal: this.abortController.signal,
       memoryLimit: this.sandboxOptions?.memoryLimit ?? DEFAULT_MEMORY_LIMIT,
@@ -394,24 +293,15 @@ export class WorkflowRun {
           const clean = sanitizeSerializable(rawResult, MAX_PHASE_OUTPUT_BYTES, "工作流返回值");
           return this.finish("completed", { result: clean, notify: !this.disposed });
         } catch (error) {
-          return this.finish("failed", {
-            error: error instanceof Error ? error.message : String(error),
-            notify: !this.disposed,
-          });
+          return this.finish("failed", { error: errorMessage(error), notify: !this.disposed });
         }
       },
       (error: unknown) => {
         const finalStatus: Exclude<WorkflowStatus, "running"> = this.stopKind ?? "failed";
-        const message = this.stopKind !== null
-          ? this.stopReason ?? (error instanceof Error ? error.message : String(error))
-          : error instanceof Error ? error.message : String(error);
-        return this.finish(finalStatus, {
-          error: message,
-          notify: !this.disposed && finalStatus !== "cancelled",
-        });
+        const message = this.stopKind !== null ? (this.stopReason ?? errorMessage(error)) : errorMessage(error);
+        return this.finish(finalStatus, { error: message, notify: !this.disposed && finalStatus !== "cancelled" });
       },
     );
-
     return this.donePromise;
   }
 
@@ -439,9 +329,7 @@ export class WorkflowRun {
       this.stopKind = kind;
       this.stopReason = reason;
     }
-    if (!this.abortController.signal.aborted) {
-      this.abortController.abort(new Error(reason));
-    }
+    if (!this.abortController.signal.aborted) this.abortController.abort(new Error(reason));
     this.scope.stopAll(reason);
   }
 
@@ -453,36 +341,30 @@ export class WorkflowRun {
   }
 
   private event(kind: WorkflowEvent["kind"], fields: Partial<WorkflowEvent> = {}): WorkflowEvent {
+    const rec = this.record;
     return {
-      workflowId: this.workflowId,
+      workflowId: rec.workflowId,
       ts: Date.now(),
       kind,
-      subagentCount: this.subagentCount,
-      turns: this.turns,
-      toolCalls: this.toolCalls,
-      totalTokens: this.totalTokens,
+      subagentCount: rec.subagentCount,
+      turns: rec.turns,
+      toolCalls: rec.toolCalls,
+      totalTokens: rec.totalTokens,
       ...fields,
     };
   }
 
   private appendLog(level: "info" | "warn" | "error", message: string, data?: unknown, phaseName?: string): void {
-    const suffix = data === undefined ? "" : ` ${(() => { try { return JSON.stringify(data); } catch { return String(data); } })()}`;
-    const full = truncateChars(`${message}${suffix}`, 2000);
-    const entry: WorkflowLogEntry = {
-      ts: Date.now(),
-      level,
-      ...(phaseName ? { phase: phaseName } : {}),
-      message: full,
-    };
-    this.logs.push(entry);
-    if (this.logs.length > MAX_STORED_LOGS) {
-      this.logs.splice(0, this.logs.length - MAX_STORED_LOGS);
+    let suffix = "";
+    if (data !== undefined) {
+      try { suffix = ` ${JSON.stringify(data)}`; } catch { suffix = ` ${String(data)}`; }
     }
-    this.reporter.publish(this.event("log", {
-      level,
-      ...(phaseName ? { phase: phaseName } : {}),
-      message: full,
-    }));
+    const full = truncateChars(`${message}${suffix}`, 2000);
+    this.record.logs.push({ ts: Date.now(), level, ...(phaseName ? { phase: phaseName } : {}), message: full });
+    if (this.record.logs.length > MAX_STORED_LOGS) {
+      this.record.logs.splice(0, this.record.logs.length - MAX_STORED_LOGS);
+    }
+    this.reporter.publish(this.event("log", { level, ...(phaseName ? { phase: phaseName } : {}), message: full }));
   }
 
   private async sleep(ms: number): Promise<void> {
@@ -490,25 +372,12 @@ export class WorkflowRun {
       throw new Error(`wf.sleep 的毫秒数必须在 0 到 ${MAX_SLEEP_MS} 之间`);
     }
     if (ms === 0) return;
-    if (this.abortController.signal.aborted) {
-      throw this.abortController.signal.reason instanceof Error
-        ? this.abortController.signal.reason
-        : new Error("工作流已取消");
+    try {
+      await delay(ms, undefined, { signal: this.abortController.signal, ref: false });
+    } catch {
+      const reason = this.abortController.signal.reason;
+      throw reason instanceof Error ? reason : new Error("工作流已取消");
     }
-    await new Promise<void>((resolveWait, rejectWait) => {
-      const timer = setTimeout(() => {
-        this.abortController.signal.removeEventListener("abort", onAbort);
-        resolveWait();
-      }, ms);
-      timer.unref?.();
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        rejectWait(this.abortController.signal.reason instanceof Error
-          ? this.abortController.signal.reason
-          : new Error("工作流已取消"));
-      };
-      this.abortController.signal.addEventListener("abort", onAbort, { once: true });
-    });
   }
 
   private async readArtifact(
@@ -519,22 +388,16 @@ export class WorkflowRun {
     if (normalized === "" || !this.allowedArtifacts.has(normalized)) {
       throw new Error(`wf.readArtifact 只能读取本工作流已产生子代理的产物文件：${artifactPath}`);
     }
-    if (this.workspaceDir === "") {
-      throw new Error("当前未配置工作区目录，无法读取产物文件");
-    }
+    if (this.workspaceDir === "") throw new Error("当前未配置工作区目录，无法读取产物文件");
     const workspaceRoot = resolve(this.workspaceDir);
     const target = resolve(workspaceRoot, normalized);
     if (target !== workspaceRoot && !target.startsWith(`${workspaceRoot}${sep}`)) {
       throw new Error(`非法产物路径：${artifactPath}`);
     }
     const offset = options?.offset === undefined ? 0 : Math.floor(options.offset);
-    if (!Number.isSafeInteger(offset) || offset < 0) {
-      throw new Error("readArtifact 的 offset 必须是非负整数");
-    }
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("readArtifact 的 offset 必须是非负整数");
     const requested = options?.maxBytes === undefined ? DEFAULT_ARTIFACT_READ_BYTES : Math.floor(options.maxBytes);
-    if (!Number.isSafeInteger(requested) || requested <= 0) {
-      throw new Error("readArtifact 的 maxBytes 必须是正整数");
-    }
+    if (!Number.isSafeInteger(requested) || requested <= 0) throw new Error("readArtifact 的 maxBytes 必须是正整数");
     const maxBytes = Math.min(requested, MAX_ARTIFACT_READ_BYTES);
     const size = statSync(target).size;
     if (offset >= size) return { content: "", truncated: false };
@@ -543,10 +406,7 @@ export class WorkflowRun {
     try {
       const buf = Buffer.alloc(toRead);
       const read = readSync(fd, buf, 0, toRead, offset);
-      return {
-        content: buf.subarray(0, read).toString("utf8"),
-        truncated: offset + read < size,
-      };
+      return { content: buf.subarray(0, read).toString("utf8"), truncated: offset + read < size };
     } finally {
       closeSync(fd);
     }
@@ -557,43 +417,34 @@ export class WorkflowRun {
     options: PhaseOptionsInput | undefined,
     executor: (phase: PhaseHostBindings) => Promise<unknown>,
   ): Promise<unknown> {
+    const rec = this.record;
     const name = rawName.trim();
     if (name === "") throw new Error("wf.phase 的阶段名称不能为空");
-    if (this.activePhase !== null) {
-      throw new Error(`不支持在阶段 ${this.activePhase.name} 内部嵌套阶段 ${name}`);
-    }
+    if (this.activePhase !== null) throw new Error(`不支持在阶段 ${this.activePhase.name} 内部嵌套阶段 ${name}`);
 
-    let phaseTimeoutMs: number | null = null;
-    if (options?.timeoutMs !== undefined) {
-      const parsed = parsePositiveInt(options.timeoutMs);
-      if (parsed === null) throw new Error(`阶段 ${name} 的 timeoutMs 必须是正整数（毫秒）`);
-      phaseTimeoutMs = parsed;
+    const phaseTimeoutMs = options?.timeoutMs !== undefined ? parsePositiveInt(options.timeoutMs) : null;
+    if (options?.timeoutMs !== undefined && phaseTimeoutMs === null) {
+      throw new Error(`阶段 ${name} 的 timeoutMs 必须是正整数（毫秒）`);
     }
-    let phaseMaxSubagents: number | null = null;
-    if (options?.maxSubagents !== undefined) {
-      const parsed = parsePositiveInt(options.maxSubagents);
-      if (parsed === null) throw new Error(`阶段 ${name} 的 maxSubagents 必须是正整数`);
-      phaseMaxSubagents = parsed;
+    const phaseMaxSubagents = options?.maxSubagents !== undefined ? parsePositiveInt(options.maxSubagents) : null;
+    if (options?.maxSubagents !== undefined && phaseMaxSubagents === null) {
+      throw new Error(`阶段 ${name} 的 maxSubagents 必须是正整数`);
     }
 
     const occurrence = (this.phaseOccurrence.get(name) ?? 0) + 1;
     this.phaseOccurrence.set(name, occurrence);
     const key = occurrence === 1 ? name : `${name}#${occurrence}`;
-    const index = this.phases.length;
+    const index = rec.phases.length;
 
     const cached = this.checkpointByKey.get(key);
-    if (cached && cached.status === "completed") {
-      const replayed: PhaseRecord = {
-        ...cached,
-        index,
-        subagents: cached.subagents.map((sa) => ({ ...sa })),
-      };
-      this.phases.push(replayed);
+    if (cached?.status === "completed") {
+      const replayed: PhaseRecord = { ...cached, index, subagents: cached.subagents.map((sa) => ({ ...sa })) };
+      rec.phases.push(replayed);
       for (const sa of replayed.subagents) {
-        this.subagentCount += 1;
-        this.turns += sa.turns;
-        this.toolCalls += sa.toolCalls;
-        this.totalTokens += sa.totalTokens;
+        rec.subagentCount += 1;
+        rec.turns += sa.turns;
+        rec.toolCalls += sa.toolCalls;
+        rec.totalTokens += sa.totalTokens;
         if (sa.artifactPath) this.allowedArtifacts.add(sa.artifactPath);
       }
       this.appendLog("info", `阶段 ${name}（${key}）命中已完成检查点，跳过重复执行`, undefined, name);
@@ -608,81 +459,50 @@ export class WorkflowRun {
       return replayed.output;
     }
 
-    const previousRuns: PhaseSubagentSnapshot[] = (cached?.subagents ?? []).map((sa) => ({
-      runId: sa.runId,
-      agent: sa.agent,
-      ...(sa.label ? { label: sa.label } : {}),
-      ...(sa.model ? { model: sa.model } : {}),
-      status: sa.status,
-      ...(sa.artifactPath ? { artifactPath: sa.artifactPath } : {}),
-      ...(sa.summaryPreview ? { summaryPreview: sa.summaryPreview } : {}),
-      ...(sa.error ? { error: sa.error } : {}),
-      resumable: sa.resumable,
-      turns: sa.turns,
-      toolCalls: sa.toolCalls,
-      totalTokens: sa.totalTokens,
-      resumeCount: sa.resumeCount,
-    }));
+    const previousRuns: PhaseSubagentSnapshot[] = (cached?.subagents ?? []).map(
+      ({ startedAt: _s, endedAt: _e, ...rest }) => rest,
+    );
 
-    const phaseRecord: PhaseRecord = {
-      key,
-      name,
-      index,
-      status: "running",
-      startedAt: Date.now(),
-      subagents: [],
-    };
-    this.phases.push(phaseRecord);
+    const phaseRecord: PhaseRecord = { key, name, index, status: "running", startedAt: Date.now(), subagents: [] };
+    rec.phases.push(phaseRecord);
     this.activePhase = phaseRecord;
     this.persist();
-    this.reporter.publish(this.event("phase_started", {
-      phase: name,
-      phaseKey: key,
-      phaseIndex: index,
-      phaseStatus: "running",
-    }));
+    this.reporter.publish(this.event("phase_started", { phase: name, phaseKey: key, phaseIndex: index, phaseStatus: "running" }));
 
-    const phaseAbort = new AbortController();
+    const phaseTimeoutCtl = phaseTimeoutMs !== null ? new AbortController() : null;
+    const phaseSignal = phaseTimeoutCtl ? AbortSignal.any([this.abortController.signal, phaseTimeoutCtl.signal]) : this.abortController.signal;
     let phaseTimedOut = false;
-    const onParentAbort = (): void => {
-      if (!phaseAbort.signal.aborted) {
-        phaseAbort.abort(this.abortController.signal.reason ?? new Error("工作流已取消"));
-      }
-    };
-    if (this.abortController.signal.aborted) {
-      onParentAbort();
-    } else {
-      this.abortController.signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-    let phaseTimer: NodeJS.Timeout | null = null;
-    if (phaseTimeoutMs !== null) {
-      phaseTimer = setTimeout(() => {
-        phaseTimedOut = true;
-        if (!phaseAbort.signal.aborted) {
-          phaseAbort.abort(new Error(`阶段 ${name} 超过 ${formatWorkflowTimeout(phaseTimeoutMs)}（${phaseTimeoutMs}ms）未完成`));
-        }
-      }, phaseTimeoutMs);
-      phaseTimer.unref?.();
-    }
+    const phaseTimer = phaseTimeoutCtl && phaseTimeoutMs !== null
+      ? setTimeout(() => {
+          phaseTimedOut = true;
+          phaseTimeoutCtl.abort(new Error(`阶段 ${name} 超过 ${formatTimeout(phaseTimeoutMs)}（${phaseTimeoutMs}ms）未完成`));
+        }, phaseTimeoutMs).unref()
+      : null;
 
     let phaseActive = true;
     let phaseSubagentsUsed = 0;
     const activePhaseHandles = new Map<string, SubagentBridgeHandle>();
 
-    const reserveSubagentQuota = (): void => {
-      if (this.subagentCount >= this.maxSubagents) {
-        throw new Error(`工作流 ${this.workflowId} 派发的子代理总数已达上限 ${this.maxSubagents}`);
+    const withSubagentQuota = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (rec.subagentCount >= rec.maxSubagents) {
+        throw new Error(`工作流 ${rec.workflowId} 派发的子代理总数已达上限 ${rec.maxSubagents}`);
       }
       if (phaseMaxSubagents !== null && phaseSubagentsUsed >= phaseMaxSubagents) {
         throw new Error(`阶段 ${name} 派发的子代理数量已达上限 ${phaseMaxSubagents}`);
       }
-      this.subagentCount += 1;
+      rec.subagentCount += 1;
       phaseSubagentsUsed += 1;
+      try {
+        return await fn();
+      } catch (error) {
+        rec.subagentCount = Math.max(0, rec.subagentCount - 1);
+        phaseSubagentsUsed = Math.max(0, phaseSubagentsUsed - 1);
+        throw error;
+      }
     };
 
     const toSandboxResult = (completion: SubagentBridgeCompletion, label?: string): SandboxSubagentResult => {
-      const rawSummary = completion.summary ?? "";
-      const truncated = truncateUtf8(rawSummary, MAX_SANDBOX_SUMMARY_BYTES);
+      const truncated = truncateUtf8(completion.summary ?? "", MAX_SANDBOX_SUMMARY_BYTES);
       const resolvedModel = completion.model
         ? (completion.provider ? `${completion.provider}/${completion.model}` : completion.model)
         : undefined;
@@ -710,7 +530,6 @@ export class WorkflowRun {
       label: string | undefined,
       allowFailure: boolean,
     ): SandboxSubagentTaskHandle => {
-      const startedAt = Date.now();
       const ref: PhaseSubagentRef = {
         runId: handle.runId,
         agent: handle.agent,
@@ -722,7 +541,7 @@ export class WorkflowRun {
         toolCalls: 0,
         totalTokens: 0,
         resumeCount: 0,
-        startedAt,
+        startedAt: Date.now(),
       };
       phaseRecord.subagents.push(ref);
       activePhaseHandles.set(handle.runId, handle);
@@ -739,19 +558,21 @@ export class WorkflowRun {
 
       const settledResult = handle.done.then((completion) => {
         activePhaseHandles.delete(handle.runId);
-        ref.status = completion.status;
-        ref.endedAt = Date.now();
-        ref.artifactPath = completion.artifactPath || undefined;
-        ref.summaryPreview = completion.summary ? truncateChars(completion.summary, MAX_SUMMARY_PREVIEW_CHARS) : undefined;
-        ref.error = completion.error;
-        ref.resumable = completion.resumable;
-        ref.turns = completion.turns;
-        ref.toolCalls = completion.toolCalls;
-        ref.totalTokens = completion.totalTokens;
-        ref.resumeCount = completion.resumeCount;
-        this.turns += completion.turns;
-        this.toolCalls += completion.toolCalls;
-        this.totalTokens += completion.totalTokens;
+        Object.assign(ref, {
+          status: completion.status,
+          endedAt: Date.now(),
+          artifactPath: completion.artifactPath || undefined,
+          summaryPreview: completion.summary ? truncateChars(completion.summary, MAX_SUMMARY_PREVIEW_CHARS) : undefined,
+          error: completion.error,
+          resumable: completion.resumable,
+          turns: completion.turns,
+          toolCalls: completion.toolCalls,
+          totalTokens: completion.totalTokens,
+          resumeCount: completion.resumeCount,
+        });
+        rec.turns += completion.turns;
+        rec.toolCalls += completion.toolCalls;
+        rec.totalTokens += completion.totalTokens;
         if (completion.artifactPath) this.allowedArtifacts.add(completion.artifactPath);
         this.persist();
         this.reporter.publish(this.event("subagent_linked", {
@@ -780,112 +601,87 @@ export class WorkflowRun {
           }
           return res;
         },
-        steer: async (message: string) => {
-          await handle.steer(message);
-        },
-        stop: async (reason?: string) => {
-          handle.stop(reason ?? `阶段 ${name} 请求停止子代理`);
-        },
+        steer: async (message: string) => { await handle.steer(message); },
+        stop: async (reason?: string) => { handle.stop(reason ?? `阶段 ${name} 请求停止子代理`); },
       };
     };
 
+    const parseOptionalModel = (model: unknown, owner: string): string | undefined => {
+      if (model === undefined) return undefined;
+      if (typeof model !== "string" || model.trim() === "") throw new Error(`${owner} 的 model 如果提供，必须是非空字符串`);
+      return model.trim();
+    };
+
     const startOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentTaskHandle> => {
-      if (typeof spec !== "object" || spec === null) {
-        throw new Error("spawn 参数必须是对象：{ agent, task, ... }");
-      }
-      if (typeof spec.agent !== "string" || spec.agent.trim() === "") {
-        throw new Error("spawn 需要非空字符串 agent");
-      }
-      if (typeof spec.task !== "string" || spec.task.trim() === "") {
-        throw new Error("spawn 需要非空字符串 task");
-      }
-      if (spec.model !== undefined && (typeof spec.model !== "string" || spec.model.trim() === "")) {
-        throw new Error("spawn 的 model 如果提供，必须是非空字符串");
-      }
+      if (typeof spec !== "object" || spec === null) throw new Error("spawn 参数必须是对象：{ agent, task, ... }");
+      if (typeof spec.agent !== "string" || spec.agent.trim() === "") throw new Error("spawn 需要非空字符串 agent");
+      if (typeof spec.task !== "string" || spec.task.trim() === "") throw new Error("spawn 需要非空字符串 task");
+      const callModel = parseOptionalModel(spec.model, "spawn");
       const label = typeof spec.label === "string" && spec.label.trim() !== "" ? spec.label.trim() : undefined;
-      const callModel = typeof spec.model === "string" ? spec.model.trim() : undefined;
-      const allowFailure = spec.allowFailure === true;
-      const combined = batchSignal ? AbortSignal.any([phaseAbort.signal, batchSignal]) : phaseAbort.signal;
-      reserveSubagentQuota();
-      try {
-        const handle = await this.scope.spawn({
+      const combined = batchSignal ? AbortSignal.any([phaseSignal, batchSignal]) : phaseSignal;
+      const handle = await withSubagentQuota(() =>
+        this.scope.spawn({
           agent: spec.agent.trim(),
           task: spec.task.trim(),
           phase: key,
           ctx: this.ctx,
-          origin: this.origin,
+          origin: rec.origin,
           ...(callModel === undefined ? {} : { model: callModel }),
-          ...(this.model === undefined ? {} : { defaultModel: this.model }),
+          ...(rec.model === undefined ? {} : { defaultModel: rec.model }),
           ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
           ...(spec.extraTools === undefined ? {} : { extraTools: spec.extraTools }),
           signal: combined,
-        });
-        return trackHandle(handle, label, allowFailure);
-      } catch (error) {
-        this.subagentCount = Math.max(0, this.subagentCount - 1);
-        phaseSubagentsUsed = Math.max(0, phaseSubagentsUsed - 1);
-        throw error;
-      }
+        }),
+      );
+      return trackHandle(handle, label, spec.allowFailure === true);
     };
 
     const spawnOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentResult> => {
-      const combined = batchSignal ? AbortSignal.any([phaseAbort.signal, batchSignal]) : phaseAbort.signal;
-      return await this.concurrencyLimiter.run(combined, async () => {
-        const handle = await startOne(spec, batchSignal);
-        return await handle.wait();
-      });
+      const combined = batchSignal ? AbortSignal.any([phaseSignal, batchSignal]) : phaseSignal;
+      return await this.concurrencyLimiter.run(combined, async () => (await startOne(spec, batchSignal)).wait());
     };
 
     const resumeOne = async (runId: string, opts?: ResumeOptionsInput): Promise<SandboxSubagentResult> => {
       const trimmed = runId.trim();
       if (trimmed === "") throw new Error("phase.resume 需要非空 runId");
-      if (opts?.model !== undefined && (typeof opts.model !== "string" || opts.model.trim() === "")) {
-        throw new Error("phase.resume 的 model 如果提供，必须是非空字符串");
-      }
-      const callModel = typeof opts?.model === "string" ? opts.model.trim() : undefined;
-      const allowFailure = opts?.allowFailure === true;
-      return await this.concurrencyLimiter.run(phaseAbort.signal, async () => {
-        reserveSubagentQuota();
-        try {
-          const handle = await this.scope.resume({
+      const callModel = parseOptionalModel(opts?.model, "phase.resume");
+      return await this.concurrencyLimiter.run(phaseSignal, async () => {
+        const handle = await withSubagentQuota(() =>
+          this.scope.resume({
             runId: trimmed,
             phase: key,
             ctx: this.ctx,
-            origin: this.origin,
+            origin: rec.origin,
             ...(opts?.instruction === undefined ? {} : { instruction: opts.instruction }),
             ...(callModel === undefined ? {} : { model: callModel }),
-            ...(this.model === undefined ? {} : { defaultModel: this.model }),
+            ...(rec.model === undefined ? {} : { defaultModel: rec.model }),
             ...(opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
-            signal: phaseAbort.signal,
-          });
-          const tracked = trackHandle(handle, `resume:${trimmed}`, allowFailure);
-          return await tracked.wait();
-        } catch (error) {
-          this.subagentCount = Math.max(0, this.subagentCount - 1);
-          phaseSubagentsUsed = Math.max(0, phaseSubagentsUsed - 1);
-          throw error;
-        }
+            signal: phaseSignal,
+          }),
+        );
+        return await trackHandle(handle, `resume:${trimmed}`, opts?.allowFailure === true).wait();
       });
     };
 
     const spawnAll = async (specs: SpawnSpecInput[], opts?: SpawnAllOptionsInput): Promise<SandboxSubagentResult[]> => {
       if (!Array.isArray(specs)) throw new Error("phase.spawnAll 的第一个参数必须是数组");
       if (specs.length === 0) return [];
-      let batchConcurrency = this.maxConcurrency;
+      let batchConcurrency = rec.maxConcurrency;
       if (opts?.concurrency !== undefined) {
         const parsed = parsePositiveInt(opts.concurrency);
         if (parsed === null) throw new Error("phase.spawnAll 的 concurrency 必须是正整数");
-        batchConcurrency = Math.min(parsed, this.maxConcurrency);
+        batchConcurrency = Math.min(parsed, rec.maxConcurrency);
       }
       const failFast = opts?.failFast === true;
       const batchAbort = new AbortController();
+      const batchSignal = AbortSignal.any([phaseSignal, batchAbort.signal]);
       const batchLimiter = new ConcurrencyLimiter(batchConcurrency);
       const batchHandles = new Set<SandboxSubagentTaskHandle>();
       const results = new Array<SandboxSubagentResult>(specs.length);
 
       const tasks = specs.map((spec, idx) =>
-        batchLimiter.run(AbortSignal.any([phaseAbort.signal, batchAbort.signal]), async () => {
-          return await this.concurrencyLimiter.run(AbortSignal.any([phaseAbort.signal, batchAbort.signal]), async () => {
+        batchLimiter.run(batchSignal, () =>
+          this.concurrencyLimiter.run(batchSignal, async () => {
             const handle = await startOne(spec, batchAbort.signal);
             batchHandles.add(handle);
             try {
@@ -896,24 +692,21 @@ export class WorkflowRun {
               if (failFast && !batchAbort.signal.aborted) {
                 batchAbort.abort(error instanceof Error ? error : new Error(String(error)));
                 for (const other of batchHandles) {
-                  if (other.runId !== handle.runId) {
-                    void other.stop("同批次子代理失败触发 failFast 停止");
-                  }
+                  if (other.runId !== handle.runId) void other.stop("同批次子代理失败触发 failFast 停止");
                 }
               }
               throw error;
             } finally {
               batchHandles.delete(handle);
             }
-          });
-        }),
+          }),
+        ),
       );
 
       if (failFast) {
         await Promise.all(tasks);
         return results;
       }
-
       const settled = await Promise.allSettled(tasks);
       const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
       if (firstRejected) throw firstRejected.reason;
@@ -925,7 +718,7 @@ export class WorkflowRun {
       key,
       index,
       previousRuns,
-      signal: phaseAbort.signal,
+      signal: phaseSignal,
       isActive: () => phaseActive,
       spawn: (spec) => spawnOne(spec),
       start: (spec) => startOne(spec),
@@ -940,9 +733,7 @@ export class WorkflowRun {
       if (activePhaseHandles.size > 0) {
         const orphanIds = [...activePhaseHandles.keys()];
         this.appendLog("warn", `阶段 ${name} 返回时仍有未等待的子代理（${orphanIds.join(", ")}），已自动停止`, undefined, name);
-        for (const handle of activePhaseHandles.values()) {
-          handle.stop(`阶段 ${name} 已结束，自动停止未等待的子代理`);
-        }
+        for (const handle of activePhaseHandles.values()) handle.stop(`阶段 ${name} 已结束，自动停止未等待的子代理`);
         activePhaseHandles.clear();
       }
       phaseRecord.status = "completed";
@@ -958,18 +749,10 @@ export class WorkflowRun {
       }));
       return output;
     } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      for (const handle of activePhaseHandles.values()) {
-        handle.stop(`阶段 ${name} 异常结束：${errMsg}`);
-      }
+      const errMsg = errorMessage(error);
+      for (const handle of activePhaseHandles.values()) handle.stop(`阶段 ${name} 异常结束：${errMsg}`);
       activePhaseHandles.clear();
-      phaseRecord.status = phaseTimedOut
-        ? "timed_out"
-        : this.stopKind === "cancelled"
-          ? "cancelled"
-          : this.stopKind === "timed_out"
-            ? "timed_out"
-            : "failed";
+      phaseRecord.status = phaseTimedOut ? "timed_out" : (this.stopKind ?? "failed");
       phaseRecord.endedAt = Date.now();
       phaseRecord.error = errMsg;
       this.persist();
@@ -985,37 +768,16 @@ export class WorkflowRun {
       phaseActive = false;
       this.activePhase = null;
       if (phaseTimer) clearTimeout(phaseTimer);
-      this.abortController.signal.removeEventListener("abort", onParentAbort);
     }
   }
 
   private buildRecord(now = Date.now()): WorkflowRecord {
     return {
-      workflowId: this.workflowId,
-      name: this.name,
-      origin: this.origin,
-      role: this.role,
-      cwd: this.cwd,
-      script: this.script,
-      ...(this.input === undefined ? {} : { input: this.input }),
-      ...(this.model === undefined ? {} : { model: this.model }),
-      status: this.status,
-      startedAt: this.startedAt,
+      ...this.record,
       updatedAt: now,
-      ...(this.status !== "running" ? { endedAt: now } : {}),
-      timeoutMs: this.timeoutMs,
-      maxSubagents: this.maxSubagents,
-      maxConcurrency: this.maxConcurrency,
-      resumeCount: this.resumeCount,
-      subagentCount: this.subagentCount,
-      turns: this.turns,
-      toolCalls: this.toolCalls,
-      totalTokens: this.totalTokens,
-      phases: this.phases.map((p) => ({ ...p, subagents: p.subagents.map((sa) => ({ ...sa })) })),
-      logs: this.logs.map((l) => ({ ...l })),
-      ...(this.result === undefined ? {} : { result: this.result }),
-      ...(this.errorMessage === undefined ? {} : { error: this.errorMessage }),
-      artifactPath: workflowArtifactRelativePath(this.workflowId),
+      ...(this.record.status !== "running" ? { endedAt: now } : {}),
+      phases: this.record.phases.map((p) => ({ ...p, subagents: p.subagents.map((sa) => ({ ...sa })) })),
+      logs: this.record.logs.map((l) => ({ ...l })),
     };
   }
 
@@ -1023,7 +785,7 @@ export class WorkflowRun {
     try {
       writeWorkflowRecord(this.storeDir, this.buildRecord());
     } catch (error) {
-      process.stderr.write(`bearbot-workflow：写入运行记录失败（不影响执行）：${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`bearbot-workflow：写入运行记录失败（不影响执行）：${errorMessage(error)}\n`);
     }
   }
 
@@ -1031,26 +793,21 @@ export class WorkflowRun {
     finalStatus: Exclude<WorkflowStatus, "running">,
     info: { result?: unknown; error?: string; notify?: boolean },
   ): WorkflowCompletion {
-    if (this.completed && this.finalCompletion !== null) {
-      return this.finalCompletion;
-    }
+    if (this.completed && this.finalCompletion !== null) return this.finalCompletion;
     this.completed = true;
     this.clearTimer();
-    this.status = finalStatus;
-    this.result = info.result;
-    this.errorMessage = info.error;
+    const rec = this.record;
+    rec.status = finalStatus;
+    if (info.result !== undefined) rec.result = info.result;
+    if (info.error !== undefined) rec.error = info.error;
 
-    const now = Date.now();
-    const recordPreview = this.buildRecord(now);
+    const recordPreview = this.buildRecord(Date.now());
     const writtenArtifact = writeWorkflowArtifact(this.workspaceDir, recordPreview);
-    const finalRecord: WorkflowRecord = {
-      ...recordPreview,
-      ...(writtenArtifact === null ? { artifactPath: undefined } : { artifactPath: writtenArtifact }),
-    };
+    const finalRecord: WorkflowRecord = { ...recordPreview, artifactPath: writtenArtifact ?? undefined };
     try {
       writeWorkflowRecord(this.storeDir, finalRecord);
     } catch (error) {
-      process.stderr.write(`bearbot-workflow：写入终态记录失败：${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`bearbot-workflow：写入终态记录失败：${errorMessage(error)}\n`);
     }
 
     const resumable = finalStatus === "failed" || finalStatus === "timed_out" || finalStatus === "cancelled";
@@ -1059,30 +816,30 @@ export class WorkflowRun {
       : truncateUtf8(typeof info.result === "string" ? info.result : JSON.stringify(info.result, null, 2), NOTIFY_RESULT_MAX_BYTES).content;
 
     this.reporter.publish(this.event(finalStatus, {
-      name: this.name,
-      origin: this.origin,
+      name: rec.name,
+      origin: rec.origin,
       ...(writtenArtifact === null ? {} : { artifactPath: writtenArtifact }),
-      ...(this.resumeCount > 0 ? { resumeCount: this.resumeCount } : {}),
+      ...(rec.resumeCount > 0 ? { resumeCount: rec.resumeCount } : {}),
       resumable,
-      timeoutMs: this.timeoutMs,
+      timeoutMs: rec.timeoutMs,
       ...(resultPreview === undefined ? {} : { result: resultPreview }),
       ...(info.error === undefined ? {} : { error: info.error }),
     }));
 
-    this.onSettled?.(this.workflowId);
+    this.onSettled?.(rec.workflowId);
 
     const completion: WorkflowCompletion = {
-      workflowId: this.workflowId,
-      name: this.name,
-      origin: this.origin,
-      role: this.role,
+      workflowId: rec.workflowId,
+      name: rec.name,
+      origin: rec.origin,
+      role: rec.role ?? "member",
       status: finalStatus,
       phases: finalRecord.phases,
-      subagentCount: this.subagentCount,
-      turns: this.turns,
-      toolCalls: this.toolCalls,
-      totalTokens: this.totalTokens,
-      resumeCount: this.resumeCount,
+      subagentCount: rec.subagentCount,
+      turns: rec.turns,
+      toolCalls: rec.toolCalls,
+      totalTokens: rec.totalTokens,
+      resumeCount: rec.resumeCount,
       resumable,
       artifactPath: writtenArtifact ?? "",
       ...(info.result === undefined ? {} : { result: info.result }),
@@ -1090,10 +847,7 @@ export class WorkflowRun {
     };
 
     this.finalCompletion = completion;
-
-    if (info.notify !== false && !this.disposed) {
-      this.onComplete?.(completion);
-    }
+    if (info.notify !== false && !this.disposed) this.onComplete?.(completion);
     return completion;
   }
 }
@@ -1121,9 +875,7 @@ export function formatWorkflowCompletionPrompt(c: WorkflowCompletion): string {
   } else {
     lines.push(`错误：${c.error ?? "未知错误"}`);
   }
-  if (c.artifactPath !== "") {
-    lines.push(`产物：${c.artifactPath}`);
-  }
+  if (c.artifactPath !== "") lines.push(`产物：${c.artifactPath}`);
   if (c.resumable) {
     lines.push(`可恢复：如需继续，可调用 workflow_resume（workflowId：${c.workflowId}），已完成阶段将跳过并复用检查点产出，也支持传入修正后的 script 或指定 fromPhase。`);
   }

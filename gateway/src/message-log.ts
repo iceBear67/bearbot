@@ -149,8 +149,8 @@ export class MessageLog {
     };
   }
 
-  listThreads(limit: number): ThreadAggregate[] {
-    const rows = this.db
+  private aggregateThreads(options: { threadId?: string; limit?: number }): ThreadAggregate[] {
+    const base = this.db
       .select({
         threadId: messageLog.threadId,
         channelId: sql<string>`max(${messageLog.channelId})`,
@@ -160,18 +160,21 @@ export class MessageLog {
         outboundCount: sql<number>`sum(case when ${messageLog.direction} = 'out' then 1 else 0 end)`,
         messageCount: sql<number>`count(*)`,
       })
-      .from(messageLog)
-      .groupBy(messageLog.threadId)
-      .orderBy(desc(sql`max(${messageLog.createdAt})`), desc(sql`max(${messageLog.seq})`))
-      .limit(limit)
-      .all();
+      .from(messageLog);
+    const filtered = options.threadId !== undefined ? base.where(eq(messageLog.threadId, options.threadId)) : base;
+    const grouped = filtered.groupBy(messageLog.threadId);
+    const rows =
+      options.limit !== undefined
+        ? grouped.orderBy(desc(sql`max(${messageLog.createdAt})`), desc(sql`max(${messageLog.seq})`)).limit(options.limit).all()
+        : grouped.all();
 
     if (rows.length === 0) return [];
-    const lastSeqs = rows.map((r) => Number(r.lastSeq));
-    const latestRows = this.db.select().from(messageLog).where(inArray(messageLog.seq, lastSeqs)).all();
-    const bySeq = new Map<number, MessageRow>();
-    for (const r of latestRows) bySeq.set(r.seq, r);
-
+    const latestRows = this.db
+      .select()
+      .from(messageLog)
+      .where(inArray(messageLog.seq, rows.map((r) => Number(r.lastSeq))))
+      .all();
+    const bySeq = new Map(latestRows.map((r) => [r.seq, r]));
     return rows.map((r) => {
       const lastSeq = Number(r.lastSeq);
       const lastRow = bySeq.get(lastSeq) ?? null;
@@ -188,34 +191,12 @@ export class MessageLog {
     });
   }
 
+  listThreads(limit: number): ThreadAggregate[] {
+    return this.aggregateThreads({ limit });
+  }
+
   threadSummary(threadId: string): ThreadAggregate | null {
-    const row = this.db
-      .select({
-        threadId: messageLog.threadId,
-        channelId: sql<string>`max(${messageLog.channelId})`,
-        lastSeq: sql<number>`max(${messageLog.seq})`,
-        lastActiveAt: sql<number>`max(${messageLog.createdAt})`,
-        inboundCount: sql<number>`sum(case when ${messageLog.direction} = 'in' then 1 else 0 end)`,
-        outboundCount: sql<number>`sum(case when ${messageLog.direction} = 'out' then 1 else 0 end)`,
-        messageCount: sql<number>`count(*)`,
-      })
-      .from(messageLog)
-      .where(eq(messageLog.threadId, threadId))
-      .groupBy(messageLog.threadId)
-      .get();
-    if (!row) return null;
-    const lastSeq = Number(row.lastSeq);
-    const lastRow = this.db.select().from(messageLog).where(eq(messageLog.seq, lastSeq)).get() ?? null;
-    return {
-      threadId: row.threadId,
-      channelId: lastRow?.channelId ?? row.channelId,
-      lastSeq,
-      lastActiveAt: Number(row.lastActiveAt),
-      inboundCount: Number(row.inboundCount),
-      outboundCount: Number(row.outboundCount),
-      messageCount: Number(row.messageCount),
-      lastRow,
-    };
+    return this.aggregateThreads({ threadId })[0] ?? null;
   }
 
   threadMessages(threadId: string, limit: number, before?: number, search?: string): { rows: MessageRow[]; hasMore: boolean } {

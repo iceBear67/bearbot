@@ -80,8 +80,8 @@ func (p *upstreamPools) newTransport(key upstreamKey) *http.Transport {
 		MaxIdleConns:          8,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       defaultUpstreamIdleTimeout,
-		TLSHandshakeTimeout:   p.server.dialTimeout,
-		ResponseHeaderTimeout: p.server.responseHeaderTimeout,
+		TLSHandshakeTimeout:   defaultDialTimeout,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 		ExpectContinueTimeout: defaultExpectContinue,
 	}
 	if key.sni != "" {

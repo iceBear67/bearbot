@@ -1,23 +1,14 @@
-import React, { useState } from "react";
+import React from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = ({ className, children }) => {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1600);
   const langMatch = /language-([^\s]+)/.exec(className ?? "");
   const lang = langMatch?.[1] ?? "";
   const raw = String(children ?? "").replace(/\n$/, "");
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(raw);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard may be unavailable outside secure context.
-    }
-  };
 
   return (
     <div className="my-3 overflow-hidden rounded-2xl bg-md-terminal-bg text-md-terminal-fg">
@@ -25,7 +16,7 @@ const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = 
         <span className="font-mono lowercase">{lang || "code"}</span>
         <button
           type="button"
-          onClick={() => void handleCopy()}
+          onClick={() => void copy(raw)}
           className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-md-terminal-fg/80 transition-colors hover:bg-white/10 hover:text-white"
         >
           {copied ? <Check className="h-3 w-3 text-[#6dd58c]" /> : <Copy className="h-3 w-3" />}

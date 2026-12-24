@@ -4,6 +4,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"bearbot/daemon/internal/runstore"
 )
 
 const (
@@ -76,36 +78,34 @@ type LiveSnapshot struct {
 }
 
 type LiveState struct {
-	mu              sync.Mutex
-	phase           string
-	provider        string
-	modelID         string
-	thinkingLevel   string
-	context         *ContextUsage
-	activeTool      *ActiveTool
-	turnTools       []TurnTool
-	thinkingPreview string
-	responsePreview string
-	activeUserText  string
-	activeThreadID  string
-	updatedAt       int64
-	nextSeq         int64
-	events          []LiveEvent
+	mu      sync.Mutex
+	snap    LiveSnapshot
+	nextSeq int64
 }
 
 func NewLiveState() *LiveState {
 	return &LiveState{
-		phase:  "idle",
-		events: make([]LiveEvent, 0, liveEventRingSize),
+		snap: LiveSnapshot{
+			Phase:  "idle",
+			Events: make([]LiveEvent, 0, liveEventRingSize),
+		},
 	}
 }
 
-func truncateRunes(s string, maxLen int) string {
-	r := []rune(s)
-	if len(r) <= maxLen {
+func appendCapped[T any](s []T, capLimit int, item T) []T {
+	if len(s) >= capLimit {
+		copy(s, s[1:])
+		s[len(s)-1] = item
 		return s
 	}
-	return string(r[:maxLen])
+	return append(s, item)
+}
+
+func (l *LiveState) clearTurnLocked() {
+	l.snap.ActiveTool = nil
+	l.snap.TurnTools = nil
+	l.snap.ThinkingPreview = ""
+	l.snap.ResponsePreview = ""
 }
 
 func (l *LiveState) Apply(ev LiveEvent) LiveEvent {
@@ -116,144 +116,115 @@ func (l *LiveState) Apply(ev LiveEvent) LiveEvent {
 	}
 	l.nextSeq++
 	ev.Seq = l.nextSeq
-	l.updatedAt = ev.TS
+	l.snap.UpdatedAt = ev.TS
 
 	if ev.Provider != "" {
-		l.provider = ev.Provider
+		l.snap.Provider = ev.Provider
 	}
 	if ev.ModelID != "" {
-		l.modelID = ev.ModelID
+		l.snap.ModelID = ev.ModelID
 	}
 	if ev.ThinkingLevel != "" {
-		l.thinkingLevel = ev.ThinkingLevel
+		l.snap.ThinkingLevel = ev.ThinkingLevel
 	}
 	if ev.Context != nil {
 		cp := *ev.Context
-		l.context = &cp
+		l.snap.Context = &cp
 	}
 	if ev.Phase != "" {
-		l.phase = ev.Phase
+		l.snap.Phase = ev.Phase
 	}
 	if ev.ThreadID != "" {
-		l.activeThreadID = ev.ThreadID
+		l.snap.ActiveThreadID = ev.ThreadID
 	}
 
 	switch ev.Kind {
 	case "tool_start":
-		l.phase = "tool_running"
-		argsSummary := truncateRunes(ev.ArgsSummary, 300)
-		l.activeTool = &ActiveTool{
-			ToolCallID:  ev.ToolCallID,
-			ToolName:    ev.ToolName,
-			ArgsSummary: argsSummary,
-			StartedAt:   ev.TS,
+		l.snap.Phase = "tool_running"
+		argsSummary := runstore.TruncateRunes(ev.ArgsSummary, 300)
+		l.snap.ActiveTool = &ActiveTool{
+			ToolCallID: ev.ToolCallID, ToolName: ev.ToolName,
+			ArgsSummary: argsSummary, StartedAt: ev.TS,
 		}
 		updated := false
 		if ev.ToolCallID != "" {
-			for i := range l.turnTools {
-				if l.turnTools[i].ToolCallID == ev.ToolCallID {
-					l.turnTools[i].ToolName = ev.ToolName
-					l.turnTools[i].ArgsSummary = argsSummary
-					l.turnTools[i].StartedAt = ev.TS
-					l.turnTools[i].Done = false
+			for i := range l.snap.TurnTools {
+				if l.snap.TurnTools[i].ToolCallID == ev.ToolCallID {
+					l.snap.TurnTools[i] = TurnTool{
+						ToolCallID: ev.ToolCallID, ToolName: ev.ToolName,
+						ArgsSummary: argsSummary, StartedAt: ev.TS,
+					}
 					updated = true
 					break
 				}
 			}
 		}
 		if !updated {
-			if len(l.turnTools) >= liveTurnToolsCap {
-				copy(l.turnTools, l.turnTools[1:])
-				l.turnTools = l.turnTools[:len(l.turnTools)-1]
-			}
-			l.turnTools = append(l.turnTools, TurnTool{
-				ToolCallID:  ev.ToolCallID,
-				ToolName:    ev.ToolName,
-				ArgsSummary: argsSummary,
-				StartedAt:   ev.TS,
+			l.snap.TurnTools = appendCapped(l.snap.TurnTools, liveTurnToolsCap, TurnTool{
+				ToolCallID: ev.ToolCallID, ToolName: ev.ToolName,
+				ArgsSummary: argsSummary, StartedAt: ev.TS,
 			})
 		}
 	case "tool_end":
-		if l.activeTool != nil && (ev.ToolCallID == "" || l.activeTool.ToolCallID == ev.ToolCallID) {
-			l.activeTool = nil
+		if l.snap.ActiveTool != nil && (ev.ToolCallID == "" || l.snap.ActiveTool.ToolCallID == ev.ToolCallID) {
+			l.snap.ActiveTool = nil
 		}
-		resPreview := truncateRunes(ev.ResultPreview, 500)
-		ev.ResultPreview = resPreview
+		ev.ResultPreview = runstore.TruncateRunes(ev.ResultPreview, 500)
 		matched := false
-		for i := len(l.turnTools) - 1; i >= 0; i-- {
-			if (ev.ToolCallID != "" && l.turnTools[i].ToolCallID == ev.ToolCallID) || (ev.ToolCallID == "" && !l.turnTools[i].Done && l.turnTools[i].ToolName == ev.ToolName) {
-				l.turnTools[i].DurationMs = ev.DurationMs
-				l.turnTools[i].IsError = ev.IsError
-				l.turnTools[i].ResultPreview = resPreview
-				l.turnTools[i].Done = true
+		for i := len(l.snap.TurnTools) - 1; i >= 0; i-- {
+			t := &l.snap.TurnTools[i]
+			if (ev.ToolCallID != "" && t.ToolCallID == ev.ToolCallID) || (ev.ToolCallID == "" && !t.Done && t.ToolName == ev.ToolName) {
+				t.DurationMs, t.IsError, t.ResultPreview, t.Done = ev.DurationMs, ev.IsError, ev.ResultPreview, true
 				matched = true
 				break
 			}
 		}
 		if !matched && ev.ToolName != "" {
-			if len(l.turnTools) >= liveTurnToolsCap {
-				copy(l.turnTools, l.turnTools[1:])
-				l.turnTools = l.turnTools[:len(l.turnTools)-1]
-			}
-			l.turnTools = append(l.turnTools, TurnTool{
-				ToolCallID:    ev.ToolCallID,
-				ToolName:      ev.ToolName,
-				StartedAt:     ev.TS,
-				DurationMs:    ev.DurationMs,
-				IsError:       ev.IsError,
-				ResultPreview: resPreview,
-				Done:          true,
+			l.snap.TurnTools = appendCapped(l.snap.TurnTools, liveTurnToolsCap, TurnTool{
+				ToolCallID: ev.ToolCallID, ToolName: ev.ToolName, StartedAt: ev.TS,
+				DurationMs: ev.DurationMs, IsError: ev.IsError, ResultPreview: ev.ResultPreview, Done: true,
 			})
 		}
 		if ev.Phase == "" {
-			l.phase = "thinking"
+			l.snap.Phase = "thinking"
 		}
 	case "thinking":
-		l.phase = "thinking"
-		ev.Text = truncateRunes(ev.Text, thinkingPreviewMaxLen)
-		l.thinkingPreview = ev.Text
+		l.snap.Phase = "thinking"
+		ev.Text = runstore.TruncateRunes(ev.Text, thinkingPreviewMaxLen)
+		l.snap.ThinkingPreview = ev.Text
 	case "text_delta":
-		l.phase = "responding"
-		ev.Text = truncateRunes(ev.Text, responsePreviewMaxLen)
-		l.responsePreview = ev.Text
+		l.snap.Phase = "responding"
+		ev.Text = runstore.TruncateRunes(ev.Text, responsePreviewMaxLen)
+		l.snap.ResponsePreview = ev.Text
 	case "message":
 		if ev.Role == "user" {
-			ev.Text = truncateRunes(ev.Text, userTextMaxLen)
-			l.activeUserText = ev.Text
-			l.thinkingPreview = ""
-			l.responsePreview = ""
-			l.activeTool = nil
-			l.turnTools = nil
+			ev.Text = runstore.TruncateRunes(ev.Text, userTextMaxLen)
+			l.snap.ActiveUserText = ev.Text
+			l.clearTurnLocked()
 		} else if ev.Role == "assistant" {
-			ev.Text = truncateRunes(ev.Text, responsePreviewMaxLen)
-			l.responsePreview = ev.Text
+			ev.Text = runstore.TruncateRunes(ev.Text, responsePreviewMaxLen)
+			l.snap.ResponsePreview = ev.Text
 		}
 	case "state":
-		if l.phase == "idle" {
-			l.activeTool = nil
-			l.turnTools = nil
-			l.thinkingPreview = ""
-			l.responsePreview = ""
-			l.activeUserText = ""
-			l.activeThreadID = ""
-		} else if l.phase == "thinking" {
-			l.thinkingPreview = ""
-			l.responsePreview = ""
+		if l.snap.Phase == "idle" {
+			l.clearTurnLocked()
+			l.snap.ActiveUserText = ""
+			l.snap.ActiveThreadID = ""
+		} else if l.snap.Phase == "thinking" {
+			l.snap.ThinkingPreview = ""
+			l.snap.ResponsePreview = ""
 		}
 	}
 
 	ringEv := ev
-	ringEv.Text = truncateRunes(ringEv.Text, ringEventTextMaxLen)
+	ringEv.Text = runstore.TruncateRunes(ringEv.Text, ringEventTextMaxLen)
 	if (ringEv.Kind == "thinking" || ringEv.Kind == "text_delta") &&
-		len(l.events) > 0 &&
-		l.events[len(l.events)-1].Kind == ringEv.Kind &&
-		l.events[len(l.events)-1].ThreadID == ringEv.ThreadID {
-		l.events[len(l.events)-1] = ringEv
-	} else if len(l.events) >= liveEventRingSize {
-		copy(l.events, l.events[1:])
-		l.events[len(l.events)-1] = ringEv
+		len(l.snap.Events) > 0 &&
+		l.snap.Events[len(l.snap.Events)-1].Kind == ringEv.Kind &&
+		l.snap.Events[len(l.snap.Events)-1].ThreadID == ringEv.ThreadID {
+		l.snap.Events[len(l.snap.Events)-1] = ringEv
 	} else {
-		l.events = append(l.events, ringEv)
+		l.snap.Events = appendCapped(l.snap.Events, liveEventRingSize, ringEv)
 	}
 	return ev
 }
@@ -261,45 +232,32 @@ func (l *LiveState) Apply(ev LiveEvent) LiveEvent {
 func (l *LiveState) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.phase = "idle"
-	l.activeTool = nil
-	l.turnTools = nil
-	l.thinkingPreview = ""
-	l.responsePreview = ""
-	l.activeUserText = ""
-	l.activeThreadID = ""
-	l.updatedAt = time.Now().UnixMilli()
+	l.snap.Phase = "idle"
+	l.clearTurnLocked()
+	l.snap.ActiveUserText = ""
+	l.snap.ActiveThreadID = ""
+	l.snap.UpdatedAt = time.Now().UnixMilli()
 }
 
 func (l *LiveState) Snapshot() LiveSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	snap := LiveSnapshot{
-		Phase:           l.phase,
-		Provider:        l.provider,
-		ModelID:         l.modelID,
-		ThinkingLevel:   l.thinkingLevel,
-		TurnTools:       slices.Clone(l.turnTools),
-		ThinkingPreview: l.thinkingPreview,
-		ResponsePreview: l.responsePreview,
-		ActiveUserText:  l.activeUserText,
-		ActiveThreadID:  l.activeThreadID,
-		UpdatedAt:       l.updatedAt,
-		Events:          slices.Clone(l.events),
+	cp := l.snap
+	cp.TurnTools = slices.Clone(l.snap.TurnTools)
+	cp.Events = slices.Clone(l.snap.Events)
+	if l.snap.Context != nil {
+		c := *l.snap.Context
+		cp.Context = &c
 	}
-	if l.context != nil {
-		cp := *l.context
-		snap.Context = &cp
+	if l.snap.ActiveTool != nil {
+		a := *l.snap.ActiveTool
+		cp.ActiveTool = &a
 	}
-	if l.activeTool != nil {
-		cp := *l.activeTool
-		snap.ActiveTool = &cp
+	if cp.TurnTools == nil {
+		cp.TurnTools = []TurnTool{}
 	}
-	if snap.TurnTools == nil {
-		snap.TurnTools = []TurnTool{}
+	if cp.Events == nil {
+		cp.Events = []LiveEvent{}
 	}
-	if snap.Events == nil {
-		snap.Events = []LiveEvent{}
-	}
-	return snap
+	return cp
 }

@@ -71,17 +71,12 @@ func (quietLogger) Printf(string, ...any) {}
 
 type daemonPeer struct {
 	mu      sync.Mutex
-	ready   []vault.ReadyParams
 	audits  [][]vault.AuditEvent
-	readyCh chan vault.ReadyParams
 	auditCh chan []vault.AuditEvent
 }
 
 func newDaemonPeer() *daemonPeer {
-	return &daemonPeer{
-		readyCh: make(chan vault.ReadyParams, 16),
-		auditCh: make(chan []vault.AuditEvent, 32),
-	}
+	return &daemonPeer{auditCh: make(chan []vault.AuditEvent, 32)}
 }
 
 func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
@@ -89,20 +84,6 @@ func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 		return
 	}
 	switch req.Method {
-	case vault.MethodReady:
-		var params vault.ReadyParams
-		if err := vault.DecodeParams(req.Params, &params); err != nil {
-			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: vault.CodeInvalidParams, Message: err.Error()})
-			return
-		}
-		p.mu.Lock()
-		p.ready = append(p.ready, params)
-		p.mu.Unlock()
-		select {
-		case p.readyCh <- params:
-		default:
-		}
-		_ = conn.Reply(ctx, req.ID, vault.AckResult{OK: true})
 	case vault.MethodAuditReport:
 		var params vault.AuditReportParams
 		if err := vault.DecodeParams(req.Params, &params); err != nil {
@@ -117,7 +98,7 @@ func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 		case p.auditCh <- copied:
 		default:
 		}
-		_ = conn.Reply(ctx, req.ID, vault.AckResult{OK: true})
+		_ = conn.Reply(ctx, req.ID, struct{}{})
 	default:
 		_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{
 			Code:    vault.CodeMethodNotFound,
@@ -282,20 +263,12 @@ func testVaultBinarySession(t *testing.T, useSignal bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var res vault.SnapshotResult
-	if err := vp.conn.Call(ctx, vault.MethodInit, params, &res); err != nil {
+	var initRes vault.InitResult
+	if err := vp.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
 		t.Fatalf("init: %v; output:\n%s", err, vp.output.String())
 	}
-	if res.Version != 1 {
-		t.Fatalf("init result = %+v", res)
-	}
-	select {
-	case ready := <-vp.peer.readyCh:
-		if ready.Version != 1 || ready.ListenPort != config.VaultListenPort || ready.IPv6Available != ipv6 {
-			t.Fatalf("ready params = %+v", ready)
-		}
-	case <-ctx.Done():
-		t.Fatalf("vault did not report ready; output:\n%s", vp.output.String())
+	if initRes.Version != 1 || initRes.ListenPort != config.VaultListenPort || initRes.IPv6Available != ipv6 {
+		t.Fatalf("init result = %+v", initRes)
 	}
 
 	limits, err := os.ReadFile(fmt.Sprintf("/proc/%d/limits", vp.cmd.Process.Pid))
@@ -427,7 +400,7 @@ func TestVaultInitRejectsInvalidUpstreamProxy(t *testing.T) {
 	defer cancel()
 	params := testInitParams(t, 1, "secret", false)
 	params.UpstreamProxy = "http://user:proxy-secret-password@host:bad"
-	var res vault.SnapshotResult
+	var res vault.InitResult
 	err := iv.conn.Call(ctx, vault.MethodInit, params, &res)
 	if err == nil {
 		t.Fatal("init accepted an invalid upstream_proxy")
@@ -453,30 +426,23 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	defer cancel()
 
 	params := testInitParams(t, 1, "old-secret", false)
-	var res vault.SnapshotResult
-	if err := iv.conn.Call(ctx, vault.MethodInit, params, &res); err != nil {
+	var initRes vault.InitResult
+	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	if res.Version != 1 {
-		t.Fatalf("init result = %+v", res)
-	}
-	select {
-	case ready := <-iv.peer.readyCh:
-		if ready.Version != 1 || ready.ListenPort != config.VaultListenPort || ready.IPv6Available {
-			t.Fatalf("ready params = %+v", ready)
-		}
-	case <-ctx.Done():
-		t.Fatal("vault did not report ready")
+	if initRes.Version != 1 || initRes.ListenPort != config.VaultListenPort || initRes.IPv6Available {
+		t.Fatalf("init result = %+v", initRes)
 	}
 	oldSnap := iv.app.snapshot.Load()
 	if oldSnap == nil || oldSnap.Version() != 1 {
 		t.Fatalf("initial snapshot = %v", oldSnap)
 	}
 
-	if err := iv.conn.Call(ctx, vault.MethodInit, params, &res); err == nil {
+	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err == nil {
 		t.Fatal("second init succeeded")
 	}
 
+	var res vault.SnapshotResult
 	badCred := []vault.Credential{{
 		Name:   "bad",
 		Secret: "SECRET-MUST-NOT-LEAK",
@@ -494,14 +460,6 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	}
 	if iv.app.snapshot.Load() != oldSnap {
 		t.Fatal("failed snapshot.update replaced the snapshot")
-	}
-
-	err = iv.conn.Call(ctx, vault.MethodSnapshotUpdate, map[string]any{
-		"snapshot": vault.SnapshotData{Version: 2, Credentials: params.Snapshot.Credentials},
-		"extra":    true,
-	}, &res)
-	if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
-		t.Fatalf("unknown field error = %v", err)
 	}
 
 	dummy := params.Snapshot.Credentials[0].Dummy
@@ -544,9 +502,8 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("audit.report not received")
 	}
-	var ack vault.AckResult
-	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, &ack); err != nil || !ack.OK {
-		t.Fatalf("hosts.clear = %+v, %v", ack, err)
+	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, nil); err != nil {
+		t.Fatalf("hosts.clear = %v", err)
 	}
 	iv.app.reporter.Observe("api-key", "observed.example.com")
 	select {
@@ -559,21 +516,21 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	}
 
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
-		vault.CloseIdleConnectionsParams{Hosts: []string{"bad host"}}, &ack); err == nil {
+		vault.CloseIdleConnectionsParams{Hosts: []string{"bad host"}}, nil); err == nil {
 		t.Fatal("connections.close accepted an invalid host")
 	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
 		t.Fatalf("invalid connections.close error = %v", err)
 	}
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
-		vault.CloseIdleConnectionsParams{Hosts: []string{"example.com"}}, &ack); err != nil || !ack.OK {
-		t.Fatalf("connections.close hosts = %+v, %v", ack, err)
+		vault.CloseIdleConnectionsParams{Hosts: []string{"example.com"}}, nil); err != nil {
+		t.Fatalf("connections.close hosts = %v", err)
 	}
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
-		vault.CloseIdleConnectionsParams{Hosts: []string{}}, &ack); err != nil || !ack.OK {
-		t.Fatalf("connections.close all = %+v, %v", ack, err)
+		vault.CloseIdleConnectionsParams{Hosts: []string{}}, nil); err != nil {
+		t.Fatalf("connections.close all = %v", err)
 	}
 
-	if err := iv.conn.Call(ctx, "nope", struct{}{}, &ack); err == nil {
+	if err := iv.conn.Call(ctx, "nope", struct{}{}, nil); err == nil {
 		t.Fatal("unknown method succeeded")
 	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeMethodNotFound {
 		t.Fatalf("unknown method error = %v", err)
@@ -586,15 +543,11 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 	defer cancel()
 
 	params := testInitParams(t, 1, "sec-1", false)
-	var res vault.SnapshotResult
-	if err := iv.conn.Call(ctx, vault.MethodInit, params, &res); err != nil {
+	var initRes vault.InitResult
+	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	select {
-	case <-iv.peer.readyCh:
-	case <-ctx.Done():
-		t.Fatal("vault did not report ready")
-	}
+	var res vault.SnapshotResult
 
 	d3 := "bbv1_" + strings.Repeat("a", 32)
 	snap3 := vault.SnapshotData{

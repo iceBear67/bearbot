@@ -44,25 +44,10 @@ var (
 		createVaultMetaSQL, createCredentialsSQL, createCredentialHostsSQL,
 		`INSERT INTO vault_meta (key, value) VALUES ('snapshot_version', 0)`,
 	}
-	storeExpectedSchema = map[string][]expectedColumn{
-		tableVaultMeta: {
-			{name: "key", typ: "TEXT", notNull: true, pk: 1},
-			{name: "value", typ: "INTEGER", notNull: true},
-		},
-		tableCredentials: {
-			{name: "name", typ: "TEXT", notNull: true, pk: 1},
-			{name: "secret", typ: "TEXT", notNull: true},
-			{name: "dummy", typ: "TEXT", notNull: true},
-			{name: "path_prefixes", typ: "TEXT", notNull: true},
-			{name: "placements", typ: "TEXT", notNull: true},
-			{name: "apply_to_http", typ: "INTEGER", notNull: true, defaultVal: "0"},
-			{name: "updated_at", typ: "INTEGER", notNull: true},
-			{name: "clean_response", typ: "INTEGER", notNull: true, defaultVal: "0"},
-		},
-		tableCredentialHosts: {
-			{name: "credential", typ: "TEXT", notNull: true, pk: 1},
-			{name: "suffix", typ: "TEXT", notNull: true, pk: 2},
-		},
+	storeExpectedSchema = map[[2]string]string{
+		{"table", tableVaultMeta}:       createVaultMetaSQL,
+		{"table", tableCredentials}:     createCredentialsSQL,
+		{"table", tableCredentialHosts}: createCredentialHostsSQL,
 	}
 )
 
@@ -87,7 +72,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		if err := s.migrateSchema(); err != nil {
 			return err
 		}
-		if err := s.validateSchema(); err != nil {
+		if err := validateSQLiteSchema(db, "凭据数据库", storeExpectedSchema); err != nil {
 			return err
 		}
 		_, err := s.LoadSnapshot()
@@ -101,66 +86,14 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 }
 
 func (s *Store) migrateSchema() error {
-	cols, err := scanRows(s.db, "PRAGMA table_info("+quoteSQLiteIdent(tableCredentials)+")", func(r *sql.Rows) (string, bool, error) {
-		var cid, notNull, pk int
-		var name, typ string
-		var dflt sql.NullString
-		err := r.Scan(&cid, &name, &typ, &notNull, &dflt, &pk)
-		return name, true, err
-	})
+	cols, err := tableColumns(s.db, tableCredentials)
 	if err != nil {
 		return fmt.Errorf("检查 credentials 表结构失败：%w", err)
 	}
 	if len(cols) > 0 && !slices.Contains(cols, "clean_response") {
-		if err := execTx(s.db, "凭据数据库迁移",
+		return execSQLs(s.db, "凭据数据库迁移",
 			`ALTER TABLE credentials ADD COLUMN clean_response INTEGER NOT NULL DEFAULT 0 CHECK (clean_response IN (0, 1))`,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) validateSchema() error {
-	if err := validateSQLiteSchema(s.db, "凭据数据库", storeExpectedSchema, nil); err != nil {
-		return err
-	}
-	if err := sqliteCheckIndex(s.db, tableCredentials, "", true, []string{"dummy"}, "credentials.dummy 缺少唯一约束"); err != nil {
-		return err
-	}
-	type fkRow struct{ table, from, to, onDelete string }
-	fks, err := scanRows(s.db, "PRAGMA foreign_key_list("+quoteSQLiteIdent(tableCredentialHosts)+")", func(r *sql.Rows) (fkRow, bool, error) {
-		var id, seq int
-		var fk fkRow
-		var onUpdate, match string
-		err := r.Scan(&id, &seq, &fk.table, &fk.from, &fk.to, &onUpdate, &fk.onDelete, &match)
-		return fk, true, err
-	})
-	if err != nil {
-		return fmt.Errorf("读取外键失败：%w", err)
-	}
-	if !slices.Contains(fks, fkRow{table: tableCredentials, from: "credential", to: "name", onDelete: "CASCADE"}) {
-		return errors.New("credential_hosts 缺少指向 credentials(name) 的级联外键")
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("开始结构校验事务失败：%w", err)
-	}
-	defer tx.Rollback()
-	dummy, err := NewDummy()
-	if err != nil {
-		return err
-	}
-	checkName := "__vault_schema_check_" + dummy[len(DummyPrefix):len(DummyPrefix)+8]
-	if _, err := tx.Exec(
-		`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at)
-		 VALUES (?, '', ?, '[]', '[]', 2, 0, 0)`, checkName, dummy); err == nil {
-		return errors.New("credentials.apply_to_http 缺少 CHECK 约束")
-	}
-	if _, err := tx.Exec(
-		`INSERT INTO credentials (name, secret, dummy, path_prefixes, placements, apply_to_http, clean_response, updated_at)
-		 VALUES (?, '', ?, '[]', '[]', 0, 2, 0)`, checkName, dummy); err == nil {
-		return errors.New("credentials.clean_response 缺少 CHECK 约束")
+		)
 	}
 	return nil
 }
@@ -170,18 +103,9 @@ func decodeStringList(raw, field string) ([]string, error) {
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, fmt.Errorf("%s 不是 JSON 数组", field)
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err != nil {
 		return nil, fmt.Errorf("%s 不是有效的 JSON 数组：%w", field, err)
-	}
-	list := make([]string, 0, len(items))
-	for _, item := range items {
-		t := bytes.TrimSpace(item)
-		var value string
-		if len(t) == 0 || t[0] != '"' || json.Unmarshal(t, &value) != nil {
-			return nil, fmt.Errorf("%s 包含非字符串条目", field)
-		}
-		list = append(list, value)
 	}
 	return list, nil
 }
@@ -290,32 +214,19 @@ func loadSnapshotTx(tx *sql.Tx) (*Snapshot, error) {
 	return NewSnapshot(version, creds)
 }
 
-func (s *Store) readTx(fn func(*sql.Tx) error) error {
-	return s.withLocked("凭据数据库", func() error {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return fmt.Errorf("开始读取事务失败：%w", err)
-		}
-		defer tx.Rollback()
-		if err := fn(tx); err != nil {
-			return err
-		}
-		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			return fmt.Errorf("结束读取事务失败：%w", err)
-		}
-		return nil
-	})
-}
-
 func (s *Store) LoadSnapshot() (*Snapshot, error) {
 	var snap *Snapshot
-	err := s.readTx(func(tx *sql.Tx) (err error) { snap, err = loadSnapshotTx(tx); return err })
+	err := s.withLocked("凭据数据库", func() error {
+		return withTx(s.db, "读取", false, func(tx *sql.Tx) (err error) { snap, err = loadSnapshotTx(tx); return err })
+	})
 	return snap, err
 }
 
 func (s *Store) Version() (int64, error) {
 	var version int64
-	err := s.readTx(func(tx *sql.Tx) (err error) { version, err = loadVersionTx(tx); return err })
+	err := s.withLocked("凭据数据库", func() error {
+		return withTx(s.db, "读取", false, func(tx *sql.Tx) (err error) { version, err = loadVersionTx(tx); return err })
+	})
 	return version, err
 }
 
@@ -375,11 +286,7 @@ func normalizeCredentialFields(hosts, pathPrefixes, placements []string) ([]stri
 	if err != nil {
 		return nil, nil, nil, placementFlags{}, err
 	}
-	normPlaces, err := NormalizePlacements(placements)
-	if err != nil {
-		return nil, nil, nil, placementFlags{}, err
-	}
-	flags, err := compilePlacements(normPlaces)
+	normPlaces, flags, err := parsePlacements(placements)
 	return normHosts, normPaths, normPlaces, flags, err
 }
 
@@ -401,10 +308,6 @@ func checkAffectedOne(res sql.Result, op, name string) error {
 		return fmt.Errorf("凭据 %q 不存在", name)
 	}
 	return nil
-}
-
-func (s *Store) Add(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP bool, now time.Time) (int64, error) {
-	return s.AddWithOptions(name, secret, hosts, pathPrefixes, placements, applyToHTTP, false, now)
 }
 
 func (s *Store) AddWithOptions(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP, cleanResponse bool, now time.Time) (int64, error) {
@@ -460,14 +363,6 @@ func (s *Store) AddWithOptions(name, secret string, hosts, pathPrefixes, placeme
 	})
 }
 
-func (s *Store) Update(name string, hosts, pathPrefixes, placements []string, applyToHTTP bool, now time.Time) (int64, error) {
-	return s.UpdateFields(name, &hosts, &pathPrefixes, &placements, &applyToHTTP, now)
-}
-
-func (s *Store) UpdateFields(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP *bool, now time.Time) (int64, error) {
-	return s.UpdateFieldsWithOptions(name, hosts, pathPrefixes, placements, applyToHTTP, nil, now)
-}
-
 func (s *Store) UpdateFieldsWithOptions(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP, cleanResponse *bool, now time.Time) (int64, error) {
 	if !validNonControl(name) {
 		return 0, fmt.Errorf("凭据名称 %q 不合法", name)
@@ -493,13 +388,11 @@ func (s *Store) UpdateFieldsWithOptions(name string, hosts, pathPrefixes, placem
 		}
 	}
 	if placements != nil {
-		normPlaces, err := NormalizePlacements(*placements)
+		normPlaces, flags, err := parsePlacements(*placements)
 		if err != nil {
 			return 0, err
 		}
-		if newFlags, err = compilePlacements(normPlaces); err != nil {
-			return 0, err
-		}
+		newFlags = flags
 		if newPlaces, err = encodeStringList(normPlaces); err != nil {
 			return 0, err
 		}
@@ -560,11 +453,7 @@ func (s *Store) Rotate(name, secret string, now time.Time) (int64, error) {
 		if err != nil {
 			return fmt.Errorf("凭据 %q：%w", name, err)
 		}
-		normPlaces, err := NormalizePlacements(placements)
-		if err != nil {
-			return fmt.Errorf("凭据 %q 的替换位置不合法：%w", name, err)
-		}
-		flags, err := compilePlacements(normPlaces)
+		_, flags, err := parsePlacements(placements)
 		if err != nil {
 			return fmt.Errorf("凭据 %q 的替换位置不合法：%w", name, err)
 		}

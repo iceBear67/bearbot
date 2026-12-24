@@ -22,11 +22,9 @@ import (
 	"bearbot/daemon/internal/cli"
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/gateway"
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
-	"bearbot/daemon/internal/recovery"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/subagent"
@@ -226,7 +224,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 			return err
 		}
 	}
-	if err := recovery.RemoveProfile(paths); err != nil {
+	if err := agent.RemoveRecoveryProfile(paths); err != nil {
 		return err
 	}
 	node, err := exec.LookPath("node")
@@ -245,8 +243,8 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 		Paths: paths, Users: users, Config: cfg, Logger: log.With("component", "gateway"),
 		Console: console, Stdin: os.Stdin, Stdout: os.Stdout,
 		OnCrashLimit: func(reason, report string) {
-			incident.RunHooks(baseCtx, paths, cfg.Maintenance.OnEnter, cfg.Maintenance.HookTimeout,
-				incident.HookEvent{Event: incident.EventGatewayCrash, Reason: reason, Report: report}, log)
+			agent.RunHooks(baseCtx, paths, cfg.Maintenance.OnEnter, cfg.Maintenance.HookTimeout,
+				agent.HookEvent{Event: agent.EventGatewayCrash, Reason: reason, Report: report}, log)
 		},
 	})
 	if err != nil {
@@ -331,34 +329,15 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 			Processes: func() []sysmon.ProcessRef {
 				dpid := os.Getpid()
 				gi := gw.Info()
-				gwStatus := "stopped"
-				if gi.Connected {
-					gwStatus = "connected"
-				} else if gi.PID != nil {
-					gwStatus = "starting"
-				}
 				apid, astarted, astate := sup.ProcessInfo()
 				vi := vaultRt.Info()
-				vStatus := "disabled"
-				if vi.Enabled {
-					vStatus = "stopped"
-					if vi.Ready {
-						vStatus = "ready"
-					} else if vi.Running {
-						vStatus = "starting"
-					}
-				}
 				uinfo := uiRt.Info()
-				uStatus := "stopped"
-				if uinfo.Running {
-					uStatus = "running"
-				}
 				return []sysmon.ProcessRef{
 					{Name: "bearbotd", Status: "running", PID: &dpid, StartedAt: &daemonStartedAt},
-					{Name: "gateway", Status: gwStatus, PID: gi.PID, StartedAt: gi.StartedAt},
+					{Name: "gateway", Status: pickStatus(gi.Connected, "connected", gi.PID != nil, "starting", "stopped"), PID: gi.PID, StartedAt: gi.StartedAt},
 					{Name: "agent", Status: string(astate), PID: apid, StartedAt: astarted},
-					{Name: "bearbot-vault", Status: vStatus, PID: vi.PID, StartedAt: vi.StartedAt},
-					{Name: "bearbot-ui", Status: uStatus, PID: uinfo.PID, StartedAt: uinfo.StartedAt},
+					{Name: "bearbot-vault", Status: pickStatus(!vi.Enabled, "disabled", vi.Ready, "ready", pickStatus(vi.Running, "starting", false, "", "stopped")), PID: vi.PID, StartedAt: vi.StartedAt},
+					{Name: "bearbot-ui", Status: pickStatus(uinfo.Running, "running", false, "", "stopped"), PID: uinfo.PID, StartedAt: uinfo.StartedAt},
 				}
 			},
 			OnSample: func(sample sysmon.Sample) {
@@ -384,19 +363,20 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 			}
 			var payload struct {
 				Thread  json.RawMessage `json:"thread"`
-				Message struct {
-					ThreadID string `json:"threadId"`
-				} `json:"message"`
-				RawMessage json.RawMessage `json:"-"`
+				Message json.RawMessage `json:"message"`
 			}
-			_ = json.Unmarshal(params, &payload)
+			if json.Unmarshal(params, &payload) != nil {
+				return
+			}
 			if len(payload.Thread) > 0 {
 				uiHub.Publish("threads", map[string]any{"kind": "thread_updated", "thread": payload.Thread})
 			}
-			if payload.Message.ThreadID != "" {
-				var full map[string]json.RawMessage
-				if json.Unmarshal(params, &full) == nil {
-					uiHub.Publish("thread:"+payload.Message.ThreadID, map[string]any{"kind": "message", "message": full["message"]})
+			if len(payload.Message) > 0 {
+				var meta struct {
+					ThreadID string `json:"threadId"`
+				}
+				if json.Unmarshal(payload.Message, &meta) == nil && meta.ThreadID != "" {
+					uiHub.Publish("thread:"+meta.ThreadID, map[string]any{"kind": "message", "message": payload.Message})
 				}
 			}
 		})
@@ -534,4 +514,14 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 	stopGateway()
 	<-gwDone
 	return runErr
+}
+
+func pickStatus(c1 bool, s1 string, c2 bool, s2, def string) string {
+	if c1 {
+		return s1
+	}
+	if c2 {
+		return s2
+	}
+	return def
 }

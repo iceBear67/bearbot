@@ -33,9 +33,8 @@ const (
 	StartTimeout   = 60 * time.Second
 	RequestTimeout = 30 * time.Second
 	DrainTimeout   = 60 * time.Second
-	StableAfter    = 60 * time.Second
-	minBackoff     = time.Second
-	maxBackoff     = 60 * time.Second
+	StableAfter    = proc.DefaultStableAfter
+	maxBackoff     = proc.DefaultBackoffMax
 )
 
 type CtlError struct {
@@ -79,6 +78,7 @@ type Supervisor struct {
 	node    string
 	log     *slog.Logger
 	glog    *proc.LogWriter
+	child   *proc.SupervisedChild
 	handler Handler
 	onNotif func(method string, params json.RawMessage)
 	stateFn func() (wire.AgentState, *string)
@@ -89,14 +89,9 @@ type Supervisor struct {
 	connectedAt          time.Time
 	connectedCh          chan struct{}
 	wake                 *wakers
-	process              *proc.Process
 	queue                []notice
 	nextNotice           uint64
-	starts, crashes      int
 	stateVersion, nextID atomic.Uint64
-
-	stopOnce     sync.Once
-	stopCh, done chan struct{}
 }
 
 func New(o Options) (*Supervisor, error) {
@@ -110,10 +105,41 @@ func New(o Options) (*Supervisor, error) {
 		log:         o.Logger,
 		glog:        proc.NewLogWriter(o.Paths.GatewayLog, 500),
 		connectedCh: make(chan struct{}),
-		stopCh:      make(chan struct{}),
-		done:        make(chan struct{}),
 	}
 	g.stateVersion.Store(1)
+	var hooked bool
+	g.child = proc.NewSupervisedChild(proc.SupervisedConfig{
+		StableAfter:  StableAfter,
+		WaitForRun:   true,
+		Start:        g.start,
+		Watch:        func(p *proc.Process, _ <-chan struct{}) bool { return g.serve(p) },
+		OnStartError: func(err error) { g.log.Error("gateway did not start", "err", err) },
+		OnExit: func(p *proc.Process, stable bool) {
+			g.log.Error("gateway exited unexpectedly", "pid", p.PID(), "exit", p.Exit().String(), "stable", stable)
+			if stable {
+				hooked = false
+			}
+		},
+		OnFailure: func(crashes int, backoff time.Duration) time.Duration {
+			if crashes <= g.o.Config.Gateway.CrashLimit {
+				return backoff
+			}
+			if !hooked {
+				hooked = true
+				reason := fmt.Sprintf("gateway 连续意外退出 %d 次，超过 [gateway] crash_limit（%d），之后每 %s 重启一次", crashes, g.o.Config.Gateway.CrashLimit, maxBackoff)
+				g.log.Error("gateway crash limit exceeded", "crashes", crashes)
+				lines, lerr := proc.TailFile(g.o.Paths.GatewayLog, 50)
+				if lerr != nil {
+					g.log.Error("read gateway.log", "err", lerr)
+				}
+				if g.o.OnCrashLimit != nil {
+					g.o.OnCrashLimit(reason, strings.Join(lines, "\n"))
+				}
+				g.Notify(reason + "。gateway 恢复连接后收到这条通知；详情见 gateway.log。")
+			}
+			return maxBackoff
+		},
+	})
 	return g, nil
 }
 
@@ -176,13 +202,10 @@ func (g *Supervisor) WaitConnected(ctx context.Context) error {
 }
 
 func (g *Supervisor) Info() Info {
+	st := g.child.Stats()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	info := Info{Connected: g.conn != nil, Starts: g.starts, Crashes: g.crashes}
-	if g.process != nil && !g.process.Exited() {
-		pid, started := g.process.PID(), g.process.StartedAt
-		info.PID, info.StartedAt = &pid, &started
-	}
+	info := Info{PID: st.PID, StartedAt: st.StartedAt, Connected: g.conn != nil, Starts: st.Starts, Crashes: st.Crashes}
 	if g.conn != nil {
 		t := g.connectedAt
 		info.ConnectedAt = &t
@@ -244,73 +267,14 @@ func (g *Supervisor) Drain(ctx context.Context) error {
 }
 
 func (g *Supervisor) Run(ctx context.Context) {
-	defer close(g.done)
 	g.baseCtx = ctx
-	backoff, hooked := minBackoff, false
-	for {
-		p, err := g.start()
-		if errors.Is(err, errStopping) {
-			return
-		}
-		stable := false
-		if err != nil {
-			g.log.Error("gateway did not start", "err", err)
-		} else {
-			stable = g.serve(p)
-			if g.stopping() {
-				return
-			}
-			g.log.Error("gateway exited unexpectedly", "pid", p.PID(), "exit", p.Exit().String(), "stable", stable)
-		}
-		g.mu.Lock()
-		if stable {
-			g.crashes = 0
-			backoff, hooked = minBackoff, false
-		}
-		g.crashes++
-		crashes := g.crashes
-		g.mu.Unlock()
-		if crashes > g.o.Config.Gateway.CrashLimit {
-			backoff = maxBackoff
-			if !hooked {
-				hooked = true
-				reason := fmt.Sprintf("gateway 连续意外退出 %d 次，超过 [gateway] crash_limit（%d），之后每 %s 重启一次", crashes, g.o.Config.Gateway.CrashLimit, maxBackoff)
-				g.log.Error("gateway crash limit exceeded", "crashes", crashes)
-				lines, lerr := proc.TailFile(g.o.Paths.GatewayLog, 50)
-				if lerr != nil {
-					g.log.Error("read gateway.log", "err", lerr)
-				}
-				if g.o.OnCrashLimit != nil {
-					g.o.OnCrashLimit(reason, strings.Join(lines, "\n"))
-				}
-				g.Notify(reason + "。gateway 恢复连接后收到这条通知；详情见 gateway.log。")
-			}
-		}
-		t := time.NewTimer(backoff)
-		if !waitChan(t.C, g.stopCh) {
-			t.Stop()
-			return
-		}
-		backoff = min(backoff*2, maxBackoff)
-	}
+	g.child.Run()
 }
 
-func (g *Supervisor) stopping() bool {
-	select {
-	case <-g.stopCh:
-		return true
-	default:
-		return false
-	}
-}
+func (g *Supervisor) stopping() bool { return g.child.Stopping() }
 
 func (g *Supervisor) start() (*proc.Process, error) {
 	o := g.o
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.stopping() {
-		return nil, errStopping
-	}
 	var extra []*os.File
 	if o.Console {
 		extra = []*os.File{o.Stdin, o.Stdout}
@@ -329,8 +293,6 @@ func (g *Supervisor) start() (*proc.Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	g.process = p
-	g.starts++
 	g.log.Info("gateway started", "pid", p.PID(), "console", o.Console)
 	return p, nil
 }
@@ -434,7 +396,7 @@ func (g *Supervisor) pause(p *proc.Process) error {
 		return nil
 	case <-p.Done():
 		return fmt.Errorf("gateway 在接受 gateway-ctl.sock 连接之前退出（%s）", p.Exit())
-	case <-g.stopCh:
+	case <-g.child.StopCh():
 		return errStopping
 	}
 }
@@ -513,16 +475,7 @@ func (g *Supervisor) handleSendErr(conn *jsonrpc2.Conn, method string, err error
 }
 
 func (g *Supervisor) Stop(grace time.Duration) error {
-	g.mu.Lock()
-	g.stopOnce.Do(func() { close(g.stopCh) })
-	p := g.process
-	g.mu.Unlock()
-	var err error
-	if p != nil && !p.Exited() {
-		err = p.Terminate(grace)
-	}
-	<-g.done
-	return errors.Join(err, g.glog.Close())
+	return errors.Join(g.child.Stop(grace), g.glog.Close())
 }
 
 type rpcHandler Supervisor

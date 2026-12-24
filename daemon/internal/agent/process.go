@@ -12,7 +12,6 @@ import (
 
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/classifierturn"
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/state"
@@ -136,9 +135,9 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 		return err
 	}
 	if loc, err := check.CheckLocation(s.paths); err != nil {
-		return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: fmt.Sprintf("启动前的位置检查出错：%v", err)}
+		return &Failure{Trigger: TriggerStartFailure, Detail: fmt.Sprintf("启动前的位置检查出错：%v", err)}
 	} else if !loc.Passed {
-		return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: "启动前的位置检查没有通过：" + loc.Message}
+		return &Failure{Trigger: TriggerStartFailure, Detail: "启动前的位置检查没有通过：" + loc.Message}
 	}
 	st := s.stateCopy()
 	if pa := st.PendingApply; pa != nil {
@@ -161,7 +160,7 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 	}
 	ap, err := s.spawn(st.SessionID)
 	if err != nil {
-		return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: "无法启动 pi：" + err.Error()}
+		return &Failure{Trigger: TriggerStartFailure, Detail: "无法启动 pi：" + err.Error()}
 	}
 	s.mu.Lock()
 	s.cur = ap
@@ -171,9 +170,7 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 	}
 	s.mu.Unlock()
 
-	bootCtx, cancel := context.WithTimeout(ctx, s.cfg.Agent.StartTimeout)
-	booted, err := ap.rpc.GetState(bootCtx, "boot")
-	cancel()
+	booted, err := ap.rpc.Boot(ctx, s.cfg.Agent.StartTimeout)
 	if err != nil {
 		if ctx.Err() != nil {
 			return errors.Join(ctx.Err(), s.killAgent(ap))
@@ -258,7 +255,7 @@ func (s *Supervisor) failStart(ap *agentProc, detail string) error {
 	}
 	exit := ap.p.Exit()
 	s.log.Error("agent start failed", "pid", ap.p.PID(), "detail", detail)
-	return &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: detail, Exit: &exit, Stderr: ap.stderr.Lines(incidentStderrLines)}
+	return &Failure{Trigger: TriggerStartFailure, Detail: detail, Exit: &exit, Stderr: ap.stderr.Lines(incidentStderrLines)}
 }
 
 var errAlreadyExited = errors.New("agent 进程已经自行退出")

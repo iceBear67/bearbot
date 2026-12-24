@@ -199,6 +199,20 @@ function toolStepFromLive(t: TurnTool): Extract<AssistantStep, { kind: "tool" }>
   };
 }
 
+function findLastIndexBefore(
+  items: ChatItem[],
+  startIdx: number,
+  target: ChatItem["kind"],
+  stopKinds: ReadonlyArray<ChatItem["kind"]>,
+): number {
+  for (let i = startIdx; i >= 0; i--) {
+    const k = items[i].kind;
+    if (k === target) return i;
+    if (stopKinds.includes(k)) break;
+  }
+  return -1;
+}
+
 export function buildStreamingItems(
   live: LiveSnapshot | null,
   persistedItems: ChatItem[],
@@ -206,82 +220,49 @@ export function buildStreamingItems(
 ): StreamingChatItems {
   const isLiveActive = Boolean(live && live.phase && live.phase !== "idle");
   if (!isLiveActive || !live) {
-    return {
-      isLiveActive: false,
-      items: persistedItems,
-      streamingUserItem: null,
-      streamingAssistantItem: null,
-    };
+    return { isLiveActive: false, items: persistedItems, streamingUserItem: null, streamingAssistantItem: null };
   }
 
-  let lastAssistantIdx = -1;
-  for (let i = persistedItems.length - 1; i >= 0; i--) {
-    const it = persistedItems[i];
-    if (it.kind === "assistant") {
-      lastAssistantIdx = i;
-      break;
-    }
-    if (it.kind === "user" || it.kind === "summary" || it.kind === "bash") {
-      break;
-    }
-  }
-
-  let lastUserIdx = -1;
-  const userScanStart = lastAssistantIdx >= 0 ? lastAssistantIdx - 1 : persistedItems.length - 1;
-  for (let i = userScanStart; i >= 0; i--) {
-    const it = persistedItems[i];
-    if (it.kind === "user") {
-      lastUserIdx = i;
-      break;
-    }
-    if (it.kind === "assistant" || it.kind === "summary" || it.kind === "bash") {
-      break;
-    }
-  }
+  const lastAssistantIdx = findLastIndexBefore(persistedItems, persistedItems.length - 1, "assistant", ["user", "summary", "bash"]);
+  const lastUserIdx = findLastIndexBefore(
+    persistedItems,
+    lastAssistantIdx >= 0 ? lastAssistantIdx - 1 : persistedItems.length - 1,
+    "user",
+    ["assistant", "summary", "bash"],
+  );
 
   const activeUserTrimmed = live.activeUserText?.trim() ?? "";
   const lastUser = lastUserIdx >= 0 ? persistedItems[lastUserIdx] : null;
   const lastUserMatches = Boolean(
-    activeUserTrimmed &&
-      lastUser &&
-      lastUser.kind === "user" &&
-      lastUser.rawText.trim().startsWith(activeUserTrimmed),
+    activeUserTrimmed && lastUser?.kind === "user" && lastUser.rawText.trim().startsWith(activeUserTrimmed),
   );
   const lastAssistant =
     lastAssistantIdx >= 0 && persistedItems[lastAssistantIdx].kind === "assistant"
       ? (persistedItems[lastAssistantIdx] as Extract<ChatItem, { kind: "assistant" }>)
       : null;
-  const assistantMatches = Boolean(lastAssistant && isAssistantInCurrentLiveTurn(lastAssistant, live));
 
   const mergeAssistant = Boolean(
-    lastAssistant && assistantMatches && (!activeUserTrimmed || lastUserMatches || lastUserIdx < 0),
+    lastAssistant && isAssistantInCurrentLiveTurn(lastAssistant, live) && (!activeUserTrimmed || lastUserMatches || lastUserIdx < 0),
   );
-  const userAlreadyPersisted = Boolean(
-    activeUserTrimmed && (mergeAssistant || (lastAssistantIdx < 0 && lastUserMatches)),
-  );
+  const userAlreadyPersisted = Boolean(activeUserTrimmed && (mergeAssistant || (lastAssistantIdx < 0 && lastUserMatches)));
 
-  let streamingUserItem: Extract<ChatItem, { kind: "user" }> | null = null;
-  if (activeUserTrimmed && !userAlreadyPersisted) {
-    streamingUserItem = {
-      id: `${idPrefix}-user`,
-      kind: "user",
-      timestamp: live.updatedAt,
-      rawText: live.activeUserText ?? "",
-      parsedTurn: parseBearbotTurn(live.activeUserText ?? ""),
-      images: [],
-    };
-  }
+  const streamingUserItem: Extract<ChatItem, { kind: "user" }> | null =
+    activeUserTrimmed && !userAlreadyPersisted
+      ? {
+          id: `${idPrefix}-user`,
+          kind: "user",
+          timestamp: live.updatedAt,
+          rawText: live.activeUserText ?? "",
+          parsedTurn: parseBearbotTurn(live.activeUserText ?? ""),
+          images: [],
+        }
+      : null;
 
   const baseAssistant = mergeAssistant ? lastAssistant : null;
-  const items = mergeAssistant
-    ? persistedItems.filter((_, idx) => idx !== lastAssistantIdx)
-    : persistedItems;
+  const items = mergeAssistant ? persistedItems.filter((_, idx) => idx !== lastAssistantIdx) : persistedItems;
 
   const liveTools = live.turnTools ?? [];
-  const liveToolsById = new Map<string, TurnTool>();
-  for (const t of liveTools) {
-    if (t.toolCallId) liveToolsById.set(t.toolCallId, t);
-  }
+  const liveToolsById = new Map(liveTools.filter((t) => t.toolCallId).map((t) => [t.toolCallId, t] as const));
 
   const persistedToolIds = new Set<string>();
   let lastPersistedThinking = "";
@@ -297,12 +278,10 @@ export function buildStreamingItems(
           lastPersistedText = step.text;
           return step;
         }
-        if (step.toolCallId) {
-          persistedToolIds.add(step.toolCallId);
-        }
+        if (step.toolCallId) persistedToolIds.add(step.toolCallId);
         const liveTool = step.toolCallId ? liveToolsById.get(step.toolCallId) : undefined;
-        if (!liveTool) return step;
-        if (!step.done && liveTool.done) {
+        if (!liveTool || step.done) return step;
+        if (liveTool.done) {
           return {
             ...step,
             startedAt: step.startedAt ?? liveTool.startedAt,
@@ -312,29 +291,22 @@ export function buildStreamingItems(
             done: true,
           };
         }
-        if (!step.done && liveTool.startedAt && !step.startedAt) {
-          return { ...step, startedAt: liveTool.startedAt };
-        }
-        return step;
+        return liveTool.startedAt && !step.startedAt ? { ...step, startedAt: liveTool.startedAt } : step;
       })
     : [];
 
   const events = live.events ?? [];
   let lastThinkingEvIdx = -1;
   let lastTextEvIdx = -1;
-  for (let i = events.length - 1; i >= 0; i--) {
+  for (let i = events.length - 1; i >= 0 && (lastThinkingEvIdx < 0 || lastTextEvIdx < 0); i--) {
     const ev = events[i];
-    if (lastThinkingEvIdx < 0 && ev.kind === "thinking") {
-      lastThinkingEvIdx = i;
-    }
+    if (lastThinkingEvIdx < 0 && ev.kind === "thinking") lastThinkingEvIdx = i;
     if (
       lastTextEvIdx < 0 &&
-      (ev.kind === "text_delta" ||
-        (ev.kind === "message" && ev.role === "assistant" && (ev.text?.trim() ?? "") !== ""))
+      (ev.kind === "text_delta" || (ev.kind === "message" && ev.role === "assistant" && (ev.text?.trim() ?? "") !== ""))
     ) {
       lastTextEvIdx = i;
     }
-    if (lastThinkingEvIdx >= 0 && lastTextEvIdx >= 0) break;
   }
 
   const toolIdsAfterThinking = new Set<string>();
@@ -345,102 +317,61 @@ export function buildStreamingItems(
       const ev = events[i];
       if ((ev.kind === "tool_start" || ev.kind === "tool_end") && ev.toolCallId) {
         toolIdsAfterThinking.add(ev.toolCallId);
-        if (persistedToolIds.has(ev.toolCallId)) {
-          thinkingSupersedingToolPersisted = true;
-        }
+        if (persistedToolIds.has(ev.toolCallId)) thinkingSupersedingToolPersisted = true;
       } else if (ev.kind === "message" && ev.role === "assistant") {
         assistantMsgEndedAfterThinking = true;
       }
     }
   }
 
-  let textSupersedingToolPersisted = false;
-  if (lastTextEvIdx >= 0) {
-    for (let i = lastTextEvIdx + 1; i < events.length; i++) {
-      const ev = events[i];
-      if ((ev.kind === "tool_start" || ev.kind === "tool_end") && ev.toolCallId) {
-        if (persistedToolIds.has(ev.toolCallId)) {
-          textSupersedingToolPersisted = true;
-          break;
-        }
-      }
-    }
-  }
+  const textSupersedingToolPersisted =
+    lastTextEvIdx >= 0 &&
+    events
+      .slice(lastTextEvIdx + 1)
+      .some((ev) => (ev.kind === "tool_start" || ev.kind === "tool_end") && Boolean(ev.toolCallId && persistedToolIds.has(ev.toolCallId)));
 
-  const activeToolPersisted = Boolean(
-    live.activeTool?.toolCallId && persistedToolIds.has(live.activeTool.toolCallId),
+  const activeToolPersisted = Boolean(live.activeTool?.toolCallId && persistedToolIds.has(live.activeTool.toolCallId));
+
+  const thinkingAlreadyPersisted = Boolean(
+    live.thinkingPreview?.trim() &&
+      (thinkingSupersedingToolPersisted ||
+        (lastThinkingEvIdx < 0 && (activeToolPersisted || matchesLivePreview(lastPersistedThinking, live.thinkingPreview))) ||
+        (lastThinkingEvIdx >= 0 &&
+          assistantMsgEndedAfterThinking &&
+          (activeToolPersisted ||
+            matchesLivePreview(lastPersistedThinking, live.thinkingPreview) ||
+            Boolean(live.responsePreview?.trim() && matchesLivePreview(lastPersistedText, live.responsePreview))))),
   );
 
-  let thinkingAlreadyPersisted = false;
-  if (live.thinkingPreview?.trim()) {
-    if (thinkingSupersedingToolPersisted) {
-      thinkingAlreadyPersisted = true;
-    } else if (lastThinkingEvIdx < 0) {
-      thinkingAlreadyPersisted =
-        activeToolPersisted || matchesLivePreview(lastPersistedThinking, live.thinkingPreview);
-    } else if (assistantMsgEndedAfterThinking) {
-      thinkingAlreadyPersisted =
-        activeToolPersisted ||
-        matchesLivePreview(lastPersistedThinking, live.thinkingPreview) ||
-        Boolean(live.responsePreview?.trim() && matchesLivePreview(lastPersistedText, live.responsePreview));
-    }
-  }
-
-  let responseAlreadyPersisted = false;
-  if (live.responsePreview?.trim()) {
-    responseAlreadyPersisted =
-      textSupersedingToolPersisted ||
-      (lastTextEvIdx < 0 && activeToolPersisted) ||
-      matchesLivePreview(lastPersistedText, live.responsePreview);
-  }
-
-  const unpersistedTools = liveTools.filter(
-    (t) => !t.toolCallId || !persistedToolIds.has(t.toolCallId),
+  const responseAlreadyPersisted = Boolean(
+    live.responsePreview?.trim() &&
+      (textSupersedingToolPersisted ||
+        (lastTextEvIdx < 0 && activeToolPersisted) ||
+        matchesLivePreview(lastPersistedText, live.responsePreview)),
   );
+
+  const unpersistedTools = liveTools.filter((t) => !t.toolCallId || !persistedToolIds.has(t.toolCallId));
   const showThinking = Boolean(live.thinkingPreview?.trim() && !thinkingAlreadyPersisted);
   const toolsBeforeThinking: TurnTool[] = [];
   const toolsAfterThinking: TurnTool[] = [];
-  if (showThinking && lastThinkingEvIdx >= 0) {
-    for (const t of unpersistedTools) {
-      if (t.toolCallId && toolIdsAfterThinking.has(t.toolCallId)) {
-        toolsAfterThinking.push(t);
-      } else if (t.done) {
-        toolsBeforeThinking.push(t);
-      } else {
-        toolsAfterThinking.push(t);
-      }
+  for (const t of unpersistedTools) {
+    if (showThinking && lastThinkingEvIdx >= 0 && t.done && !(t.toolCallId && toolIdsAfterThinking.has(t.toolCallId))) {
+      toolsBeforeThinking.push(t);
+    } else {
+      toolsAfterThinking.push(t);
     }
-  } else {
-    toolsAfterThinking.push(...unpersistedTools);
   }
 
-  for (const t of toolsBeforeThinking) {
-    steps.push(toolStepFromLive(t));
-  }
-  if (showThinking) {
-    steps.push({ kind: "thinking", text: live.thinkingPreview });
-  }
-  for (const t of toolsAfterThinking) {
-    steps.push(toolStepFromLive(t));
-  }
+  for (const t of toolsBeforeThinking) steps.push(toolStepFromLive(t));
+  if (showThinking) steps.push({ kind: "thinking", text: live.thinkingPreview });
+  for (const t of toolsAfterThinking) steps.push(toolStepFromLive(t));
   if (live.responsePreview?.trim() && !responseAlreadyPersisted) {
     steps.push({ kind: "text", text: live.responsePreview });
   }
 
   const streamingAssistantItem: Extract<ChatItem, { kind: "assistant" }> = baseAssistant
-    ? {
-        ...baseAssistant,
-        provider: live.provider || baseAssistant.provider,
-        model: live.modelId || baseAssistant.model,
-        steps,
-      }
-    : {
-        id: `${idPrefix}-assistant`,
-        kind: "assistant",
-        provider: live.provider || undefined,
-        model: live.modelId || undefined,
-        steps,
-      };
+    ? { ...baseAssistant, provider: live.provider || baseAssistant.provider, model: live.modelId || baseAssistant.model, steps }
+    : { id: `${idPrefix}-assistant`, kind: "assistant", provider: live.provider || undefined, model: live.modelId || undefined, steps };
 
   return { isLiveActive: true, items, streamingUserItem, streamingAssistantItem };
 }

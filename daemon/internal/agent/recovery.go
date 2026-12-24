@@ -1,4 +1,4 @@
-package recovery
+package agent
 
 import (
 	"context"
@@ -19,9 +19,11 @@ import (
 	"bearbot/daemon/internal/proc"
 )
 
-var OverrideFiles = []string{"settings.json", "models.json", "auth.json"}
+var recoveryOverrideFiles = []string{"settings.json", "models.json", "auth.json"}
 
-func PrepareProfile(p layout.Paths, u *layout.Users) error {
+const recoveryStderrTailLines = 200
+
+func PrepareRecoveryProfile(p layout.Paths, u *layout.Users) error {
 	if _, err := layout.EnsureDir(layout.DirSpec{Path: filepath.Dir(p.RecoveryAgentDir), Owner: layout.OwnerRoot, Mode: 0o755}, u); err != nil {
 		return err
 	}
@@ -64,7 +66,7 @@ func PrepareProfile(p layout.Paths, u *layout.Users) error {
 			return err
 		}
 	}
-	for _, name := range OverrideFiles {
+	for _, name := range recoveryOverrideFiles {
 		if err := copyInto(filepath.Join(p.RecoveryOverrideDir, name), name, true); err != nil {
 			return err
 		}
@@ -72,14 +74,14 @@ func PrepareProfile(p layout.Paths, u *layout.Users) error {
 	return nil
 }
 
-func RemoveProfile(p layout.Paths) error {
+func RemoveRecoveryProfile(p layout.Paths) error {
 	if err := os.RemoveAll(p.RecoveryAgentDir); err != nil {
 		return fmt.Errorf("删除 recovery profile %s 失败：%w", p.RecoveryAgentDir, err)
 	}
 	return nil
 }
 
-func Provider(p layout.Paths) (string, error) {
+func recoveryProvider(p layout.Paths) (string, error) {
 	path := filepath.Join(p.RecoveryAgentDir, "settings.json")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -100,8 +102,8 @@ func Provider(p layout.Paths) (string, error) {
 	return settings.DefaultProvider, nil
 }
 
-func CheckCredentials(ctx context.Context, p layout.Paths, u *layout.Users, cfg *config.Config, node, incidentID string) error {
-	provider, err := Provider(p)
+func checkRecoveryCredentials(ctx context.Context, p layout.Paths, u *layout.Users, cfg *config.Config, node, incidentID string) error {
+	provider, err := recoveryProvider(p)
 	if err != nil {
 		return err
 	}
@@ -126,42 +128,42 @@ func CheckCredentials(ctx context.Context, p layout.Paths, u *layout.Users, cfg 
 	return fmt.Errorf("检查 recovery 的凭据失败：%w", res.Err())
 }
 
-type TurnEnd struct {
+type recoveryTurnEnd struct {
 	Aborted                  bool
 	StopReason, ErrorMessage string
 }
 
-func (t TurnEnd) Failed() bool { return !t.Aborted && t.StopReason == "error" }
+func (t recoveryTurnEnd) failed() bool { return !t.Aborted && t.StopReason == "error" }
 
-type Options struct {
-	Paths            layout.Paths
-	Users            *layout.Users
-	Config           *config.Config
-	Node, IncidentID string
-	Log              *proc.LogWriter
-	Logger           *slog.Logger
-	OnEvent          func(pirpc.Event)
+type recoveryProcess struct {
+	incidentID string
+	cfg        *config.Config
+	logw       *proc.LogWriter
+	logger     *slog.Logger
+	onEventFn  func(pirpc.Event)
+	p          *proc.Process
+	rpc        *pirpc.Client
+	stderr     *proc.Ring
+	mu         sync.Mutex
+	assistant  *pirpc.AssistantEnd
+	turns      chan recoveryTurnEnd
 }
 
-type Process struct {
-	opts      Options
-	p         *proc.Process
-	rpc       *pirpc.Client
-	stderr    *proc.Ring
-	mu        sync.Mutex
-	assistant *pirpc.AssistantEnd
-	turns     chan TurnEnd
-}
-
-const StderrTailLines = 200
-
-func Start(ctx context.Context, opts Options) (*Process, error) {
-	rp := &Process{opts: opts, stderr: proc.NewRing(StderrTailLines), turns: make(chan TurnEnd, 16)}
-	fmt.Fprintf(opts.Log, "=== recovery 进程启动于 %s（故障 %s） ===\n", time.Now().Format(time.RFC3339), opts.IncidentID)
+func startRecoveryProcess(ctx context.Context, paths layout.Paths, users *layout.Users, cfg *config.Config, node, incidentID string, logw *proc.LogWriter, logger *slog.Logger, onEvent func(pirpc.Event)) (*recoveryProcess, error) {
+	rp := &recoveryProcess{
+		incidentID: incidentID,
+		cfg:        cfg,
+		logw:       logw,
+		logger:     logger,
+		onEventFn:  onEvent,
+		stderr:     proc.NewRing(recoveryStderrTailLines),
+		turns:      make(chan recoveryTurnEnd, 16),
+	}
+	fmt.Fprintf(logw, "=== recovery 进程启动于 %s（故障 %s） ===\n", time.Now().Format(time.RFC3339), incidentID)
 	p, err := proc.Start(proc.Spec{
-		Path: opts.Node, Args: append([]string{opts.Paths.PiBin}, opts.Paths.RecoveryArgs(opts.IncidentID)...),
-		Env: opts.Paths.RecoveryEnv(opts.Config, opts.IncidentID), Dir: opts.Paths.RecoveryCwd(),
-		Credential: opts.Users.Credential(opts.Users.Bearbot), StdinPipe: true, Stderr: io.MultiWriter(opts.Log, rp.stderr),
+		Path: node, Args: append([]string{paths.PiBin}, paths.RecoveryArgs(incidentID)...),
+		Env: paths.RecoveryEnv(cfg, incidentID), Dir: paths.RecoveryCwd(),
+		Credential: users.Credential(users.Bearbot), StdinPipe: true, Stderr: io.MultiWriter(logw, rp.stderr),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("启动 recovery 进程失败：%w", err)
@@ -169,15 +171,13 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	rp.p = p
 	rp.rpc = pirpc.New(p.Stdin, p.Stdout, pirpc.Options{OnEvent: rp.onEvent, IDPrefix: "recovery-"})
 	go func() { <-p.Done(); rp.rpc.Close() }()
-	callCtx, cancel := context.WithTimeout(ctx, opts.Config.Agent.StartTimeout)
-	defer cancel()
-	if _, err := rp.rpc.GetState(callCtx, "boot"); err != nil {
-		reason := fmt.Sprintf("recovery 进程没有在 %s 内响应 get_state：%v", opts.Config.Agent.StartTimeout, err)
+	if _, err := rp.rpc.Boot(ctx, cfg.Agent.StartTimeout); err != nil {
+		reason := fmt.Sprintf("recovery 进程没有在 %s 内响应 get_state：%v", cfg.Agent.StartTimeout, err)
 		if p.Exited() {
 			reason = fmt.Sprintf("recovery 进程在启动完成前退出（%s）", p.Exit())
 		}
-		stopErr := rp.Close()
-		if tail := strings.Join(rp.StderrTail(30), "\n"); tail != "" {
+		stopErr := rp.close()
+		if tail := strings.Join(rp.stderr.Lines(30), "\n"); tail != "" {
 			reason += "\nstderr 最后的内容：\n" + tail
 		}
 		return nil, errors.Join(errors.New(reason), stopErr)
@@ -185,16 +185,16 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	return rp, nil
 }
 
-func (rp *Process) onEvent(ev pirpc.Event) {
+func (rp *recoveryProcess) onEvent(ev pirpc.Event) {
 	if ev.Type == "message_end" || ev.Type == "tool_execution_start" || ev.Type == "tool_execution_end" || ev.RPCLogged() {
-		if _, err := rp.opts.Log.Write(append(ev.LogRecord(), '\n')); err != nil {
-			rp.opts.Logger.Error("write recovery log", "err", err)
+		if _, err := rp.logw.Write(append(ev.LogRecord(), '\n')); err != nil {
+			rp.logger.Error("write recovery log", "err", err)
 		}
 	}
-	if rp.opts.OnEvent != nil {
-		rp.opts.OnEvent(ev)
+	if rp.onEventFn != nil {
+		rp.onEventFn(ev)
 	}
-	var settled *TurnEnd
+	var settled *recoveryTurnEnd
 	rp.mu.Lock()
 	if end, ok := ev.AssistantMessageEnd(); ok {
 		rp.assistant = &end
@@ -202,7 +202,7 @@ func (rp *Process) onEvent(ev pirpc.Event) {
 		rp.assistant = nil
 	}
 	if aborted, ok := ev.AgentSettled(); ok {
-		end := TurnEnd{Aborted: aborted}
+		end := recoveryTurnEnd{Aborted: aborted}
 		if rp.assistant != nil {
 			end.StopReason, end.ErrorMessage = rp.assistant.StopReason, rp.assistant.ErrorMessage
 		}
@@ -214,24 +214,17 @@ func (rp *Process) onEvent(ev pirpc.Event) {
 		select {
 		case rp.turns <- *settled:
 		default:
-			rp.opts.Logger.Warn("recovery turn results are not consumed", "incident", rp.opts.IncidentID)
+			rp.logger.Warn("recovery turn results are not consumed", "incident", rp.incidentID)
 		}
 	}
 	if r, ok := ev.UIRequest(); ok {
-		rp.opts.Logger.Info("recovery extension UI request", "method", r.Method, "message", r.Message, "autoCancelled", ev.AutoCancelled)
+		rp.logger.Info("recovery extension UI request", "method", r.Method, "message", r.Message, "autoCancelled", ev.AutoCancelled)
 	}
 }
 
-func (rp *Process) IncidentID() string        { return rp.opts.IncidentID }
-func (rp *Process) PID() int                  { return rp.p.PID() }
-func (rp *Process) Done() <-chan struct{}     { return rp.p.Done() }
-func (rp *Process) Exit() proc.ExitStatus     { return rp.p.Exit() }
-func (rp *Process) Turns() <-chan TurnEnd     { return rp.turns }
-func (rp *Process) StderrTail(n int) []string { return rp.stderr.Lines(n) }
-
-func (rp *Process) Prompt(ctx context.Context, text string) error {
-	fmt.Fprintf(rp.opts.Log, "=== daemon 发送提示（%d 字符） ===\n%s\n=== 提示结束 ===\n", len([]rune(text)), text)
-	callCtx, cancel := context.WithTimeout(ctx, rp.opts.Config.Agent.RPCTimeout)
+func (rp *recoveryProcess) prompt(ctx context.Context, text string) error {
+	fmt.Fprintf(rp.logw, "=== daemon 发送提示（%d 字符） ===\n%s\n=== 提示结束 ===\n", len([]rune(text)), text)
+	callCtx, cancel := context.WithTimeout(ctx, rp.cfg.Agent.RPCTimeout)
 	defer cancel()
 	disposition, err := rp.rpc.Prompt(callCtx, text)
 	if err != nil {
@@ -243,29 +236,27 @@ func (rp *Process) Prompt(ctx context.Context, text string) error {
 	return nil
 }
 
-func (rp *Process) Steer(ctx context.Context, text string) error {
-	fmt.Fprintf(rp.opts.Log, "=== daemon 发送 steer（%d 字符） ===\n%s\n=== steer 结束 ===\n", len([]rune(text)), text)
-	callCtx, cancel := context.WithTimeout(ctx, rp.opts.Config.Agent.RPCTimeout)
+func (rp *recoveryProcess) steer(ctx context.Context, text string) error {
+	fmt.Fprintf(rp.logw, "=== daemon 发送 steer（%d 字符） ===\n%s\n=== steer 结束 ===\n", len([]rune(text)), text)
+	callCtx, cancel := context.WithTimeout(ctx, rp.cfg.Agent.RPCTimeout)
 	defer cancel()
 	_, err := rp.rpc.Steer(callCtx, text)
 	return err
 }
 
-func (rp *Process) Exited() bool { return rp.p.Exited() }
-
-func (rp *Process) Abort(ctx context.Context) error {
-	callCtx, cancel := context.WithTimeout(ctx, rp.opts.Config.Agent.RPCTimeout)
+func (rp *recoveryProcess) abort(ctx context.Context) error {
+	callCtx, cancel := context.WithTimeout(ctx, rp.cfg.Agent.RPCTimeout)
 	defer cancel()
 	return rp.rpc.Abort(callCtx)
 }
 
-func (rp *Process) Close() error {
+func (rp *recoveryProcess) close() error {
 	if rp.p.Exited() {
 		rp.rpc.Close()
 		return nil
 	}
-	err := rp.p.Stop(rp.opts.Config.Daemon.TermGrace)
+	err := rp.p.Stop(rp.cfg.Daemon.TermGrace)
 	rp.rpc.Close()
-	fmt.Fprintf(rp.opts.Log, "=== recovery 进程已停止（%s） ===\n", rp.p.Exit())
+	fmt.Fprintf(rp.logw, "=== recovery 进程已停止（%s） ===\n", rp.p.Exit())
 	return err
 }

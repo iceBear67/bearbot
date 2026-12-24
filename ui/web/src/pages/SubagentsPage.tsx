@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
@@ -15,11 +15,11 @@ import {
   Timer,
 } from "lucide-react";
 import { Button, ButtonGroup, ButtonGroupItem, LoadingIndicator } from "material/react";
-import { TonalCard } from "../components/TonalCard";
-import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
+import { apiRequest, formatNumber, formatTime } from "../api/client";
 import type { SubagentEvent, SubagentRun, SubagentSummary, WorkflowSummary } from "../api/types";
-import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
-import { StatusBadge } from "../components/Badges";
+import { useWSTopic, type WSEvent } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
+import { STATE_LABELS, StatusBadge } from "../components/Badges";
 import { iconHtml } from "../components/iconHtml";
 import { AssistantMessageView } from "../components/session/AssistantMessageView";
 import { MarkdownContent } from "../components/session/MarkdownContent";
@@ -27,6 +27,9 @@ import { UserMessageBubble } from "../components/session/UserMessageBubble";
 import type { AssistantStep, ChatItem } from "../components/session/parseSession";
 import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { useNowTick } from "../components/session/useNowTick";
+import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
+import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
 
 type SortBy = "status" | "time";
 type SortDir = "asc" | "desc";
@@ -93,10 +96,18 @@ function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sort
   return a.id.localeCompare(b.id);
 }
 
-function compareEvents(a: SubagentEvent, b: SubagentEvent): number {
-  if (a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) return a.seq - b.seq;
-  return a.ts - b.ts;
-}
+const GROUP_STATUS_PILLS: Array<{ key: keyof WorkflowGroupEntry["statusCounts"]; label: string; cls: string }> = [
+  { key: "running", label: "运行中", cls: "bg-md-info-container text-md-on-info-container" },
+  { key: "completed", label: "已完成", cls: "bg-md-success-container text-md-on-success-container" },
+  { key: "failed", label: "失败", cls: "bg-md-error-container text-md-on-error-container" },
+  { key: "timed_out", label: "超时", cls: "bg-md-warning-container text-md-on-warning-container" },
+  { key: "stopped", label: "已停止", cls: "bg-md-error-container text-md-on-error-container" },
+];
+
+const SUBAGENT_META_KEYS = [
+  "sessionFile", "artifactPath", "resumeCount", "resumable", "timeoutMs",
+  "workflowId", "workflowPhase", "turns", "toolCalls", "totalTokens",
+] as const;
 
 function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
   if (event.seq !== undefined) {
@@ -107,16 +118,11 @@ function mergeEventList(events: SubagentEvent[], event: SubagentEvent): Subagent
       return next;
     }
     const last = events[events.length - 1];
-    if (!last || compareEvents(last, event) <= 0) {
-      return [...events.slice(-499), event];
-    }
-    return [...events.slice(-498), event].sort(compareEvents);
+    if (!last || compareSeqEvents(last, event) <= 0) return [...events.slice(-499), event];
+    return [...events.slice(-498), event].sort(compareSeqEvents);
   }
-  if (event.kind === "thinking" || event.kind === "text") {
-    const last = events[events.length - 1];
-    if (last && last.kind === event.kind) {
-      return [...events.slice(0, -1), event];
-    }
+  if ((event.kind === "thinking" || event.kind === "text") && events[events.length - 1]?.kind === event.kind) {
+    return [...events.slice(0, -1), event];
   }
   return [...events.slice(-499), event];
 }
@@ -125,47 +131,23 @@ function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   const events = mergeEventList(run.events, event);
   const next: SubagentRun = { ...run, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
   if (event.kind === "started" || event.kind === "resumed") {
-    next.agent = event.agent ?? next.agent;
-    next.task = event.task ?? next.task;
-    next.origin = event.origin ?? next.origin;
-    next.provider = event.provider ?? next.provider;
-    next.model = event.model ?? next.model;
-    next.thinkingLevel = event.thinkingLevel ?? next.thinkingLevel;
+    for (const k of ["agent", "task", "origin", "provider", "model", "thinkingLevel"] as const) {
+      if (event[k] !== undefined) next[k] = event[k];
+    }
     if (event.kind === "started") next.startedAt = event.ts || next.startedAt;
-    next.status = "running";
-    next.endedAt = undefined;
-    next.currentTool = undefined;
-    next.error = undefined;
-    next.summary = undefined;
-    next.resumable = false;
-    if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
+    Object.assign(next, { status: "running", endedAt: undefined, currentTool: undefined, error: undefined, summary: undefined, resumable: false });
   } else if (event.kind === "tool_start") {
     next.currentTool = event.toolName ?? "";
   } else if (event.kind === "tool_end") {
     if (!next.currentTool || next.currentTool === event.toolName) next.currentTool = undefined;
-  } else if (
-    event.kind === "completed" ||
-    event.kind === "failed" ||
-    event.kind === "timed_out" ||
-    event.kind === "stopped"
-  ) {
-    next.status = event.kind;
-    next.endedAt = event.ts || Date.now();
-    next.currentTool = undefined;
-    next.resumable = event.resumable ?? true;
+  } else if (event.kind === "completed" || event.kind === "failed" || event.kind === "timed_out" || event.kind === "stopped") {
+    Object.assign(next, { status: event.kind, endedAt: event.ts || Date.now(), currentTool: undefined, resumable: event.resumable ?? true });
     if (event.summary !== undefined) next.summary = event.summary;
     if (event.error !== undefined) next.error = event.error;
   }
-  if (event.sessionFile !== undefined) next.sessionFile = event.sessionFile;
-  if (event.artifactPath !== undefined) next.artifactPath = event.artifactPath;
-  if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
-  if (event.resumable !== undefined) next.resumable = event.resumable;
-  if (event.timeoutMs !== undefined) next.timeoutMs = event.timeoutMs;
-  if (event.workflowId !== undefined) next.workflowId = event.workflowId;
-  if (event.workflowPhase !== undefined) next.workflowPhase = event.workflowPhase;
-  if (event.turns !== undefined) next.turns = event.turns;
-  if (event.toolCalls !== undefined) next.toolCalls = event.toolCalls;
-  if (event.totalTokens !== undefined) next.totalTokens = event.totalTokens;
+  for (const k of SUBAGENT_META_KEYS) {
+    if (event[k] !== undefined) (next as unknown as Record<string, unknown>)[k] = event[k];
+  }
   return next;
 }
 
@@ -247,35 +229,12 @@ const formatTimeoutLabel = (ms: number): string => {
   return `${ms} ms`;
 };
 
-const statusLabel: Record<string, string> = {
-  running: "运行中",
-  completed: "已完成",
-  failed: "失败",
-  timed_out: "超时",
-  stopped: "已停止",
-  cancelled: "已取消",
-};
-
 const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
   run.resumable === true
   || run.status === "completed"
   || run.status === "failed"
   || run.status === "timed_out"
   || run.status === "stopped";
-
-function computeAfterSeq(run: SubagentRun | null, id: string): number | null {
-  if (!run || run.id !== id || run.events.length === 0) return null;
-  let maxSeq = 0;
-  let tailStreaming = false;
-  for (const ev of run.events) {
-    if (ev.seq !== undefined && ev.seq >= maxSeq) {
-      maxSeq = ev.seq;
-      tailStreaming = ev.kind === "thinking" || ev.kind === "text";
-    }
-  }
-  if (maxSeq <= 0) return null;
-  return tailStreaming ? Math.max(0, maxSeq - 1) : maxSeq;
-}
 
 interface SubagentsPageProps {
   initialRunId?: string | null;
@@ -299,30 +258,17 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
   const [groupByWorkflow, setGroupByWorkflow] = useState(false);
   const [expandedWorkflows, setExpandedWorkflows] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(initialRunId ?? null);
-  const [detail, setDetail] = useState<SubagentRun | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const loadReqIdRef = useRef(0);
-  const detailRef = useRef<SubagentRun | null>(null);
-  detailRef.current = detail;
 
   const sortDir = sortDirByMode[sortBy];
 
   const toggleSortDir = useCallback(() => {
-    setSortDirByMode((prev) => ({
-      ...prev,
-      [sortBy]: prev[sortBy] === "asc" ? "desc" : "asc",
-    }));
+    setSortDirByMode((prev) => ({ ...prev, [sortBy]: prev[sortBy] === "asc" ? "desc" : "asc" }));
   }, [sortBy]);
 
   const toggleWorkflowExpanded = useCallback((workflowId: string) => {
     setExpandedWorkflows((prev) => ({ ...prev, [workflowId]: !prev[workflowId] }));
   }, []);
-
-  const detailScroll = useAutoFollowScroll<HTMLDivElement>({
-    threshold: 80,
-    deps: [selectedId, detail?.events, detail?.status],
-  });
 
   const loadList = useCallback(async () => {
     try {
@@ -331,48 +277,35 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
         apiRequest<{ runs: WorkflowSummary[] }>("/workflows"),
       ]);
       setRuns(subRes.runs ?? []);
-      const nextWorkflows: Record<string, WorkflowSummary> = {};
-      for (const wf of wfRes.runs ?? []) {
-        nextWorkflows[wf.id] = wf;
-      }
-      setWorkflowsById(nextWorkflows);
+      setWorkflowsById(Object.fromEntries((wfRes.runs ?? []).map((wf) => [wf.id, wf])));
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
   }, []);
 
-  const loadDetail = useCallback(async (id: string, silent = false, incremental = false) => {
-    const reqId = ++loadReqIdRef.current;
-    if (!silent) setLoadingDetail(true);
-    try {
-      const afterSeq = incremental ? computeAfterSeq(detailRef.current, id) : null;
-      const query = afterSeq !== null ? `?afterSeq=${afterSeq}` : "";
-      const res = await apiRequest<{ run: SubagentRun; reset?: boolean }>(
-        `/subagents/${encodeURIComponent(id)}${query}`,
-      );
-      if (reqId !== loadReqIdRef.current) return;
-      setDetail((prev) => {
-        if (!res.run) return prev;
-        const normalized: SubagentRun = { ...res.run, events: res.run.events ?? [] };
-        if (!res.reset && prev && prev.id === normalized.id) {
-          const keyOf = (ev: SubagentEvent) =>
-            ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}:${ev.toolCallId ?? ""}`;
-          const merged = new Map<string, SubagentEvent>();
-          for (const ev of prev.events) merged.set(keyOf(ev), ev);
-          for (const ev of normalized.events) merged.set(keyOf(ev), ev);
-          normalized.events = [...merged.values()].sort(compareEvents);
-        }
-        return normalized;
-      });
-      setError(null);
-    } catch (e) {
-      if (reqId !== loadReqIdRef.current) return;
-      if (!silent) setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (!silent && reqId === loadReqIdRef.current) setLoadingDetail(false);
-    }
-  }, []);
+  const enableAutoFollowRef = React.useRef<() => void>(() => {});
+  const { detail, loadingDetail, loadDetail } = useRunDetailStream<SubagentRun, SubagentEvent>({
+    selectedId,
+    endpointBase: "/subagents",
+    wsPrefix: "subagent",
+    eventRunId: (ev) => ev.runId,
+    eventKey: (ev) => (ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}:${ev.toolCallId ?? ""}`),
+    normalize: (run) => ({ ...run, events: run.events ?? [] }),
+    applyEvent,
+    tailStreamingKinds: ["thinking", "text"],
+    onListRefresh: () => void loadList(),
+    onSelectChange: (id) => {
+      if (id) enableAutoFollowRef.current();
+    },
+    onError: setError,
+  });
+
+  const detailScroll = useAutoFollowScroll<HTMLDivElement>({
+    threshold: 80,
+    deps: [selectedId, detail?.events, detail?.status],
+  });
+  enableAutoFollowRef.current = detailScroll.enableAutoFollow;
 
   useEffect(() => {
     if (initialRunId) {
@@ -384,30 +317,6 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
   useEffect(() => {
     void loadList();
   }, [loadList]);
-
-  const { enableAutoFollow } = detailScroll;
-
-  useEffect(() => {
-    if (!selectedId) {
-      loadReqIdRef.current += 1;
-      setDetail(null);
-      setLoadingDetail(false);
-      return;
-    }
-    enableAutoFollow();
-    setDetail(null);
-    void loadDetail(selectedId);
-    return () => {
-      loadReqIdRef.current += 1;
-    };
-  }, [selectedId, loadDetail, enableAutoFollow]);
-
-  useWSReconnect(
-    useCallback(() => {
-      void loadList();
-      if (selectedId) void loadDetail(selectedId, true, true);
-    }, [loadList, loadDetail, selectedId]),
-  );
 
   const onListEvent = useCallback((ev: WSEvent) => {
     const data = ev.data as { kind?: string; run?: SubagentSummary } | null;
@@ -429,19 +338,8 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
     }
   }, []);
 
-  const onDetailEvent = useCallback(
-    (ev: WSEvent) => {
-      const data = ev.data as { kind?: string; event?: SubagentEvent } | null;
-      if (data?.kind === "event" && data.event && data.event.runId === selectedId) {
-        setDetail((prev) => (prev && prev.id === data.event!.runId ? applyEvent(prev, data.event!) : prev));
-      }
-    },
-    [selectedId],
-  );
-
   useWSTopic("subagents", onListEvent);
   useWSTopic("workflows", onWorkflowEvent);
-  useWSTopic(selectedId ? `subagent:${selectedId}` : null, onDetailEvent);
 
   const listEntries = useMemo<SubagentListEntry[]>(() => {
     if (!groupByWorkflow) {
@@ -485,12 +383,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
       const activeTools: string[] = [];
 
       for (const r of sortedMembers) {
-        if (r.status === "running") statusCounts.running += 1;
-        else if (r.status === "completed") statusCounts.completed += 1;
-        else if (r.status === "failed") statusCounts.failed += 1;
-        else if (r.status === "timed_out") statusCounts.timed_out += 1;
-        else if (r.status === "stopped") statusCounts.stopped += 1;
-
+        if (r.status in statusCounts) statusCounts[r.status as keyof typeof statusCounts] += 1;
         totalTurns += r.turns;
         totalToolCalls += r.toolCalls;
         totalTokens += r.totalTokens;
@@ -553,12 +446,6 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
     [detail, runs, selectedId],
   );
 
-  const formatElapsed = (run: Pick<SubagentSummary, "startedAt" | "endedAt">): string => {
-    if (!run.startedAt) return "—";
-    const end = run.endedAt || nowMs;
-    return formatMs(Math.max(0, end - run.startedAt));
-  };
-
   const streamingPhase = useMemo(() => {
     if (!detail) return "thinking";
     if (detail.currentTool) return "tool_running";
@@ -619,16 +506,8 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
         key={run.id}
         tone={inWorkflowGroup ? "low" : "container"}
         interactive
-        role="button"
-        tabIndex={0}
-        onClick={() => setSelectedId(run.id)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setSelectedId(run.id);
-          }
-        }}
-        className="w-full rounded-[24px]!"
+        {...cardActivateProps(() => setSelectedId(run.id))}
+        className="w-full"
       >
         <div className="flex h-full flex-col gap-2.5 text-left">
           <div className="flex items-center justify-between gap-2">
@@ -636,7 +515,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               <Bot className="h-4 w-4 shrink-0 text-md-primary" />
               <span className="truncate font-mono">{run.agent || "unknown"}</span>
             </span>
-            <StatusBadge value={run.status} label={statusLabel[run.status] ?? run.status} />
+            <StatusBadge value={run.status} />
           </div>
           <div className="line-clamp-2 text-xs leading-5 text-md-on-surface-variant">{run.task}</div>
           <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-md-on-surface-variant">
@@ -676,7 +555,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
             <span>{run.turns} 轮</span>
             <span>{run.toolCalls} 工具</span>
             <span>{formatNumber(run.totalTokens)} tokens</span>
-            <span className="ml-auto font-mono opacity-80">{formatElapsed(run)}</span>
+            <span className="ml-auto font-mono opacity-80">{formatElapsed(run, nowMs)}</span>
           </div>
           <div className="flex items-center justify-between gap-2 text-[10px] text-md-on-surface-variant/75">
             <span className="truncate font-mono">{run.id}</span>
@@ -704,7 +583,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                 </span>
               )}
             </div>
-            <StatusBadge value={selected.status} label={statusLabel[selected.status] ?? selected.status} />
+            <StatusBadge value={selected.status} />
             <span
               className="max-w-44 truncate font-mono text-[11px] text-md-on-surface-variant sm:max-w-64"
               title={selected.id}
@@ -713,7 +592,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
             </span>
             <span className="inline-flex items-center gap-1 text-[11px] text-md-on-surface-variant">
               <Timer className="h-3 w-3" />
-              {formatElapsed(selected)}
+              {formatElapsed(selected, nowMs)}
             </span>
           </div>
         ) : (
@@ -777,11 +656,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
         </div>
       </div>
 
-      {error && (
-        <div className="mx-4 mt-3 rounded-2xl bg-md-error-container px-3.5 py-2.5 text-xs text-md-on-error-container">
-          {error}
-        </div>
-      )}
+      {error && <AlertBanner className="mx-4 mt-3 px-3.5">{error}</AlertBanner>}
 
       {!selectedId ? (
         <div className="flex-1 overflow-y-auto p-3 sm:p-4">
@@ -806,7 +681,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                     key={`workflow:${entry.workflowId}`}
                     tone="container"
                     padding="none"
-                    className="col-span-full overflow-hidden rounded-[24px]!"
+                    className="col-span-full overflow-hidden"
                   >
                     <div className="flex flex-wrap items-center gap-2 p-3.5 sm:p-4">
                       <button
@@ -821,34 +696,16 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                           </span>
                           <GitBranch className="h-4 w-4 shrink-0 text-md-primary" />
                           <span className="truncate text-sm font-semibold text-md-on-surface">{entry.name}</span>
-                          <StatusBadge value={entry.status} label={statusLabel[entry.status] ?? entry.status} />
+                          <StatusBadge value={entry.status} />
                           <span className="rounded-full bg-md-primary-container px-2 py-0.5 text-[11px] font-medium text-md-on-primary-container">
                             {entry.runs.length} 个子代理
                           </span>
-                          {statusCounts.running > 0 && (
-                            <span className="rounded-full bg-md-info-container px-2 py-0.5 text-[11px] text-md-on-info-container">
-                              {statusCounts.running} 运行中
-                            </span>
-                          )}
-                          {statusCounts.completed > 0 && (
-                            <span className="rounded-full bg-md-success-container px-2 py-0.5 text-[11px] text-md-on-success-container">
-                              {statusCounts.completed} 已完成
-                            </span>
-                          )}
-                          {statusCounts.failed > 0 && (
-                            <span className="rounded-full bg-md-error-container px-2 py-0.5 text-[11px] text-md-on-error-container">
-                              {statusCounts.failed} 失败
-                            </span>
-                          )}
-                          {statusCounts.timed_out > 0 && (
-                            <span className="rounded-full bg-md-warning-container px-2 py-0.5 text-[11px] text-md-on-warning-container">
-                              {statusCounts.timed_out} 超时
-                            </span>
-                          )}
-                          {statusCounts.stopped > 0 && (
-                            <span className="rounded-full bg-md-error-container px-2 py-0.5 text-[11px] text-md-on-error-container">
-                              {statusCounts.stopped} 已停止
-                            </span>
+                          {GROUP_STATUS_PILLS.map((pill) =>
+                            statusCounts[pill.key] > 0 ? (
+                              <span key={pill.key} className={`rounded-full px-2 py-0.5 text-[11px] ${pill.cls}`}>
+                                {statusCounts[pill.key]} {pill.label}
+                              </span>
+                            ) : null,
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-8 text-[11px] text-md-on-surface-variant">
@@ -874,7 +731,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                           <span>{entry.totalTurns} 轮</span>
                           <span>{entry.totalToolCalls} 工具</span>
                           <span>{formatNumber(entry.totalTokens)} tokens</span>
-                          <span className="font-mono opacity-80">{formatElapsed(entry)}</span>
+                          <span className="font-mono opacity-80">{formatElapsed(entry, nowMs)}</span>
                           <span className="truncate font-mono opacity-75">{entry.workflowId}</span>
                           <span className="font-mono opacity-75">{formatTime(entry.startedAt)}</span>
                         </div>
@@ -967,14 +824,14 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                   />
                 )}
                 {detail.status === "completed" && detail.summary && detailSteps.every((s) => s.kind !== "text") && (
-                  <TonalCard tone="container" className="w-full rounded-[24px]!">
+                  <TonalCard tone="container" className="w-full">
                     <MarkdownContent text={detail.summary} />
                   </TonalCard>
                 )}
                 {detail.status !== "completed" && detail.status !== "running" && detail.error && (
-                  <div className="rounded-2xl bg-md-error-container px-4 py-3 text-xs text-md-on-error-container">
-                    子代理{statusLabel[detail.status] ?? detail.status}：{detail.error}
-                  </div>
+                  <AlertBanner className="py-3">
+                    子代理{STATE_LABELS[detail.status] ?? detail.status}：{detail.error}
+                  </AlertBanner>
                 )}
                 {resumableStatus(detail) && detail.status !== "running" && (
                   <div

@@ -4,10 +4,31 @@ import { connect, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { Chat } from "chat";
+import { AgentState } from "../src/agent-state.ts";
+import { BridgeServer } from "../src/bridge-server.ts";
+import { Btw } from "../src/btw.ts";
+import { Commands } from "../src/commands.ts";
+import { parseConfig, type GatewayConfig } from "../src/config.ts";
+import { CtlServer } from "../src/ctl-server.ts";
+import { openDb, type Db } from "../src/db/index.ts";
+import { Ingest } from "../src/ingest.ts";
+import { createLogger, toChatLogger, type PinoLogger } from "../src/log.ts";
+import { MessageLog } from "../src/message-log.ts";
+import { Outbound } from "../src/outbound.ts";
+import { Platforms } from "../src/platforms.ts";
+import { UserProfiles } from "../src/profiles.ts";
+import { platformOf, Repo } from "../src/repo.ts";
+import { createSqliteState } from "../src/state/sqlite-state.ts";
+import { Tokens } from "../src/tokens.ts";
 
 export const GATEWAY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const MAIN_JS = join(GATEWAY_DIR, "dist", "main.js");
 export const GATEWAY_TZ = process.env.TZ ?? "Asia/Shanghai";
+export const PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082",
+  "hex",
+);
 
 export function gatewayDate(date = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: GATEWAY_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
@@ -325,3 +346,194 @@ export async function connectBridge(env: Env, ackedSeq?: number, done?: number[]
 }
 
 export const CLOCK = "\\d{2}:\\d{2}:\\d{2}";
+
+export function gatewayHarness() {
+  const cleanups: (() => Promise<void> | void)[] = [];
+  const cleanup = async (): Promise<void> => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  };
+  const track = <T extends { close(): Promise<void> }>(peer: T): T => {
+    cleanups.push(() => void peer.close());
+    return peer;
+  };
+  const start = async (
+    overrides: Record<string, unknown> = {},
+    env?: Env,
+    processOptions?: { console?: boolean; env?: Record<string, string> },
+  ): Promise<{ env: Env; gw: GatewayProcess }> => {
+    const e = env ?? makeEnv(overrides);
+    if (!env) cleanups.push(() => removeEnv(e));
+    const gw = new GatewayProcess(e, processOptions);
+    cleanups.push(() => gw.kill());
+    await gw.ready();
+    return { env: e, gw };
+  };
+  return { cleanups, cleanup, track, start };
+}
+
+export function makeTestConfig(root: string, name: string, overrides: Record<string, unknown> = {}): GatewayConfig {
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  return parseConfig(
+    name,
+    JSON.stringify({
+      logLevel: "error",
+      userName: "bearbot",
+      gatewaySocket: join(root, "gw.sock"),
+      ctlSocket: join(root, "ctl.sock"),
+      socketGroupGid: process.getgid!(),
+      database: join(root, "gateway.db"),
+      consoleFilesDir: join(root, "console-files"),
+      workspaceDir: workspace,
+      tokenTtlMs: 600000,
+      replayWindowMs: 600000,
+      messageRetentionMs: 2592000000,
+      attachmentTimeoutMs: 60000,
+      imageMaxBytes: 5242880,
+      maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
+      classifierEnabledDefault: true,
+      platforms: {},
+      ...overrides,
+    }),
+  );
+}
+
+export function putBinding(
+  repo: Repo,
+  channelId: string,
+  overrides: Partial<Omit<Parameters<Repo["putBinding"]>[0], "channelId">> = {},
+): void {
+  repo.putBinding({
+    channelId,
+    platform: platformOf(channelId),
+    channelName: null,
+    trigger: "all",
+    prefix: null,
+    replyMode: "final",
+    interrupt: "queue",
+    createdBy: "test",
+    ...overrides,
+  });
+}
+
+export type InProcessGateway = {
+  root: string;
+  cfg: GatewayConfig;
+  logger: PinoLogger;
+  db: Db;
+  log: MessageLog;
+  platforms: Platforms;
+  repo: Repo;
+  tokens: Tokens;
+  agentState: AgentState;
+  outbound: Outbound;
+  profiles: UserProfiles;
+  bridge: BridgeServer;
+  ctl: CtlServer;
+  bot: Chat | null;
+  peer: RpcPeer | null;
+  ctlPeer: RpcPeer | null;
+  close(): Promise<void>;
+};
+
+export async function createInProcessGateway(options: {
+  prefix: string;
+  name: string;
+  config?: Record<string, unknown>;
+  running?: boolean;
+  withChat?: boolean;
+  listenBridge?: boolean;
+  listenCtl?: boolean;
+  beforeInit?: (ctx: { platforms: Platforms; repo: Repo; log: MessageLog; cfg: GatewayConfig }) => void;
+}): Promise<InProcessGateway> {
+  const root = mkdtempSync(options.prefix);
+  const cfg = makeTestConfig(root, options.name, options.config);
+  const logger = createLogger("silent");
+  const chatLogger = toChatLogger(logger);
+  const db = openDb(cfg.database);
+  const log = new MessageLog(db);
+  const platforms = new Platforms(cfg, logger, chatLogger);
+  const repo = new Repo(db, {
+    consoleEnabled: cfg.console !== undefined,
+    classifierEnabledDefault: cfg.classifierEnabledDefault,
+    platforms: platforms.names(),
+  });
+  const tokens = new Tokens(db);
+  const agentState = new AgentState(repo);
+  if (options.running !== false) agentState.update("running", null);
+  const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
+  const profiles = new UserProfiles({ cfg, platforms, log, logger });
+  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
+  const ctl = new CtlServer({
+    cfg,
+    repo,
+    log,
+    tokens,
+    outbound,
+    platforms,
+    agentState,
+    notifier: bridge,
+    drain: () => platforms.stopReceiving(),
+    logger,
+  });
+  const commands = new Commands({ cfg, repo, outbound, platforms, agentState, daemon: ctl, notifier: bridge, logger });
+  const btw = new Btw({ repo, outbound, agentState, asker: bridge, logger });
+  const ingest = new Ingest({ cfg, repo, log, tokens, commands, btw, outbound, agentState, delivery: bridge, logger });
+
+  options.beforeInit?.({ platforms, repo, log, cfg });
+
+  let bot: Chat | null = null;
+  if (options.withChat !== false) {
+    bot = new Chat({ userName: cfg.userName, adapters: platforms.adapters, state: createSqliteState(db), concurrency: "concurrent", logger: chatLogger });
+    const onMsg = (thread: Parameters<Ingest["message"]>[0], message: Parameters<Ingest["message"]>[1]) => ingest.message(thread, message);
+    bot.onDirectMessage(onMsg);
+    bot.onNewMention(onMsg);
+    bot.onNewMessage(/[\s\S]*/, onMsg);
+    bot.onMessageUpdated(onMsg);
+    bot.onSlashCommand((event) => ingest.command(event));
+    bot.onAction((event) => ingest.action(event));
+    await bot.initialize();
+  }
+
+  let peer: RpcPeer | null = null;
+  if (options.listenBridge) {
+    await bridge.listen();
+    peer = await RpcPeer.connect(cfg.gatewaySocket);
+    await peer.request("hello", {});
+  }
+
+  let ctlPeer: RpcPeer | null = null;
+  if (options.listenCtl) {
+    await ctl.listen();
+    ctlPeer = await RpcPeer.connect(cfg.ctlSocket);
+  }
+
+  return {
+    root,
+    cfg,
+    logger,
+    db,
+    log,
+    platforms,
+    repo,
+    tokens,
+    agentState,
+    outbound,
+    profiles,
+    bridge,
+    ctl,
+    bot,
+    peer,
+    ctlPeer,
+    async close() {
+      await peer?.close();
+      await ctlPeer?.close();
+      await bridge.close();
+      await ctl.close();
+      await platforms.stopReceiving();
+      await bot?.shutdown();
+      db.$client.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}

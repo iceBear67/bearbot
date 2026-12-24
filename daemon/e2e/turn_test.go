@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,16 +13,7 @@ import (
 
 func turnModelProfile(t *testing.T, e *testenv.Env) {
 	t.Helper()
-	if err := os.MkdirAll(e.Paths.AgentDir, 0o775); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(e.Paths.AgentModelsFile, testenv.ModelsJSON(unreachableModel), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": {"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}}` + "\n"
-	if err := os.WriteFile(filepath.Join(e.Paths.AgentDir, "settings.json"), []byte(settings), 0o664); err != nil {
-		t.Fatal(err)
-	}
+	writeModelProfile(t, e.Paths.AgentDir, 0o775, 0o664, retrySlow)
 }
 
 func queueMarkerExtension(sdk string) string {
@@ -49,9 +39,7 @@ func TestTurnInProgress(t *testing.T) {
 		c.DrainTimeout = "2s"
 		c.ShutdownGrace = "60s"
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	rpcLog := b.env.Paths.AgentRPCEventsLog
 	starts := func() int { return b.countLines(rpcLog, `"type":"agent_start"`) }
 	waitStart := func(n int) {
@@ -142,8 +130,7 @@ func TestTurnInProgress(t *testing.T) {
 	if st := b.state(); st.Deliver.LastExit == nil || st.Deliver.LastExit.Code == nil || *st.Deliver.LastExit.Code != 7 {
 		t.Fatalf("lastExit after the shutdown: %+v", st.Deliver.LastExit)
 	}
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	if ready := b.lastLine(b.env.Paths.DaemonLog, "msg=bridge/ready"); !strings.Contains(ready, "lastExit=true") {
 		t.Fatalf("bridge/ready after the start: %s", ready)
 	}

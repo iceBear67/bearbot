@@ -50,7 +50,7 @@ func TestManagerCRUDAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := m.Add("alpha", "secret-1", []string{"api.example.com"}, []string{"/api"}, []string{"header:Authorization"}, true)
+	result, err := m.AddWithOptions("alpha", "secret-1", []string{"api.example.com"}, []string{"/api"}, []string{"header:Authorization"}, true, false)
 	if err != nil {
 		t.Fatalf("Add alpha: %v", err)
 	}
@@ -77,12 +77,12 @@ func TestManagerCRUDAndSync(t *testing.T) {
 		t.Fatalf("snapshot version = %d", oldSnap.Version())
 	}
 
-	result, err = m.Add("beta", "secret-2", nil, nil, []string{"body"}, false)
+	result, err = m.AddWithOptions("beta", "secret-2", nil, nil, []string{"body"}, false, false)
 	if err != nil || result.Version != 2 || !result.Synced {
 		t.Fatalf("Add beta = %+v, %v", result, err)
 	}
 	beta1, _ := m.Get("beta", true)
-	result, err = m.Update("alpha", nil, nil, nil, false)
+	result, err = m.UpdateFieldsWithOptions("alpha", ptr([]string(nil)), ptr([]string(nil)), ptr([]string(nil)), ptr(false), nil)
 	if err != nil || result.Version != 3 || !result.Synced {
 		t.Fatalf("Update alpha = %+v, %v", result, err)
 	}
@@ -174,7 +174,7 @@ func TestManagerValidationFailuresAndSecretOmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	base, err := m.Add("base", "secret", nil, nil, nil, false)
+	base, err := m.AddWithOptions("base", "secret", nil, nil, nil, false, false)
 	if err != nil || base.Version != 1 {
 		t.Fatalf("Add base = %+v, %v", base, err)
 	}
@@ -187,22 +187,22 @@ func TestManagerValidationFailuresAndSecretOmission(t *testing.T) {
 			t.Fatalf("%s changed state: version=%d sync=%d", what, m.Version(), syncCalls)
 		}
 	}
-	if _, err := m.Add("base", "x", nil, nil, nil, false); err == nil {
+	if _, err := m.AddWithOptions("base", "x", nil, nil, nil, false, false); err == nil {
 		t.Fatal("duplicate add accepted")
 	}
 	checkUnchanged("duplicate add")
-	if _, err := m.Add("bad", "x", []string{"bad host"}, nil, nil, false); err == nil {
+	if _, err := m.AddWithOptions("bad", "x", []string{"bad host"}, nil, nil, false, false); err == nil {
 		t.Fatal("bad host accepted")
 	}
 	checkUnchanged("bad host")
 	secret := "SUPERSECRET\nVALUE"
-	if _, err := m.Add("nlheader", secret, nil, nil, []string{"header:X-Test"}, false); err == nil {
+	if _, err := m.AddWithOptions("nlheader", secret, nil, nil, []string{"header:X-Test"}, false, false); err == nil {
 		t.Fatal("newline secret header accepted")
 	} else if strings.Contains(err.Error(), "SUPERSECRET") {
 		t.Fatalf("error leaked secret: %v", err)
 	}
 	checkUnchanged("newline header")
-	if _, err := m.Update("missing", nil, nil, nil, false); err == nil {
+	if _, err := m.UpdateFieldsWithOptions("missing", nil, nil, nil, nil, nil); err == nil {
 		t.Fatal("update missing succeeded")
 	}
 	checkUnchanged("update missing")
@@ -215,11 +215,11 @@ func TestManagerValidationFailuresAndSecretOmission(t *testing.T) {
 	}
 	checkUnchanged("remove missing")
 
-	bodyNL, err := m.Add("nlbody", "line1\nline2", nil, nil, []string{"body"}, false)
+	bodyNL, err := m.AddWithOptions("nlbody", "line1\nline2", nil, nil, []string{"body"}, false, false)
 	if err != nil || bodyNL.Version != 2 {
 		t.Fatalf("Add nlbody = %+v, %v", bodyNL, err)
 	}
-	_, err = m.Update("nlbody", nil, nil, nil, false)
+	_, err = m.UpdateFieldsWithOptions("nlbody", nil, nil, ptr([]string(nil)), nil, nil)
 	if err == nil || strings.Contains(err.Error(), "line2") {
 		t.Fatalf("Update nlbody to empty placements = %v", err)
 	}
@@ -233,7 +233,7 @@ func TestManagerValidationFailuresAndSecretOmission(t *testing.T) {
 	if m.Version() != 3 {
 		t.Fatalf("version after rotate = %d", m.Version())
 	}
-	hdr, err := m.Add("hdr", "safe", nil, nil, []string{"header:X-Test"}, false)
+	hdr, err := m.AddWithOptions("hdr", "safe", nil, nil, []string{"header:X-Test"}, false, false)
 	if err != nil || hdr.Version != 4 {
 		t.Fatalf("Add hdr = %+v, %v", hdr, err)
 	}
@@ -280,7 +280,7 @@ func TestManagerSyncFailureTimeoutAndStatus(t *testing.T) {
 	}
 	defer m.Close()
 
-	res, err := m.Add("a", "s1", nil, nil, nil, false)
+	res, err := m.AddWithOptions("a", "s1", nil, nil, nil, false, false)
 	if err != nil {
 		t.Fatalf("Add with failing sync returned error: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestManagerSyncFailureTimeoutAndStatus(t *testing.T) {
 	mu.Lock()
 	syncMode = "ok"
 	mu.Unlock()
-	res, err = m.Add("b", "s2", nil, nil, nil, false)
+	res, err = m.AddWithOptions("b", "s2", nil, nil, nil, false, false)
 	if err != nil || res.Version != 2 || !res.Synced || res.SyncErr != nil {
 		t.Fatalf("successful sync result = %+v, %v", res, err)
 	}
@@ -320,7 +320,7 @@ func TestManagerSyncFailureTimeoutAndStatus(t *testing.T) {
 		return nil
 	}
 	begin := time.Now()
-	res, err = m.Update("a", nil, nil, nil, true)
+	res, err = m.UpdateFieldsWithOptions("a", nil, nil, nil, ptr(true), nil)
 	elapsed := time.Since(begin)
 	if err != nil {
 		t.Fatalf("Update on sync timeout returned error: %v", err)
@@ -361,7 +361,7 @@ func TestManagerSyncFailureTimeoutAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer noSync.Close()
-	res, err = noSync.Add("x", "s", nil, nil, nil, false)
+	res, err = noSync.AddWithOptions("x", "s", nil, nil, nil, false, false)
 	if err != nil || res.Version != 1 || res.Synced || res.SyncErr != nil {
 		t.Fatalf("no-sync Add = %+v, %v", res, err)
 	}
@@ -519,7 +519,7 @@ func TestManagerCallbackSerializationAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := m.Add("a", "sec-a", []string{"a.example.com"}, nil, nil, false)
+	res, err := m.AddWithOptions("a", "sec-a", []string{"a.example.com"}, nil, nil, false, false)
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}

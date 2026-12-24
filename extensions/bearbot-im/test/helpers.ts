@@ -1,16 +1,16 @@
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
+import { PI_BIN, REPO_ROOT, RpcProcess, type RpcRecord } from "../../shared/test-helpers.ts";
 import type { WireMessage } from "../src/gateway-client.ts";
 
+export { PI_BIN, RpcProcess, type RpcRecord };
 export const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 export const EXTENSION_DIR = resolve(TEST_DIR, "..");
-export const REPO = resolve(EXTENSION_DIR, "..", "..");
+export const REPO = REPO_ROOT;
 export const SDK_FILE = join(REPO, "sdk", "index.ts");
-export const PI_BIN = join(REPO, "node_modules", ".bin", "pi");
 
 const createdDirs: string[] = [];
 
@@ -66,97 +66,6 @@ export function agentEnv(root: string, workspace: string, extra: Record<string, 
     BEARBOT_ERROR_NOTICE: "处理时出现错误，已通知管理员。",
     ...extra,
   };
-}
-
-export type RpcRecord = Record<string, unknown> & { type: string };
-
-export class RpcProcess {
-  readonly child: ChildProcessWithoutNullStreams;
-  readonly records: RpcRecord[] = [];
-  stderr = "";
-  private buffer = "";
-  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-  private listeners = new Set<() => void>();
-
-  constructor(args: string[], options: { cwd: string; env: Record<string, string> }) {
-    this.child = spawn(PI_BIN, ["--mode", "rpc", ...args], { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] });
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk: string) => {
-      this.buffer += chunk;
-      let index = this.buffer.indexOf("\n");
-      while (index !== -1) {
-        const line = this.buffer.slice(0, index);
-        this.buffer = this.buffer.slice(index + 1);
-        if (line.trim() !== "") this.records.push(JSON.parse(line) as RpcRecord);
-        index = this.buffer.indexOf("\n");
-      }
-      this.changed();
-    });
-    this.child.stderr.setEncoding("utf8");
-    this.child.stderr.on("data", (chunk: string) => {
-      this.stderr += chunk;
-      this.changed();
-    });
-    this.exited = new Promise((resolveExit) => {
-      this.child.on("exit", (code, signal) => {
-        this.changed();
-        resolveExit({ code, signal });
-      });
-    });
-  }
-
-  private changed(): void {
-    for (const listener of [...this.listeners]) listener();
-  }
-
-  send(command: Record<string, unknown>): void {
-    this.child.stdin.write(`${JSON.stringify(command)}\n`);
-  }
-
-  waitFor<T>(find: () => T | undefined, what: string, timeoutMs = 30_000): Promise<T> {
-    return new Promise<T>((resolveWait, reject) => {
-      const check = () => {
-        const found = find();
-        if (found !== undefined) {
-          cleanup();
-          resolveWait(found);
-        } else if (this.child.exitCode !== null || this.child.signalCode !== null) {
-          cleanup();
-          reject(new Error(`pi 已退出（${this.child.exitCode ?? this.child.signalCode}），没有等到 ${what}；stderr：${this.stderr}`));
-        }
-      };
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error(`等待 ${what} 超时；stderr：${this.stderr}`));
-      }, timeoutMs);
-      const cleanup = () => {
-        clearTimeout(timer);
-        this.listeners.delete(check);
-      };
-      this.listeners.add(check);
-      check();
-    });
-  }
-
-  response(id: string): Promise<RpcRecord> {
-    return this.waitFor(() => this.records.find((record) => record.type === "response" && record.id === id), `响应 ${id}`);
-  }
-
-  async request(id: string, command: Record<string, unknown>): Promise<RpcRecord> {
-    this.send({ id, ...command });
-    return this.response(id);
-  }
-
-  notifications(): string[] {
-    return this.records
-      .filter((record) => record.type === "extension_ui_request" && record.method === "notify")
-      .map((record) => String(record.message));
-  }
-
-  async stop(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-    if (this.child.exitCode === null && this.child.signalCode === null) this.child.stdin.end();
-    return this.exited;
-  }
 }
 
 export interface PiLayout {

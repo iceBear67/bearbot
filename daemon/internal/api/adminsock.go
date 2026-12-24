@@ -11,9 +11,6 @@ import (
 	"bearbot/daemon/internal/agent"
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/gateway"
-	"bearbot/daemon/internal/incident"
-	"bearbot/daemon/internal/proc"
-	"bearbot/daemon/internal/rollback"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/wire"
 )
@@ -142,7 +139,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /admin/v1/rollback", adminText(s, func(_ *stream, b struct {
 		Snapshot string `json:"snapshot"`
 	}) (string, error) {
-		return s.Sup.Rollback(s.Ctx, rollback.Request{Snapshot: b.Snapshot})
+		return s.Sup.Rollback(s.Ctx, agent.RollbackRequest{Snapshot: b.Snapshot})
 	}))
 	mux.HandleFunc("POST /admin/v1/snapshot/list", noArg(func() (string, error) { return s.Sup.SnapshotList(s.Ctx) }))
 	mux.HandleFunc("POST /admin/v1/snapshot/diff", adminText(s, func(_ *stream, b struct {
@@ -245,53 +242,16 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		return badRequest("follow 必须是 0 或 1")
 	}
 	follow := f == "1"
-	var path string
-	var writer *proc.LogWriter
-	switch {
-	case target == "daemon":
-		path, writer = s.Paths.DaemonLog, s.DaemonLog
-	case target == "gateway":
-		path, writer = s.Paths.GatewayLog, s.Gateway.Log()
-	case target == "agent":
-		path, writer = s.Paths.AgentStderrLog, s.Sup.StderrLog()
-	case target == "vault":
-		if s.Vault == nil || !s.Vault.Enabled() {
-			return badRequest("凭据库未启用")
-		}
-		if path, writer = s.Paths.VaultLog, s.Vault.Log(); path == "" {
-			return badRequest("凭据库日志路径未配置")
-		}
-		if follow && writer == nil {
-			return badRequest("凭据库日志写入器不可用，无法跟随新日志")
-		}
-	case target == "ui":
-		if s.UIRuntime == nil || !s.UIRuntime.Enabled() {
-			return badRequest("Web UI 未启用")
-		}
-		if path, writer = s.Paths.UILog, s.UIRuntime.Log(); path == "" {
-			return badRequest("Web UI 日志路径未配置")
-		}
-		if follow && writer == nil {
-			return badRequest("Web UI 日志写入器不可用，无法跟随新日志")
-		}
-	case strings.HasPrefix(target, "recovery:"):
-		id := strings.TrimPrefix(target, "recovery:")
-		if !incident.ValidID(id) {
-			return badRequest("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
-		}
-		path, writer = s.Paths.RecoveryLog(id), s.Sup.RecoveryLog(id)
-	default:
-		return badRequest("日志必须是 daemon、gateway、agent、vault、ui 或 recovery:<故障id>，收到 %q", target)
-	}
-	var lines []string
-	var sub *proc.Subscription
-	if follow && writer != nil {
-		if lines, sub, err = writer.SubscribeTail(n); err != nil {
-			return err
-		}
-		defer sub.Close()
-	} else if lines, err = proc.TailFile(path, n); err != nil {
+	path, writer, err := s.resolveLogTarget(target, follow)
+	if err != nil {
 		return err
+	}
+	lines, sub, err := openLogTail(path, writer, n, follow, false)
+	if err != nil {
+		return err
+	}
+	if sub != nil {
+		defer sub.Close()
 	}
 	out.lines(lines...)
 	if !follow {
@@ -301,18 +261,7 @@ func (s *Server) adminLogs(r *http.Request, out *stream) error {
 		out.line("（这个故障现在没有在修复，没有新的日志）")
 		return nil
 	}
-	for {
-		l, err := sub.Next(r.Context())
-		if err != nil {
-			if errors.Is(err, proc.ErrSubscriptionClosed) {
-				return nil
-			}
-			return err
-		}
-		if out.line(l); out.err != nil {
-			return out.err
-		}
-	}
+	return followLogStream(r.Context(), out, sub)
 }
 
 func (s *Server) adminToken(out *stream, body struct {
@@ -421,26 +370,11 @@ func (s *Server) writeUIStatus(out *stream) {
 		return
 	}
 	info := s.UIRuntime.Info()
-	procText := "未运行"
-	if info.Running {
-		procText = "运行中"
-		if info.PID != nil {
-			started := ""
-			if info.StartedAt != nil {
-				started = "，启动于 " + localTime(*info.StartedAt)
-			}
-			procText += fmt.Sprintf("（PID %d%s）", *info.PID, started)
-		}
-	}
-	mode := "Passkey + CLI 注册审批"
-	if !info.Passkey {
-		mode = "仅 CLI 一次性令牌"
-	}
 	out.lines(
 		"Web UI：已启用",
-		"  进程："+procText,
+		"  进程："+formatProcStatus(info.Running, info.PID, info.StartedAt),
 		fmt.Sprintf("  监听地址：%s，访问地址：%s/ui", info.Listen, info.BaseURL),
-		"  认证模式："+mode,
+		"  认证模式："+ifElse(info.Passkey, "Passkey + CLI 注册审批", "仅 CLI 一次性令牌"),
 	)
 	if s.UIAuth != nil {
 		if cfg, err := s.UIAuth.Config(); err == nil {

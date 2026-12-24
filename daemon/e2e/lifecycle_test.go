@@ -19,9 +19,7 @@ import (
 func TestUnexpectedExitNewSessionRestart(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	first, _ := b.agentStatus()
 	session := *first.SessionID
 
@@ -104,8 +102,7 @@ func TestHeartbeatTimeoutCrashLimit(t *testing.T) {
 		c.HeartbeatInterval = "500ms"
 		c.RPCTimeout = "1s"
 	})
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.ext("busy-loop.ts", busyLoopExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 已重启") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -180,8 +177,7 @@ export default function (pi: ExtensionAPI) {
 func TestStdoutProtocolViolation(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.TermGrace = "500ms" })
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.ext("garbage.ts", garbageExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 已重启") {
 		t.Fatalf("restart: %d %s %s", code, out, stderr)
@@ -238,8 +234,7 @@ func TestMCPServerProcessTree(t *testing.T) {
 		c.HeartbeatInterval = "500ms"
 		c.RPCTimeout = "1s"
 	})
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/mcp.json", `{"mcpServers": {"slow": {"command": "/usr/bin/sleep", "args": ["300"], "timeout": 600}}}`+"\n")
 	b.ext("busy-loop.ts", busyLoopExtension)
 	if out, stderr, code := b.cli("restart"); code != 0 || !strings.Contains(out, "agent 已重启") {
@@ -290,8 +285,7 @@ export default function (pi: ExtensionAPI) {
 func TestStartFailureVariants(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	variants := []struct {
 		name   string
 		files  map[string]string

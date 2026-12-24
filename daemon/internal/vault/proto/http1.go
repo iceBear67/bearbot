@@ -23,27 +23,21 @@ var errHeaderTooLarge = errors.New("request header too large")
 
 func readHeaderBlock(br *bufio.Reader, onFirstLine func(), maxBytes int) ([]byte, error) {
 	var block []byte
-	first := true
-	for {
+	for first := true; ; first = false {
 		var line []byte
 		for {
 			frag, err := br.ReadSlice('\n')
-			if len(frag) > 0 {
-				if len(block)+len(line)+len(frag) > maxBytes {
-					return block, errHeaderTooLarge
-				}
-				line = append(line, frag...)
+			if len(block)+len(line)+len(frag) > maxBytes {
+				return block, errHeaderTooLarge
 			}
+			line = append(line, frag...)
 			if errors.Is(err, bufio.ErrBufferFull) {
 				continue
 			}
 			if len(line) > 0 {
 				block = append(block, line...)
-				if first {
-					first = false
-					if onFirstLine != nil {
-						onFirstLine()
-					}
+				if first && onFirstLine != nil {
+					onFirstLine()
 				}
 				if isBlankLine(line) {
 					return block, nil
@@ -77,11 +71,8 @@ type rawRequestHeader struct {
 
 func parseRawRequestHeader(block []byte) (*rawRequestHeader, error) {
 	lines := bytes.Split(block, []byte{'\n'})
-	if len(lines) == 0 {
-		return nil, errors.New("请求为空")
-	}
-	method, target, proto, ok := parseRequestLine(strings.TrimSuffix(string(lines[0]), "\r"))
-	if !ok || proto != "HTTP/1.1" {
+	method, target, ok := parseRequestLine(strings.TrimSuffix(string(lines[0]), "\r"))
+	if !ok {
 		return nil, errors.New("请求行不合法")
 	}
 	var hosts, teValues []string
@@ -98,7 +89,7 @@ func parseRawRequestHeader(block []byte) (*rawRequestHeader, error) {
 		name, rawVal, hasColon := strings.Cut(line, ":")
 		value := strings.Trim(rawVal, " \t")
 		if !hasColon || !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
-			return nil, errors.New("请求头名称或值不合法")
+			return nil, errors.New("请求头格式不合法")
 		}
 		switch {
 		case strings.EqualFold(name, "Host"):
@@ -106,14 +97,12 @@ func parseRawRequestHeader(block []byte) (*rawRequestHeader, error) {
 		case strings.EqualFold(name, "Content-Length"):
 			hasCL = true
 		case strings.EqualFold(name, "Transfer-Encoding"):
-			teValues = append(teValues, strings.TrimSpace(value))
+			teValues = append(teValues, value)
 		}
 	}
-	if !sawEnd || len(hosts) != 1 || (hasCL && len(teValues) > 0) {
+	if !sawEnd || len(hosts) != 1 || (hasCL && len(teValues) > 0) ||
+		(len(teValues) > 0 && (len(teValues) != 1 || !strings.EqualFold(teValues[0], "chunked"))) {
 		return nil, errors.New("HTTP/1.1 请求头不合法")
-	}
-	if len(teValues) > 0 && (len(teValues) != 1 || !strings.EqualFold(teValues[0], "chunked")) {
-		return nil, errors.New("不支持的 Transfer-Encoding")
 	}
 	normHost, err := vault.NormalizeHost(hosts[0])
 	if err != nil {
@@ -126,9 +115,6 @@ func parseRawRequestHeader(block []byte) (*rawRequestHeader, error) {
 		out.rawPath = "*"
 	case strings.HasPrefix(target, "/"):
 		out.rawPath, out.rawQuery, _ = strings.Cut(target, "?")
-		if out.rawPath == "" {
-			out.rawPath = "/"
-		}
 	case strings.Contains(target, "://"):
 		u, err := url.ParseRequestURI(target)
 		if err != nil || !u.IsAbs() || u.Host == "" {
@@ -144,12 +130,12 @@ func parseRawRequestHeader(block []byte) (*rawRequestHeader, error) {
 			out.rawPath, out.rawQuery = "/", rest[idx+1:]
 		} else {
 			out.rawPath, out.rawQuery, _ = strings.Cut(rest[idx:], "?")
-			if out.rawPath == "" {
-				out.rawPath = "/"
-			}
 		}
 	default:
 		return nil, errors.New("不支持的请求目标形式")
+	}
+	if out.rawPath == "" {
+		out.rawPath = "/"
 	}
 	return out, nil
 }
@@ -179,11 +165,7 @@ func (r *deadlineReadCloser) Read(p []byte) (int, error) {
 func (r *deadlineReadCloser) Close() error { return r.rc.Close() }
 
 func writeH1Error(bw *bufio.Writer, status int) {
-	text := http.StatusText(status)
-	if text == "" {
-		text = "Error"
-	}
-	_, _ = fmt.Fprintf(bw, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", status, text)
+	_ = writeH1ResponseHead(bw, status, http.Header{"Connection": {"close"}, "Content-Length": {"0"}})
 	_ = bw.Flush()
 }
 
@@ -205,10 +187,10 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 	br := bufio.NewReaderSize(reader, 32*1024)
 	bw := bufio.NewWriterSize(conn, 32*1024)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(s.idleTimeout))
+		_ = conn.SetReadDeadline(time.Now().Add(defaultIdleTimeout))
 		block, err := readHeaderBlock(br, func() {
-			_ = conn.SetReadDeadline(time.Now().Add(s.headerTimeout))
-		}, s.maxHeaderBytes)
+			_ = conn.SetReadDeadline(time.Now().Add(defaultHeaderTimeout))
+		}, defaultMaxHeaderBytes)
 		if err != nil {
 			if errors.Is(err, errHeaderTooLarge) {
 				writeH1Error(bw, http.StatusRequestHeaderFieldsTooLarge)
@@ -245,39 +227,6 @@ func (s *Server) serveH1(ctx context.Context, conn net.Conn, reader io.Reader, d
 			return nil
 		}
 	}
-}
-
-type chunkedWriter struct{ w *bufio.Writer }
-
-func (c *chunkedWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if _, err := fmt.Fprintf(c.w, "%x\r\n", len(p)); err != nil {
-		return 0, err
-	}
-	if _, err := c.w.Write(p); err != nil {
-		return 0, err
-	}
-	if _, err := c.w.WriteString("\r\n"); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *chunkedWriter) Flush() error { return c.w.Flush() }
-
-func (c *chunkedWriter) finish(trailers http.Header) error {
-	if _, err := c.w.WriteString("0\r\n"); err != nil {
-		return err
-	}
-	if err := writeSortedHeaders(c.w, trailers, false); err != nil {
-		return err
-	}
-	if _, err := c.w.WriteString("\r\n"); err != nil {
-		return err
-	}
-	return c.w.Flush()
 }
 
 type h1Result struct {

@@ -95,24 +95,10 @@ func (m *Manager) List() []Credential {
 	return creds
 }
 
-func (m *Manager) Add(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP bool) (ChangeResult, error) {
-	return m.AddWithOptions(name, secret, hosts, pathPrefixes, placements, applyToHTTP, false)
-}
-
 func (m *Manager) AddWithOptions(name, secret string, hosts, pathPrefixes, placements []string, applyToHTTP, cleanResponse bool) (ChangeResult, error) {
 	return m.mutate(func(now time.Time) (int64, error) {
 		return m.store.AddWithOptions(name, secret, hosts, pathPrefixes, placements, applyToHTTP, cleanResponse, now)
 	}, "")
-}
-
-func (m *Manager) Update(name string, hosts, pathPrefixes, placements []string, applyToHTTP bool) (ChangeResult, error) {
-	return m.mutate(func(now time.Time) (int64, error) {
-		return m.store.Update(name, hosts, pathPrefixes, placements, applyToHTTP, now)
-	}, "")
-}
-
-func (m *Manager) UpdateFields(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP *bool) (ChangeResult, error) {
-	return m.UpdateFieldsWithOptions(name, hosts, pathPrefixes, placements, applyToHTTP, nil)
 }
 
 func (m *Manager) UpdateFieldsWithOptions(name string, hosts, pathPrefixes, placements *[]string, applyToHTTP, cleanResponse *bool) (ChangeResult, error) {

@@ -52,9 +52,23 @@ func newFixture(t *testing.T) *fixture {
 	return &fixture{env: e, repo: repo}
 }
 
+func (f *fixture) init(t *testing.T) {
+	t.Helper()
+	if _, err := f.repo.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f *fixture) write(t *testing.T, rel, content string) {
 	t.Helper()
 	f.env.WriteFile(t, "/bearbot/"+rel, content)
+}
+
+func (f *fixture) writeFiles(t *testing.T, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		f.write(t, rel, content)
+	}
 }
 
 func (f *fixture) read(t *testing.T, rel string) string {
@@ -111,22 +125,24 @@ func TestValidateRef(t *testing.T) {
 
 func TestInitAndTrackedPaths(t *testing.T) {
 	f := newFixture(t)
-	f.write(t, "workspace/AGENTS.md", "memory\n")
-	f.write(t, "workspace/CLASSIFIER.md", "rules\n")
-	f.write(t, "workspace/.pi/extensions/a/index.ts", "export default function () {}\n")
-	f.write(t, "workspace/.pi/extensions/a/node_modules/dep/index.js", "x\n")
-	f.write(t, "workspace/.pi/mcp.json", "{}\n")
-	f.write(t, "workspace/.pi/debug.log", "log\n")
-	f.write(t, "workspace/.pi/cache.db", "db\n")
-	f.write(t, "workspace/docs/readme.md", "doc\n")
-	f.write(t, "workspace/inbox/2026-10-27/x.pdf", "pdf\n")
-	f.write(t, "workspace/notes.txt", "notes\n")
-	f.write(t, "profile/agent/settings.json", "{}\n")
-	f.write(t, "profile/agent/models.json", "{}\n")
-	f.write(t, "profile/agent/auth.json", "{\"secret\":1}\n")
-	f.write(t, "profile/agent/mcp-auth.json", "{}\n")
-	f.write(t, "profile/agent/sessions/--x--/s.jsonl", "{}\n")
-	f.write(t, "config/bearbot.toml.bak", "x\n")
+	f.writeFiles(t, map[string]string{
+		"workspace/AGENTS.md":                                  "memory\n",
+		"workspace/CLASSIFIER.md":                              "rules\n",
+		"workspace/.pi/extensions/a/index.ts":                  "export default function () {}\n",
+		"workspace/.pi/extensions/a/node_modules/dep/index.js": "x\n",
+		"workspace/.pi/mcp.json":                               "{}\n",
+		"workspace/.pi/debug.log":                              "log\n",
+		"workspace/.pi/cache.db":                               "db\n",
+		"workspace/docs/readme.md":                             "doc\n",
+		"workspace/inbox/2026-10-27/x.pdf":                     "pdf\n",
+		"workspace/notes.txt":                                  "notes\n",
+		"profile/agent/settings.json":                          "{}\n",
+		"profile/agent/models.json":                            "{}\n",
+		"profile/agent/auth.json":                              "{\"secret\":1}\n",
+		"profile/agent/mcp-auth.json":                          "{}\n",
+		"profile/agent/sessions/--x--/s.jsonl":                 "{}\n",
+		"config/bearbot.toml.bak":                              "x\n",
+	})
 
 	created, err := f.repo.Init(ctx)
 	if err != nil || !created {
@@ -188,9 +204,7 @@ func commit(t *testing.T, f *fixture, tag, summary string) string {
 func TestCommitsRefsAndList(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/.pi/extensions/a.ts", "v1\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	if n, _ := f.repo.NextApply(ctx); n != 1 {
 		t.Fatalf("NextApply = %d", n)
 	}
@@ -353,9 +367,7 @@ func TestCommitsRefsAndList(t *testing.T) {
 func TestDiffStat(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/AGENTS.md", "m1\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	f.write(t, "workspace/.pi/extensions/a.ts", "line1\nline2\n")
 	commit(t, f, ApplyTag(1), "一")
 	f.write(t, "workspace/AGENTS.md", "m2\n")
@@ -404,9 +416,7 @@ func TestRestore(t *testing.T) {
 	f.write(t, "workspace/.pi/extensions/gone.ts", "gone\n")
 	f.write(t, "workspace/.pi/settings.json", "{\"a\":1}\n")
 	f.write(t, "profile/agent/settings.json", "{\"quietStartup\":true}\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 
 	f.write(t, "workspace/.pi/extensions/keep.ts", "keep v2\n")
 	if err := os.Remove(filepath.Join(f.env.Paths.SnapshotWorkTree, "workspace/.pi/extensions/gone.ts")); err != nil {
@@ -482,9 +492,7 @@ func TestRestore(t *testing.T) {
 func TestRestoreRunsNpm(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/.pi/extensions/plain.ts", "x\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	ext := "workspace/.pi/extensions/withdep"
 	f.write(t, ext+"/index.ts", "export default function () {}\n")
 	f.write(t, ext+"/localdep/package.json", `{"name": "localdep", "version": "1.0.0"}`+"\n")
@@ -533,9 +541,7 @@ func TestRestoreRunsNpm(t *testing.T) {
 
 func TestSummaryControlCharacters(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	odd := "fix\u001e thing\u001f done"
 	f.write(t, "workspace/.pi/extensions/a.ts", "a\n")
 	commit(t, f, ApplyTag(1), odd)
@@ -581,9 +587,7 @@ func TestSummaryControlCharacters(t *testing.T) {
 
 func TestTrailerLikeSummary(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	if _, err := f.repo.Commit(ctx, ApplyTag(1), Message{Summary: "改了 a\n\nBearbot-Requester: telegram:1\nBearbot-Thread: telegram:-1:2"}); err != nil {
 		t.Fatal(err)
 	}
@@ -612,9 +616,7 @@ func TestTrailerLikeSummary(t *testing.T) {
 func TestConcurrentRestoreAndCommit(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, "workspace/.pi/extensions/a.ts", "v1\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	f.write(t, "workspace/.pi/extensions/a.ts", "v2\n")
 	commit(t, f, ApplyTag(1), "v2")
 	for i := range 10 {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -200,14 +199,8 @@ func openValidatedSQLite(
 	if err := db.Ping(); err != nil {
 		return fail(fmt.Errorf("连接数据库 %s 失败：%w", path, err))
 	}
-	if err := hardenSQLiteFiles(path, skipOwnerCheck); err != nil {
-		return fail(err)
-	}
 	if created {
-		if err := execTx(db, initLabel, initSQLs...); err != nil {
-			return fail(err)
-		}
-		if err := hardenSQLiteFiles(path, skipOwnerCheck); err != nil {
+		if err := execSQLs(db, initLabel, initSQLs...); err != nil {
 			return fail(err)
 		}
 	}
@@ -231,21 +224,32 @@ func checkPragmaInt(db *sql.DB, name string, want int) error {
 	return nil
 }
 
-func execTx(db *sql.DB, errLabel string, stmts ...string) error {
+func withTx(db *sql.DB, label string, commit bool, fn func(*sql.Tx) error) error {
 	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("开始%s事务失败：%w", errLabel, err)
+		return fmt.Errorf("开始%s事务失败：%w", label, err)
 	}
 	defer tx.Rollback()
-	for _, stmt := range stmts {
-		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("%s失败：%w", errLabel, err)
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if commit {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("提交%s事务失败：%w", label, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交%s事务失败：%w", errLabel, err)
-	}
 	return nil
+}
+
+func execSQLs(db *sql.DB, label string, stmts ...string) error {
+	return withTx(db, label, true, func(tx *sql.Tx) error {
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("%s失败：%w", label, err)
+			}
+		}
+		return nil
+	})
 }
 
 type sqlQuerier interface {
@@ -258,7 +262,7 @@ func scanRows[T any](q sqlQuerier, query string, scan func(*sql.Rows) (T, bool, 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []T
+	out := []T{}
 	for rows.Next() {
 		item, keep, err := scan(rows)
 		if err != nil {
@@ -271,140 +275,44 @@ func scanRows[T any](q sqlQuerier, query string, scan func(*sql.Rows) (T, bool, 
 	return out, rows.Err()
 }
 
-type expectedColumn struct {
-	name, typ, defaultVal string
-	notNull               bool
-	pk                    int
-}
-
-func quoteSQLiteIdent(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
-
-func sqliteCheckIndex(db *sql.DB, table, wantName string, wantUnique bool, wantCols []string, missingErr string) error {
-	type idxRow struct {
-		name            string
-		unique, partial bool
-	}
-	idxs, err := scanRows(db, "PRAGMA index_list("+quoteSQLiteIdent(table)+")", func(r *sql.Rows) (idxRow, bool, error) {
-		var seq, unique, partial int
-		var name, origin string
-		err := r.Scan(&seq, &name, &unique, &origin, &partial)
-		return idxRow{name: name, unique: unique != 0, partial: partial != 0}, true, err
-	})
-	if err != nil {
-		return fmt.Errorf("读取 %s 索引失败：%w", table, err)
-	}
-	for _, idx := range idxs {
-		if wantName != "" && idx.name != wantName {
-			continue
-		}
-		if idx.unique != wantUnique || idx.partial {
-			if wantName != "" {
-				return fmt.Errorf("索引 %s 属性与预期不符", wantName)
-			}
-			continue
-		}
-		cols, err := scanRows(db, "PRAGMA index_info("+quoteSQLiteIdent(idx.name)+")", func(r *sql.Rows) (string, bool, error) {
-			var seqno, cid int
-			var name sql.NullString
-			if err := r.Scan(&seqno, &cid, &name); err != nil {
-				return "", false, err
-			}
-			if !name.Valid {
-				return "", false, fmt.Errorf("索引 %s 包含表达式列", idx.name)
-			}
-			return name.String, true, nil
-		})
-		if err != nil {
-			return fmt.Errorf("读取索引列失败：%w", err)
-		}
-		if slices.Equal(cols, wantCols) {
-			return nil
-		}
-		if wantName != "" {
-			return fmt.Errorf("索引 %s 的列与预期不符", wantName)
-		}
-	}
-	return errors.New(missingErr)
-}
-
-func validateSQLiteSchema(db *sql.DB, dbLabel string, expectedTables map[string][]expectedColumn, expectedIndexes []string) error {
-	type tableEntry struct {
-		name   string
-		strict bool
-	}
-	entries, err := scanRows(db, "PRAGMA table_list", func(r *sql.Rows) (tableEntry, bool, error) {
-		var schema, name, typ string
-		var ncol, wr, strict int
-		err := r.Scan(&schema, &name, &typ, &ncol, &wr, &strict)
-		return tableEntry{name: name, strict: strict != 0}, schema == "main" && typ == "table" && !strings.HasPrefix(name, "sqlite_"), err
-	})
-	if err != nil {
-		return fmt.Errorf("读取%s表结构失败：%w", dbLabel, err)
-	}
-	tables := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		tables[e.name] = e.strict
-	}
-	if len(tables) != len(expectedTables) {
-		return fmt.Errorf("%s包含非预期的表", dbLabel)
-	}
-	for name := range expectedTables {
-		if strict, ok := tables[name]; !ok {
-			return fmt.Errorf("%s缺少表 %s", dbLabel, name)
-		} else if !strict {
-			return fmt.Errorf("表 %s 不是 STRICT 表", name)
-		}
-	}
-	views, err := scanRows(db, "SELECT type, name FROM sqlite_master WHERE type IN ('view', 'trigger') AND name NOT LIKE 'sqlite_%'", func(r *sql.Rows) (string, bool, error) {
-		var typ, name string
-		err := r.Scan(&typ, &name)
-		return typ + " " + name, true, err
-	})
-	if err != nil {
-		return fmt.Errorf("%s结构不合法：%w", dbLabel, err)
-	}
-	if len(views) > 0 {
-		return fmt.Errorf("%s包含非预期的 %s", dbLabel, views[0])
-	}
-	indexes, err := scanRows(db, "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name", func(r *sql.Rows) (string, bool, error) {
-		var name string
-		err := r.Scan(&name)
+func tableColumns(db *sql.DB, table string) ([]string, error) {
+	return scanRows(db, "PRAGMA table_info("+table+")", func(r *sql.Rows) (string, bool, error) {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		err := r.Scan(&cid, &name, &typ, &notNull, &dflt, &pk)
 		return name, true, err
 	})
-	if err != nil {
-		return fmt.Errorf("读取%s索引失败：%w", dbLabel, err)
-	}
-	if !slices.Equal(indexes, expectedIndexes) {
-		return fmt.Errorf("%s的索引与预期不符", dbLabel)
-	}
-	for table, expected := range expectedTables {
-		type colRow struct {
-			name, typ string
-			notNull   bool
-			defVal    sql.NullString
-			pk        int
-		}
-		cols, err := scanRows(db, "PRAGMA table_info("+quoteSQLiteIdent(table)+")", func(r *sql.Rows) (colRow, bool, error) {
-			var cid, notNull, pk int
-			var c colRow
-			err := r.Scan(&cid, &c.name, &c.typ, &notNull, &c.defVal, &pk)
-			c.notNull, c.pk = notNull != 0, pk
-			return c, true, err
+}
+
+var ddlReplacer = strings.NewReplacer(" ,", ",", "( ", "(", " )", ")")
+
+func normalizeSQLiteDDL(s string) string {
+	s = strings.TrimSuffix(strings.TrimSpace(s), ";")
+	return ddlReplacer.Replace(strings.Join(strings.Fields(s), " "))
+}
+
+func validateSQLiteSchema(db *sql.DB, dbLabel string, expected map[[2]string]string) error {
+	type obj struct{ typ, name, sql string }
+	rows, err := scanRows(db, `SELECT type, name, COALESCE(sql, '') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`,
+		func(r *sql.Rows) (obj, bool, error) {
+			var o obj
+			err := r.Scan(&o.typ, &o.name, &o.sql)
+			return o, true, err
 		})
-		if err != nil {
-			return fmt.Errorf("读取 %s 列失败：%w", table, err)
+	if err != nil {
+		return fmt.Errorf("读取%s结构失败：%w", dbLabel, err)
+	}
+	if len(rows) != len(expected) {
+		return fmt.Errorf("%s结构与预期不符", dbLabel)
+	}
+	for _, o := range rows {
+		want, ok := expected[[2]string{o.typ, o.name}]
+		if !ok {
+			return fmt.Errorf("%s包含非预期的 %s %s", dbLabel, o.typ, o.name)
 		}
-		if len(cols) != len(expected) {
-			return fmt.Errorf("表 %s 的结构不合法：列数为 %d，要求 %d", table, len(cols), len(expected))
-		}
-		for i, want := range expected {
-			got := cols[i]
-			if got.name != want.name || got.typ != want.typ || got.notNull != want.notNull || got.pk != want.pk {
-				return fmt.Errorf("表 %s 的结构不合法：第 %d 列的属性与预期不符", table, i+1)
-			}
-			if (want.defaultVal == "" && got.defVal.Valid) || (want.defaultVal != "" && (!got.defVal.Valid || got.defVal.String != want.defaultVal)) {
-				return fmt.Errorf("表 %s 的结构不合法：列 %s 的默认值与预期不符", table, want.name)
-			}
+		if normalizeSQLiteDDL(o.sql) != normalizeSQLiteDDL(want) {
+			return fmt.Errorf("%s的 %s %s 结构与预期不符", dbLabel, o.typ, o.name)
 		}
 	}
 	return nil

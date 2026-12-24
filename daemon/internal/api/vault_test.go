@@ -26,10 +26,9 @@ func newTestLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func newTestVaultRuntime(t *testing.T, enabled bool) *vault.Runtime {
+func newTestVaultRuntime(t *testing.T, enabled bool) (*vault.Runtime, layout.Paths) {
 	t.Helper()
-	root := t.TempDir()
-	paths, err := layout.NewPaths(root)
+	paths, err := layout.NewPaths(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +53,21 @@ func newTestVaultRuntime(t *testing.T, enabled bool) *vault.Runtime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return rt
+	return rt, paths
+}
+
+func newTestVaultManager(t *testing.T, opts vault.ManagerOptions) *vault.Manager {
+	t.Helper()
+	store, err := vault.OpenStore(filepath.Join(t.TempDir(), "vault.db"), vault.StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	mgr, err := vault.NewManager(store, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mgr
 }
 
 func startAdminTestServer(t *testing.T, s *Server) (string, *bytes.Buffer) {
@@ -153,8 +166,8 @@ func TestVaultEndpointsUnavailable(t *testing.T) {
 		vault func(*testing.T) *vault.Runtime
 	}{
 		{"nil runtime", func(*testing.T) *vault.Runtime { return nil }},
-		{"disabled runtime", func(t *testing.T) *vault.Runtime { return newTestVaultRuntime(t, false) }},
-		{"enabled without manager", func(t *testing.T) *vault.Runtime { return newTestVaultRuntime(t, true) }},
+		{"disabled runtime", func(t *testing.T) *vault.Runtime { rt, _ := newTestVaultRuntime(t, false); return rt }},
+		{"enabled without manager", func(t *testing.T) *vault.Runtime { rt, _ := newTestVaultRuntime(t, true); return rt }},
 	}
 	endpoints := []struct {
 		method string
@@ -227,7 +240,8 @@ func TestAdminLogsVaultDisabled(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte("should not be read\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, rt := range []*vault.Runtime{nil, newTestVaultRuntime(t, false)} {
+	disabledRT, _ := newTestVaultRuntime(t, false)
+	for _, rt := range []*vault.Runtime{nil, disabledRT} {
 		sock, _ := startAdminTestServer(t, &Server{Vault: rt, Paths: layout.Paths{VaultLog: logPath}})
 		client := unixHTTPClient(sock)
 		res := callAdminTest(t, client, http.MethodGet, "/admin/v1/logs?target=vault&n=10&follow=0", "")
@@ -244,23 +258,7 @@ func TestAdminLogsVaultDisabled(t *testing.T) {
 }
 
 func TestAdminLogsVaultTailAndFollow(t *testing.T) {
-	root := t.TempDir()
-	paths, err := layout.NewPaths(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	users, err := layout.LookupUsers(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Parse([]byte("[platforms.telegram]\nenabled = false\n[vault]\nenabled = true\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rt, err := vault.NewRuntime(vault.RuntimeOptions{Paths: paths, Users: users, Config: cfg, Logger: newTestLogger()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt, paths := newTestVaultRuntime(t, true)
 	if _, err := rt.Log().Write([]byte("vault line 1\nvault line 2\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -323,78 +321,60 @@ func TestAdminLogsVaultTailAndFollow(t *testing.T) {
 func TestVaultStatusLines(t *testing.T) {
 	pid := 123
 	started := time.Unix(1700000000, 0)
-	info := vault.RuntimeInfo{
-		Enabled:   true,
-		Running:   true,
-		Ready:     true,
-		Connected: true,
-		PID:       &pid,
-		StartedAt: &started,
-		Starts:    2,
-		Restarts:  1,
-		LastExit:  "exit status 1",
-	}
-	st := vault.Status{
-		Version:       5,
-		VaultVersion:  3,
-		Synced:        false,
-		LastSyncError: "同步超时",
-		Audit: vault.AuditStatus{
-			Accepting:        false,
-			LastCleanupError: "磁盘已满",
-			RetryScheduled:   true,
+	stopped := vault.RuntimeInfo{Enabled: true, Starts: 1}
+	cases := []struct {
+		name    string
+		info    vault.RuntimeInfo
+		st      *vault.Status
+		want    []string
+		notWant []string
+	}{
+		{
+			name: "running unsynced with errors",
+			info: vault.RuntimeInfo{Enabled: true, Running: true, Ready: true, Connected: true, PID: &pid, StartedAt: &started, Starts: 2, Restarts: 1, LastExit: "exit status 1"},
+			st:   &vault.Status{Version: 5, VaultVersion: 3, LastSyncError: "同步超时", Audit: vault.AuditStatus{LastCleanupError: "磁盘已满", RetryScheduled: true}},
+			want: []string{
+				"凭据库：已启用",
+				"vault 进程：运行中（PID 123，启动于 ",
+				"启动次数：2，重启次数：1；最近退出：exit status 1",
+				"vault 就绪：是，控制连接：已连接",
+				"凭据版本：5，vault 已确认版本：3，尚未同步",
+				"最近同步错误：同步超时",
+				"主机审计：已暂停上报，已安排重试；最近清理错误：磁盘已满",
+			},
+		},
+		{
+			name:    "stopped synced",
+			info:    stopped,
+			st:      &vault.Status{Version: 5, VaultVersion: 5, Synced: true, Audit: vault.AuditStatus{Accepting: true}},
+			want:    []string{"vault 进程：未运行", "启动次数：1，重启次数：0；最近退出：无", "vault 就绪：否，控制连接：未连接", "凭据版本：5，vault 已确认版本：5，已同步", "主机审计：接受上报"},
+			notWant: []string{"尚未同步", "最近同步错误"},
+		},
+		{
+			name: "without manager",
+			info: stopped,
+			want: []string{"凭据管理器尚未就绪"},
 		},
 	}
-	got := strings.Join(vaultStatusLines(info, &st), "\n")
-	for _, want := range []string{
-		"凭据库：已启用",
-		"vault 进程：运行中（PID 123，启动于 ",
-		"启动次数：2，重启次数：1；最近退出：exit status 1",
-		"vault 就绪：是，控制连接：已连接",
-		"凭据版本：5，vault 已确认版本：3，尚未同步",
-		"最近同步错误：同步超时",
-		"主机审计：已暂停上报，已安排重试；最近清理错误：磁盘已满",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("status lines lack %q:\n%s", want, got)
-		}
-	}
-
-	synced := vault.Status{Version: 5, VaultVersion: 5, Synced: true, Audit: vault.AuditStatus{Accepting: true}}
-	stopped := vault.RuntimeInfo{Enabled: true, Starts: 1}
-	got = strings.Join(vaultStatusLines(stopped, &synced), "\n")
-	for _, want := range []string{
-		"vault 进程：未运行",
-		"启动次数：1，重启次数：0；最近退出：无",
-		"vault 就绪：否，控制连接：未连接",
-		"凭据版本：5，vault 已确认版本：5，已同步",
-		"主机审计：接受上报",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("status lines lack %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "尚未同步") || strings.Contains(got, "最近同步错误") {
-		t.Fatalf("synced status contains stale sync errors:\n%s", got)
-	}
-
-	got = strings.Join(vaultStatusLines(stopped, nil), "\n")
-	if !strings.Contains(got, "凭据管理器尚未就绪") {
-		t.Fatalf("status lines without manager:\n%s", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(vaultStatusLines(tc.info, tc.st), "\n")
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Fatalf("status lines lack %q:\n%s", w, got)
+				}
+			}
+			for _, nw := range tc.notWant {
+				if strings.Contains(got, nw) {
+					t.Fatalf("status lines unexpectedly contain %q:\n%s", nw, got)
+				}
+			}
+		})
 	}
 }
 
 func TestVaultUpdateBodyResolvesOmittedFields(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "vault.db")
-	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	mgr, err := vault.NewManager(store, vault.ManagerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mgr := newTestVaultManager(t, vault.ManagerOptions{})
 	cases := []struct {
 		name      string
 		body      string
@@ -412,14 +392,14 @@ func TestVaultUpdateBodyResolvesOmittedFields(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, _ = mgr.Remove("github")
-			if _, err := mgr.Add("github", "sec", []string{"github.com"}, []string{"/api"}, []string{"body"}, true); err != nil {
+			if _, err := mgr.AddWithOptions("github", "sec", []string{"github.com"}, []string{"/api"}, []string{"body"}, true, false); err != nil {
 				t.Fatal(err)
 			}
 			var body vaultUpdateBody
 			if err := decode(strings.NewReader(c.body), &body); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := mgr.UpdateFields(body.Name, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP); err != nil {
+			if _, err := mgr.UpdateFieldsWithOptions(body.Name, body.Hosts, body.PathPrefixes, body.Placements, body.ApplyToHTTP, nil); err != nil {
 				t.Fatal(err)
 			}
 			got, err := mgr.Get("github", false)
@@ -437,17 +417,10 @@ func TestVaultUpdateBodyResolvesOmittedFields(t *testing.T) {
 }
 
 func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "vault.db")
-	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
 	firstSyncEntered := make(chan struct{})
 	releaseFirstSync := make(chan struct{})
 	var syncOnce sync.Once
-	mgr, err := vault.NewManager(store, vault.ManagerOptions{
+	mgr := newTestVaultManager(t, vault.ManagerOptions{
 		Sync: func(ctx context.Context, snap *vault.Snapshot) error {
 			if snap.Version() == 2 {
 				syncOnce.Do(func() {
@@ -458,10 +431,7 @@ func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
 			return nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.Add("github", "sec", nil, nil, nil, true); err != nil {
+	if _, err := mgr.AddWithOptions("github", "sec", nil, nil, nil, true, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -472,7 +442,7 @@ func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
 		defer wg.Done()
 		hosts := []string{"api.github.com"}
 		paths := []string{"/v1"}
-		_, err := mgr.UpdateFields("github", &hosts, &paths, nil, nil)
+		_, err := mgr.UpdateFieldsWithOptions("github", &hosts, &paths, nil, nil, nil)
 		errCh <- err
 	}()
 	<-firstSyncEntered
@@ -480,7 +450,7 @@ func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
 		defer wg.Done()
 		placements := []string{"header:authorization"}
 		apply := false
-		_, err := mgr.UpdateFields("github", nil, nil, &placements, &apply)
+		_, err := mgr.UpdateFieldsWithOptions("github", nil, nil, &placements, &apply, nil)
 		errCh <- err
 	}()
 	time.Sleep(30 * time.Millisecond)
@@ -505,17 +475,10 @@ func TestVaultConcurrentUpdateFieldsPreservesBothChanges(t *testing.T) {
 }
 
 func TestVaultConcurrentRemoveAddUpdateDoesNotRestoreOldFields(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "vault.db")
-	store, err := vault.OpenStore(dbPath, vault.StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
 	removeEntered := make(chan struct{})
 	releaseRemove := make(chan struct{})
 	var once sync.Once
-	mgr, err := vault.NewManager(store, vault.ManagerOptions{
+	mgr := newTestVaultManager(t, vault.ManagerOptions{
 		Sync: func(ctx context.Context, snap *vault.Snapshot) error {
 			if snap.Version() == 2 {
 				once.Do(func() {
@@ -526,10 +489,7 @@ func TestVaultConcurrentRemoveAddUpdateDoesNotRestoreOldFields(t *testing.T) {
 			return nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.Add("dup", "old-sec", nil, nil, nil, true); err != nil {
+	if _, err := mgr.AddWithOptions("dup", "old-sec", nil, nil, nil, true, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -542,12 +502,12 @@ func TestVaultConcurrentRemoveAddUpdateDoesNotRestoreOldFields(t *testing.T) {
 	<-removeEntered
 	go func() {
 		defer wg.Done()
-		_, _ = mgr.Add("dup", "new-sec", []string{"narrow.example.com"}, []string{"/strict"}, []string{"header:x-api-key"}, false)
+		_, _ = mgr.AddWithOptions("dup", "new-sec", []string{"narrow.example.com"}, []string{"/strict"}, []string{"header:x-api-key"}, false, false)
 	}()
 	go func() {
 		defer wg.Done()
 		apply := false
-		_, _ = mgr.UpdateFields("dup", nil, nil, nil, &apply)
+		_, _ = mgr.UpdateFieldsWithOptions("dup", nil, nil, nil, &apply, nil)
 	}()
 	time.Sleep(30 * time.Millisecond)
 	close(releaseRemove)

@@ -198,6 +198,15 @@ func startPiWithProfile(t *testing.T, profile map[string]string, extraEnv ...str
 	return &piProcess{proc: p, client: c, events: ev, stderr: stderr}
 }
 
+func startBootedPi(t *testing.T, extraEnv ...string) *piProcess {
+	t.Helper()
+	pi := startPi(t, extraEnv...)
+	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
+		t.Fatal(err)
+	}
+	return pi
+}
+
 func ctxTimeout(t *testing.T, d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
@@ -220,10 +229,7 @@ func TestGetState(t *testing.T) {
 }
 
 func TestSteer(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
+	pi := startBootedPi(t)
 	disp, err := pi.client.Steer(ctxTimeout(t, 10*time.Second), "管理员请求恢复运行")
 	if err != nil || disp != "queued" {
 		t.Fatalf("steer = %q, %v", disp, err)
@@ -231,10 +237,7 @@ func TestSteer(t *testing.T) {
 }
 
 func TestOutOfOrderResponses(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
+	pi := startBootedPi(t)
 	type outcome struct {
 		disposition string
 		err         error
@@ -274,10 +277,7 @@ func TestOutOfOrderResponses(t *testing.T) {
 }
 
 func TestDialogsAreCancelled(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
+	pi := startBootedPi(t)
 	d, err := pi.client.Prompt(ctxTimeout(t, 20*time.Second), "/ask")
 	if err != nil || d != "handled" {
 		t.Fatalf("prompt /ask = %q, %v", d, err)
@@ -319,10 +319,7 @@ func TestDialogsAreCancelled(t *testing.T) {
 }
 
 func TestExtensionErrors(t *testing.T) {
-	pi := startPi(t, "PIRPC_TEST_THROW_START=1")
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
+	pi := startBootedPi(t, "PIRPC_TEST_THROW_START=1")
 	var startErr *ExtensionError
 	for _, ev := range pi.events.snapshot() {
 		if x, ok := ev.ExtensionError(); ok && x.Event == "session_start" {
@@ -448,10 +445,7 @@ func TestAbortWithNextRun(t *testing.T) {
 }
 
 func TestTimeoutAndLateResponse(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
+	pi := startBootedPi(t)
 	_, err := pi.client.Call(ctxTimeout(t, 200*time.Millisecond), Command{"id": "late", "type": "prompt", "message": "/slow 800"})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v", err)
@@ -466,67 +460,59 @@ func TestTimeoutAndLateResponse(t *testing.T) {
 	}
 }
 
-func TestEndOfStream(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
-	pending := make(chan error, 1)
-	go func() {
-		_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 20000")
-		pending <- err
-	}()
-	time.Sleep(200 * time.Millisecond)
-	if err := pi.proc.CloseStdin(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-pi.client.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("client did not see the end of stdout")
-	}
-	if !errors.Is(pi.client.Err(), io.EOF) {
-		t.Fatalf("Err = %v", pi.client.Err())
-	}
-	if err := <-pending; !errors.Is(err, ErrStreamEnded) || !errors.Is(err, io.EOF) {
-		t.Fatalf("pending call = %v", err)
-	}
-	if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrStreamEnded) {
-		t.Fatalf("call after end = %v", err)
-	}
-	<-pi.proc.Done()
-	if !pi.proc.Exit().Success() {
-		t.Fatalf("pi exit = %v", pi.proc.Exit())
-	}
-}
-
-func TestClose(t *testing.T) {
-	pi := startPi(t)
-	if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-		t.Fatal(err)
-	}
-	pending := make(chan error, 1)
-	go func() {
-		_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 5000")
-		pending <- err
-	}()
-	time.Sleep(200 * time.Millisecond)
-	pi.client.Close()
-	if err := <-pending; !errors.Is(err, ErrClosed) {
-		t.Fatalf("pending = %v", err)
-	}
-	if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrClosed) {
-		t.Fatalf("after close = %v", err)
-	}
+func TestEndOfStreamAndClose(t *testing.T) {
+	t.Run("eof", func(t *testing.T) {
+		pi := startBootedPi(t)
+		pending := make(chan error, 1)
+		go func() {
+			_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 20000")
+			pending <- err
+		}()
+		time.Sleep(200 * time.Millisecond)
+		if err := pi.proc.CloseStdin(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-pi.client.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatal("client did not see the end of stdout")
+		}
+		if !errors.Is(pi.client.Err(), io.EOF) {
+			t.Fatalf("Err = %v", pi.client.Err())
+		}
+		if err := <-pending; !errors.Is(err, ErrStreamEnded) || !errors.Is(err, io.EOF) {
+			t.Fatalf("pending call = %v", err)
+		}
+		if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrStreamEnded) {
+			t.Fatalf("call after end = %v", err)
+		}
+		<-pi.proc.Done()
+		if !pi.proc.Exit().Success() {
+			t.Fatalf("pi exit = %v", pi.proc.Exit())
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		pi := startBootedPi(t)
+		pending := make(chan error, 1)
+		go func() {
+			_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 5000")
+			pending <- err
+		}()
+		time.Sleep(200 * time.Millisecond)
+		pi.client.Close()
+		if err := <-pending; !errors.Is(err, ErrClosed) {
+			t.Fatalf("pending = %v", err)
+		}
+		if _, err := pi.client.GetState(ctxTimeout(t, time.Second), ""); !errors.Is(err, ErrClosed) {
+			t.Fatalf("after close = %v", err)
+		}
+	})
 }
 
 func TestRecordSizeLimit(t *testing.T) {
 	for _, cmd := range []string{"/huge_stdout", "/huge_error"} {
 		t.Run(cmd, func(t *testing.T) {
-			pi := startPi(t)
-			if _, err := pi.client.GetState(ctxTimeout(t, 60*time.Second), "boot"); err != nil {
-				t.Fatal(err)
-			}
+			pi := startBootedPi(t)
 			go func() {
 				_, _ = pi.client.Prompt(ctxTimeout(t, 30*time.Second), cmd)
 			}()

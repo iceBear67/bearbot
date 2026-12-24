@@ -1,34 +1,24 @@
 import { openSync, closeSync } from "node:fs";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
-import { parseConfig } from "../src/config.ts";
 import { createLogger, toChatLogger } from "../src/log.ts";
 import { StatusRecorder } from "../src/platform-status.ts";
 import { ConnectLoop, GatewaySlackAdapter, Platforms } from "../src/platforms.ts";
 import {
-  GatewayProcess,
   connectBridge,
   connectDaemon,
+  gatewayHarness,
   makeEnv,
+  makeTestConfig,
   removeEnv,
   requireBuild,
   sleep,
-  type Env,
   type RpcPeer,
 } from "./helpers.ts";
 
 beforeAll(() => requireBuild());
 
-const cleanups: (() => Promise<void> | void)[] = [];
-afterEach(async () => {
-  while (cleanups.length > 0) await cleanups.pop()!();
-});
-
-async function start(env: Env): Promise<GatewayProcess> {
-  const gw = new GatewayProcess(env);
-  cleanups.push(() => gw.kill());
-  await gw.ready();
-  return gw;
-}
+const { cleanups, cleanup, track, start } = gatewayHarness();
+afterEach(cleanup);
 
 async function waitPlatform(ctl: RpcPeer, name: string, accept: (p: any) => boolean, timeoutMs: number): Promise<any> {
   const deadline = Date.now() + timeoutMs;
@@ -43,18 +33,15 @@ async function waitPlatform(ctl: RpcPeer, name: string, accept: (p: any) => bool
 
 describe("a failed first connection does not stop the gateway (contracts 9.4)", () => {
   test("telegram with an invalid token: recorded as error and retried, console keeps working", async () => {
-    const env = makeEnv({ platforms: { telegram: { botToken: "123456:invalid-token-for-bearbot-tests" } } });
-    cleanups.push(() => removeEnv(env));
-    const gw = await start(env);
-    const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    const { env, gw } = await start({ platforms: { telegram: { botToken: "123456:invalid-token-for-bearbot-tests" } } });
+    const ctl = track(await connectDaemon(env));
     const tg = await waitPlatform(ctl, "telegram", (p) => p.state === "error", 30_000);
     expect(tg.lastError).toEqual(expect.any(String));
     expect(tg.lastErrorAt).toEqual(expect.any(String));
     await gw.waitLog(/"platform":"telegram".*"msg":"platform connection failed"/);
 
     const { peer, hello } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    track(peer);
     expect(Object.keys(hello.self).sort()).toEqual(["console", "telegram"]);
     gw.type("console still works");
     await peer.waitMessage((m) => m.text === "console still works");
@@ -66,32 +53,28 @@ describe("a failed first connection does not stop the gateway (contracts 9.4)", 
   });
 
   test("qq with made-up credentials: recorded as error and retried", async () => {
-    const env = makeEnv({ platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } } });
-    cleanups.push(() => removeEnv(env));
-    const gw = await start(env);
-    const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    const { env, gw } = await start({ platforms: { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } } });
+    const ctl = track(await connectDaemon(env));
     const qq = await waitPlatform(ctl, "qq", (p) => p.state === "error", 30_000);
     expect(qq.lastError).toEqual(expect.any(String));
     const { peer, hello } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    track(peer);
     expect(hello.self.qq).toBe("bearbot");
     gw.type("ok");
     await peer.waitMessage((m) => m.text === "ok");
   });
 
   test("slack with made-up tokens: recorded as error and retried, console keeps working", async () => {
-    const env = makeEnv({ platforms: { slack: { botToken: "xoxb-not-a-real-token", appToken: "xapp-not-a-real-token" } } });
-    cleanups.push(() => removeEnv(env));
-    const gw = new GatewayProcess(env, { env: { SLACK_API_URL: "http://127.0.0.1:9/" } });
-    cleanups.push(() => gw.kill());
-    await gw.ready();
-    const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    const { env, gw } = await start(
+      { platforms: { slack: { botToken: "xoxb-not-a-real-token", appToken: "xapp-not-a-real-token" } } },
+      undefined,
+      { env: { SLACK_API_URL: "http://127.0.0.1:9/" } },
+    );
+    const ctl = track(await connectDaemon(env));
     const slack = await waitPlatform(ctl, "slack", (p) => p.state === "error", 30_000);
     expect(slack.lastError).toEqual(expect.any(String));
     const { peer, hello } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    track(peer);
     expect(Object.keys(hello.self).sort()).toEqual(["console", "slack"]);
 
     gw.child.kill("SIGTERM");
@@ -161,28 +144,10 @@ describe("a failed first connection does not stop the gateway (contracts 9.4)", 
       } catch {
       }
     });
-    const cfg = parseConfig(
-      "platforms-stop",
-      JSON.stringify({
-        logLevel: "error",
-        userName: "bearbot",
-        gatewaySocket: env.gatewaySocket,
-        ctlSocket: env.ctlSocket,
-        socketGroupGid: process.getgid!(),
-        database: env.database,
-        consoleFilesDir: env.consoleFilesDir,
-        workspaceDir: env.workspace,
-        tokenTtlMs: 600000,
-        replayWindowMs: 600000,
-        messageRetentionMs: 2592000000,
-        attachmentTimeoutMs: 60000,
-        imageMaxBytes: 5242880,
-        maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
-        classifierEnabledDefault: true,
-        platforms: { telegram: { botToken: "123456:invalid-token-for-bearbot-tests" } },
-        console: { inputFd: inFd, outputFd: outFd },
-      }),
-    );
+    const cfg = makeTestConfig(env.root, "platforms-stop", {
+      platforms: { telegram: { botToken: "123456:invalid-token-for-bearbot-tests" } },
+      console: { inputFd: inFd, outputFd: outFd },
+    });
     const logger = createLogger("silent");
     const platforms = new Platforms(cfg, logger, toChatLogger(logger));
     const stopPromise = platforms.stopReceiving();

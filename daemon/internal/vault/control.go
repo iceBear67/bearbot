@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"sync"
 
@@ -18,7 +17,6 @@ const (
 	MethodSnapshotUpdate       = "snapshot.update"
 	MethodHostsClear           = "hosts.clear"
 	MethodCloseIdleConnections = "connections.close"
-	MethodReady                = "ready"
 	MethodAuditReport          = "audit.report"
 )
 
@@ -95,10 +93,7 @@ type HostsClearParams struct {
 type CloseIdleConnectionsParams struct {
 	Hosts []string `json:"hosts"`
 }
-type AckResult struct {
-	OK bool `json:"ok"`
-}
-type ReadyParams struct {
+type InitResult struct {
 	Version       int64 `json:"version"`
 	ListenPort    int   `json:"listenPort"`
 	IPv6Available bool  `json:"ipv6Available"`
@@ -109,23 +104,13 @@ type AuditReportParams struct {
 }
 
 func DecodeParams(raw *json.RawMessage, v any) error {
-	data := []byte("{}")
-	if raw != nil {
-		if trimmed := bytes.TrimSpace(*raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			data = trimmed
-		}
+	if raw == nil {
+		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("参数不合法：%w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errors.New("参数不合法：包含多余内容")
+	if trimmed := bytes.TrimSpace(*raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, v); err != nil {
+			return fmt.Errorf("参数不合法：%w", err)
 		}
-		return fmt.Errorf("参数不合法：%w", err)
 	}
 	return nil
 }
@@ -156,35 +141,17 @@ func ReplyRPC(
 	}
 }
 
-func CallAck(ctx context.Context, conn *jsonrpc2.Conn, method string, params any, callErrPrefix, unackMsg string) error {
-	var res AckResult
-	if err := conn.Call(ctx, method, params, &res); err != nil {
-		if callErrPrefix != "" {
-			return fmt.Errorf("%s：%w", callErrPrefix, err)
-		}
-		return err
-	}
-	if !res.OK {
-		return errors.New(unackMsg)
-	}
-	return nil
-}
-
 func snapshotData(snap *Snapshot) SnapshotData {
 	return SnapshotData{Version: snap.Version(), Credentials: snap.Credentials()}
-}
-
-func SendAuditReport(ctx context.Context, conn *jsonrpc2.Conn, events []AuditEvent) error {
-	return SendAuditReportWithGeneration(ctx, conn, events, 0)
 }
 
 func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, events []AuditEvent, generation uint64) error {
 	if conn == nil {
 		return errors.New("控制连接为空")
 	}
-	err := CallAck(ctx, conn, MethodAuditReport, AuditReportParams{
+	err := conn.Call(ctx, MethodAuditReport, AuditReportParams{
 		Events: append([]AuditEvent{}, events...), AuditGeneration: generation,
-	}, "", "daemon 未确认主机审计上报")
+	}, nil)
 	var rpcErr *jsonrpc2.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == CodeAuditPaused {
 		return fmt.Errorf("%w：%s", ErrAuditReportPaused, rpcErr.Message)
@@ -195,7 +162,6 @@ func SendAuditReportWithGeneration(ctx context.Context, conn *jsonrpc2.Conn, eve
 type controlEndpoint struct {
 	audit         *AuditLog
 	log           *slog.Logger
-	onReady       func(conn *jsonrpc2.Conn, params ReadyParams) error
 	onAuditChange func()
 
 	pausedMu     sync.Mutex
@@ -206,11 +172,11 @@ type controlEndpoint struct {
 	auditClearing             bool
 }
 
-func newControlEndpoint(audit *AuditLog, log *slog.Logger, onReady func(*jsonrpc2.Conn, ReadyParams) error) *controlEndpoint {
+func newControlEndpoint(audit *AuditLog, log *slog.Logger) *controlEndpoint {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &controlEndpoint{audit: audit, log: log, onReady: onReady}
+	return &controlEndpoint{audit: audit, log: log}
 }
 
 func (e *controlEndpoint) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
@@ -226,20 +192,6 @@ func (e *controlEndpoint) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *
 func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
 	invalid := func(msg string) error { return &RPCError{Code: CodeInvalidParams, Message: msg} }
 	switch req.Method {
-	case MethodReady:
-		var params ReadyParams
-		if err := DecodeParams(req.Params, &params); err != nil {
-			return nil, invalid(err.Error())
-		}
-		if params.Version < 0 || params.ListenPort < 1 || params.ListenPort > 65535 {
-			return nil, invalid("就绪参数不合法")
-		}
-		if e.onReady != nil {
-			if err := e.onReady(conn, params); err != nil {
-				return nil, invalid(err.Error())
-			}
-		}
-		return AckResult{OK: true}, nil
 	case MethodAuditReport:
 		var params AuditReportParams
 		if err := DecodeParams(req.Params, &params); err != nil {
@@ -249,7 +201,7 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 			return nil, invalid("缺少 events 数组")
 		}
 		if e.shouldDiscardAuditReport(params.AuditGeneration) || len(params.Events) == 0 {
-			return AckResult{OK: true}, nil
+			return struct{}{}, nil
 		}
 		events := make([]AuditEvent, 0, len(params.Events))
 		for _, ev := range params.Events {
@@ -272,7 +224,7 @@ func (e *controlEndpoint) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req
 			if e.onAuditChange != nil {
 				e.onAuditChange()
 			}
-			return AckResult{OK: true}, nil
+			return struct{}{}, nil
 		}
 		if errors.Is(err, ErrAuditPaused) {
 			e.setAuditPaused(true)

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Code2, Eye, Paperclip, Reply, Terminal, Zap } from "lucide-react";
 import { formatTime } from "../../api/client";
 import { PlatformBadge } from "../Badges";
+import { ImageThumbnailList } from "../ImageThumbnailList";
 import type { ChatItem, SessionImage } from "./parseSession";
 
 type UserItem = Extract<ChatItem, { kind: "user" }>;
@@ -182,24 +183,14 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
           </div>
         )}
 
-        {item.images.length > 0 && (
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {item.images.map((img, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => onPreviewImage?.(img)}
-                className="overflow-hidden rounded-2xl transition hover:opacity-90"
-              >
-                <img
-                  src={`data:${img.mimeType};base64,${img.data}`}
-                  alt={`附件图片 ${idx + 1}`}
-                  className="max-h-48 max-w-xs object-contain"
-                />
-              </button>
-            ))}
-          </div>
-        )}
+        <ImageThumbnailList
+          images={item.images}
+          altPrefix="附件图片"
+          className="mt-2.5"
+          btnClassName="overflow-hidden rounded-2xl transition hover:opacity-90"
+          imgClassName="max-h-48 max-w-xs object-contain"
+          onPreview={onPreviewImage}
+        />
       </div>
     </div>
   );

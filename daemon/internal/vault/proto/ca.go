@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -97,32 +95,19 @@ func GenerateCA() (certPEM, keyPEM []byte, err error) {
 }
 
 func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
-	certBlock, err := decodeSinglePEM(certPEM, "CERTIFICATE")
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("解析根 CA 证书或私钥失败：%w", err)
+	}
+	if len(pair.Certificate) != 1 {
+		return nil, errors.New("根 CA 证书必须仅包含单个证书")
+	}
+	cert, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {
 		return nil, fmt.Errorf("解析根 CA 证书失败：%w", err)
 	}
-	cert, err := x509.ParseCertificate(certBlock.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("解析根 CA 证书失败：%w", err)
-	}
-	keyBlock, err := decodeSinglePEM(keyPEM, "EC PRIVATE KEY", "PRIVATE KEY")
-	if err != nil {
-		return nil, fmt.Errorf("解析根 CA 私钥失败：%w", err)
-	}
-	var key *ecdsa.PrivateKey
-	if keyBlock.Type == "EC PRIVATE KEY" {
-		key, err = x509.ParseECPrivateKey(keyBlock.Bytes)
-	} else if parsed, perr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes); perr != nil {
-		err = perr
-	} else if k, ok := parsed.(*ecdsa.PrivateKey); !ok {
-		err = errors.New("私钥不是 ECDSA 私钥")
-	} else {
-		key = k
-	}
-	if err != nil {
-		return nil, fmt.Errorf("解析根 CA 私钥失败：%w", err)
-	}
-	if key.Curve != elliptic.P256() {
+	key, ok := pair.PrivateKey.(*ecdsa.PrivateKey)
+	if !ok || key.Curve != elliptic.P256() {
 		return nil, errors.New("根 CA 私钥必须使用 ECDSA P-256")
 	}
 	if !cert.BasicConstraintsValid || !cert.IsCA {
@@ -131,33 +116,7 @@ func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
 	if cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, errors.New("根 CA 证书没有证书签发用途")
 	}
-	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(&key.PublicKey) {
-		return nil, errors.New("根 CA 证书与私钥不匹配")
-	}
 	return newCA(cert, key), nil
-}
-
-func decodeSinglePEM(data []byte, wantTypes ...string) (*pem.Block, error) {
-	rest := data
-	var found *pem.Block
-	for len(bytes.TrimSpace(rest)) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			return nil, errors.New("PEM 数据不合法")
-		}
-		if !slices.Contains(wantTypes, block.Type) {
-			return nil, fmt.Errorf("PEM 类型 %q 不受支持", block.Type)
-		}
-		if found != nil {
-			return nil, fmt.Errorf("包含多个 %q PEM 块", block.Type)
-		}
-		found = block
-	}
-	if found == nil {
-		return nil, errors.New("PEM 数据为空")
-	}
-	return found, nil
 }
 
 func (c *CA) Certificate() *x509.Certificate {
@@ -168,10 +127,7 @@ func (c *CA) Certificate() *x509.Certificate {
 }
 
 func normalizeSNI(sni string) (string, error) {
-	if sni == "" {
-		return "", errors.New("SNI 为空")
-	}
-	if strings.ContainsAny(sni, ":/\\\x00") {
+	if strings.ContainsRune(sni, ':') {
 		return "", fmt.Errorf("SNI %q 不合法", sni)
 	}
 	return vault.NormalizeHost(sni)

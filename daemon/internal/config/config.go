@@ -155,10 +155,6 @@ func (u UI) EffectiveRPID() string {
 	return ""
 }
 
-func (u UI) SecureCookie() bool {
-	return strings.HasPrefix(strings.ToLower(u.BaseURL), "https://")
-}
-
 var (
 	durationType   = reflect.TypeFor[time.Duration]()
 	rawConfigType  = makeRawType(reflect.TypeFor[Config]())
@@ -455,21 +451,35 @@ func validate(cfg *Config) error {
 		return fmt.Errorf("[vault] intercept_tcp_ports 不能包含凭据代理的监听端口 %d", VaultListenPort)
 	}
 	if cfg.Vault.UpstreamProxy != "" {
-		u, err := url.Parse(cfg.Vault.UpstreamProxy)
-		if err != nil || u.Opaque != "" || !strings.EqualFold(u.Scheme, "http") || u.Hostname() == "" ||
-			(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		u, ok := parseOriginURL(cfg.Vault.UpstreamProxy, false, true)
+		if !ok {
 			return errors.New("[vault] upstream_proxy 必须为空或 http://[用户:密码@]主机[:端口] 形式的 HTTP 代理地址")
 		}
 		if port := u.Port(); port != "" {
-			if n, perr := strconv.Atoi(port); perr != nil || n < 1 || n > 65535 {
+			if _, ok := parsePort(port); !ok {
 				return errors.New("[vault] upstream_proxy 的端口必须为 1～65535")
 			}
 		}
 	}
-	if err := validateUI(cfg); err != nil {
-		return err
+	return validateUI(cfg)
+}
+
+func parsePort(raw string) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	return n, err == nil && n >= 1 && n <= 65535
+}
+
+func parseOriginURL(raw string, allowHTTPS, allowUser bool) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || (!allowUser && u.User != nil) || u.Hostname() == "" ||
+		(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, false
 	}
-	return nil
+	s := strings.ToLower(u.Scheme)
+	if s != "http" && (!allowHTTPS || s != "https") {
+		return nil, false
+	}
+	return u, true
 }
 
 func validateUI(cfg *Config) error {
@@ -479,8 +489,8 @@ func validateUI(cfg *Config) error {
 		if err != nil {
 			return fmt.Errorf("[ui] listen = %q 无效：应当写成 host:port 形式", ui.Listen)
 		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port < 1 || port > 65535 {
+		port, ok := parsePort(portStr)
+		if !ok {
 			return fmt.Errorf("[ui] listen = %q 无效：端口必须在 1～65535 之间", ui.Listen)
 		}
 		if port == VaultListenPort {
@@ -489,35 +499,28 @@ func validateUI(cfg *Config) error {
 	}
 	var baseScheme, baseHost string
 	if ui.BaseURL != "" {
-		u, err := url.Parse(ui.BaseURL)
-		if err != nil || u.Opaque != "" || u.User != nil ||
-			(!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) ||
-			u.Hostname() == "" || (u.Path != "" && u.Path != "/") ||
-			u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		u, ok := parseOriginURL(ui.BaseURL, true, false)
+		if !ok {
 			return fmt.Errorf("[ui] base_url = %q 无效：必须是 http:// 或 https:// 基准地址，不含用户信息、路径、查询参数或片段", ui.BaseURL)
-		}
-		if portStr := u.Port(); portStr != "" {
-			if n, perr := strconv.Atoi(portStr); perr != nil || n < 1 || n > 65535 {
-				return fmt.Errorf("[ui] base_url = %q 的端口必须为 1～65535", ui.BaseURL)
-			}
 		}
 		baseScheme = strings.ToLower(u.Scheme)
 		baseHost = strings.ToLower(u.Hostname())
 		normalizedHost := strings.ToLower(u.Host)
 		if portStr := u.Port(); portStr != "" {
-			port, _ := strconv.Atoi(portStr)
-			switch {
-			case (baseScheme == "http" && port == 80) || (baseScheme == "https" && port == 443):
+			port, ok := parsePort(portStr)
+			if !ok {
+				return fmt.Errorf("[ui] base_url = %q 的端口必须为 1～65535", ui.BaseURL)
+			}
+			if (baseScheme == "http" && port == 80) || (baseScheme == "https" && port == 443) {
 				normalizedHost = baseHost
 				if strings.Contains(normalizedHost, ":") {
 					normalizedHost = "[" + normalizedHost + "]"
 				}
-			default:
+			} else {
 				normalizedHost = net.JoinHostPort(baseHost, strconv.Itoa(port))
 			}
 		}
-		normalized := baseScheme + "://" + normalizedHost
-		ui.BaseURL = normalized
+		ui.BaseURL = baseScheme + "://" + normalizedHost
 	}
 	if ui.RPID != "" {
 		rpID := strings.ToLower(ui.RPID)

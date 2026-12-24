@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -100,33 +102,14 @@ func TestProductionPaths(t *testing.T) {
 		"VaultLog":                "/bearbot/profile/bearbot/logs/vault.log",
 		"UILog":                   "/bearbot/profile/bearbot/logs/ui.log",
 	}
-	got := map[string]string{
-		"Root": p.Root, "ProfileDir": p.ProfileDir, "AgentDir": p.AgentDir, "AgentSessionsDir": p.AgentSessionsDir,
-		"ProfileBin": p.ProfileBin, "PythonVenv": p.PythonVenv, "SysDir": p.SysDir, "DaemonDir": p.DaemonDir,
-		"GatewayDataDir": p.GatewayDataDir, "LogsDir": p.LogsDir, "IncidentsDir": p.IncidentsDir,
-		"RecoverySessionsDir": p.RecoverySessionsDir, "ChecksDir": p.ChecksDir, "SnapshotsGit": p.SnapshotsGit,
-		"SnapshotWorkTree": p.SnapshotWorkTree, "WorkspaceDir": p.WorkspaceDir, "ConfigDir": p.ConfigDir,
-		"RecoveryOverrideDir": p.RecoveryOverrideDir, "RunDir": p.RunDir, "GatewaySock": p.GatewaySock,
-		"GatewayCtlSock": p.GatewayCtlSock, "AgentSock": p.AgentSock, "AdminSock": p.AdminSock,
-		"VaultCtlSock": p.VaultCtlSock, "UICtlSock": p.UICtlSock, "GatewayConfig": p.GatewayConfig, "RecoveryAgentDir": p.RecoveryAgentDir,
-		"VaultDir": p.VaultDir, "VaultCADir": p.VaultCADir, "InstallDir": p.InstallDir,
-		"GatewayMain": p.GatewayMain, "BearbotIMExt": p.BearbotIMExt, "BearbotTelemetryExt": p.BearbotTelemetryExt, "BearbotSubagentExt": p.BearbotSubagentExt, "BearbotWorkflowExt": p.BearbotWorkflowExt, "BearbotTaskMonitorExt": p.BearbotTaskMonitorExt, "RecoveryExt": p.RecoveryExt,
-		"SDKFile": p.SDKFile, "SkillsDir": p.SkillsDir, "RecoverySkill": p.RecoverySkill,
-		"RecoveryProfileTemplate": p.RecoveryProfileTemplate, "Tsc": p.Tsc, "ToolchainTypes": p.ToolchainTypes,
-		"PiBin": p.PiBin, "PiPackage": p.PiPackage, "Python": p.Python, "Uv": p.Uv, "VaultBin": p.VaultBin, "UIBin": p.UIBin,
-		"BearbotHome": p.BearbotHome, "SystemCABundle": p.SystemCABundle, "VaultRootCert": p.VaultRootCert,
-		"DefaultConfigFile": p.DefaultConfigFile, "StateFile": p.StateFile, "TelemetryDB": p.TelemetryDB, "ClassifierTurnDir": p.ClassifierTurnDir,
-		"GatewayDB": p.GatewayDB, "ConsoleFilesDir": p.ConsoleFilesDir, "DaemonLog": p.DaemonLog,
-		"GatewayLog": p.GatewayLog, "AgentStderrLog": p.AgentStderrLog, "AgentRPCEventsLog": p.AgentRPCEventsLog,
-		"AgentClassifierLog": p.AgentClassifierLog, "AgentExitsLog": p.AgentExitsLog,
-		"RecoveryLogDir": p.RecoveryLogDir, "AgentSettingsFile": p.AgentSettingsFile,
-		"AgentModelsFile": p.AgentModelsFile, "AgentsMD": p.AgentsMD, "ClassifierMD": p.ClassifierMD,
-		"PythonBin": p.PythonBin, "VaultCABundle": p.VaultCABundle, "VaultDB": p.VaultDB,
-		"VaultAuditDB": p.VaultAuditDB, "UIAuthDB": p.UIAuthDB, "VaultLog": p.VaultLog, "UILog": p.UILog,
-	}
+	v := reflect.ValueOf(p)
 	for k, w := range want {
-		if got[k] != w {
-			t.Errorf("%s = %q, want %q", k, got[k], w)
+		f := v.FieldByName(k)
+		if !f.IsValid() {
+			t.Fatalf("unknown Paths field %q", k)
+		}
+		if got := f.String(); got != w {
+			t.Errorf("%s = %q, want %q", k, got, w)
 		}
 	}
 	if path := p.ChildPATH(); path != "/bearbot/profile/bin:/bearbot/profile/python/bin:/usr/local/bin:/usr/bin:/bin" {
@@ -151,12 +134,6 @@ func TestRootPrefix(t *testing.T) {
 	want := "/tmp/bb123/bearbot/profile/bin:/tmp/bb123/bearbot/profile/python/bin:/tmp/bb123/usr/local/bin:/usr/local/bin:/usr/bin:/bin"
 	if path := p.ChildPATH(); path != want {
 		t.Errorf("ChildPATH = %q", path)
-	}
-	if rel, err := p.WorkTreeRel("/tmp/bb123/bearbot/workspace/.pi/x.ts"); err != nil || rel != "workspace/.pi/x.ts" {
-		t.Errorf("WorkTreeRel = %q, %v", rel, err)
-	}
-	if _, err := p.WorkTreeRel("/tmp/bb123/other"); err == nil {
-		t.Error("path outside the work tree accepted")
 	}
 }
 
@@ -358,42 +335,50 @@ func TestInit(t *testing.T) {
 
 func TestInitErrors(t *testing.T) {
 	ctx := context.Background()
-	t.Run("missing mount point", func(t *testing.T) {
-		e := testenv.New(t)
-		if err := os.Remove(e.ConfigPath); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(e.Paths.ConfigDir); err != nil {
-			t.Fatal(err)
-		}
-		_, err := layout.Init(ctx, e.Paths, e.Users(t))
-		if err == nil || !strings.Contains(err.Error(), "挂载点") || !strings.Contains(err.Error(), e.Paths.ConfigDir) {
-			t.Fatalf("err = %v", err)
-		}
-	})
-	t.Run("file instead of directory", func(t *testing.T) {
-		e := testenv.New(t)
-		if err := os.MkdirAll(e.Paths.SysDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(e.Paths.LogsDir, []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		_, err := layout.Init(ctx, e.Paths, e.Users(t))
-		if err == nil || !strings.Contains(err.Error(), e.Paths.LogsDir) || !strings.Contains(err.Error(), "普通文件") {
-			t.Fatalf("err = %v", err)
-		}
-	})
-	t.Run("symlink instead of directory", func(t *testing.T) {
-		e := testenv.New(t)
-		if err := os.Symlink("/tmp", e.Paths.AgentDir); err != nil {
-			t.Fatal(err)
-		}
-		_, err := layout.Init(ctx, e.Paths, e.Users(t))
-		if err == nil || !strings.Contains(err.Error(), "符号链接") {
-			t.Fatalf("err = %v", err)
-		}
-	})
+	cases := []struct {
+		name  string
+		setup func(*testing.T, *testenv.Env) []string
+	}{
+		{"missing mount point", func(t *testing.T, e *testenv.Env) []string {
+			if err := os.Remove(e.ConfigPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(e.Paths.ConfigDir); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"挂载点", e.Paths.ConfigDir}
+		}},
+		{"file instead of directory", func(t *testing.T, e *testenv.Env) []string {
+			if err := os.MkdirAll(e.Paths.SysDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(e.Paths.LogsDir, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return []string{e.Paths.LogsDir, "普通文件"}
+		}},
+		{"symlink instead of directory", func(t *testing.T, e *testenv.Env) []string {
+			if err := os.Symlink("/tmp", e.Paths.AgentDir); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"符号链接"}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := testenv.New(t)
+			want := tc.setup(t, e)
+			_, err := layout.Init(ctx, e.Paths, e.Users(t))
+			if err == nil {
+				t.Fatal("Init succeeded, want error")
+			}
+			for _, w := range want {
+				if !strings.Contains(err.Error(), w) {
+					t.Fatalf("err = %v, want %q", err, w)
+				}
+			}
+		})
+	}
 }
 
 func otherPython(t *testing.T, e *testenv.Env) string {
@@ -592,6 +577,28 @@ func TestVaultEnv(t *testing.T) {
 	}
 }
 
+func sampleUsers() *layout.Users {
+	return &layout.Users{
+		Root:         layout.User{Name: "root"},
+		Bearbot:      layout.User{Name: "bearbot", UID: 1000, GID: 1000},
+		Gateway:      layout.User{Name: "bearbot-gw", UID: 1001, GID: 1001, Groups: []uint32{1000}},
+		Vault:        layout.User{Name: "bearbot-vault", UID: 1002, GID: 1002},
+		VaultExists:  true,
+		UI:           layout.User{Name: "bearbot-ui", UID: 1003, GID: 1003},
+		UIExists:     true,
+		BearbotGroup: 1000,
+		VaultGroup:   1002,
+		UIGroup:      1003,
+	}
+}
+
+func requireCred(t *testing.T, name string, cred *syscall.Credential, uid, gid uint32, groups ...uint32) {
+	t.Helper()
+	if cred == nil || cred.Uid != uid || cred.Gid != gid || cred.Groups == nil || !slices.Equal(cred.Groups, groups) {
+		t.Fatalf("%s credential = %+v", name, cred)
+	}
+}
+
 func TestVaultUsers(t *testing.T) {
 	rootless, err := layout.LookupUsers(true)
 	if err != nil {
@@ -607,32 +614,15 @@ func TestVaultUsers(t *testing.T) {
 		t.Fatal("rootless credential is not nil")
 	}
 
-	u := &layout.Users{
-		Root:         layout.User{Name: "root"},
-		Bearbot:      layout.User{Name: "bearbot", UID: 1000, GID: 1000},
-		Gateway:      layout.User{Name: "bearbot-gw", UID: 1001, GID: 1001, Groups: []uint32{1000}},
-		Vault:        layout.User{Name: "bearbot-vault", UID: 1002, GID: 1002},
-		VaultExists:  true,
-		BearbotGroup: 1000,
-		VaultGroup:   1002,
-	}
+	u := sampleUsers()
 	if err := u.ValidateVault(); err != nil {
 		t.Fatalf("ValidateVault: %v", err)
 	}
-	cred := u.Credential(u.Bearbot)
-	if cred == nil || cred.Uid != 1000 || cred.Gid != 1000 || cred.Groups == nil || len(cred.Groups) != 0 {
-		t.Fatalf("bearbot credential = %+v", cred)
-	}
-	vaultCred := u.Credential(u.Vault)
-	if vaultCred == nil || vaultCred.Uid != 1002 || vaultCred.Gid != 1002 || vaultCred.Groups == nil || len(vaultCred.Groups) != 0 {
-		t.Fatalf("vault credential = %+v", vaultCred)
-	}
-	gwCred := u.Credential(u.Gateway)
-	if gwCred == nil || gwCred.Uid != 1001 || gwCred.Gid != 1001 || len(gwCred.Groups) != 1 || gwCred.Groups[0] != 1000 {
-		t.Fatalf("gateway credential = %+v", gwCred)
-	}
+	requireCred(t, "bearbot", u.Credential(u.Bearbot), 1000, 1000)
+	requireCred(t, "vault", u.Credential(u.Vault), 1002, 1002)
+	requireCred(t, "gateway", u.Credential(u.Gateway), 1001, 1001, 1000)
 
-	bad := []struct {
+	for _, c := range []struct {
 		name string
 		mod  func(*layout.Users)
 	}{
@@ -641,8 +631,7 @@ func TestVaultUsers(t *testing.T) {
 		{"vault supplementary bearbot group", func(u *layout.Users) { u.Vault.Groups = []uint32{1000} }},
 		{"bearbot primary vault group", func(u *layout.Users) { u.Bearbot.GID = 1002 }},
 		{"bearbot supplementary vault group", func(u *layout.Users) { u.Bearbot.Groups = []uint32{1002} }},
-	}
-	for _, c := range bad {
+	} {
 		clone := *u
 		c.mod(&clone)
 		if err := clone.ValidateVault(); err == nil {
@@ -659,25 +648,11 @@ func TestUIUsers(t *testing.T) {
 	if err := rootless.ValidateUI(); err != nil {
 		t.Fatalf("rootless ValidateUI: %v", err)
 	}
-	u := &layout.Users{
-		Root:         layout.User{Name: "root"},
-		Bearbot:      layout.User{Name: "bearbot", UID: 1000, GID: 1000},
-		Gateway:      layout.User{Name: "bearbot-gw", UID: 1001, GID: 1001, Groups: []uint32{1000}},
-		Vault:        layout.User{Name: "bearbot-vault", UID: 1002, GID: 1002},
-		VaultExists:  true,
-		UI:           layout.User{Name: "bearbot-ui", UID: 1003, GID: 1003},
-		UIExists:     true,
-		BearbotGroup: 1000,
-		VaultGroup:   1002,
-		UIGroup:      1003,
-	}
+	u := sampleUsers()
 	if err := u.ValidateUI(); err != nil {
 		t.Fatalf("ValidateUI: %v", err)
 	}
-	cred := u.Credential(u.UI)
-	if cred == nil || cred.Uid != 1003 || cred.Gid != 1003 || cred.Groups == nil || len(cred.Groups) != 0 {
-		t.Fatalf("ui credential = %+v", cred)
-	}
+	requireCred(t, "ui", u.Credential(u.UI), 1003, 1003)
 	for _, tc := range []struct {
 		name string
 		mod  func(*layout.Users)
@@ -696,7 +671,7 @@ func TestUIUsers(t *testing.T) {
 
 func TestPythonRebuildRejectsUnsafePyvenvCfg(t *testing.T) {
 	ctx := context.Background()
-	setup := func(t *testing.T) (*testenv.Env, *layout.Users, string) {
+	runCase := func(t *testing.T, prep func(t *testing.T, e *testenv.Env, cfgPath string)) {
 		t.Helper()
 		e := testenv.New(t)
 		u := e.Users(t)
@@ -708,29 +683,7 @@ func TestPythonRebuildRejectsUnsafePyvenvCfg(t *testing.T) {
 		}
 		cfgPath := filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg")
 		_ = os.Remove(cfgPath)
-		return e, u, cfgPath
-	}
-
-	t.Run("symlink", func(t *testing.T) {
-		e, u, cfgPath := setup(t)
-		target := filepath.Join(e.Root, "secret.txt")
-		if err := os.WriteFile(target, []byte("version_info = 3.14.10\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, cfgPath); err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
-			t.Fatal("符号链接 pyvenv.cfg 应报错")
-		}
-	})
-
-	t.Run("fifo", func(t *testing.T) {
-		e, u, cfgPath := setup(t)
-		if err := syscall.Mkfifo(cfgPath, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		prep(t, e, cfgPath)
 		done := make(chan error, 1)
 		go func() {
 			var out bytes.Buffer
@@ -739,35 +692,48 @@ func TestPythonRebuildRejectsUnsafePyvenvCfg(t *testing.T) {
 		select {
 		case err := <-done:
 			if err == nil {
-				t.Fatal("FIFO pyvenv.cfg 应报错")
+				t.Fatal("非法 pyvenv.cfg 应报错")
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("FIFO pyvenv.cfg 阻塞了 PythonRebuild")
+			t.Fatal("pyvenv.cfg 阻塞了 PythonRebuild")
 		}
-	})
+	}
 
-	t.Run("oversized", func(t *testing.T) {
-		e, u, cfgPath := setup(t)
-		big := "version_info = 3.14.10\n" + strings.Repeat("a", 1<<20+64)
-		if err := os.WriteFile(cfgPath, []byte(big), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
-			t.Fatal("超长 pyvenv.cfg 应报错")
-		}
-	})
-
-	t.Run("traversal-version", func(t *testing.T) {
-		for _, ver := range []string{"../../../../etc/evil", "3.14/evil", "..", "3.14\\evil"} {
-			e, u, cfgPath := setup(t)
-			if err := os.WriteFile(cfgPath, []byte("version_info = "+ver+"\n"), 0o644); err != nil {
+	cases := []struct {
+		name string
+		prep func(*testing.T, *testenv.Env, string)
+	}{
+		{"symlink", func(t *testing.T, e *testenv.Env, cfgPath string) {
+			target := filepath.Join(e.Root, "secret.txt")
+			if err := os.WriteFile(target, []byte("version_info = 3.14.10\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			var out bytes.Buffer
-			if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil {
-				t.Fatalf("非法版本 %q 应报错", ver)
+			if err := os.Symlink(target, cfgPath); err != nil {
+				t.Fatal(err)
 			}
+		}},
+		{"fifo", func(t *testing.T, _ *testenv.Env, cfgPath string) {
+			if err := syscall.Mkfifo(cfgPath, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"oversized", func(t *testing.T, _ *testenv.Env, cfgPath string) {
+			big := "version_info = 3.14.10\n" + strings.Repeat("a", 1<<20+64)
+			if err := os.WriteFile(cfgPath, []byte(big), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runCase(t, tc.prep) })
+	}
+	t.Run("traversal-version", func(t *testing.T) {
+		for _, ver := range []string{"../../../../etc/evil", "3.14/evil", "..", "3.14\\evil"} {
+			runCase(t, func(t *testing.T, _ *testenv.Env, cfgPath string) {
+				if err := os.WriteFile(cfgPath, []byte("version_info = "+ver+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			})
 		}
 	})
 }

@@ -4,6 +4,7 @@ import { Button, Checkbox, TextField } from "material/react";
 import { apiRequest, formatTime } from "../api/client";
 import type { IncidentRecord, LiveSnapshot } from "../api/types";
 import { useWSTopic } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { iconHtml } from "../components/iconHtml";
@@ -14,6 +15,22 @@ import { parseSessionEvents } from "../components/session/parseSession";
 import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { useJsonlLiveSession } from "../components/session/useJsonlLiveSession";
 import { useNowTick } from "../components/session/useNowTick";
+import { errMsg } from "../hooks/errMsg";
+
+const INCIDENT_MODAL_COPY = {
+  repair: {
+    title: "启动 Recovery 修复",
+    description: "在维护状态下重新运行 recovery 修复；勾选强制修复可在运行中直接中止 Agent 并建立故障。",
+  },
+  resume: {
+    title: "恢复运行",
+    description: "在维护状态下直接恢复运行 Agent；若当前正在修复，将先发送 steer 中断 recovery，待其退出后切换为恢复运行。",
+  },
+  rollback: {
+    title: "回滚快照",
+    description: "将工作区与配置回滚至指定快照（留空则使用默认回滚目标）。",
+  },
+} as const;
 
 interface IncidentDetailResponse {
   incident: IncidentRecord;
@@ -87,7 +104,7 @@ export const IncidentsPage: React.FC = () => {
       setSelectedId((prev) => prev ?? res.incidents?.[0]?.id ?? null);
       setSessionError(null);
     } catch (e) {
-      setSessionError(e instanceof Error ? e.message : String(e));
+      setSessionError(errMsg(e));
     }
   }, [setSessionError]);
 
@@ -136,7 +153,7 @@ export const IncidentsPage: React.FC = () => {
       await loadList();
       if (selectedId) await syncIncremental(true, true);
     } catch (e) {
-      setSessionError(e instanceof Error ? e.message : String(e));
+      setSessionError(errMsg(e));
     } finally {
       setBusy(false);
     }
@@ -167,7 +184,7 @@ export const IncidentsPage: React.FC = () => {
   return (
     <div className="space-y-4">
       {/* Control bar */}
-      <TonalCard tone="low" className="w-full rounded-[24px]!">
+      <TonalCard tone="low" className="w-full">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="text-sm font-semibold text-md-on-surface">故障与恢复控制</div>
           <div className="flex flex-wrap gap-2">
@@ -193,20 +210,12 @@ export const IncidentsPage: React.FC = () => {
         </div>
       </TonalCard>
 
-      {notice && (
-        <div className="whitespace-pre-wrap rounded-2xl bg-md-success-container p-3.5 text-xs text-md-on-success-container">
-          {notice}
-        </div>
-      )}
-      {session.error && (
-        <div className="rounded-2xl bg-md-error-container p-3.5 text-xs text-md-on-error-container">
-          {session.error}
-        </div>
-      )}
+      {notice && <AlertBanner tone="success" className="whitespace-pre-wrap p-3.5">{notice}</AlertBanner>}
+      {session.error && <AlertBanner className="p-3.5">{session.error}</AlertBanner>}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         {/* Left list */}
-        <TonalCard tone="low" className={`${showMobileDetail ? "hidden lg:block" : "block"} w-full rounded-[24px]!`}>
+        <TonalCard tone="low" className={`${showMobileDetail ? "hidden lg:block" : "block"} w-full`}>
           <div className="pb-2.5 text-xs font-semibold text-md-on-surface-variant">
             故障记录（{incidents.length}）
           </div>
@@ -253,14 +262,14 @@ export const IncidentsPage: React.FC = () => {
           )}
 
           {!inc ? (
-            <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <TonalCard tone="low" className="w-full">
               <div className="py-8 text-center text-xs text-md-on-surface-variant">
                 选择左侧故障查看详情与 Recovery Session 回放
               </div>
             </TonalCard>
           ) : (
             <>
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <TonalCard tone="low" className="w-full">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="break-all font-mono text-base font-bold text-md-on-surface">{inc.id}</h3>
                   <StatusBadge value={inc.status} />
@@ -290,7 +299,7 @@ export const IncidentsPage: React.FC = () => {
               </TonalCard>
 
               {(inc.attempts ?? []).length > 0 && (
-                <TonalCard tone="low" className="w-full rounded-[24px]!">
+                <TonalCard tone="low" className="w-full">
                   <h4 className="mb-3 text-sm font-semibold text-md-on-surface">修复尝试记录</h4>
                   <div className="space-y-3">
                     {inc.attempts.map((a) => (
@@ -322,7 +331,7 @@ export const IncidentsPage: React.FC = () => {
                 </TonalCard>
               )}
 
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <TonalCard tone="low" className="w-full">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-sm font-semibold text-md-on-surface">
                     Recovery Session 回放（{detail.events.length} 条）
@@ -355,7 +364,7 @@ export const IncidentsPage: React.FC = () => {
                 </div>
               </TonalCard>
 
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
+              <TonalCard tone="low" className="w-full">
                 <h4 className="mb-3 text-sm font-semibold text-md-on-surface">Recovery 日志</h4>
                 <pre
                   ref={logScroll.scrollRef}
@@ -372,14 +381,8 @@ export const IncidentsPage: React.FC = () => {
 
       <ConfirmModal
         open={modal !== null}
-        title={modal === "repair" ? "启动 Recovery 修复" : modal === "resume" ? "恢复运行" : "回滚快照"}
-        description={
-          modal === "repair"
-            ? "在维护状态下重新运行 recovery 修复；勾选强制修复可在运行中直接中止 Agent 并建立故障。"
-            : modal === "resume"
-              ? "在维护状态下直接恢复运行 Agent；若当前正在修复，将先发送 steer 中断 recovery，待其退出后切换为恢复运行。"
-              : "将工作区与配置回滚至指定快照（留空则使用默认回滚目标）。"
-        }
+        title={modal ? INCIDENT_MODAL_COPY[modal].title : ""}
+        description={modal ? INCIDENT_MODAL_COPY[modal].description : ""}
         danger={modal === "rollback"}
         busy={busy}
         onConfirm={executeAction}

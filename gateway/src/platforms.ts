@@ -42,8 +42,7 @@ export class ConnectLoop {
   }
 
   private async run(attempt: () => Promise<void>): Promise<void> {
-    let delay = FIRST_RETRY_MS;
-    while (!this.stopped) {
+    for (let delay = FIRST_RETRY_MS; !this.stopped; delay = Math.min(delay * 2, MAX_RETRY_MS)) {
       this.status.connecting();
       try {
         await attempt();
@@ -63,7 +62,6 @@ export class ConnectLoop {
         };
       });
       this.wake = null;
-      delay = Math.min(delay * 2, MAX_RETRY_MS);
     }
   }
 
@@ -72,6 +70,53 @@ export class ConnectLoop {
     this.wake?.();
     await this.task;
     await stopReceiving();
+  }
+}
+
+export class ChannelNameCache {
+  readonly names = new Map<string, string>();
+  readonly loads = new Map<string, Promise<string | null>>();
+  private readonly retryAfter = new Map<string, number>();
+
+  get(key: string): string | null {
+    return this.names.get(key) ?? null;
+  }
+
+  clearFailure(key: string): void {
+    this.retryAfter.delete(key);
+  }
+
+  refresh(
+    key: string,
+    load: () => Promise<string | null>,
+    options?: { onMissCooldownMs?: number; onError?: (error: unknown) => number | void },
+  ): Promise<string | null> {
+    const cached = this.names.get(key);
+    if (cached !== undefined) return Promise.resolve(cached);
+    const retryAt = this.retryAfter.get(key);
+    if (retryAt !== undefined && Date.now() < retryAt) return Promise.resolve(null);
+    const existing = this.loads.get(key);
+    if (existing) return existing;
+    const task = (async (): Promise<string | null> => {
+      try {
+        const name = await load();
+        if (name !== null) {
+          this.names.set(key, name);
+          this.retryAfter.delete(key);
+          return name;
+        }
+        if (options?.onMissCooldownMs) this.retryAfter.set(key, Date.now() + options.onMissCooldownMs);
+        return null;
+      } catch (e) {
+        const cooldown = options?.onError?.(e);
+        if (cooldown) this.retryAfter.set(key, Date.now() + cooldown);
+        return null;
+      } finally {
+        this.loads.delete(key);
+      }
+    })();
+    this.loads.set(key, task);
+    return task;
   }
 }
 
@@ -161,9 +206,7 @@ export class GatewayQQAdapter extends QQAdapter {
   private readonly loop: ConnectLoop;
   private readonly gwLogger: PinoLogger;
   private readonly userNames = new Map<string, string | null>();
-  private readonly channelNames = new Map<string, string>();
-  private readonly channelNameLoads = new Map<string, Promise<string | null>>();
-  private readonly channelNameRetryAfter = new Map<string, number>();
+  private readonly channelNameCache = new ChannelNameCache();
   private stopping = false;
 
   constructor(config: QQSocketModeAdapterConfig, markdown: boolean, status: StatusRecorder, logger: PinoLogger) {
@@ -214,31 +257,24 @@ export class GatewayQQAdapter extends QQAdapter {
 
   cachedChannelName(channelId: string): string | null {
     const key = this.channelIdFromThreadId(channelId);
-    const cached = this.channelNames.get(key);
-    if (cached !== undefined) return cached;
+    const cached = this.channelNameCache.get(key);
+    if (cached !== null) return cached;
     try {
       const decoded = this.decodeThreadId(key);
-      if (decoded.type === "c2c") return this.cachedUserName(decoded.userOpenId);
+      return decoded.type === "c2c" ? this.cachedUserName(decoded.userOpenId) : null;
     } catch {
       return null;
     }
-    return null;
   }
 
   clearChannelNameFailure(channelId: string): void {
-    this.channelNameRetryAfter.delete(this.channelIdFromThreadId(channelId));
+    this.channelNameCache.clearFailure(this.channelIdFromThreadId(channelId));
   }
 
   async refreshChannelName(channelId: string): Promise<string | null> {
     const key = this.channelIdFromThreadId(channelId);
     const cached = this.cachedChannelName(key);
-    if (cached !== null) return cached;
-    if (this.stopping) return null;
-    const retryAt = this.channelNameRetryAfter.get(key);
-    if (retryAt !== undefined && Date.now() < retryAt) return null;
-    const existing = this.channelNameLoads.get(key);
-    if (existing) return existing;
-
+    if (cached !== null || this.stopping) return cached;
     let decoded: ReturnType<QQAdapter["decodeThreadId"]>;
     try {
       decoded = this.decodeThreadId(key);
@@ -246,39 +282,25 @@ export class GatewayQQAdapter extends QQAdapter {
       return null;
     }
     if (decoded.type !== "group" && decoded.type !== "c2c") return null;
-
-    const load = (async (): Promise<string | null> => {
-      try {
-        let name: string | null = null;
-        if (decoded.type === "group") {
-          const info = await this.getQQGroupInfo(decoded.groupOpenId);
-          name = info.group_name?.trim() || null;
-        } else {
-          const info = await this.getQQUserInfo(decoded.userOpenId);
-          const candidate = info.username?.trim() || null;
-          if (candidate !== null && candidate !== decoded.userOpenId) {
-            this.rememberUser(decoded.userOpenId, candidate);
-            name = candidate;
-          }
+    return this.channelNameCache.refresh(
+      key,
+      async () => {
+        if (decoded.type === "group") return (await this.getQQGroupInfo(decoded.groupOpenId)).group_name?.trim() || null;
+        const candidate = (await this.getQQUserInfo(decoded.userOpenId)).username?.trim() || null;
+        if (candidate !== null && candidate !== decoded.userOpenId) {
+          this.rememberUser(decoded.userOpenId, candidate);
+          return candidate;
         }
-        if (name !== null) {
-          this.channelNames.set(key, name);
-          this.channelNameRetryAfter.delete(key);
-          return name;
-        }
-        this.channelNameRetryAfter.set(key, Date.now() + QQ_CHANNEL_NAME_RETRY_MS);
         return null;
-      } catch (e) {
-        const cooldown = e instanceof PermissionError || e instanceof ResourceNotFoundError ? QQ_CHANNEL_NAME_DENIED_RETRY_MS : QQ_CHANNEL_NAME_RETRY_MS;
-        this.channelNameRetryAfter.set(key, Date.now() + cooldown);
-        this.gwLogger.warn({ channelId: key, err: errorText(e) }, "qq channel name lookup failed");
-        return null;
-      } finally {
-        this.channelNameLoads.delete(key);
-      }
-    })();
-    this.channelNameLoads.set(key, load);
-    return load;
+      },
+      {
+        onMissCooldownMs: QQ_CHANNEL_NAME_RETRY_MS,
+        onError: (e) => {
+          this.gwLogger.warn({ channelId: key, err: errorText(e) }, "qq channel name lookup failed");
+          return e instanceof PermissionError || e instanceof ResourceNotFoundError ? QQ_CHANNEL_NAME_DENIED_RETRY_MS : QQ_CHANNEL_NAME_RETRY_MS;
+        },
+      },
+    );
   }
 }
 
@@ -302,8 +324,7 @@ const isSlackUserNotFound = (error: unknown): boolean =>
 export class GatewaySlackAdapter extends SlackAdapter {
   readonly status: StatusRecorder;
   private readonly loop: ConnectLoop;
-  private readonly channelNames = new Map<string, string>();
-  private readonly channelNameLoads = new Map<string, Promise<string | null>>();
+  private readonly channelNameCache = new ChannelNameCache();
   private socketClientForStop: SocketModeClient | null = null;
   private lastSlashSec = 0;
   private slashMicro = 0;
@@ -397,36 +418,24 @@ export class GatewaySlackAdapter extends SlackAdapter {
   }
 
   cachedChannelName(channelId: string): string | null {
-    return this.channelNames.get(this.channelKey(channelId)) ?? null;
+    return this.channelNameCache.get(this.channelKey(channelId));
   }
 
-  async refreshChannelName(channelId: string): Promise<string | null> {
+  refreshChannelName(channelId: string): Promise<string | null> {
     const key = this.channelKey(channelId);
-    const cached = this.channelNames.get(key);
-    if (cached !== undefined) return cached;
-    const existing = this.channelNameLoads.get(key);
-    if (existing) return existing;
     const { channel } = this.decodeThreadId(channelId);
-    const load = (async (): Promise<string | null> => {
-      try {
+    return this.channelNameCache.refresh(
+      key,
+      async () => {
         const info = (await this.webClient.conversations.info({ channel })).channel as { name?: string; is_im?: boolean; user?: string } | undefined;
-        const name =
-          info?.is_im === true && info.user !== undefined
-            ? ((await this.getUserStrict(info.user))?.fullName ?? null)
-            : info?.name !== undefined
-              ? `#${info.name}`
-              : null;
-        if (name !== null) this.channelNames.set(key, name);
-        return name;
-      } catch (e) {
-        this.status.recordError(e);
-        return null;
-      } finally {
-        this.channelNameLoads.delete(key);
-      }
-    })();
-    this.channelNameLoads.set(key, load);
-    return load;
+        return info?.is_im === true && info.user !== undefined
+          ? ((await this.getUserStrict(info.user))?.fullName ?? null)
+          : info?.name !== undefined
+            ? `#${info.name}`
+            : null;
+      },
+      { onError: (e) => void this.status.recordError(e) },
+    );
   }
 
   protected override async startSocketMode(): Promise<void> {

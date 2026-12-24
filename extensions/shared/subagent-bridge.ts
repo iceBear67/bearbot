@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { useEventRuntime } from "./runtime-utils.ts";
 
 export interface SubagentRuntimeContext {
   readonly cwd: string;
@@ -126,38 +127,15 @@ export interface SubagentConnectRequest {
   resolve(api: SubagentRuntimeApi): void;
 }
 
-const NOT_LOADED = "bearbot-subagent 未加载或未在 bearbot-workflow 之前注册";
-const NOT_CONNECTED = "bearbot-subagent 尚未连接：需在 session_start 之后使用";
-
-export function useSubagentRuntime(
+export const useSubagentRuntime = (
   pi: ExtensionAPI,
   options: { name: string },
-): { getRuntime(): SubagentRuntimeApi } {
-  if (typeof options?.name !== "string" || options.name.trim() === "") {
-    throw new Error("useSubagentRuntime 需要非空的 name");
-  }
-  const name = options.name;
-  let api: SubagentRuntimeApi | undefined;
-
-  pi.on("session_start", () => {
-    if (api) return;
-    let answered: SubagentRuntimeApi | undefined;
-    const request: SubagentConnectRequest = {
-      apiVersion: 1,
-      name,
-      resolve: (value: SubagentRuntimeApi) => {
-        if (answered === undefined) answered = value;
-      },
-    };
-    pi.events.emit(SUBAGENT_CONNECT_EVENT, request);
-    if (!answered) throw new Error(NOT_LOADED);
-    api = answered;
-  });
-
-  return {
-    getRuntime(): SubagentRuntimeApi {
-      if (!api) throw new Error(NOT_CONNECTED);
-      return api;
+): { getRuntime(): SubagentRuntimeApi } =>
+  useEventRuntime<SubagentRuntimeApi>(pi, SUBAGENT_CONNECT_EVENT, {
+    name: options?.name,
+    helperName: "useSubagentRuntime",
+    required: {
+      notLoaded: "bearbot-subagent 未加载或未在 bearbot-workflow 之前注册",
+      notConnected: "bearbot-subagent 尚未连接：需在 session_start 之后使用",
     },
-  };
-}
+  });

@@ -1,5 +1,6 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { InboundMessage, Role } from "../../../sdk/index.ts";
+import { extractText } from "../../shared/stream-utils.ts";
 import type { WireAttachment, WireMessage } from "./gateway-client.ts";
 
 // Every user-controlled string is escaped; role attributes are written only here.
@@ -217,8 +218,4 @@ export const imageContent = (data: Buffer, mimeType: string): ImageContent =>
 export const userContent = (text: string, images: ImageContent[]): (TextContent | ImageContent)[] =>
   [{ type: "text", text }, ...images];
 
-export const assistantText = (content: readonly { type: string; text?: string }[]): string =>
-  content
-    .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text)
-    .join("");
+export const assistantText = (content: readonly { type: string; text?: string }[]): string => extractText(content);

@@ -1,14 +1,22 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Type } from "typebox";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
+import {
+  checkRecordSchema,
+  isSafeRecordId,
+  listJsonRecords,
+  readJsonRecord,
+  reconcileStaleRecords,
+  safeArtifactRelativePath,
+  writeJsonRecord,
+  writeWorkspaceArtifact,
+} from "../../shared/record-store.ts";
 import type { SubagentBridgeStatus } from "../../shared/subagent-bridge.ts";
 
 /** 工作流运行记录目录（位于 agentDir 下，随 profile 持久化，不进入工作区快照）。 */
 export const WORKFLOW_RUNS_DIR = "workflow-runs";
 /** 工作流产物写入工作区的目录（相对工作区）。 */
 export const WORKFLOW_ARTIFACT_DIR = "workflow-out";
-const RECORD_SUFFIX = ".json";
-const SAFE_ID = /^[A-Za-z0-9._-]{1,100}$/;
 const ARTIFACT_MAX_BYTES = 512 * 1024;
 export const MAX_STORED_LOGS = 200;
 
@@ -83,22 +91,59 @@ export interface WorkflowRecord {
   artifactPath?: string;
 }
 
-export const workflowStatusLabel = (status: string): string => {
-  switch (status) {
-    case "running":
-      return "运行中";
-    case "completed":
-      return "已完成";
-    case "failed":
-      return "失败";
-    case "timed_out":
-      return "超时";
-    case "cancelled":
-      return "已取消";
-    default:
-      return status;
-  }
+const STATUS_LABELS: Record<string, string> = {
+  running: "运行中",
+  completed: "已完成",
+  failed: "失败",
+  timed_out: "超时",
+  cancelled: "已取消",
 };
+
+const WORKFLOW_STATUS_SCHEMA = Type.Union([
+  Type.Literal("running"),
+  Type.Literal("completed"),
+  Type.Literal("failed"),
+  Type.Literal("timed_out"),
+  Type.Literal("cancelled"),
+]);
+
+const SUBAGENT_STATUS_SCHEMA = Type.Union([
+  Type.Literal("running"),
+  Type.Literal("completed"),
+  Type.Literal("failed"),
+  Type.Literal("timed_out"),
+  Type.Literal("stopped"),
+]);
+
+const SubagentRefHeaderSchema = Type.Object({
+  runId: Type.String({ minLength: 1 }),
+  agent: Type.String({ minLength: 1 }),
+  status: SUBAGENT_STATUS_SCHEMA,
+});
+
+const PhaseHeaderSchema = Type.Object({
+  key: Type.String({ minLength: 1 }),
+  name: Type.String({ minLength: 1 }),
+  status: WORKFLOW_STATUS_SCHEMA,
+});
+
+const LogEntryHeaderSchema = Type.Object({
+  message: Type.String(),
+});
+
+const WorkflowHeaderSchema = Type.Object({
+  workflowId: Type.String({ minLength: 1 }),
+  name: Type.String({ minLength: 1 }),
+  script: Type.String(),
+  status: WORKFLOW_STATUS_SCHEMA,
+});
+
+const nonEmpty = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
+const optStr = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const optNum = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
+const numOr = (v: unknown, fallback = 0): number => (typeof v === "number" ? v : fallback);
+
+export const workflowStatusLabel = (status: string): string => STATUS_LABELS[status] ?? status;
 
 export const isResumableWorkflowStatus = (status: WorkflowStatus): boolean =>
   status === "failed" || status === "timed_out" || status === "cancelled";
@@ -107,212 +152,167 @@ export const workflowStoreDir = (agentDir: string, cwd: string): string =>
   agentDir !== "" ? join(agentDir, WORKFLOW_RUNS_DIR) : join(cwd, ".pi", WORKFLOW_RUNS_DIR);
 
 export const workflowRecordPath = (storeDir: string, workflowId: string): string =>
-  join(storeDir, `${workflowId}${RECORD_SUFFIX}`);
+  join(storeDir, `${workflowId}.json`);
 
-export const safeWorkflowId = (id: string): boolean => SAFE_ID.test(id) && !id.includes("..");
+export const safeWorkflowId = isSafeRecordId;
 
-export function workflowArtifactRelativePath(workflowId: string): string {
-  const safe = workflowId.replace(/[^A-Za-z0-9._-]/g, "_") || "unknown";
-  return `${WORKFLOW_ARTIFACT_DIR}/${safe}.md`;
-}
+export const workflowArtifactRelativePath = (workflowId: string): string =>
+  safeArtifactRelativePath(WORKFLOW_ARTIFACT_DIR, workflowId);
 
 function parseSubagentRef(raw: unknown): PhaseSubagentRef | null {
-  if (typeof raw !== "object" || raw === null) return null;
+  if (!checkRecordSchema(SubagentRefHeaderSchema, raw)) return null;
   const v = raw as Record<string, unknown>;
-  if (typeof v.runId !== "string" || v.runId === "" || typeof v.agent !== "string" || v.agent === "") return null;
-  const status = v.status;
-  if (status !== "running" && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "stopped") {
-    return null;
-  }
+  const label = nonEmpty(v.label);
+  const model = nonEmpty(v.model);
+  const artifactPath = nonEmpty(v.artifactPath);
+  const summaryPreview = optStr(v.summaryPreview);
+  const error = optStr(v.error);
+  const endedAt = optNum(v.endedAt);
   return {
-    runId: v.runId,
-    agent: v.agent,
-    ...(typeof v.label === "string" && v.label !== "" ? { label: v.label } : {}),
-    ...(typeof v.model === "string" && v.model !== "" ? { model: v.model } : {}),
-    status,
-    ...(typeof v.artifactPath === "string" && v.artifactPath !== "" ? { artifactPath: v.artifactPath } : {}),
-    ...(typeof v.summaryPreview === "string" ? { summaryPreview: v.summaryPreview } : {}),
-    ...(typeof v.error === "string" ? { error: v.error } : {}),
+    runId: raw.runId,
+    agent: raw.agent,
+    ...(label ? { label } : {}),
+    ...(model ? { model } : {}),
+    status: raw.status,
+    ...(artifactPath ? { artifactPath } : {}),
+    ...(summaryPreview !== undefined ? { summaryPreview } : {}),
+    ...(error !== undefined ? { error } : {}),
     resumable: v.resumable === true,
-    turns: typeof v.turns === "number" ? v.turns : 0,
-    toolCalls: typeof v.toolCalls === "number" ? v.toolCalls : 0,
-    totalTokens: typeof v.totalTokens === "number" ? v.totalTokens : 0,
-    resumeCount: typeof v.resumeCount === "number" ? v.resumeCount : 0,
-    startedAt: typeof v.startedAt === "number" ? v.startedAt : 0,
-    ...(typeof v.endedAt === "number" ? { endedAt: v.endedAt } : {}),
+    turns: numOr(v.turns),
+    toolCalls: numOr(v.toolCalls),
+    totalTokens: numOr(v.totalTokens),
+    resumeCount: numOr(v.resumeCount),
+    startedAt: numOr(v.startedAt),
+    ...(endedAt !== undefined ? { endedAt } : {}),
   };
 }
 
 function parsePhase(raw: unknown): PhaseRecord | null {
-  if (typeof raw !== "object" || raw === null) return null;
+  if (!checkRecordSchema(PhaseHeaderSchema, raw)) return null;
   const v = raw as Record<string, unknown>;
-  if (typeof v.key !== "string" || v.key === "" || typeof v.name !== "string" || v.name === "") return null;
-  const status = v.status;
-  if (status !== "running" && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "cancelled") {
-    return null;
-  }
-  const subagents = Array.isArray(v.subagents)
-    ? v.subagents.map(parseSubagentRef).filter((item): item is PhaseSubagentRef => item !== null)
-    : [];
+  const endedAt = optNum(v.endedAt);
+  const error = optStr(v.error);
   return {
-    key: v.key,
-    name: v.name,
-    index: typeof v.index === "number" ? v.index : 0,
-    status,
-    startedAt: typeof v.startedAt === "number" ? v.startedAt : 0,
-    ...(typeof v.endedAt === "number" ? { endedAt: v.endedAt } : {}),
+    key: raw.key,
+    name: raw.name,
+    index: numOr(v.index),
+    status: raw.status,
+    startedAt: numOr(v.startedAt),
+    ...(endedAt !== undefined ? { endedAt } : {}),
     ...(v.output !== undefined ? { output: v.output } : {}),
-    ...(typeof v.error === "string" ? { error: v.error } : {}),
-    subagents,
+    ...(error !== undefined ? { error } : {}),
+    subagents: Array.isArray(v.subagents) ? v.subagents.map(parseSubagentRef).filter((x): x is PhaseSubagentRef => x !== null) : [],
   };
 }
 
 function parseLogEntry(raw: unknown): WorkflowLogEntry | null {
-  if (typeof raw !== "object" || raw === null) return null;
+  if (!checkRecordSchema(LogEntryHeaderSchema, raw)) return null;
   const v = raw as Record<string, unknown>;
-  if (typeof v.message !== "string") return null;
-  const level = v.level === "warn" || v.level === "error" ? v.level : "info";
+  const phase = nonEmpty(v.phase);
   return {
-    ts: typeof v.ts === "number" ? v.ts : 0,
-    level,
-    ...(typeof v.phase === "string" && v.phase !== "" ? { phase: v.phase } : {}),
-    message: v.message,
+    ts: numOr(v.ts),
+    level: v.level === "warn" || v.level === "error" ? v.level : "info",
+    ...(phase ? { phase } : {}),
+    message: raw.message,
   };
 }
 
 function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
-  if (typeof raw !== "object" || raw === null) return null;
+  if (!checkRecordSchema(WorkflowHeaderSchema, raw) || !safeWorkflowId(raw.workflowId)) return null;
   const v = raw as Record<string, unknown>;
-  if (typeof v.workflowId !== "string" || !safeWorkflowId(v.workflowId)) return null;
-  if (typeof v.name !== "string" || v.name === "" || typeof v.script !== "string") return null;
-  const status = v.status;
-  if (status !== "running" && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "cancelled") {
-    return null;
-  }
-  const phases = Array.isArray(v.phases)
-    ? v.phases.map(parsePhase).filter((item): item is PhaseRecord => item !== null)
-    : [];
-  const logs = Array.isArray(v.logs)
-    ? v.logs.map(parseLogEntry).filter((item): item is WorkflowLogEntry => item !== null).slice(-MAX_STORED_LOGS)
-    : [];
+  const model = nonEmpty(v.model);
+  const endedAt = optNum(v.endedAt);
+  const error = optStr(v.error);
+  const artifactPath = optStr(v.artifactPath);
   return {
-    workflowId: v.workflowId,
-    name: v.name,
-    origin: typeof v.origin === "string" ? v.origin : "",
+    workflowId: raw.workflowId,
+    name: raw.name,
+    origin: optStr(v.origin) ?? "",
     role: v.role === "admin" || v.role === "member" ? v.role : "member",
-    cwd: typeof v.cwd === "string" ? v.cwd : "",
-    script: v.script,
+    cwd: optStr(v.cwd) ?? "",
+    script: raw.script,
     ...(v.input !== undefined ? { input: v.input } : {}),
-    ...(typeof v.model === "string" && v.model !== "" ? { model: v.model } : {}),
-    status,
-    startedAt: typeof v.startedAt === "number" ? v.startedAt : 0,
-    updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : 0,
-    ...(typeof v.endedAt === "number" ? { endedAt: v.endedAt } : {}),
-    timeoutMs: typeof v.timeoutMs === "number" ? v.timeoutMs : 18_000_000,
-    maxSubagents: typeof v.maxSubagents === "number" ? v.maxSubagents : 32,
-    maxConcurrency: typeof v.maxConcurrency === "number" ? v.maxConcurrency : 4,
-    resumeCount: typeof v.resumeCount === "number" ? v.resumeCount : 0,
-    subagentCount: typeof v.subagentCount === "number" ? v.subagentCount : 0,
-    turns: typeof v.turns === "number" ? v.turns : 0,
-    toolCalls: typeof v.toolCalls === "number" ? v.toolCalls : 0,
-    totalTokens: typeof v.totalTokens === "number" ? v.totalTokens : 0,
-    phases,
-    logs,
+    ...(model ? { model } : {}),
+    status: raw.status,
+    startedAt: numOr(v.startedAt),
+    updatedAt: numOr(v.updatedAt),
+    ...(endedAt !== undefined ? { endedAt } : {}),
+    timeoutMs: numOr(v.timeoutMs, 18_000_000),
+    maxSubagents: numOr(v.maxSubagents, 32),
+    maxConcurrency: numOr(v.maxConcurrency, 4),
+    resumeCount: numOr(v.resumeCount),
+    subagentCount: numOr(v.subagentCount),
+    turns: numOr(v.turns),
+    toolCalls: numOr(v.toolCalls),
+    totalTokens: numOr(v.totalTokens),
+    phases: Array.isArray(v.phases) ? v.phases.map(parsePhase).filter((x): x is PhaseRecord => x !== null) : [],
+    logs: Array.isArray(v.logs) ? v.logs.map(parseLogEntry).filter((x): x is WorkflowLogEntry => x !== null).slice(-MAX_STORED_LOGS) : [],
     ...(v.result !== undefined ? { result: v.result } : {}),
-    ...(typeof v.error === "string" ? { error: v.error } : {}),
-    ...(typeof v.artifactPath === "string" ? { artifactPath: v.artifactPath } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(artifactPath !== undefined ? { artifactPath } : {}),
   };
 }
 
-export function readWorkflowRecord(storeDir: string, workflowId: string): WorkflowRecord | null {
-  if (!safeWorkflowId(workflowId)) return null;
-  try {
-    const text = readFileSync(workflowRecordPath(storeDir, workflowId), "utf8");
-    return parseWorkflowRecord(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
+export const readWorkflowRecord = (storeDir: string, workflowId: string): WorkflowRecord | null =>
+  safeWorkflowId(workflowId) ? readJsonRecord(workflowRecordPath(storeDir, workflowId), parseWorkflowRecord) : null;
 
-export function writeWorkflowRecord(storeDir: string, record: WorkflowRecord): void {
+export const writeWorkflowRecord = (storeDir: string, record: WorkflowRecord): void => {
   if (!safeWorkflowId(record.workflowId)) throw new Error(`非法 workflowId：${record.workflowId}`);
-  mkdirSync(storeDir, { recursive: true, mode: 0o700 });
-  const target = workflowRecordPath(storeDir, record.workflowId);
-  const temp = `${target}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temp, target);
-  } catch (error) {
-    try { rmSync(temp, { force: true }); } catch { /* 清理失败不影响原始错误 */ }
-    throw error;
-  }
-}
+  writeJsonRecord(workflowRecordPath(storeDir, record.workflowId), record);
+};
 
-export function listWorkflowRecords(storeDir: string): WorkflowRecord[] {
-  if (!existsSync(storeDir)) return [];
-  let names: string[];
-  try {
-    names = readdirSync(storeDir);
-  } catch {
-    return [];
-  }
-  const records: WorkflowRecord[] = [];
-  for (const name of names) {
-    if (!name.endsWith(RECORD_SUFFIX)) continue;
-    const id = name.slice(0, -RECORD_SUFFIX.length);
-    const rec = readWorkflowRecord(storeDir, id);
-    if (rec) records.push(rec);
-  }
-  return records.sort((a, b) => b.updatedAt - a.updatedAt);
-}
+export const listWorkflowRecords = (storeDir: string): WorkflowRecord[] =>
+  listJsonRecords(storeDir, ".json", (id) => readWorkflowRecord(storeDir, id), (r) => r.updatedAt);
 
-export function staleCancelledWorkflow(record: WorkflowRecord, now: number = Date.now()): WorkflowRecord {
-  const phases: PhaseRecord[] = record.phases.map((phase) =>
-    phase.status === "running"
-      ? {
-          ...phase,
-          status: "cancelled",
-          endedAt: now,
-          error: "工作流在会话重启时中断，可用 workflow_resume 从已完成阶段继续",
-          subagents: phase.subagents.map((sa) =>
-            sa.status === "running" ? { ...sa, status: "stopped", endedAt: now, resumable: true } : sa,
-          ),
-        }
-      : phase,
-  );
+const STALE_REASON = "工作流在会话重启时中断，可用 workflow_resume 从已完成阶段继续";
+
+export function staleCancelledWorkflow(record: WorkflowRecord, now = Date.now()): WorkflowRecord {
   return {
     ...record,
     status: "cancelled",
     endedAt: now,
     updatedAt: now,
-    error: "工作流在会话重启时中断，可用 workflow_resume 从已完成阶段继续",
-    phases,
+    error: STALE_REASON,
+    phases: record.phases.map((phase) =>
+      phase.status === "running"
+        ? {
+            ...phase,
+            status: "cancelled",
+            endedAt: now,
+            error: STALE_REASON,
+            subagents: phase.subagents.map((sa) =>
+              sa.status === "running" ? { ...sa, status: "stopped", endedAt: now, resumable: true } : sa,
+            ),
+          }
+        : phase,
+    ),
   };
 }
 
-export function reconcileStaleWorkflows(storeDir: string, activeIds: ReadonlySet<string>): WorkflowRecord[] {
-  const reconciled: WorkflowRecord[] = [];
-  for (const record of listWorkflowRecords(storeDir)) {
-    if (record.status !== "running" || activeIds.has(record.workflowId)) continue;
-    const updated = staleCancelledWorkflow(record);
-    try {
-      writeWorkflowRecord(storeDir, updated);
-      reconciled.push(updated);
-    } catch {
-      // 元数据写入失败不阻断主会话启动。
-    }
-  }
-  return reconciled;
-}
+export const reconcileStaleWorkflows = (storeDir: string, activeIds: ReadonlySet<string>): WorkflowRecord[] =>
+  reconcileStaleRecords(
+    listWorkflowRecords(storeDir),
+    (r) => r.status === "running" && !activeIds.has(r.workflowId),
+    (r) => staleCancelledWorkflow(r),
+    (r) => writeWorkflowRecord(storeDir, r),
+  );
 
 export function collectWorkflowRunIds(record: WorkflowRecord): string[] {
   const ids = new Set<string>();
   for (const phase of record.phases) {
-    for (const sa of phase.subagents) {
-      if (sa.runId) ids.add(sa.runId);
-    }
+    for (const sa of phase.subagents) if (sa.runId) ids.add(sa.runId);
   }
   return [...ids];
+}
+
+export function formatPhaseSubagentLine(sa: PhaseSubagentRef, includeStats: boolean): string {
+  const label = sa.label ? ` [${sa.label}]` : "";
+  const modelPart = sa.model ? `，模型：${sa.model}` : "";
+  const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
+  if (includeStats) {
+    return `- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${modelPart}${artifact}）`;
+  }
+  return `  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${modelPart}${artifact}`;
 }
 
 function formatJsonBlock(value: unknown, maxBytes: number): string {
@@ -345,53 +345,27 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
     lines.push("（未进入任何阶段）", "");
   } else {
     for (const phase of record.phases) {
-      lines.push(`### ${phase.index + 1}. ${phase.name}（${phase.key}） — ${workflowStatusLabel(phase.status)}`);
-      lines.push("");
+      lines.push(`### ${phase.index + 1}. ${phase.name}（${phase.key}） — ${workflowStatusLabel(phase.status)}`, "");
       if (phase.subagents.length > 0) {
-        lines.push("关联子代理：");
-        for (const sa of phase.subagents) {
-          const label = sa.label ? ` [${sa.label}]` : "";
-          const modelPart = sa.model ? `，模型：${sa.model}` : "";
-          const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
-          lines.push(`- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${modelPart}${artifact}）`);
-        }
-        lines.push("");
+        lines.push("关联子代理：", ...phase.subagents.map((sa) => formatPhaseSubagentLine(sa, true)), "");
       }
-      if (phase.error) {
-        lines.push(`错误：${phase.error}`, "");
-      }
-      if (phase.output !== undefined) {
-        lines.push("阶段产出：", "```json", formatJsonBlock(phase.output, 32 * 1024), "```", "");
-      }
+      if (phase.error) lines.push(`错误：${phase.error}`, "");
+      if (phase.output !== undefined) lines.push("阶段产出：", "```json", formatJsonBlock(phase.output, 32 * 1024), "```", "");
     }
   }
-  if (record.status === "completed") {
-    lines.push("## 最终结果", "", formatJsonBlock(record.result, 128 * 1024), "");
-  } else {
-    lines.push("## 错误", "", record.error ?? "（无）", "");
-  }
+  lines.push(
+    ...(record.status === "completed"
+      ? ["## 最终结果", "", formatJsonBlock(record.result, 128 * 1024), ""]
+      : ["## 错误", "", record.error ?? "（无）", ""]),
+  );
   if (record.logs.length > 0) {
-    lines.push("## 日志", "");
-    for (const entry of record.logs) {
-      const phasePart = entry.phase ? ` [${entry.phase}]` : "";
-      lines.push(`- ${new Date(entry.ts).toISOString()} [${entry.level}]${phasePart} ${entry.message}`);
-    }
-    lines.push("");
+    lines.push("## 日志", "", ...record.logs.map((entry) =>
+      `- ${new Date(entry.ts).toISOString()} [${entry.level}]${entry.phase ? ` [${entry.phase}]` : ""} ${entry.message}`,
+    ), "");
   }
   let content = lines.join("\n");
   if (Buffer.byteLength(content, "utf8") > ARTIFACT_MAX_BYTES) {
     content = `${truncateTail(content, { maxBytes: ARTIFACT_MAX_BYTES }).content}\n（工作流报告过长，已截断）\n`;
   }
-  const target = join(workspaceDir, rel);
-  const temp = `${target}.${process.pid}.tmp`;
-  try {
-    mkdirSync(join(workspaceDir, WORKFLOW_ARTIFACT_DIR), { recursive: true });
-    writeFileSync(temp, content, { encoding: "utf8", mode: 0o644 });
-    renameSync(temp, target);
-    try { chmodSync(target, 0o644); } catch { /* 权限调整失败不影响内容 */ }
-    return rel;
-  } catch {
-    try { rmSync(temp, { force: true }); } catch { /* ignore */ }
-    return null;
-  }
+  return writeWorkspaceArtifact(workspaceDir, rel, content);
 }

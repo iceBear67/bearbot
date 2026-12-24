@@ -70,21 +70,3 @@ func (h *Hub) Publish(topic string, data any) {
 	}
 	h.mu.Unlock()
 }
-
-func (h *Hub) PublishRaw(topic string, raw json.RawMessage) {
-	ev := Event{
-		Topic: topic,
-		TS:    time.Now().UnixMilli(),
-		Data:  raw,
-	}
-	h.mu.Lock()
-	for sub := range h.subs {
-		select {
-		case sub.ch <- ev:
-		default:
-			sub.close()
-			delete(h.subs, sub)
-		}
-	}
-	h.mu.Unlock()
-}

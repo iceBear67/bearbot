@@ -1,4 +1,4 @@
-package incident
+package agent
 
 import (
 	"encoding/json"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"bearbot/daemon/internal/check"
+	"bearbot/daemon/internal/fsutil"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/state"
@@ -66,7 +67,7 @@ type Resolution struct {
 	Detail  string `json:"detail"`
 }
 
-type Record struct {
+type IncidentRecord struct {
 	ID                string           `json:"id"`
 	CreatedAt         time.Time        `json:"createdAt"`
 	Trigger           string           `json:"trigger"`
@@ -87,83 +88,59 @@ type Record struct {
 	ClosedAt          *time.Time       `json:"closedAt"`
 }
 
-var idPattern = regexp.MustCompile(`^inc-[0-9]{14}$`)
+var incidentIDPattern = regexp.MustCompile(`^inc-[0-9]{14}$`)
 
-func ValidID(id string) bool { return idPattern.MatchString(id) }
+func ValidIncidentID(id string) bool { return incidentIDPattern.MatchString(id) }
 
-func recordPath(p layout.Paths, id string) string {
+func incidentRecordPath(p layout.Paths, id string) string {
 	return filepath.Join(p.IncidentDir(id), "incident.json")
 }
 
-func Load(p layout.Paths, id string) (*Record, error) {
-	if !ValidID(id) {
+func LoadIncident(p layout.Paths, id string) (*IncidentRecord, error) {
+	if !ValidIncidentID(id) {
 		return nil, fmt.Errorf("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
 	}
-	data, err := os.ReadFile(recordPath(p, id))
+	data, err := os.ReadFile(incidentRecordPath(p, id))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("故障 %s 不存在", id)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取故障记录 %s 失败：%w", id, err)
 	}
-	var rec Record
+	var rec IncidentRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, fmt.Errorf("无法解析 %s：%w", recordPath(p, id), err)
+		return nil, fmt.Errorf("无法解析 %s：%w", incidentRecordPath(p, id), err)
 	}
 	return &rec, nil
 }
 
-func (r *Record) Save(p layout.Paths) error {
+func writeIncidentFile(path string, data []byte) error {
+	if err := fsutil.WriteFileAtomic(path, data, fsutil.AtomicOptions{Mode: 0o644}); err != nil {
+		return fmt.Errorf("写入 %s 失败：%w", path, err)
+	}
+	return nil
+}
+
+func (r *IncidentRecord) Save(p layout.Paths) error {
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := writeFile(recordPath(p, r.ID), append(data, '\n')); err != nil {
+	if err := writeIncidentFile(incidentRecordPath(p, r.ID), append(data, '\n')); err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(p.IncidentDir(r.ID), "report.md"), []byte(r.ReportMarkdown()))
+	return writeIncidentFile(filepath.Join(p.IncidentDir(r.ID), "report.md"), []byte(r.ReportMarkdown()))
 }
 
-func writeFile(path string, data []byte) (retErr error) {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	tmp, closed := f.Name(), false
-	defer func() {
-		if retErr != nil {
-			if !closed {
-				f.Close()
-			}
-			os.Remove(tmp)
-			retErr = fmt.Errorf("写入 %s 失败：%w", path, retErr)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Chmod(0o644); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	closed = true
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func (r *Record) SaveAttempt(p layout.Paths, a Attempt) error {
+func (r *IncidentRecord) SaveAttempt(p layout.Paths, a Attempt) error {
 	dir := filepath.Join(p.IncidentDir(r.ID), "attempts")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(dir, fmt.Sprintf("%d.md", a.N)), []byte(a.Markdown(r.ID)))
+	return writeIncidentFile(filepath.Join(dir, fmt.Sprintf("%d.md", a.N)), []byte(a.Markdown(r.ID)))
 }
 
-func (r *Record) setAttempt(a Attempt) {
+func (r *IncidentRecord) setAttempt(a Attempt) {
 	if existing := r.attempt(a.N); existing != nil {
 		*existing = a
 		return
@@ -171,7 +148,7 @@ func (r *Record) setAttempt(a Attempt) {
 	r.Attempts = append(r.Attempts, a)
 }
 
-func (r *Record) attempt(n int) *Attempt {
+func (r *IncidentRecord) attempt(n int) *Attempt {
 	for i := range r.Attempts {
 		if r.Attempts[i].N == n {
 			return &r.Attempts[i]
@@ -180,12 +157,12 @@ func (r *Record) attempt(n int) *Attempt {
 	return nil
 }
 
-var statusTexts = map[string]string{
+var incidentStatusTexts = map[string]string{
 	StatusRepairing: "修复中", StatusResuming: "恢复中", StatusProbation: "观察期", StatusMaintenance: "维护状态", StatusClosed: "已关闭",
 }
 
-func StatusText(s string) string {
-	if t, ok := statusTexts[s]; ok {
+func IncidentStatusText(s string) string {
+	if t, ok := incidentStatusTexts[s]; ok {
 		return t
 	}
 	return s
@@ -268,9 +245,9 @@ func (a Attempt) verificationText() string {
 	return b.String()
 }
 
-func (r *Record) ReportMarkdown() string {
+func (r *IncidentRecord) ReportMarkdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 故障 %s\n\n- 状态：%s\n- 建立时间：%s\n", r.ID, StatusText(r.Status), r.CreatedAt.Local().Format(time.DateTime))
+	fmt.Fprintf(&b, "# 故障 %s\n\n- 状态：%s\n- 建立时间：%s\n", r.ID, IncidentStatusText(r.Status), r.CreatedAt.Local().Format(time.DateTime))
 	if r.ClosedAt != nil {
 		fmt.Fprintf(&b, "- 关闭时间：%s\n", r.ClosedAt.Local().Format(time.DateTime))
 	}
@@ -346,24 +323,24 @@ func checkProblems(rep *check.Report) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func List(p layout.Paths) ([]*Record, error) {
+func ListIncidents(p layout.Paths) ([]*IncidentRecord, error) {
 	entries, err := os.ReadDir(p.IncidentsDir)
 	if err != nil {
 		return nil, fmt.Errorf("读取 %s 失败：%w", p.IncidentsDir, err)
 	}
 	var ids []string
 	for _, e := range entries {
-		if e.IsDir() && ValidID(e.Name()) {
+		if e.IsDir() && ValidIncidentID(e.Name()) {
 			ids = append(ids, e.Name())
 		}
 	}
 	if len(ids) == 0 {
-		return []*Record{}, nil
+		return []*IncidentRecord{}, nil
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
-	out := make([]*Record, 0, len(ids))
+	out := make([]*IncidentRecord, 0, len(ids))
 	for _, id := range ids {
-		rec, err := Load(p, id)
+		rec, err := LoadIncident(p, id)
 		if err != nil {
 			return nil, err
 		}
@@ -372,35 +349,24 @@ func List(p layout.Paths) ([]*Record, error) {
 	return out, nil
 }
 
-func ListText(p layout.Paths) (string, error) {
-	entries, err := os.ReadDir(p.IncidentsDir)
+func ListIncidentsText(p layout.Paths) (string, error) {
+	recs, err := ListIncidents(p)
 	if err != nil {
-		return "", fmt.Errorf("读取 %s 失败：%w", p.IncidentsDir, err)
+		return "", err
 	}
-	var ids []string
-	for _, e := range entries {
-		if e.IsDir() && ValidID(e.Name()) {
-			ids = append(ids, e.Name())
-		}
-	}
-	if len(ids) == 0 {
+	if len(recs) == 0 {
 		return "还没有故障记录\n", nil
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
 	var b strings.Builder
-	fmt.Fprintf(&b, "故障记录（共 %d 条，最新的在前）：\n", len(ids))
-	for _, id := range ids {
-		rec, err := Load(p, id)
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&b, "  %s  %s  %s  %s  修复 %d 次  %s\n", rec.ID, rec.CreatedAt.Local().Format(time.DateTime), rec.Trigger, StatusText(rec.Status), len(rec.Attempts), resolutionText(rec.Resolution))
+	fmt.Fprintf(&b, "故障记录（共 %d 条，最新的在前）：\n", len(recs))
+	for _, rec := range recs {
+		fmt.Fprintf(&b, "  %s  %s  %s  %s  修复 %d 次  %s\n", rec.ID, rec.CreatedAt.Local().Format(time.DateTime), rec.Trigger, IncidentStatusText(rec.Status), len(rec.Attempts), resolutionText(rec.Resolution))
 	}
 	return b.String(), nil
 }
 
-func ShowText(p layout.Paths, id string) (string, error) {
-	rec, err := Load(p, id)
+func ShowIncidentText(p layout.Paths, id string) (string, error) {
+	rec, err := LoadIncident(p, id)
 	if err != nil {
 		return "", err
 	}
@@ -410,6 +376,6 @@ func ShowText(p layout.Paths, id string) (string, error) {
 		fmt.Fprintf(&b, "\n## rpc 事件最后 %d 条\n\n```\n%s\n```\n", len(rec.RPCEvents), strings.Join(rec.RPCEvents, "\n"))
 	}
 	fmt.Fprintf(&b, "\n文件：%s、%s、%s\nrecovery 日志：%s\n",
-		recordPath(p, id), filepath.Join(p.IncidentDir(id), "report.md"), filepath.Join(p.IncidentDir(id), "attempts"), p.RecoveryLog(id))
+		incidentRecordPath(p, id), filepath.Join(p.IncidentDir(id), "report.md"), filepath.Join(p.IncidentDir(id), "attempts"), p.RecoveryLog(id))
 	return b.String(), nil
 }

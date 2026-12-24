@@ -8,15 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
-	"golang.org/x/sys/unix"
-	_ "modernc.org/sqlite"
+
+	"bearbot/daemon/internal/sqliteutil"
 )
 
 type PasskeyRecord struct {
@@ -35,84 +33,15 @@ type AuthStore struct {
 }
 
 func OpenAuthStore(path string, rootless bool) (*AuthStore, error) {
-	if path == "" {
-		return nil, errors.New("UI 认证数据库路径为空")
-	}
-	if err := ensurePrivateFile(path, rootless); err != nil {
+	db, err := sqliteutil.Open(path, sqliteutil.Options{
+		Rootless:    rootless,
+		Synchronous: "FULL",
+		Label:       "UI 认证数据库",
+	}, initAuthSchema)
+	if err != nil {
 		return nil, err
 	}
-	params := url.Values{}
-	params.Add("_pragma", "journal_mode(WAL)")
-	params.Add("_pragma", "synchronous(FULL)")
-	params.Add("_pragma", "busy_timeout(5000)")
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: params.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("打开 UI 认证数据库 %s 失败：%w", path, err)
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("连接 UI 认证数据库 %s 失败：%w", path, err)
-	}
-	if err := initAuthSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("初始化 UI 认证数据库表结构失败：%w", err)
-	}
-	_ = hardenCompanions(path, rootless)
 	return &AuthStore{db: db, path: path, rootless: rootless}, nil
-}
-
-func ensurePrivateFile(path string, rootless bool) error {
-	info, err := os.Lstat(path)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s 不是普通文件", path)
-		}
-		if err := os.Chmod(path, 0o600); err != nil {
-			return fmt.Errorf("修改 %s 权限失败：%w", path, err)
-		}
-		if !rootless && os.Geteuid() == 0 {
-			if err := os.Chown(path, 0, 0); err != nil {
-				return fmt.Errorf("修改 %s 属主失败：%w", path, err)
-			}
-		}
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("检查 %s 失败：%w", path, err)
-	}
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return fmt.Errorf("创建 %s 失败：%w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return err
-	}
-	if !rootless && os.Geteuid() == 0 {
-		if err := f.Chown(0, 0); err != nil {
-			f.Close()
-			return err
-		}
-	}
-	return f.Close()
-}
-
-func hardenCompanions(path string, rootless bool) error {
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		info, err := os.Lstat(p)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		_ = os.Chmod(p, 0o600)
-		if !rootless && os.Geteuid() == 0 {
-			_ = os.Chown(p, 0, 0)
-		}
-	}
-	return nil
 }
 
 func initAuthSchema(db *sql.DB) error {
@@ -130,30 +59,23 @@ func initAuthSchema(db *sql.DB) error {
 			last_used_at INTEGER NOT NULL
 		)`,
 	}
-	tx, err := db.Begin()
-	if err != nil {
+	return sqliteutil.WithTx(db, func(tx *sql.Tx) error {
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		var existing []byte
+		err := tx.QueryRow(`SELECT value FROM ui_meta WHERE key = 'user_handle'`).Scan(&existing)
+		if errors.Is(err, sql.ErrNoRows) {
+			handle := make([]byte, 32)
+			if _, err := rand.Read(handle); err != nil {
+				return err
+			}
+			_, err = tx.Exec(`INSERT INTO ui_meta (key, value) VALUES ('user_handle', ?)`, handle)
+		}
 		return err
-	}
-	defer tx.Rollback()
-	for _, stmt := range stmts {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	var existing []byte
-	err = tx.QueryRow(`SELECT value FROM ui_meta WHERE key = 'user_handle'`).Scan(&existing)
-	if errors.Is(err, sql.ErrNoRows) {
-		handle := make([]byte, 32)
-		if _, err := rand.Read(handle); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO ui_meta (key, value) VALUES ('user_handle', ?)`, handle); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 func (s *AuthStore) Close() error {
@@ -164,7 +86,7 @@ func (s *AuthStore) Close() error {
 	}
 	s.closed = true
 	err := s.db.Close()
-	_ = hardenCompanions(s.path, s.rootless)
+	_ = sqliteutil.HardenCompanions(s.path, s.rootless)
 	return err
 }
 
@@ -279,7 +201,7 @@ func (s *AuthStore) AddPasskey(name string, cred webauthn.Credential, now time.T
 			}
 			return nil, fmt.Errorf("保存 Passkey 失败：%w", err)
 		}
-		_ = hardenCompanions(s.path, s.rootless)
+		_ = sqliteutil.HardenCompanions(s.path, s.rootless)
 		return &PasskeyRecord{
 			KeyID:      keyID,
 			Name:       name,

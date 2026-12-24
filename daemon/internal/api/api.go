@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"bearbot/daemon/internal/agent"
@@ -168,4 +169,91 @@ func optLocal(prefix string, s *string) string {
 		return ""
 	}
 	return prefix + isoLocal(s)
+}
+
+func formatProcStatus(running bool, pid *int, startedAt *time.Time) string {
+	if !running {
+		return "未运行"
+	}
+	s := "运行中"
+	if pid != nil {
+		started := ""
+		if startedAt != nil {
+			started = "，启动于 " + localTime(*startedAt)
+		}
+		s += fmt.Sprintf("（PID %d%s）", *pid, started)
+	}
+	return s
+}
+
+func (s *Server) resolveLogTarget(target string, strictFollow bool) (string, *proc.LogWriter, error) {
+	switch {
+	case target == "daemon":
+		return s.Paths.DaemonLog, s.DaemonLog, nil
+	case target == "gateway":
+		return s.Paths.GatewayLog, s.Gateway.Log(), nil
+	case target == "agent":
+		return s.Paths.AgentStderrLog, s.Sup.StderrLog(), nil
+	case target == "vault":
+		if s.Vault == nil || !s.Vault.Enabled() {
+			return "", nil, badRequest("凭据库未启用")
+		}
+		path, writer := s.Paths.VaultLog, s.Vault.Log()
+		if path == "" {
+			return "", nil, badRequest("凭据库日志路径未配置")
+		}
+		if strictFollow && writer == nil {
+			return "", nil, badRequest("凭据库日志写入器不可用，无法跟随新日志")
+		}
+		return path, writer, nil
+	case target == "ui":
+		if s.UIRuntime == nil || !s.UIRuntime.Enabled() {
+			return "", nil, badRequest("Web UI 未启用")
+		}
+		path, writer := s.Paths.UILog, s.UIRuntime.Log()
+		if path == "" {
+			return "", nil, badRequest("Web UI 日志路径未配置")
+		}
+		if strictFollow && writer == nil {
+			return "", nil, badRequest("Web UI 日志写入器不可用，无法跟随新日志")
+		}
+		return path, writer, nil
+	case strings.HasPrefix(target, "recovery:"):
+		id := strings.TrimPrefix(target, "recovery:")
+		if !agent.ValidIncidentID(id) {
+			return "", nil, badRequest("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
+		}
+		return s.Paths.RecoveryLog(id), s.Sup.RecoveryLog(id), nil
+	default:
+		return "", nil, badRequest("日志必须是 daemon、gateway、agent、vault、ui 或 recovery:<故障id>，收到 %q", target)
+	}
+}
+
+func openLogTail(path string, writer *proc.LogWriter, n int, follow, noTail bool) ([]string, *proc.Subscription, error) {
+	if follow && writer != nil {
+		if noTail {
+			return nil, writer.Subscribe(), nil
+		}
+		return writer.SubscribeTail(n)
+	}
+	if follow && noTail {
+		return nil, nil, badRequest("日志目标当前没有活动的写入源，无法跟随实时日志")
+	}
+	lines, err := proc.TailFile(path, n)
+	return lines, nil, err
+}
+
+func followLogStream(ctx context.Context, out *stream, sub *proc.Subscription) error {
+	for {
+		line, err := sub.Next(ctx)
+		if err != nil {
+			if errors.Is(err, proc.ErrSubscriptionClosed) {
+				return nil
+			}
+			return err
+		}
+		if out.line(line); out.err != nil {
+			return out.err
+		}
+	}
 }

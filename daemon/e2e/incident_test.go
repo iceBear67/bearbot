@@ -84,9 +84,7 @@ func TestStartFailureMaintenanceResumeRollback(t *testing.T) {
 		c.OnEnter = []string{enter}
 		c.OnExit = []string{exit}
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 
 	b.ext("boom.ts", factoryThrowExtension)
 	out, stderr, code := b.cli("restart")
@@ -241,9 +239,7 @@ func TestForceRepair(t *testing.T) {
 		turnModelProfile(t, e)
 		c.DrainTimeout = "120s"
 	})
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	rpcLog := b.env.Paths.AgentRPCEventsLog
 	starts := func() int { return b.countLines(rpcLog, `"type":"agent_start"`) }
 	marker := filepath.Join(b.env.Paths.WorkspaceDir, ".queued")
@@ -329,9 +325,7 @@ export default function (pi: ExtensionAPI) {
 func TestIncidentStopWhileWaitingForLock(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	b.ext("slow.ts", slowFactoryExtension)
 	checks := b.checkDirs()
 	b.callAsync("POST", "/v1/check", map[string]any{})

@@ -128,19 +128,15 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 		}
 	}
 
-	none, err := NormalizePlacements(nil)
+	none, flags, err := parsePlacements(nil)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("empty placements = %v, %v", none, err)
-	}
-	flags, err := compilePlacements(none)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if !flags.allowsHeaderName("X-Anything") || !flags.allowsQueryName("anything") || !flags.allowsBasic() || !flags.allowsBearer() || !flags.allowsPath() || !flags.allowsBody() {
 		t.Fatal("empty placements must allow every supported location")
 	}
 
-	headerWildcard, err := compilePlacements([]string{"header:*"})
+	_, headerWildcard, err := parsePlacements([]string{"header:*"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +147,7 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 		t.Fatal("header:* must allow header placement")
 	}
 
-	bearerOnly, err := compilePlacements([]string{"authorization:bearer"})
+	_, bearerOnly, err := parsePlacements([]string{"authorization:bearer"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,11 +155,7 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 		t.Fatal("authorization:bearer flags are wrong")
 	}
 
-	namedList, err := NormalizePlacements([]string{"header:Authorization", "query:Token"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	named, err := compilePlacements(namedList)
+	_, named, err := parsePlacements([]string{"header:Authorization", "query:Token"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +172,7 @@ func TestPlacementsNormalizationAndFlags(t *testing.T) {
 
 func TestSecretHeaderValidation(t *testing.T) {
 	for _, placements := range [][]string{nil, {"header:X-Test"}, {"header:*"}, {"authorization:bearer"}, {"body", "header:Authorization"}} {
-		flags, err := compilePlacements(placements)
+		_, flags, err := parsePlacements(placements)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +186,7 @@ func TestSecretHeaderValidation(t *testing.T) {
 		}
 	}
 	for _, placements := range [][]string{{"body"}, {"query:q"}, {"path"}, {"authorization:basic"}} {
-		flags, err := compilePlacements(placements)
+		_, flags, err := parsePlacements(placements)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  ArrowDown,
   Bot,
   ChevronUp,
   Eye,
@@ -17,9 +16,11 @@ import {
 import { Button, IconButton, Progress, TextField } from "material/react";
 import { apiRequest, formatMs, formatNumber } from "../api/client";
 import type { AgentStatus, LiveSnapshot } from "../api/types";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { iconHtml } from "../components/iconHtml";
+import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
 import { SessionTimeline } from "../components/session/SessionTimeline";
 import { TelemetryDrawer } from "../components/session/TelemetryDrawer";
 import { buildStreamingItems } from "../components/session/liveState";
@@ -27,6 +28,14 @@ import { parseSessionEvents, type SessionImage } from "../components/session/par
 import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { useJsonlLiveSession } from "../components/session/useJsonlLiveSession";
 import { useNowTick } from "../components/session/useNowTick";
+import { errMsg } from "../hooks/errMsg";
+
+const SESSION_MODAL_COPY = {
+  new: { title: "新建主会话", description: "将为 Agent 分配全新的 Session ID 并清空当前上下文。" },
+  abort: { title: "中止当前回合", description: "将向 pi 发送中止请求以停止当前正在执行的回合。" },
+  compact: { title: "压缩当前会话", description: "将压缩历史上下文为摘要以释放上下文窗口。" },
+  restart: { title: "重启 Agent 进程", description: "等待当前回合结束后重启主 Agent 进程。" },
+} as const;
 
 interface SessionResponse {
   status: AgentStatus;
@@ -128,7 +137,7 @@ export const SessionPage: React.FC = () => {
         void session.syncIncremental(true, true);
       }
     } catch (e) {
-      session.setError(e instanceof Error ? e.message : String(e));
+      session.setError(errMsg(e));
     } finally {
       setBusy(false);
     }
@@ -209,28 +218,14 @@ export const SessionPage: React.FC = () => {
         {(actionMsg || session.error) && (
           <div className="space-y-1.5 px-4 pt-2.5">
             {actionMsg && (
-              <div className="flex items-center justify-between gap-2 rounded-2xl bg-md-success-container px-3.5 py-2 text-xs text-md-on-success-container">
-                <span>{actionMsg}</span>
-                <IconButton
-                  variant="standard"
-                  size="xs"
-                  icon={iconHtml(X, 14)}
-                  ariaLabel="关闭提示"
-                  onClick={() => setActionMsg(null)}
-                />
-              </div>
+              <AlertBanner tone="success" className="px-3.5 py-2" dismissLabel="关闭提示" onDismiss={() => setActionMsg(null)}>
+                {actionMsg}
+              </AlertBanner>
             )}
             {session.error && (
-              <div className="flex items-center justify-between gap-2 rounded-2xl bg-md-error-container px-3.5 py-2 text-xs text-md-on-error-container">
-                <span>{session.error}</span>
-                <IconButton
-                  variant="standard"
-                  size="xs"
-                  icon={iconHtml(X, 14)}
-                  ariaLabel="关闭错误"
-                  onClick={() => session.setError(null)}
-                />
-              </div>
+              <AlertBanner className="px-3.5 py-2" dismissLabel="关闭错误" onDismiss={() => session.setError(null)}>
+                {session.error}
+              </AlertBanner>
             )}
           </div>
         )}
@@ -280,18 +275,11 @@ export const SessionPage: React.FC = () => {
             </div>
 
             {/* Floating jump-to-bottom button */}
-            {!scroll.atBottom && (
-              <div className="absolute bottom-20 left-1/2 z-10 -translate-x-1/2">
-                <Button
-                  variant="elevated"
-                  size="xs"
-                  icon={iconHtml(ArrowDown, 15)}
-                  onClick={() => scroll.scrollToBottom("smooth")}
-                >
-                  回到底部
-                </Button>
-              </div>
-            )}
+            <ScrollToBottomButton
+              visible={!scroll.atBottom}
+              bottomClass="bottom-20"
+              onClick={() => scroll.scrollToBottom("smooth")}
+            />
 
             {/* Bottom floating status & turn control capsule bar */}
             <div className="shrink-0 px-3 py-2.5 sm:px-4 sm:py-3">
@@ -398,24 +386,8 @@ export const SessionPage: React.FC = () => {
       {/* Session control confirm modal */}
       <ConfirmModal
         open={modal !== null}
-        title={
-          modal === "new"
-            ? "新建主会话"
-            : modal === "abort"
-              ? "中止当前回合"
-              : modal === "compact"
-                ? "压缩当前会话"
-                : "重启 Agent 进程"
-        }
-        description={
-          modal === "new"
-            ? "将为 Agent 分配全新的 Session ID 并清空当前上下文。"
-            : modal === "abort"
-              ? "将向 pi 发送中止请求以停止当前正在执行的回合。"
-              : modal === "compact"
-                ? "将压缩历史上下文为摘要以释放上下文窗口。"
-                : "等待当前回合结束后重启主 Agent 进程。"
-        }
+        title={modal ? SESSION_MODAL_COPY[modal].title : ""}
+        description={modal ? SESSION_MODAL_COPY[modal].description : ""}
         danger={modal === "abort" || modal === "restart"}
         busy={busy}
         onConfirm={runAction}

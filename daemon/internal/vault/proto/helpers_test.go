@@ -2,17 +2,17 @@ package proto
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -33,25 +33,15 @@ type testPKI struct {
 
 func newTestPKI(t *testing.T) *testPKI {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
+	der, key, err := signECDSACert(&x509.Certificate{
 		Subject:               pkix.Name{CommonName: "test upstream CA"},
 		NotBefore:             now.Add(-time.Hour),
 		NotAfter:              now.Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,17 +56,8 @@ func newTestPKI(t *testing.T) *testPKI {
 
 func (p *testPKI) leaf(t *testing.T, hosts ...string) tls.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
+	der, key, err := signECDSACert(&x509.Certificate{
 		Subject:               pkix.Name{CommonName: hosts[0]},
 		DNSNames:              hosts,
 		NotBefore:             now.Add(-time.Hour),
@@ -84,8 +65,7 @@ func (p *testPKI) leaf(t *testing.T, hosts ...string) tls.Certificate {
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, &key.PublicKey, p.caKey)
+	}, p.caCert, p.caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,92 +78,34 @@ type testUpstream struct {
 	listener net.Listener
 }
 
+func startHTTPServer(t *testing.T, handler http.Handler, tlsCfg *tls.Config) *testUpstream {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveLn := ln
+	if tlsCfg != nil {
+		serveLn = tls.NewListener(ln, tlsCfg)
+	}
+	srv := &http.Server{Handler: handler, TLSConfig: tlsCfg}
+	go func() { _ = srv.Serve(serveLn) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	return &testUpstream{addr: netip.MustParseAddrPort(ln.Addr().String()), server: srv, listener: ln}
+}
+
 func startHTTPUpstream(t *testing.T, handler http.Handler) *testUpstream {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: handler}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
-	ap := ln.Addr().(*net.TCPAddr)
-	addr, err := netip.ParseAddrPort(ap.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &testUpstream{addr: addr, server: srv, listener: ln}
+	return startHTTPServer(t, handler, nil)
 }
 
-func startTLSHTTPUpstream(t *testing.T, pki *testPKI, hosts []string, nextProtos []string, handler http.Handler) *testUpstream {
+func startTLSHTTPUpstream(t *testing.T, pki *testPKI, hosts, nextProtos []string, handler http.Handler) *testUpstream {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert := pki.leaf(t, hosts...)
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: nextProtos}
-	tlsLn := tls.NewListener(ln, tlsCfg)
-	srv := &http.Server{Handler: handler, TLSConfig: tlsCfg}
-	go func() { _ = srv.Serve(tlsLn) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
-	ap := ln.Addr().(*net.TCPAddr)
-	addr, err := netip.ParseAddrPort(ap.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &testUpstream{addr: addr, server: srv, listener: ln}
-}
-
-func newProxyForTest(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string)) (*Server, *x509.CertPool) {
-	srv, roots, _ := newProxyForTestWithCA(t, pki, snap, audit, nil)
-	return srv, roots
-}
-
-func newProxyForTestWithOptions(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string), opts Options) (*Server, *x509.CertPool, *CA) {
-	certPEM, keyPEM, err := GenerateCA()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca, err := ParseCA(certPEM, keyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil {
-		t.Fatal("无法解析代理根 CA PEM")
-	}
-	rootCert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxyRoots := x509.NewCertPool()
-	proxyRoots.AddCert(rootCert)
-	opts.Snapshot = func() *vault.Snapshot { return snap }
-	opts.CA = ca
-	opts.Audit = audit
-	if pki != nil && opts.UpstreamRootCAs == nil {
-		opts.UpstreamRootCAs = pki.roots
-	}
-	srv, err := NewServer(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return srv, proxyRoots, ca
-}
-
-func newProxyForTestWithCA(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string), opts *Options) (*Server, *x509.CertPool, *CA) {
-	var o Options
-	if opts != nil {
-		o = *opts
-	}
-	return newProxyForTestWithOptions(t, pki, snap, audit, o)
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{pki.leaf(t, hosts...)}, NextProtos: nextProtos}
+	return startHTTPServer(t, handler, tlsCfg)
 }
 
 func newProxyWithSnapshotFunc(t *testing.T, pki *testPKI, snapshot func() *vault.Snapshot, audit func(string, string), opts Options) (*Server, *x509.CertPool, *CA) {
@@ -196,16 +118,8 @@ func newProxyWithSnapshotFunc(t *testing.T, pki *testPKI, snapshot func() *vault
 	if err != nil {
 		t.Fatal(err)
 	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil {
-		t.Fatal("无法解析代理根 CA PEM")
-	}
-	rootCert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
 	proxyRoots := x509.NewCertPool()
-	proxyRoots.AddCert(rootCert)
+	proxyRoots.AddCert(ca.Certificate())
 	opts.Snapshot = snapshot
 	opts.CA = ca
 	opts.Audit = audit
@@ -219,14 +133,48 @@ func newProxyWithSnapshotFunc(t *testing.T, pki *testPKI, snapshot func() *vault
 	return srv, proxyRoots, ca
 }
 
-func startRawCaptureUpstream(t *testing.T) (*testUpstream, func() []string) {
+func newProxyForTestWithOptions(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string), opts Options) (*Server, *x509.CertPool, *CA) {
+	t.Helper()
+	return newProxyWithSnapshotFunc(t, pki, func() *vault.Snapshot { return snap }, audit, opts)
+}
+
+func newProxyForTest(t *testing.T, pki *testPKI, snap *vault.Snapshot, audit func(string, string)) (*Server, *x509.CertPool) {
+	t.Helper()
+	srv, roots, _ := newProxyForTestWithOptions(t, pki, snap, audit, Options{})
+	return srv, roots
+}
+
+type testProxyEnv struct {
+	pki       *testPKI
+	srv       *Server
+	roots     *x509.CertPool
+	ca        *CA
+	upstream  *testUpstream
+	proxyAddr string
+}
+
+func newHTTPProxyEnv(t *testing.T, handler http.Handler, creds ...vault.Credential) *testProxyEnv {
+	t.Helper()
+	pki := newTestPKI(t)
+	up := startHTTPUpstream(t, handler)
+	srv, roots, ca := newProxyForTestWithOptions(t, pki, mustSnapshot(t, 1, creds...), nil, Options{})
+	return &testProxyEnv{pki: pki, srv: srv, roots: roots, ca: ca, upstream: up, proxyAddr: startProxyFront(t, srv, up.addr)}
+}
+
+func newTLSProxyEnv(t *testing.T, hosts, nextProtos []string, handler http.Handler, creds ...vault.Credential) *testProxyEnv {
+	t.Helper()
+	pki := newTestPKI(t)
+	up := startTLSHTTPUpstream(t, pki, hosts, nextProtos, handler)
+	srv, roots, ca := newProxyForTestWithOptions(t, pki, mustSnapshot(t, 1, creds...), nil, Options{})
+	return &testProxyEnv{pki: pki, srv: srv, roots: roots, ca: ca, upstream: up, proxyAddr: startProxyFront(t, srv, up.addr)}
+}
+
+func startTCPUpstream(t *testing.T, serve func(net.Conn)) *testUpstream {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	var requests []string
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -235,158 +183,103 @@ func startRawCaptureUpstream(t *testing.T) (*testUpstream, func() []string) {
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				br := bufio.NewReader(conn)
-				var raw []byte
-				cl := 0
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil {
-						return
-					}
-					raw = append(raw, line...)
-					trimmed := strings.TrimRight(line, "\r\n")
-					if trimmed == "" {
-						break
-					}
-					if lower := strings.ToLower(trimmed); strings.HasPrefix(lower, "content-length:") {
-						fmt.Sscanf(strings.TrimSpace(trimmed[len("content-length:"):]), "%d", &cl)
-					}
-				}
-				if cl > 0 {
-					body := make([]byte, cl)
-					if _, err := io.ReadFull(br, body); err != nil {
-						return
-					}
-					raw = append(raw, body...)
-				}
-				mu.Lock()
-				requests = append(requests, string(raw))
-				mu.Unlock()
-				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+				serve(conn)
 			}(c)
 		}
 	}()
 	t.Cleanup(func() { _ = ln.Close() })
-	ap := ln.Addr().(*net.TCPAddr)
-	addr, _ := netip.ParseAddrPort(ap.String())
-	u := &testUpstream{addr: addr, listener: ln}
+	return &testUpstream{addr: netip.MustParseAddrPort(ln.Addr().String()), listener: ln}
+}
+
+func startRawCaptureUpstream(t *testing.T) (*testUpstream, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var requests []string
+	u := startTCPUpstream(t, func(conn net.Conn) {
+		br := bufio.NewReader(conn)
+		var raw []byte
+		cl := 0
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			raw = append(raw, line...)
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				break
+			}
+			if lower := strings.ToLower(trimmed); strings.HasPrefix(lower, "content-length:") {
+				fmt.Sscanf(strings.TrimSpace(trimmed[len("content-length:"):]), "%d", &cl)
+			}
+		}
+		if cl > 0 {
+			body := make([]byte, cl)
+			if _, err := io.ReadFull(br, body); err != nil {
+				return
+			}
+			raw = append(raw, body...)
+		}
+		mu.Lock()
+		requests = append(requests, string(raw))
+		mu.Unlock()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
 	return u, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
-		out := make([]string, len(requests))
-		copy(out, requests)
-		return out
+		return append([]string(nil), requests...)
 	}
 }
 
 func startEchoUpstream(t *testing.T) (*testUpstream, func() []byte) {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var mu sync.Mutex
 	var received []byte
-	go func() {
+	u := startTCPUpstream(t, func(conn net.Conn) {
+		buf := make([]byte, 16*1024)
 		for {
-			c, err := ln.Accept()
+			n, err := conn.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				received = append(received, buf[:n]...)
+				mu.Unlock()
+				if _, werr := conn.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
 			if err != nil {
 				return
 			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				buf := make([]byte, 16*1024)
-				for {
-					n, err := conn.Read(buf)
-					if n > 0 {
-						mu.Lock()
-						received = append(received, buf[:n]...)
-						mu.Unlock()
-						if _, werr := conn.Write(buf[:n]); werr != nil {
-							return
-						}
-					}
-					if err != nil {
-						return
-					}
-				}
-			}(c)
 		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	ap := ln.Addr().(*net.TCPAddr)
-	addr, _ := netip.ParseAddrPort(ap.String())
-	u := &testUpstream{addr: addr, listener: ln}
+	})
 	return u, func() []byte {
 		mu.Lock()
 		defer mu.Unlock()
-		out := make([]byte, len(received))
-		copy(out, received)
-		return out
+		return append([]byte(nil), received...)
 	}
 }
 
 func startTLSEchoUpstream(t *testing.T, cert tls.Certificate, nextProtos []string) (*testUpstream, *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	var handshakes atomic.Int32
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: nextProtos}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				tc := tls.Server(conn, cfg)
-				if err := tc.Handshake(); err != nil {
-					return
-				}
-				handshakes.Add(1)
-				buf := make([]byte, 16*1024)
-				for {
-					n, err := tc.Read(buf)
-					if n > 0 {
-						if _, werr := tc.Write(buf[:n]); werr != nil {
-							return
-						}
-					}
-					if err != nil {
-						return
-					}
-				}
-			}(c)
+	u := startTCPUpstream(t, func(conn net.Conn) {
+		tc := tls.Server(conn, cfg)
+		if err := tc.Handshake(); err != nil {
+			return
 		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	ap := ln.Addr().(*net.TCPAddr)
-	addr, _ := netip.ParseAddrPort(ap.String())
-	return &testUpstream{addr: addr, listener: ln}, &handshakes
+		handshakes.Add(1)
+		_, _ = io.Copy(tc, tc)
+	})
+	return u, &handshakes
 }
 
 func startProxyFront(t *testing.T, srv *Server, dst netip.AddrPort) string {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				_ = srv.ServeConn(context.Background(), conn, dst)
-			}(c)
-		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return ln.Addr().String()
+	return startTCPUpstream(t, func(conn net.Conn) {
+		_ = srv.ServeConn(context.Background(), conn, dst)
+	}).addr.String()
 }
 
 func mustDummy(t *testing.T) string {
@@ -413,8 +306,7 @@ func dialProxyTLS(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, alp
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &tls.Config{ServerName: sni, RootCAs: roots, NextProtos: alpn}
-	conn := tls.Client(raw, cfg)
+	conn := tls.Client(raw, &tls.Config{ServerName: sni, RootCAs: roots, NextProtos: alpn})
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.Handshake(); err != nil {
 		_ = conn.Close()
@@ -455,6 +347,21 @@ func readHTTPResponseRaw(t *testing.T, br *bufio.Reader, method string) (*http.R
 	return resp, body
 }
 
+func sendPlainReq(t *testing.T, proxyAddr, method, rawReq string) (*http.Response, []byte) {
+	t.Helper()
+	conn := dialProxyPlain(t, proxyAddr)
+	writeAllTest(t, conn, []byte(rawReq))
+	return readHTTPResponseRaw(t, bufio.NewReader(conn), method)
+}
+
+func sendTLSReq(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, method, rawReq string) (*http.Response, []byte) {
+	t.Helper()
+	conn := dialProxyTLS(t, proxyAddr, sni, roots, []string{"http/1.1"})
+	defer conn.Close()
+	writeAllTest(t, conn, []byte(rawReq))
+	return readHTTPResponseRaw(t, bufio.NewReader(conn), method)
+}
+
 func newProxyHTTPClient(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, h2 bool) *http.Client {
 	t.Helper()
 	tr := &http.Transport{
@@ -471,6 +378,79 @@ func newProxyHTTPClient(t *testing.T, proxyAddr, sni string, roots *x509.CertPoo
 	}
 	t.Cleanup(tr.CloseIdleConnections)
 	return &http.Client{Transport: tr, Timeout: 10 * time.Second}
+}
+
+func doHTTPReq(t *testing.T, client *http.Client, method, rawURL string, headers map[string]string, body io.Reader) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, rawURL, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, data
+}
+
+func compressData(t *testing.T, kind string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var w io.WriteCloser
+	var err error
+	switch kind {
+	case "gzip":
+		w = gzip.NewWriter(&buf)
+	case "zlib":
+		w = zlib.NewWriter(&buf)
+	case "flate":
+		w, err = flate.NewWriter(&buf, flate.DefaultCompression)
+	default:
+		t.Fatalf("unknown compression kind %q", kind)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func decompressData(t *testing.T, kind string, data []byte) []byte {
+	t.Helper()
+	var r io.ReadCloser
+	var err error
+	switch kind {
+	case "gzip":
+		r, err = gzip.NewReader(bytes.NewReader(data))
+	case "zlib":
+		r, err = zlib.NewReader(bytes.NewReader(data))
+	case "flate":
+		r = flate.NewReader(bytes.NewReader(data))
+	default:
+		t.Fatalf("unknown compression kind %q", kind)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func waitFor(t *testing.T, cond func() bool) {

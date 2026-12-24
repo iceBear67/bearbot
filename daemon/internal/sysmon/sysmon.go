@@ -226,14 +226,10 @@ func readCgroupV2Memory(maxPath, currentPath string, hostTotal uint64) (MemorySt
 	if err != nil {
 		return MemoryStats{}, false
 	}
-	pct := float64(used) / float64(limit) * 100
-	if pct > 100 {
-		pct = 100
-	}
 	return MemoryStats{
 		UsedBytes:  used,
 		TotalBytes: limit,
-		Percent:    round1(pct),
+		Percent:    calcPercent(used, limit),
 		Source:     "cgroup",
 	}, true
 }
@@ -244,9 +240,8 @@ func readProcMeminfo(path string) MemoryStats {
 		return MemoryStats{Source: "host"}
 	}
 	defer f.Close()
-	var totalKB, availKB uint64
+	var totalKB, availKB, freeKB, buffersKB, cachedKB uint64
 	var hasAvail bool
-	var freeKB, buffersKB, cachedKB uint64
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -275,19 +270,11 @@ func readProcMeminfo(path string) MemoryStats {
 		availKB = freeKB + buffersKB + cachedKB
 	}
 	total := totalKB * 1024
-	avail := availKB * 1024
-	var used uint64
-	if total > avail {
-		used = total - avail
-	}
-	var pct float64
-	if total > 0 {
-		pct = float64(used) / float64(total) * 100
-	}
+	used := subFloor(total, availKB*1024)
 	return MemoryStats{
 		UsedBytes:  used,
 		TotalBytes: total,
-		Percent:    round1(pct),
+		Percent:    calcPercent(used, total),
 		Source:     "host",
 	}
 }
@@ -298,44 +285,27 @@ func readDisk(path string) DiskStats {
 		return DiskStats{}
 	}
 	total := st.Blocks * uint64(st.Bsize)
-	free := st.Bavail * uint64(st.Bsize)
-	var used uint64
-	if total > free {
-		used = total - free
-	}
-	var pct float64
-	if total > 0 {
-		pct = float64(used) / float64(total) * 100
-	}
+	used := subFloor(total, st.Bavail*uint64(st.Bsize))
 	return DiskStats{
 		UsedBytes:  used,
 		TotalBytes: total,
-		Percent:    round1(pct),
+		Percent:    calcPercent(used, total),
 	}
 }
 
 func (m *Monitor) readCPU() CPUStats {
 	stats := CPUStats{Cores: runtime.NumCPU()}
-	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
-		fields := strings.Fields(string(data))
-		if len(fields) >= 3 {
-			stats.Load1, _ = strconv.ParseFloat(fields[0], 64)
-			stats.Load5, _ = strconv.ParseFloat(fields[1], 64)
-			stats.Load15, _ = strconv.ParseFloat(fields[2], 64)
-		}
+	if fields := readFields("/proc/loadavg"); len(fields) >= 3 {
+		stats.Load1, _ = strconv.ParseFloat(fields[0], 64)
+		stats.Load5, _ = strconv.ParseFloat(fields[1], 64)
+		stats.Load15, _ = strconv.ParseFloat(fields[2], 64)
 	}
 	if total, idle, ok := readProcStatCPU("/proc/stat"); ok {
 		m.mu.Lock()
 		if m.hasPrevCPU && total > m.prevTotalCPU {
 			dt := total - m.prevTotalCPU
-			di := uint64(0)
-			if idle >= m.prevIdleCPU {
-				di = idle - m.prevIdleCPU
-			}
-			if dt > 0 {
-				busy := float64(dt-min(dt, di)) / float64(dt) * 100
-				stats.UsagePercent = round1(busy)
-			}
+			di := subFloor(idle, m.prevIdleCPU)
+			stats.UsagePercent = calcPercent(subFloor(dt, di), dt)
 		}
 		m.prevTotalCPU = total
 		m.prevIdleCPU = idle
@@ -373,35 +343,43 @@ func readProcStatCPU(path string) (total, idle uint64, ok bool) {
 }
 
 func readUptime() int64 {
-	data, err := os.ReadFile("/proc/uptime")
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(data))
+	fields := readFields("/proc/uptime")
 	if len(fields) == 0 {
 		return 0
 	}
-	sec, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return 0
-	}
+	sec, _ := strconv.ParseFloat(fields[0], 64)
 	return int64(sec)
 }
 
 func readProcessRSS(pid int, pageSize uint64) uint64 {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/statm")
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(data))
+	fields := readFields("/proc/" + strconv.Itoa(pid) + "/statm")
 	if len(fields) < 2 {
 		return 0
 	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	pages, _ := strconv.ParseUint(fields[1], 10, 64)
+	return pages * pageSize
+}
+
+func readFields(path string) []string {
+	data, err := os.ReadFile(path)
 	if err != nil {
+		return nil
+	}
+	return strings.Fields(string(data))
+}
+
+func subFloor(a, b uint64) uint64 {
+	if a > b {
+		return a - b
+	}
+	return 0
+}
+
+func calcPercent(used, total uint64) float64 {
+	if total == 0 {
 		return 0
 	}
-	return pages * pageSize
+	return round1(min(float64(used)/float64(total)*100, 100))
 }
 
 func round1(v float64) float64 {

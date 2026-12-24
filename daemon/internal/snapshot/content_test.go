@@ -146,9 +146,7 @@ func TestGitControlFilesDoNotChangeContent(t *testing.T) {
 	lf := "id $Id$\nnext\n"
 	f.write(t, pi+"extensions/ext/crlf.txt", crlf)
 	f.write(t, pi+"lf.txt", lf)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	got := f.entries(t, InitTag)
 	for _, p := range []string{".gitignore", ".gitattributes", "lf.txt", "extensions/ext/.gitignore", "extensions/ext/.gitattributes", "extensions/ext/index.ts", "extensions/ext/dist/out.js", "extensions/ext/crlf.txt"} {
 		if _, ok := got[pi+p]; !ok {
@@ -177,9 +175,7 @@ func TestGitControlFilesDoNotChangeContent(t *testing.T) {
 
 func TestClonedExtensionStoredFileByFile(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	pkg := pi + "git/github.com/someone/tools"
 	f.write(t, pkg+"/index.ts", "export default function () {}\n")
 	f.write(t, pkg+"/package.json", `{"name": "tools", "version": "1.0.0"}`+"\n")
@@ -279,9 +275,7 @@ func TestLeftOutPaths(t *testing.T) {
 	f.write(t, pi+"worktree/.git", "gitdir: /elsewhere\n")
 	f.write(t, pi+"worktree/main.ts", "main\n")
 	f.write(t, pi+"upper/.GIT/config", "x\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	got := f.entries(t, InitTag)
 	want := []string{pi + "b/node_modules", pi + "c/node_modules", pi + "keep.ts", pi + "logs/keep.txt", pi + "repo/file.ts", pi + "worktree/main.ts"}
 	if keys := sortedKeys(got); strings.Join(keys, "\n") != strings.Join(want, "\n") {
@@ -301,9 +295,7 @@ func TestSymlinksAndExecutableBit(t *testing.T) {
 	f.write(t, pi+"bin/plain.sh", "#!/bin/sh\n")
 	f.symlink(t, "bin/run.sh", pi+"link")
 	f.symlink(t, "/nonexistent/target", pi+"dangling")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	got := f.entries(t, InitTag)
 	if got[pi+"bin/run.sh"].mode != modeExec || got[pi+"bin/plain.sh"].mode != modeFile {
 		t.Fatalf("modes: run.sh %s, plain.sh %s", got[pi+"bin/run.sh"].mode, got[pi+"bin/plain.sh"].mode)
@@ -339,9 +331,7 @@ func TestSpecialFilesAreErrors(t *testing.T) {
 		t.Fatal("这个测试需要以普通用户运行：root 可以读取权限为 0000 的文件")
 	}
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	fifo := f.abs(pi + "extensions/pipe")
 	if err := os.MkdirAll(filepath.Dir(fifo), 0o755); err != nil {
 		t.Fatal(err)
@@ -381,9 +371,7 @@ func TestSpecialFilesAreErrors(t *testing.T) {
 
 func TestSymlinkTargetsAreNeverRead(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	outside := t.TempDir()
 	secrets := map[string]string{"readable.toml": "readable-secret-7c1f\n", "unreadable.toml": "unreadable-secret-9d2e\n", "dir/inner.ts": "dir-secret-3b8a\n"}
 	for name, content := range secrets {
@@ -433,9 +421,7 @@ func TestRestoreNeverWritesThroughSymlinks(t *testing.T) {
 	ext := pi + "extensions/ext"
 	f.write(t, ext+"/index.ts", "index\n")
 	f.write(t, ext+"/lib/util.ts", "util\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	requireEmpty := func(dir string) {
 		t.Helper()
 		if list, err := os.ReadDir(dir); err != nil || len(list) != 0 {
@@ -449,45 +435,33 @@ func TestRestoreNeverWritesThroughSymlinks(t *testing.T) {
 		}
 	}
 
-	outside := t.TempDir()
-	remove(t, f.abs(ext))
-	f.symlink(t, outside, ext)
-	res, err := f.repo.Restore(ctx, InitTag, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireRestored(t, res, ext, ext+"/index.ts", ext+"/lib/util.ts")
-	requireEmpty(outside)
-	requireRealDir(ext)
-	if f.read(t, ext+"/index.ts") != "index\n" || f.read(t, ext+"/lib/util.ts") != "util\n" {
-		t.Fatal("files not restored")
-	}
-
-	remove(t, f.abs(ext))
-	f.symlink(t, outside, ext)
-	res, err = f.repo.Restore(ctx, InitTag, []string{ext + "/lib/util.ts"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireRestored(t, res, ext+"/lib/util.ts")
-	requireEmpty(outside)
-	requireRealDir(ext)
-	if f.read(t, ext+"/lib/util.ts") != "util\n" {
-		t.Fatal("util.ts not restored")
-	}
-
-	outside2 := t.TempDir()
-	remove(t, f.abs("workspace/.pi"))
-	f.symlink(t, outside2, "workspace/.pi")
-	res, err = f.repo.Restore(ctx, InitTag, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireRestored(t, res, "workspace/.pi", ext+"/index.ts", ext+"/lib/util.ts")
-	requireEmpty(outside2)
-	requireRealDir("workspace/.pi")
-	if f.read(t, ext+"/index.ts") != "index\n" {
-		t.Fatal("index.ts not restored")
+	for _, tc := range []struct {
+		name        string
+		linkRel     string
+		targets     []string
+		wantRest    []string
+		checkRel    string
+		checkExpect string
+	}{
+		{"ext dir full restore", ext, nil, []string{ext, ext + "/index.ts", ext + "/lib/util.ts"}, ext + "/index.ts", "index\n"},
+		{"ext dir single target", ext, []string{ext + "/lib/util.ts"}, []string{ext + "/lib/util.ts"}, ext + "/lib/util.ts", "util\n"},
+		{"pi dir full restore", "workspace/.pi", nil, []string{"workspace/.pi", ext + "/index.ts", ext + "/lib/util.ts"}, ext + "/index.ts", "index\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := t.TempDir()
+			remove(t, f.abs(tc.linkRel))
+			f.symlink(t, outside, tc.linkRel)
+			res, err := f.repo.Restore(ctx, InitTag, tc.targets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireRestored(t, res, tc.wantRest...)
+			requireEmpty(outside)
+			requireRealDir(tc.linkRel)
+			if f.read(t, tc.checkRel) != tc.checkExpect {
+				t.Fatalf("%s not restored", tc.checkRel)
+			}
+		})
 	}
 }
 
@@ -495,9 +469,7 @@ func TestRestoreSwitchesFilesAndDirectories(t *testing.T) {
 	f := newFixture(t)
 	thing := pi + "extensions/thing"
 	f.write(t, thing, "a file\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	remove(t, f.abs(thing))
 	f.write(t, thing+"/index.ts", "dir\n")
 	f.write(t, thing+"/node_modules/dep/index.js", "dep\n")
@@ -535,9 +507,7 @@ func TestRestoreSwitchesFilesAndDirectories(t *testing.T) {
 func TestRestoreRefusesGitlink(t *testing.T) {
 	f := newFixture(t)
 	f.write(t, pi+"a.ts", "a\n")
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	head, err := f.repo.Head(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -602,9 +572,7 @@ func TestInitMakesRepositoryBare(t *testing.T) {
 
 func TestDaemonGitHasNoWorkTree(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	spec := f.repo.spec([]string{"status"})
 	for _, arg := range spec.Args {
 		if strings.HasPrefix(arg, "--work-tree") {
@@ -649,9 +617,7 @@ func TestUnusualFileNames(t *testing.T) {
 		f.write(t, pi+"names/"+n, n+"\n")
 		paths = append(paths, pi+"names/"+n)
 	}
-	if _, err := f.repo.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.init(t)
 	got := f.entries(t, InitTag)
 	for _, p := range paths {
 		if e, ok := got[p]; !ok || f.blob(t, e.sha) != filepath.Base(p)+"\n" {

@@ -1,10 +1,14 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Pause, Play, RefreshCw } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pause, Play, RefreshCw } from "lucide-react";
 import { Button, Search, Select, SelectOption, TextField } from "material/react";
 import { apiRequest } from "../api/client";
 import { useWSTopic, type WSEvent } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
 import { iconHtml } from "../components/iconHtml";
+import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
+import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
 
 export const AuditLogsPage: React.FC = () => {
   const [target, setTarget] = useState("daemon");
@@ -13,11 +17,7 @@ export const AuditLogsPage: React.FC = () => {
   const [lines, setLines] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
   const [paused, setPaused] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
   const [logErr, setLogErr] = useState<string | null>(null);
-  const logBoxRef = useRef<HTMLDivElement | null>(null);
-  const logContentRef = useRef<HTMLDivElement | null>(null);
-  const autoFollowRef = useRef(true);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const lineLimitRef = useRef(lineLimit);
@@ -25,15 +25,24 @@ export const AuditLogsPage: React.FC = () => {
 
   const effectiveTarget = target === "recovery" ? (recoveryId.trim() ? `recovery:${recoveryId.trim()}` : "") : target;
 
+  const filteredLines = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    return q ? lines.filter((l) => l.toLowerCase().includes(q)) : lines;
+  }, [lines, filter]);
+
+  const scroll = useAutoFollowScroll<HTMLDivElement>({
+    threshold: 48,
+    paused,
+    deps: [filteredLines],
+  });
+  const { enableAutoFollow, scrollToBottom } = scroll;
+
   const loadLogTail = useCallback(async () => {
     if (!effectiveTarget) {
       setLines([]);
       return;
     }
-    if (!pausedRef.current) {
-      autoFollowRef.current = true;
-      setAtBottom(true);
-    }
+    if (!pausedRef.current) enableAutoFollow();
     try {
       const res = await apiRequest<{ lines: string[] }>(
         `/logs?target=${encodeURIComponent(effectiveTarget)}&n=${lineLimit}`,
@@ -41,10 +50,10 @@ export const AuditLogsPage: React.FC = () => {
       setLines(res.lines ?? []);
       setLogErr(null);
     } catch (e) {
-      setLogErr(e instanceof Error ? e.message : String(e));
+      setLogErr(errMsg(e));
       setLines([]);
     }
-  }, [effectiveTarget, lineLimit]);
+  }, [effectiveTarget, lineLimit, enableAutoFollow]);
 
   useEffect(() => {
     void loadLogTail();
@@ -62,57 +71,17 @@ export const AuditLogsPage: React.FC = () => {
 
   useWSTopic(effectiveTarget ? `logs:${effectiveTarget}` : null, onLogEvent);
 
-  const filteredLines = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return lines;
-    return lines.filter((l) => l.toLowerCase().includes(q));
-  }, [lines, filter]);
-
-  const scrollLogsToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
-    const el = logBoxRef.current;
-    if (!el) return;
-    autoFollowRef.current = true;
-    setAtBottom(true);
-    setPaused(false);
-    if (behavior === "smooth") {
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, []);
-
-  const handleLogScroll = useCallback(() => {
-    const el = logBoxRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distance < 48;
-    autoFollowRef.current = nearBottom;
-    setAtBottom(nearBottom);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (paused || !autoFollowRef.current) return;
-    const el = logBoxRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    setAtBottom(true);
-  }, [filteredLines, paused]);
-
-  useEffect(() => {
-    const content = logContentRef.current;
-    if (!content || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (pausedRef.current || !autoFollowRef.current) return;
-      const el = logBoxRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, []);
+  const resumeAndScroll = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      setPaused(false);
+      scrollToBottom(behavior);
+    },
+    [scrollToBottom],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-      <TonalCard tone="low" padding="sm" className="w-full shrink-0 rounded-[24px]!">
+      <TonalCard tone="low" padding="sm" className="w-full shrink-0">
         <div className="flex flex-wrap items-center gap-2.5">
           <Select
             variant="filled"
@@ -176,11 +145,8 @@ export const AuditLogsPage: React.FC = () => {
               size="s"
               icon={iconHtml(paused ? Play : Pause, 16)}
               onClick={() => {
-                if (paused) {
-                  scrollLogsToBottom("auto");
-                } else {
-                  setPaused(true);
-                }
+                if (paused) resumeAndScroll("auto");
+                else setPaused(true);
               }}
             >
               {paused ? "恢复滚动" : "暂停滚动"}
@@ -192,19 +158,15 @@ export const AuditLogsPage: React.FC = () => {
         </div>
       </TonalCard>
 
-      {logErr && (
-        <div className="shrink-0 rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
-          {logErr}
-        </div>
-      )}
+      {logErr && <AlertBanner className="shrink-0">{logErr}</AlertBanner>}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
-          ref={logBoxRef}
-          onScroll={handleLogScroll}
+          ref={scroll.scrollRef}
+          onScroll={scroll.onScroll}
           className="min-h-0 flex-1 overflow-auto rounded-[24px] bg-md-terminal-bg p-3.5 font-mono text-xs leading-5 text-md-terminal-fg sm:p-4"
         >
-          <div ref={logContentRef}>
+          <div ref={scroll.contentRef}>
             {filteredLines.length === 0 ? (
               <div className="text-md-terminal-fg/55">暂无日志内容</div>
             ) : (
@@ -216,18 +178,10 @@ export const AuditLogsPage: React.FC = () => {
             )}
           </div>
         </div>
-        {!atBottom && filteredLines.length > 0 && (
-          <div className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2">
-            <Button
-              variant="elevated"
-              size="xs"
-              icon={iconHtml(ArrowDown, 15)}
-              onClick={() => scrollLogsToBottom("smooth")}
-            >
-              回到底部
-            </Button>
-          </div>
-        )}
+        <ScrollToBottomButton
+          visible={!scroll.atBottom && filteredLines.length > 0}
+          onClick={() => resumeAndScroll("smooth")}
+        />
       </div>
     </div>
   );

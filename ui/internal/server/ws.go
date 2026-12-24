@@ -269,40 +269,25 @@ func (h *WSHub) unsubscribeTopic(client *wsClient, topic string) {
 }
 
 func (h *WSHub) pumpLogStream(ctx context.Context, client *wsClient, topic, target string) {
-	backoff := 500 * time.Millisecond
-	for {
-		started := time.Now()
-		err := h.ctl.StreamLog(ctx, target, 0, func(line string) {
-			raw, err := json.Marshal(wsServerMsg{
+	ctlclient.ReconnectLoop(ctx, 10*time.Second, func() error {
+		return h.ctl.StreamLog(ctx, target, 0, func(line string) {
+			if raw, err := json.Marshal(wsServerMsg{
 				Type:  "event",
 				Topic: topic,
 				TS:    time.Now().UnixMilli(),
 				Data:  map[string]string{"line": line},
-			})
-			if err == nil {
+			}); err == nil {
 				client.enqueue(raw)
 			}
 		})
-		if ctx.Err() != nil {
-			return
-		}
+	}, func(backoff time.Duration, err error) bool {
 		var apiErr *ctlclient.APIError
 		if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
-			return
-		}
-		if time.Since(started) >= 10*time.Second {
-			backoff = 500 * time.Millisecond
+			return false
 		}
 		h.log.Printf("日志流 %s 中断，将在 %s 后重连：%v", target, backoff, err)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		}
-		backoff = min(backoff*2, 10*time.Second)
-	}
+		return true
+	})
 }
 
 func (s *Server) currentSession(r *http.Request) *auth.Session {

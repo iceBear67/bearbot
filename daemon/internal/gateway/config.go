@@ -3,10 +3,9 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"bearbot/daemon/internal/config"
+	"bearbot/daemon/internal/fsutil"
 	"bearbot/daemon/internal/layout"
 )
 
@@ -56,38 +55,17 @@ func BuildFile(p layout.Paths, u *layout.Users, cfg *config.Config, console bool
 	return f
 }
 
-func WriteFile(p layout.Paths, u *layout.Users, f File) (err error) {
+func WriteFile(p layout.Paths, u *layout.Users, f File) error {
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
-	wrap := func(e error) error { return fmt.Errorf("写入 %s 失败：%w", p.GatewayConfig, e) }
-	tmp, err := os.CreateTemp(filepath.Dir(p.GatewayConfig), ".gateway-*.json")
-	if err != nil {
-		return wrap(err)
-	}
-	name := tmp.Name()
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(name)
-		}
-	}()
-	for _, fn := range []func() error{
-		func() error { return tmp.Chmod(0o600) },
-		func() error { _, e := tmp.Write(append(data, '\n')); return e },
-		tmp.Sync,
-		tmp.Close,
-	} {
-		if err = fn(); err != nil {
-			return wrap(err)
-		}
-	}
-	if err = u.Chown(name, u.Gateway); err != nil {
-		return err
-	}
-	if err = os.Rename(name, p.GatewayConfig); err != nil {
-		return wrap(err)
+	if err := fsutil.WriteFileAtomic(p.GatewayConfig, append(data, '\n'), fsutil.AtomicOptions{
+		Pattern: ".gateway-*.json",
+		Mode:    0o600,
+		Chown:   func(name string) error { return u.Chown(name, u.Gateway) },
+	}); err != nil {
+		return fmt.Errorf("写入 %s 失败：%w", p.GatewayConfig, err)
 	}
 	return nil
 }

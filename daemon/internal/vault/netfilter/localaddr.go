@@ -26,19 +26,13 @@ func IsLocalAddr(addr netip.Addr) (bool, error) {
 	if addr.IsLoopback() {
 		return true, nil
 	}
-	ifaces, err := net.Interfaces()
+	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return false, fmt.Errorf("列出网络接口失败：%w", err)
+		return false, fmt.Errorf("列出本机地址失败：%w", err)
 	}
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		if err != nil {
-			return false, fmt.Errorf("列出接口 %s 的地址失败：%w", iface.Name, err)
-		}
-		for _, a := range addrs {
-			if local, ok := netip.AddrFromSlice(addrIP(a)); ok && local.Unmap().WithZone("") == addr {
-				return true, nil
-			}
+	for _, a := range addrs {
+		if local, ok := netip.AddrFromSlice(addrIP(a)); ok && local.Unmap().WithZone("") == addr {
+			return true, nil
 		}
 	}
 	return false, nil

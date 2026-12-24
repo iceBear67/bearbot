@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { StringEnum, type Api, type AssistantMessage, type Context, type Model, type Tool, type ToolCall } from "@earendil-works/pi-ai";
+import { StringEnum, type Api, type Model, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { InboundMessage, Role } from "../../../sdk/index.ts";
@@ -12,6 +12,7 @@ import type {
   ClassifierVerdict,
   SubagentToolCheckRequest,
 } from "../../shared/classifier-bridge.ts";
+import { completeSingleTurn } from "../../shared/runtime-utils.ts";
 import type { AgentClient, ClassifierDecision, ClassifierTurnStart } from "./agent-client.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import type { ClassifierRule, ClassifierSettings } from "./gateway-client.ts";
@@ -182,15 +183,15 @@ export async function judgeWithModel(
 ): Promise<Verdict> {
   const toolChoice = toolChoiceFor(model.api);
   if (toolChoice === null) return { kind: "failed", error: `classifier 模型的接口 ${model.api} 不支持强制调用 decide` };
-  const context: Context = {
+  const { message, timedOut } = await completeSingleTurn(ctx.modelRegistry, model, {
     systemPrompt,
-    messages: [{ role: "user", content: [{ type: "text", text: request }], timestamp: Date.now() }],
+    text: request,
     tools: [decideTool],
-  };
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = ctx.signal ? AbortSignal.any([timeout, ctx.signal]) : timeout;
-  const message: AssistantMessage = await ctx.modelRegistry.complete(model, context, { signal, maxTokens: 1024, toolChoice });
-  if (timeout.aborted) return { kind: "failed", error: `classifier 超过 ${timeoutMs} 毫秒没有给出结果` };
+    signal: ctx.signal,
+    timeoutMs,
+    options: { maxTokens: 1024, toolChoice },
+  });
+  if (timedOut) return { kind: "failed", error: `classifier 超过 ${timeoutMs} 毫秒没有给出结果` };
   if (message.stopReason === "error" || message.stopReason === "aborted") {
     return { kind: "failed", error: message.errorMessage ?? `模型调用以 ${message.stopReason} 结束` };
   }

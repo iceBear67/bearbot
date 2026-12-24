@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { DaemonEventReporter } from "../../shared/daemon-socket.ts";
 
 /** 工作流上报事件：与 daemon internal/workflow 的 JSON 字段保持一致。 */
 export interface WorkflowEvent {
@@ -44,47 +44,15 @@ export interface WorkflowEvent {
   totalTokens?: number;
 }
 
-const POST_TIMEOUT_MS = 3000;
-const WARN_THROTTLE_MS = 60_000;
-
 /** 将工作流进度与阶段结果上报给 bearbotd；失败节流写入 stderr，不影响工作流运行。 */
 export class WorkflowReporter {
-  private lastWarnAt = 0;
-  private readonly disabled: boolean;
+  private readonly reporter: DaemonEventReporter;
 
-  constructor(private readonly socketPath: string, trial: boolean) {
-    this.disabled = trial || socketPath === "";
+  constructor(socketPath: string, trial: boolean) {
+    this.reporter = new DaemonEventReporter(socketPath, "bearbot-workflow", trial);
   }
 
   publish(event: WorkflowEvent): void {
-    if (this.disabled) return;
-    let payload: string;
-    try {
-      payload = JSON.stringify(event);
-    } catch {
-      return;
-    }
-    const req = httpRequest(
-      {
-        socketPath: this.socketPath,
-        method: "POST",
-        path: "/v1/workflows/event",
-        timeout: POST_TIMEOUT_MS,
-        headers: {
-          "content-type": "application/json",
-          "content-length": Buffer.byteLength(payload),
-        },
-      },
-      (res) => res.resume(),
-    );
-    req.on("timeout", () => req.destroy());
-    req.on("error", (err) => {
-      const now = Date.now();
-      if (now - this.lastWarnAt >= WARN_THROTTLE_MS) {
-        this.lastWarnAt = now;
-        process.stderr.write(`bearbot-workflow：上报 /v1/workflows/event 失败（不影响运行）：${err.message}\n`);
-      }
-    });
-    req.end(payload);
+    this.reporter.post("/v1/workflows/event", event);
   }
 }

@@ -8,8 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
+
+	"bearbot/daemon/internal/fsutil"
 )
 
 const (
@@ -168,35 +169,11 @@ func Save(path string, s *State) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".state-*.json")
-	if err != nil {
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	tmp := f.Name()
-	if err = f.Chmod(0o600); err == nil {
-		_, err = f.Write(append(data, '\n'))
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("写入 %s 失败：%w", path, err)
-	}
-	if d, derr := os.Open(dir); derr != nil {
-		err = derr
-	} else {
-		err = d.Sync()
-		d.Close()
-	}
-	if err != nil {
+	if err := fsutil.WriteFileAtomic(path, append(data, '\n'), fsutil.AtomicOptions{
+		Pattern: ".state-*.json",
+		Mode:    0o600,
+		SyncDir: true,
+	}); err != nil {
 		return fmt.Errorf("写入 %s 失败：%w", path, err)
 	}
 	return nil

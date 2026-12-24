@@ -16,9 +16,7 @@ import (
 func TestStartupConsoleAndShutdown(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 
 	info, code := b.agentStatus()
 	if code != 200 || info.State != "running" || info.PID == nil || !info.Console || info.SessionID == nil || info.Restarts != 0 {
@@ -150,8 +148,7 @@ func TestStartupConsoleAndShutdown(t *testing.T) {
 func TestConsoleDisabled(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.ConsoleEnabled = false })
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 	info, _ := b.agentStatus()
 	if info.Console {
 		t.Fatal("console reported as enabled")

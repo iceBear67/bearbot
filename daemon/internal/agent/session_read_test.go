@@ -26,6 +26,37 @@ func extractEventIDs(t *testing.T, events []json.RawMessage) []string {
 	return ids
 }
 
+func appendFile(t *testing.T, path, content string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(content)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustReadPage(t *testing.T, dir, sid string, q SessionEventsQuery) SessionEventsPage {
+	t.Helper()
+	p, err := readSessionJSONLPage(dir, sid, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func requireEventIDs(t *testing.T, p SessionEventsPage, want string) {
+	t.Helper()
+	if got := strings.Join(extractEventIDs(t, p.Events), ","); got != want {
+		t.Fatalf("events = %s, want %s", got, want)
+	}
+}
+
 func TestReadSessionJSONLPagePaginationAndIncremental(t *testing.T) {
 	dir := t.TempDir()
 	sid := "bearbot-20261222-test1"
@@ -40,112 +71,46 @@ func TestReadSessionJSONLPagePaginationAndIncremental(t *testing.T) {
 	}
 
 	// 1. Tail load: last 4 events (e7..e10)
-	p1, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{Limit: 4})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p1 := mustReadPage(t, dir, sid, SessionEventsQuery{Limit: 4})
 	if !p1.Reset || !p1.HasMore || p1.StartOffset <= 0 || p1.NextOffset <= p1.StartOffset {
 		t.Fatalf("unexpected tail page metadata: %+v", p1)
 	}
-	if got := strings.Join(extractEventIDs(t, p1.Events), ","); got != "e7,e8,e9,e10" {
-		t.Fatalf("tail events = %s, want e7,e8,e9,e10", got)
-	}
+	requireEventIDs(t, p1, "e7,e8,e9,e10")
 
 	// 2. Incremental sync with no new lines
-	pNoop, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{
-		SessionID: sid,
-		Limit:     10,
-		After:     int64Ptr(p1.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pNoop := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 10, After: int64Ptr(p1.NextOffset)})
 	if pNoop.Reset || len(pNoop.Events) != 0 || pNoop.NextOffset != p1.NextOffset {
 		t.Fatalf("noop incremental = %+v, want empty non-reset at offset %d", pNoop, p1.NextOffset)
 	}
 
 	// 3. Append 2 complete lines + 1 incomplete trailing line
-	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`{"id":"e11","type":"message"}` + "\n" + `{"id":"e12","type":"message"}` + "\n" + `{"id":"e13","partial`); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-
-	pInc1, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{
-		SessionID: sid,
-		Limit:     10,
-		After:     int64Ptr(p1.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendFile(t, filePath, `{"id":"e11","type":"message"}`+"\n"+`{"id":"e12","type":"message"}`+"\n"+`{"id":"e13","partial`)
+	pInc1 := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 10, After: int64Ptr(p1.NextOffset)})
 	if pInc1.Reset {
 		t.Fatalf("unexpected reset on incremental append: %+v", pInc1)
 	}
-	if got := strings.Join(extractEventIDs(t, pInc1.Events), ","); got != "e11,e12" {
-		t.Fatalf("inc1 events = %s, want e11,e12", got)
-	}
+	requireEventIDs(t, pInc1, "e11,e12")
 
 	// Complete the partial trailing line
-	f, err = os.OpenFile(filePath, os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`":"ok"}` + "\n"); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-
-	pInc2, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{
-		SessionID: sid,
-		Limit:     10,
-		After:     int64Ptr(pInc1.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendFile(t, filePath, `":"ok"}`+"\n")
+	pInc2 := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 10, After: int64Ptr(pInc1.NextOffset)})
 	if pInc2.Reset {
 		t.Fatalf("unexpected reset after completing partial line: %+v", pInc2)
 	}
-	if got := strings.Join(extractEventIDs(t, pInc2.Events), ","); got != "e13" {
-		t.Fatalf("inc2 events = %s, want e13", got)
-	}
+	requireEventIDs(t, pInc2, "e13")
 
 	// 4. Backward pagination with before until BOF
-	pPrev1, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{
-		SessionID: sid,
-		Limit:     4,
-		Before:    int64Ptr(p1.StartOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pPrev1 := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 4, Before: int64Ptr(p1.StartOffset)})
 	if pPrev1.Reset || !pPrev1.HasMore || pPrev1.StartOffset <= 0 {
 		t.Fatalf("prev1 metadata = %+v", pPrev1)
 	}
-	if got := strings.Join(extractEventIDs(t, pPrev1.Events), ","); got != "e3,e4,e5,e6" {
-		t.Fatalf("prev1 events = %s, want e3,e4,e5,e6", got)
-	}
+	requireEventIDs(t, pPrev1, "e3,e4,e5,e6")
 
-	pPrev2, err := readSessionJSONLPage(dir, sid, SessionEventsQuery{
-		SessionID: sid,
-		Limit:     4,
-		Before:    int64Ptr(pPrev1.StartOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pPrev2 := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 4, Before: int64Ptr(pPrev1.StartOffset)})
 	if pPrev2.Reset || pPrev2.HasMore || pPrev2.StartOffset != 0 {
 		t.Fatalf("prev2 metadata = %+v, want startOffset=0 hasMore=false", pPrev2)
 	}
-	if got := strings.Join(extractEventIDs(t, pPrev2.Events), ","); got != "e1,e2" {
-		t.Fatalf("prev2 events = %s, want e1,e2", got)
-	}
+	requireEventIDs(t, pPrev2, "e1,e2")
 }
 
 func TestReadSessionJSONLPageByteWindowAndOversizedFallback(t *testing.T) {
@@ -154,124 +119,70 @@ func TestReadSessionJSONLPageByteWindowAndOversizedFallback(t *testing.T) {
 	// 1. Multiple ~20 KiB lines: 64 KiB window cuts across line 2, returning complete lines 3..5,
 	//    and before=startOffset seamlessly loads lines 1..2.
 	sid1 := "bearbot-20261222-win1"
-	f1 := filepath.Join(dir, sid1+".jsonl")
 	pad20K := strings.Repeat("a", 20*1024)
 	var b strings.Builder
 	for i := 1; i <= 5; i++ {
 		fmt.Fprintf(&b, `{"id":"k%d","text":"%s"}`+"\n", i, pad20K)
 	}
-	if err := os.WriteFile(f1, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, sid1+".jsonl"), []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pTail, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{Limit: 20})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pTail := mustReadPage(t, dir, sid1, SessionEventsQuery{Limit: 20})
 	if !pTail.Reset || !pTail.HasMore || pTail.StartOffset <= 0 {
 		t.Fatalf("64KiB tail metadata = %+v", pTail)
 	}
-	if got := strings.Join(extractEventIDs(t, pTail.Events), ","); got != "k3,k4,k5" {
-		t.Fatalf("64KiB tail events = %s, want k3,k4,k5", got)
-	}
+	requireEventIDs(t, pTail, "k3,k4,k5")
 
-	pEarlier, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     20,
-		Before:    int64Ptr(pTail.StartOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pEarlier := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 20, Before: int64Ptr(pTail.StartOffset)})
 	if pEarlier.Reset || pEarlier.HasMore || pEarlier.StartOffset != 0 {
 		t.Fatalf("64KiB earlier metadata = %+v", pEarlier)
 	}
-	if got := strings.Join(extractEventIDs(t, pEarlier.Events), ","); got != "k1,k2" {
-		t.Fatalf("64KiB earlier events = %s, want k1,k2", got)
-	}
+	requireEventIDs(t, pEarlier, "k1,k2")
 
 	// 2. Oversized trailing line (>64 KiB) leaves no complete JSON in the last 64 KiB ->
 	//    returns empty events (WebSocket-only fallback) with nextOffset at EOF,
 	//    and picks up subsequent small entries via incremental after.
 	sid2 := "bearbot-20261222-big"
 	f2 := filepath.Join(dir, sid2+".jsonl")
-	pad100K := strings.Repeat("b", 100*1024)
-	bigContent := fmt.Sprintf(`{"id":"b1","text":"small"}`+"\n"+`{"id":"b2","text":"%s"}`+"\n", pad100K)
+	bigContent := fmt.Sprintf(`{"id":"b1","text":"small"}`+"\n"+`{"id":"b2","text":"%s"}`+"\n", strings.Repeat("b", 100*1024))
 	if err := os.WriteFile(f2, []byte(bigContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pBig, err := readSessionJSONLPage(dir, sid2, SessionEventsQuery{Limit: 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !pBig.Reset || pBig.HasMore || pBig.StartOffset != 0 || len(pBig.Events) != 0 {
-		t.Fatalf("oversized trailing line = %+v, want empty reset fallback", pBig)
-	}
-	if pBig.NextOffset != int64(len(bigContent)) {
-		t.Fatalf("oversized nextOffset = %d, want %d", pBig.NextOffset, len(bigContent))
+	pBig := mustReadPage(t, dir, sid2, SessionEventsQuery{Limit: 20})
+	if !pBig.Reset || pBig.HasMore || pBig.StartOffset != 0 || len(pBig.Events) != 0 || pBig.NextOffset != int64(len(bigContent)) {
+		t.Fatalf("oversized trailing line = %+v, want empty reset fallback at %d", pBig, len(bigContent))
 	}
 
-	// Append a normal entry after the oversized line; incremental after receives it directly
-	f, err := os.OpenFile(f2, os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`{"id":"b3","text":"after-big"}` + "\n"); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-
-	pAfterBig, err := readSessionJSONLPage(dir, sid2, SessionEventsQuery{
-		SessionID: sid2,
-		Limit:     20,
-		After:     int64Ptr(pBig.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendFile(t, f2, `{"id":"b3","text":"after-big"}`+"\n")
+	pAfterBig := mustReadPage(t, dir, sid2, SessionEventsQuery{SessionID: sid2, Limit: 20, After: int64Ptr(pBig.NextOffset)})
 	if pAfterBig.Reset {
 		t.Fatalf("unexpected reset after oversized line: %+v", pAfterBig)
 	}
-	if got := strings.Join(extractEventIDs(t, pAfterBig.Events), ","); got != "b3" {
-		t.Fatalf("after oversized line events = %s, want b3", got)
-	}
+	requireEventIDs(t, pAfterBig, "b3")
 
 	// 3. Incremental after with >64 KiB delta triggers reset capped to SessionEventsDefaultLimit (20)
 	sid3 := "bearbot-20261222-inc-overflow"
-	f3 := filepath.Join(dir, sid3+".jsonl")
 	var b3 strings.Builder
 	pad3K := strings.Repeat("c", 3*1024)
 	for i := 1; i <= 30; i++ {
 		fmt.Fprintf(&b3, `{"id":"c%d","text":"%s"}`+"\n", i, pad3K)
 	}
-	if err := os.WriteFile(f3, []byte(b3.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, sid3+".jsonl"), []byte(b3.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pIncOverflow, err := readSessionJSONLPage(dir, sid3, SessionEventsQuery{
-		SessionID: sid3,
-		Limit:     40,
-		After:     int64Ptr(0),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !pIncOverflow.Reset || !pIncOverflow.HasMore {
-		t.Fatalf("incremental byte overflow expected reset=true hasMore=true: %+v", pIncOverflow)
-	}
-	if len(pIncOverflow.Events) > SessionEventsDefaultLimit || len(pIncOverflow.Events) == 0 {
-		t.Fatalf("incremental overflow returned %d events, want 1..%d", len(pIncOverflow.Events), SessionEventsDefaultLimit)
+	pIncOverflow := mustReadPage(t, dir, sid3, SessionEventsQuery{SessionID: sid3, Limit: 40, After: int64Ptr(0)})
+	if !pIncOverflow.Reset || !pIncOverflow.HasMore || len(pIncOverflow.Events) > SessionEventsDefaultLimit || len(pIncOverflow.Events) == 0 {
+		t.Fatalf("incremental byte overflow = %+v", pIncOverflow)
 	}
 }
 
 func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	dir := t.TempDir()
-	sid1 := "bearbot-20261222-s1"
-	sid2 := "bearbot-20261222-s2"
-	f1 := filepath.Join(dir, sid1+".jsonl")
-	f2 := filepath.Join(dir, sid2+".jsonl")
+	sid1, sid2 := "bearbot-20261222-s1", "bearbot-20261222-s2"
+	f1, f2 := filepath.Join(dir, sid1+".jsonl"), filepath.Join(dir, sid2+".jsonl")
 
 	content := strings.Join([]string{
 		`{"id":"m1","text":"first"}`,
@@ -282,69 +193,32 @@ func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	if err := os.WriteFile(f1, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	p, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{Limit: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p := mustReadPage(t, dir, sid1, SessionEventsQuery{Limit: 3})
 
 	// Overflow on incremental after (more than limit new lines) triggers reset to tail
-	pOverflow, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     2,
-		After:     int64Ptr(0),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pOverflow := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 2, After: int64Ptr(0)})
 	if !pOverflow.Reset || !pOverflow.HasMore {
 		t.Fatalf("overflow expected reset=true hasMore=true: %+v", pOverflow)
 	}
-	if got := strings.Join(extractEventIDs(t, pOverflow.Events), ","); got != "m3,m4" {
-		t.Fatalf("overflow events = %s, want m3,m4", got)
-	}
+	requireEventIDs(t, pOverflow, "m3,m4")
 
 	// Offset not aligned to newline triggers reset
-	pMisaligned, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     2,
-		After:     int64Ptr(5),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !pMisaligned.Reset {
-		t.Fatalf("misaligned offset expected reset=true: %+v", pMisaligned)
+	if pMis := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 2, After: int64Ptr(5)}); !pMis.Reset {
+		t.Fatalf("misaligned offset expected reset=true: %+v", pMis)
 	}
 
 	// Session ID switch triggers reset to new session
 	if err := os.WriteFile(f2, []byte(`{"id":"n1","type":"session"}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pSwitch, err := readSessionJSONLPage(dir, sid2, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     10,
-		After:     int64Ptr(p.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pSwitch := mustReadPage(t, dir, sid2, SessionEventsQuery{SessionID: sid1, Limit: 10, After: int64Ptr(p.NextOffset)})
 	if !pSwitch.Reset || pSwitch.SessionID != sid2 || pSwitch.HasMore {
 		t.Fatalf("session switch metadata = %+v", pSwitch)
 	}
-	if got := strings.Join(extractEventIDs(t, pSwitch.Events), ","); got != "n1" {
-		t.Fatalf("session switch events = %s, want n1", got)
-	}
+	requireEventIDs(t, pSwitch, "n1")
 
 	// Missing session file yet with after=0 for same session does not reset
-	pEmpty, err := readSessionJSONLPage(dir, "bearbot-new-empty", SessionEventsQuery{
-		SessionID: "bearbot-new-empty",
-		Limit:     10,
-		After:     int64Ptr(0),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pEmpty := mustReadPage(t, dir, "bearbot-new-empty", SessionEventsQuery{SessionID: "bearbot-new-empty", Limit: 10, After: int64Ptr(0)})
 	if pEmpty.Reset || len(pEmpty.Events) != 0 || pEmpty.NextOffset != 0 {
 		t.Fatalf("empty same-session after=0 = %+v", pEmpty)
 	}
@@ -353,20 +227,11 @@ func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	if err := os.WriteFile(f1, []byte(`{"id":"trunc1","type":"message"}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pTrunc, err := readSessionJSONLPage(dir, sid1, SessionEventsQuery{
-		SessionID: sid1,
-		Limit:     10,
-		After:     int64Ptr(p.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pTrunc := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 10, After: int64Ptr(p.NextOffset)})
 	if !pTrunc.Reset || pTrunc.HasMore {
 		t.Fatalf("truncated file metadata = %+v", pTrunc)
 	}
-	if got := strings.Join(extractEventIDs(t, pTrunc.Events), ","); got != "trunc1" {
-		t.Fatalf("truncated file events = %s, want trunc1", got)
-	}
+	requireEventIDs(t, pTrunc, "trunc1")
 
 	// Tail load with incomplete trailing line keeps nextOffset before the partial line
 	sid3 := "bearbot-20261222-s3"
@@ -374,37 +239,15 @@ func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	if err := os.WriteFile(f3, []byte(`{"id":"t1"}`+"\n"+`{"id":"t2","incomplete`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pTailPartial, err := readSessionJSONLPage(dir, sid3, SessionEventsQuery{Limit: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(extractEventIDs(t, pTailPartial.Events), ","); got != "t1" {
-		t.Fatalf("tail partial events = %s, want t1", got)
-	}
+	pTailPartial := mustReadPage(t, dir, sid3, SessionEventsQuery{Limit: 10})
+	requireEventIDs(t, pTailPartial, "t1")
 	if pTailPartial.NextOffset != int64(len(`{"id":"t1"}`+"\n")) {
 		t.Fatalf("tail partial nextOffset = %d, want %d", pTailPartial.NextOffset, len(`{"id":"t1"}`+"\n"))
 	}
-	f, err := os.OpenFile(f3, os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString(`":true}` + "\n"); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-	pTailAfter, err := readSessionJSONLPage(dir, sid3, SessionEventsQuery{
-		SessionID: sid3,
-		Limit:     10,
-		After:     int64Ptr(pTailPartial.NextOffset),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendFile(t, f3, `":true}`+"\n")
+	pTailAfter := mustReadPage(t, dir, sid3, SessionEventsQuery{SessionID: sid3, Limit: 10, After: int64Ptr(pTailPartial.NextOffset)})
 	if pTailAfter.Reset {
 		t.Fatalf("unexpected reset reading completed tail line: %+v", pTailAfter)
 	}
-	if got := strings.Join(extractEventIDs(t, pTailAfter.Events), ","); got != "t2" {
-		t.Fatalf("after completed tail line = %s, want t2", got)
-	}
+	requireEventIDs(t, pTailAfter, "t2")
 }

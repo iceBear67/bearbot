@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,9 +21,7 @@ import (
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/gateway"
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/proc"
-	"bearbot/daemon/internal/rollback"
 	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/ui"
@@ -122,6 +119,76 @@ func uiDecode[T any](s *Server, fn func(*http.Request, T) (any, error)) http.Han
 			return nil, err
 		}
 		return fn(r, body)
+	})
+}
+
+func (s *Server) uiText(fn func(*http.Request) (string, error)) http.HandlerFunc {
+	return s.uiJSON(func(r *http.Request) (any, error) { return textResult(fn(r)) })
+}
+
+func uiTextDecode[T any](s *Server, fn func(*http.Request, T) (string, error)) http.HandlerFunc {
+	return uiDecode(s, func(r *http.Request, body T) (any, error) { return textResult(fn(r, body)) })
+}
+
+func (s *Server) uiVaultChange(fn func(*vault.Manager) (vault.ChangeResult, error)) (any, error) {
+	m, err := s.vaultManager()
+	if err != nil {
+		return nil, err
+	}
+	res, err := fn(m)
+	if err != nil {
+		return nil, &agent.UserError{Err: err}
+	}
+	s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
+	return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
+}
+
+func (s *Server) vaultStatusPayload(withEnabled bool) any {
+	if s.Vault == nil {
+		if withEnabled {
+			return map[string]any{"enabled": false}
+		}
+		return nil
+	}
+	info := s.Vault.Info()
+	var st *vault.Status
+	if info.Enabled {
+		if m := s.Vault.Manager(); m != nil {
+			v := m.Status()
+			st = &v
+		}
+	}
+	res := map[string]any{"runtime": info, "status": st}
+	if withEnabled {
+		res["enabled"] = info.Enabled
+	}
+	return res
+}
+
+func uiRunDetail[R any](s *Server, label string, valid func(string) bool, get func(string) (R, bool), getAfter func(string, int64) (R, bool, bool)) http.HandlerFunc {
+	return s.uiJSON(func(r *http.Request) (any, error) {
+		id := r.PathValue("id")
+		if !valid(id) {
+			return nil, badRequest("%s id %q 不合法", label, id)
+		}
+		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
+		if err != nil {
+			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
+		}
+		var (
+			run   R
+			reset bool
+			ok    bool
+		)
+		if afterSeq != nil {
+			run, reset, ok = getAfter(id, *afterSeq)
+		} else {
+			run, ok = get(id)
+		}
+		if !ok {
+			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个%s：%s", label, id)}
+		}
+		return map[string]any{"run": run, "reset": reset}, nil
 	})
 }
 
@@ -249,81 +316,27 @@ func (s *Server) UIHandler() http.Handler {
 		}
 		return resp, nil
 	}))
-	mux.HandleFunc("POST /ctl/v1/session/action", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/session/action", uiTextDecode(s, func(_ *http.Request, b struct {
 		Action       string `json:"action"`
 		Instructions string `json:"instructions"`
-	}) (any, error) {
-		text, err := s.Sup.Session(s.Ctx, b.Action, b.Instructions)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"text": text}, nil
+	}) (string, error) {
+		return s.Sup.Session(s.Ctx, b.Action, b.Instructions)
 	}))
-	mux.HandleFunc("POST /ctl/v1/agent/restart", s.uiJSON(func(*http.Request) (any, error) {
-		text, err := s.Sup.Restart()
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"text": text}, nil
+	mux.HandleFunc("POST /ctl/v1/agent/restart", s.uiText(func(*http.Request) (string, error) {
+		return s.Sup.Restart()
 	}))
 
 	// --- Subagents ---
 	mux.HandleFunc("GET /ctl/v1/subagents", s.uiJSON(func(*http.Request) (any, error) {
 		return map[string]any{"runs": s.Subagents.List()}, nil
 	}))
-	mux.HandleFunc("GET /ctl/v1/subagents/{id}", s.uiJSON(func(r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		if !subagent.ValidID(id) {
-			return nil, badRequest("子代理 id %q 不合法", id)
-		}
-		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
-		if err != nil {
-			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
-		}
-		var (
-			run   subagent.Run
-			reset bool
-			ok    bool
-		)
-		if afterSeq != nil {
-			run, reset, ok = s.Subagents.GetAfter(id, *afterSeq)
-		} else {
-			run, ok = s.Subagents.Get(id)
-		}
-		if !ok {
-			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个子代理：%s", id)}
-		}
-		return map[string]any{"run": run, "reset": reset}, nil
-	}))
+	mux.HandleFunc("GET /ctl/v1/subagents/{id}", uiRunDetail(s, "子代理", subagent.ValidID, s.Subagents.Get, s.Subagents.GetAfter))
 
 	// --- Workflows ---
 	mux.HandleFunc("GET /ctl/v1/workflows", s.uiJSON(func(*http.Request) (any, error) {
 		return map[string]any{"runs": s.Workflows.List()}, nil
 	}))
-	mux.HandleFunc("GET /ctl/v1/workflows/{id}", s.uiJSON(func(r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		if !workflow.ValidID(id) {
-			return nil, badRequest("工作流 id %q 不合法", id)
-		}
-		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
-		if err != nil {
-			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
-		}
-		var (
-			run   workflow.Run
-			reset bool
-			ok    bool
-		)
-		if afterSeq != nil {
-			run, reset, ok = s.Workflows.GetAfter(id, *afterSeq)
-		} else {
-			run, ok = s.Workflows.Get(id)
-		}
-		if !ok {
-			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个工作流：%s", id)}
-		}
-		return map[string]any{"run": run, "reset": reset}, nil
-	}))
+	mux.HandleFunc("GET /ctl/v1/workflows/{id}", uiRunDetail(s, "工作流", workflow.ValidID, s.Workflows.Get, s.Workflows.GetAfter))
 
 	// --- Threads (via Gateway) ---
 	mux.HandleFunc("GET /ctl/v1/threads", s.uiJSON(func(r *http.Request) (any, error) {
@@ -388,18 +401,7 @@ func (s *Server) UIHandler() http.Handler {
 
 	// --- Vault ---
 	mux.HandleFunc("GET /ctl/v1/vault/status", s.uiJSON(func(*http.Request) (any, error) {
-		if s.Vault == nil {
-			return map[string]any{"enabled": false}, nil
-		}
-		info := s.Vault.Info()
-		var st *vault.Status
-		if info.Enabled {
-			if m := s.Vault.Manager(); m != nil {
-				v := m.Status()
-				st = &v
-			}
-		}
-		return map[string]any{"enabled": info.Enabled, "runtime": info, "status": st}, nil
+		return s.vaultStatusPayload(true), nil
 	}))
 	mux.HandleFunc("GET /ctl/v1/vault/credentials", s.uiJSON(func(*http.Request) (any, error) {
 		m, err := s.vaultManager()
@@ -417,16 +419,9 @@ func (s *Server) UIHandler() http.Handler {
 		ApplyToHTTP   bool     `json:"applyToHttp"`
 		CleanResponse bool     `json:"cleanResponse"`
 	}) (any, error) {
-		m, err := s.vaultManager()
-		if err != nil {
-			return nil, err
-		}
-		res, err := m.AddWithOptions(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
-		if err != nil {
-			return nil, &agent.UserError{Err: err}
-		}
-		s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
-		return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
+		return s.uiVaultChange(func(m *vault.Manager) (vault.ChangeResult, error) {
+			return m.AddWithOptions(b.Name, b.Secret, b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
+		})
 	}))
 	mux.HandleFunc("PUT /ctl/v1/vault/credentials/{name}", uiDecode(s, func(r *http.Request, b struct {
 		Hosts         *[]string `json:"hosts"`
@@ -435,42 +430,21 @@ func (s *Server) UIHandler() http.Handler {
 		ApplyToHTTP   *bool     `json:"applyToHttp"`
 		CleanResponse *bool     `json:"cleanResponse"`
 	}) (any, error) {
-		m, err := s.vaultManager()
-		if err != nil {
-			return nil, err
-		}
-		res, err := m.UpdateFieldsWithOptions(r.PathValue("name"), b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
-		if err != nil {
-			return nil, &agent.UserError{Err: err}
-		}
-		s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
-		return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
+		return s.uiVaultChange(func(m *vault.Manager) (vault.ChangeResult, error) {
+			return m.UpdateFieldsWithOptions(r.PathValue("name"), b.Hosts, b.PathPrefixes, b.Placements, b.ApplyToHTTP, b.CleanResponse)
+		})
 	}))
 	mux.HandleFunc("POST /ctl/v1/vault/credentials/{name}/rotate", uiDecode(s, func(r *http.Request, b struct {
 		Secret string `json:"secret"`
 	}) (any, error) {
-		m, err := s.vaultManager()
-		if err != nil {
-			return nil, err
-		}
-		res, err := m.Rotate(r.PathValue("name"), b.Secret)
-		if err != nil {
-			return nil, &agent.UserError{Err: err}
-		}
-		s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
-		return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
+		return s.uiVaultChange(func(m *vault.Manager) (vault.ChangeResult, error) {
+			return m.Rotate(r.PathValue("name"), b.Secret)
+		})
 	}))
 	mux.HandleFunc("DELETE /ctl/v1/vault/credentials/{name}", s.uiJSON(func(r *http.Request) (any, error) {
-		m, err := s.vaultManager()
-		if err != nil {
-			return nil, err
-		}
-		res, err := m.Remove(r.PathValue("name"))
-		if err != nil {
-			return nil, &agent.UserError{Err: err}
-		}
-		s.publishVaultEvent("sync", map[string]any{"version": res.Version, "synced": res.Synced})
-		return map[string]any{"version": res.Version, "synced": res.Synced, "syncError": res.SyncErrorText()}, nil
+		return s.uiVaultChange(func(m *vault.Manager) (vault.ChangeResult, error) {
+			return m.Remove(r.PathValue("name"))
+		})
 	}))
 	mux.HandleFunc("POST /ctl/v1/vault/credentials/{name}/reveal", s.uiJSON(func(r *http.Request) (any, error) {
 		m, err := s.vaultManager()
@@ -515,7 +489,7 @@ func (s *Server) UIHandler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		path, _, err := s.resolveLogTarget(q.Get("target"))
+		path, _, err := s.resolveLogTarget(q.Get("target"), false)
 		if err != nil {
 			return nil, err
 		}
@@ -575,31 +549,19 @@ func (s *Server) UIHandler() http.Handler {
 		}
 		return resp, nil
 	}))
-	mux.HandleFunc("POST /ctl/v1/repair", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/repair", uiTextDecode(s, func(_ *http.Request, b struct {
 		Note  string `json:"note"`
 		Force bool   `json:"force"`
-	}) (any, error) {
-		text, err := s.Sup.Repair(b.Note, b.Force)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"text": text}, nil
+	}) (string, error) {
+		return s.Sup.Repair(b.Note, b.Force)
 	}))
-	mux.HandleFunc("POST /ctl/v1/resume", s.uiJSON(func(*http.Request) (any, error) {
-		text, err := s.Sup.Resume()
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"text": text}, nil
+	mux.HandleFunc("POST /ctl/v1/resume", s.uiText(func(*http.Request) (string, error) {
+		return s.Sup.Resume()
 	}))
-	mux.HandleFunc("POST /ctl/v1/rollback", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/rollback", uiTextDecode(s, func(_ *http.Request, b struct {
 		Snapshot string `json:"snapshot"`
-	}) (any, error) {
-		text, err := s.Sup.Rollback(s.Ctx, rollback.Request{Snapshot: b.Snapshot})
-		if err != nil {
-			return nil, err
-		}
-		return map[string]string{"text": text}, nil
+	}) (string, error) {
+		return s.Sup.Rollback(s.Ctx, agent.RollbackRequest{Snapshot: b.Snapshot})
 	}))
 
 	// --- Diagnostics, Snapshots, Admins ---
@@ -715,35 +677,6 @@ func (s *Server) publishVaultEvent(kind string, extra map[string]any) {
 	s.UIHub.Publish("vault", payload)
 }
 
-func (s *Server) resolveLogTarget(target string) (string, *proc.LogWriter, error) {
-	switch {
-	case target == "daemon":
-		return s.Paths.DaemonLog, s.DaemonLog, nil
-	case target == "gateway":
-		return s.Paths.GatewayLog, s.Gateway.Log(), nil
-	case target == "agent":
-		return s.Paths.AgentStderrLog, s.Sup.StderrLog(), nil
-	case target == "vault":
-		if s.Vault == nil || !s.Vault.Enabled() {
-			return "", nil, badRequest("凭据库未启用")
-		}
-		return s.Paths.VaultLog, s.Vault.Log(), nil
-	case target == "ui":
-		if s.UIRuntime == nil || !s.UIRuntime.Enabled() {
-			return "", nil, badRequest("Web UI 未启用")
-		}
-		return s.Paths.UILog, s.UIRuntime.Log(), nil
-	case strings.HasPrefix(target, "recovery:"):
-		id := strings.TrimPrefix(target, "recovery:")
-		if !incident.ValidID(id) {
-			return "", nil, badRequest("无效的故障 id %q", id)
-		}
-		return s.Paths.RecoveryLog(id), s.Sup.RecoveryLog(id), nil
-	default:
-		return "", nil, badRequest("日志目标必须是 daemon、gateway、agent、vault、ui 或 recovery:<故障id>，收到 %q", target)
-	}
-}
-
 func (s *Server) uiLogStream(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	n, err := lineCount(q.Get("n"))
@@ -751,52 +684,25 @@ func (s *Server) uiLogStream(w http.ResponseWriter, r *http.Request) {
 		s.uiError(w, r, err)
 		return
 	}
-	path, writer, err := s.resolveLogTarget(q.Get("target"))
+	path, writer, err := s.resolveLogTarget(q.Get("target"), false)
 	if err != nil {
 		s.uiError(w, r, err)
 		return
 	}
-	var lines []string
-	var sub *proc.Subscription
-	noTail := q.Get("tail") == "0"
-	if writer != nil {
-		if noTail {
-			sub = writer.Subscribe()
-		} else {
-			lines, sub, err = writer.SubscribeTail(n)
-			if err != nil {
-				s.uiError(w, r, err)
-				return
-			}
-		}
-		if sub != nil {
-			defer sub.Close()
-		}
-	} else if noTail {
-		s.uiError(w, r, badRequest("日志目标当前没有活动的写入源，无法跟随实时日志"))
+	lines, sub, err := openLogTail(path, writer, n, true, q.Get("tail") == "0")
+	if err != nil {
+		s.uiError(w, r, err)
 		return
-	} else {
-		lines, err = proc.TailFile(path, n)
-		if err != nil {
-			s.uiError(w, r, err)
-			return
-		}
+	}
+	if sub != nil {
+		defer sub.Close()
 	}
 	out := newStream(w)
 	out.lines(lines...)
 	if out.err != nil || sub == nil {
 		return
 	}
-	for {
-		line, err := sub.Next(r.Context())
-		if err != nil {
-			return
-		}
-		out.line(line)
-		if out.err != nil {
-			return
-		}
-	}
+	_ = followLogStream(r.Context(), out, sub)
 }
 
 func (s *Server) uiEventsStream(w http.ResponseWriter, r *http.Request) {
@@ -886,18 +792,7 @@ func (s *Server) uiOverview(r *http.Request) (any, error) {
 		}
 	}
 
-	var vaultInfo any
-	if s.Vault != nil {
-		vi := s.Vault.Info()
-		var st *vault.Status
-		if vi.Enabled {
-			if m := s.Vault.Manager(); m != nil {
-				v := m.Status()
-				st = &v
-			}
-		}
-		vaultInfo = map[string]any{"runtime": vi, "status": st}
-	}
+	vaultInfo := s.vaultStatusPayload(false)
 	var uiInfo any
 	if s.UIRuntime != nil {
 		uiInfo = s.UIRuntime.Info()
@@ -1014,5 +909,3 @@ func parseOptionalInt64Param(raw string) (*int64, error) {
 	}
 	return &v, nil
 }
-
-var _ = io.EOF

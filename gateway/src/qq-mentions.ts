@@ -20,15 +20,15 @@ export interface QQMentionLookup {
   has(openId: string): boolean;
 }
 
+export function qqDisplayNameFromLog(openId: string, log: MessageLog): string | null {
+  const sender = log.lastSender(`qq:${openId}`);
+  return sender && sender.name !== "" && sender.name !== openId ? sender.name : null;
+}
+
 export function qqMentionLookup(adapter: GatewayQQAdapter, log: MessageLog): QQMentionLookup {
   return {
-    nameOf(openId: string): string | null {
-      const cached = adapter.cachedUserName(openId);
-      if (cached !== null) return cached;
-      const sender = log.lastSender(`qq:${openId}`);
-      return sender && sender.name !== "" && sender.name !== openId ? sender.name : null;
-    },
-    has: (openId: string) => adapter.hasUser(openId) || log.lastSender(`qq:${openId}`) !== undefined,
+    nameOf: (openId) => adapter.cachedUserName(openId) ?? qqDisplayNameFromLog(openId, log),
+    has: (openId) => adapter.hasUser(openId) || log.lastSender(`qq:${openId}`) !== undefined,
   };
 }
 

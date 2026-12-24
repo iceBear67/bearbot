@@ -13,7 +13,6 @@ import (
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/classifierturn"
 	"bearbot/daemon/internal/config"
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/layout"
 	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
@@ -60,17 +59,16 @@ func (e *UserError) Unwrap() error { return e.Err }
 func userErr(format string, args ...any) error { return &UserError{fmt.Errorf(format, args...)} }
 
 type Supervisor struct {
-	paths     layout.Paths
-	users     *layout.Users
-	cfg       *config.Config
-	repo      *snapshot.Repo
-	gw        Gateway
-	log       *slog.Logger
-	console   bool
-	node      string
-	checker   *check.Checker
-	recorder  *classifierturn.Recorder
-	incidents *incident.Manager
+	paths    layout.Paths
+	users    *layout.Users
+	cfg      *config.Config
+	repo     *snapshot.Repo
+	gw       Gateway
+	log      *slog.Logger
+	console  bool
+	node     string
+	checker  *check.Checker
+	recorder *classifierturn.Recorder
 
 	stderrLog, rpcLog, exitsLog, classifierLog *proc.LogWriter
 
@@ -79,6 +77,11 @@ type Supervisor struct {
 	classifierMu sync.Mutex
 	cmds         chan command
 	rollbackCh   chan *rollbackCmd
+
+	incMu        sync.Mutex
+	reportBox    chan wire.RecoveryReport
+	recoveryLogs map[string]*proc.LogWriter
+	activeRepair *repairSession
 
 	mu               sync.Mutex
 	st               *state.State
@@ -96,7 +99,7 @@ type Supervisor struct {
 }
 
 func New(o Options) *Supervisor {
-	s := &Supervisor{
+	return &Supervisor{
 		paths: o.Paths, users: o.Users, cfg: o.Config, repo: o.Repo, gw: o.Gateway, log: o.Logger,
 		console: o.Console, node: o.Node,
 		checker:          &check.Checker{Paths: o.Paths, Users: o.Users, Config: o.Config, Node: o.Node},
@@ -109,38 +112,19 @@ func New(o Options) *Supervisor {
 		change:           make(changeLock, 1),
 		cmds:             make(chan command, 16),
 		rollbackCh:       make(chan *rollbackCmd),
+		recoveryLogs:     map[string]*proc.LogWriter{},
 		st:               o.State,
 		wire:             wire.Stopped,
 		needLastGood:     true,
 		pendingRollbacks: map[*pendingRollback]struct{}{},
 	}
-	s.incidents = incident.New(&incident.Host{
-		Paths: o.Paths, Users: o.Users, Config: o.Config, Repo: o.Repo, Logger: o.Logger, Node: o.Node,
-		State: s.stateCopy, Update: s.update, SetWire: s.setWire, Notify: s.notify, Check: s.Check,
-		LockChanges: func(ctx context.Context) (func(), error) {
-			return s.change.unlock, s.change.lock(ctx)
-		},
-		StartAgent: s.startAgent,
-		StopAgent: func(context.Context) error {
-			s.mu.Lock()
-			ap := s.cur
-			s.mu.Unlock()
-			if ap == nil {
-				return nil
-			}
-			return s.abortAndStop(ap)
-		},
-		OnRecoveryEvent: s.emitRecoveryEvent,
-	})
-	return s
 }
 
 func (s *Supervisor) Close() error {
 	return errors.Join(s.stderrLog.Close(), s.rpcLog.Close(), s.exitsLog.Close(), s.classifierLog.Close())
 }
 
-func (s *Supervisor) StderrLog() *proc.LogWriter            { return s.stderrLog }
-func (s *Supervisor) RecoveryLog(id string) *proc.LogWriter { return s.incidents.RecoveryLog(id) }
+func (s *Supervisor) StderrLog() *proc.LogWriter { return s.stderrLog }
 func (s *Supervisor) SetOnStateChange(fn func(wire.AgentState, string)) {
 	s.mu.Lock()
 	s.onStateChange = fn

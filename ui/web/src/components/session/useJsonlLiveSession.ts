@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "../../api/client";
 import type { LiveEvent, LiveSnapshot } from "../../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../../api/ws";
+import { errMsg } from "../../hooks/errMsg";
 import { applyLiveEvent } from "./liveState";
 
 export interface JsonlPagePayload<TMeta> {
@@ -25,15 +26,10 @@ export interface JsonlSessionState<TMeta> {
 }
 
 export interface UseJsonlLiveSessionOptions<TRaw, TMeta> {
-  /** 当前会话目标键；为 null 时不发起请求。 */
   targetKey: string | null;
-  /** 构造分页请求路径。 */
   buildUrl: (targetKey: string, params: URLSearchParams) => string;
-  /** 解析接口原始响应。 */
   parseResponse: (raw: TRaw) => JsonlPagePayload<TMeta>;
-  /** 增量响应合并附加元数据，默认直接采用最新返回值。 */
   mergeMeta?: (prev: TMeta, next: TMeta) => TMeta;
-  /** 实时事件 WebSocket 主题。 */
   wsTopic: string | null;
   initialLimit: number;
   incrementalLimit: number;
@@ -63,24 +59,9 @@ export function useJsonlLiveSession<TRaw, TMeta>({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const callbacksRef = useRef({
-    buildUrl,
-    parseResponse,
-    mergeMeta,
-    onResetScroll,
-    onStartLoadEarlier,
-    onBeforePrepend,
-    onReconnect,
-  });
-  callbacksRef.current = {
-    buildUrl,
-    parseResponse,
-    mergeMeta,
-    onResetScroll,
-    onStartLoadEarlier,
-    onBeforePrepend,
-    onReconnect,
-  };
+  const callbacks = { buildUrl, parseResponse, mergeMeta, onResetScroll, onStartLoadEarlier, onBeforePrepend, onReconnect };
+  const callbacksRef = useRef(callbacks);
+  callbacksRef.current = callbacks;
 
   const targetKeyRef = useRef<string | null>(targetKey);
   const sessionIdRef = useRef("");
@@ -95,6 +76,22 @@ export function useJsonlLiveSession<TRaw, TMeta>({
   const syncInFlightRef = useRef(false);
   const syncPendingRef = useRef<{ includeLive: boolean } | null>(null);
   const syncTimerRef = useRef<number | null>(null);
+
+  const applyReset = useCallback((res: JsonlPagePayload<TMeta>, preservePrevLive: boolean) => {
+    sessionIdRef.current = res.sessionId ?? "";
+    startOffsetRef.current = res.startOffset;
+    nextOffsetRef.current = res.nextOffset;
+    hasMoreRef.current = res.hasMore;
+    callbacksRef.current.onResetScroll?.();
+    setData((prev) => ({
+      meta: res.meta,
+      live: res.live !== undefined ? res.live : preservePrevLive ? (prev?.live ?? null) : null,
+      events: res.events ?? [],
+      startOffset: res.startOffset,
+      nextOffset: res.nextOffset,
+      hasMore: res.hasMore,
+    }));
+  }, []);
 
   const loadFull = useCallback(
     async (silent = false) => {
@@ -113,23 +110,11 @@ export function useJsonlLiveSession<TRaw, TMeta>({
         if (epoch !== epochRef.current) return;
         const res = callbacksRef.current.parseResponse(raw);
         initializedRef.current = true;
-        sessionIdRef.current = res.sessionId ?? "";
-        startOffsetRef.current = res.startOffset;
-        nextOffsetRef.current = res.nextOffset;
-        hasMoreRef.current = res.hasMore;
-        callbacksRef.current.onResetScroll?.();
-        setData({
-          meta: res.meta,
-          live: res.live ?? null,
-          events: res.events ?? [],
-          startOffset: res.startOffset,
-          nextOffset: res.nextOffset,
-          hasMore: res.hasMore,
-        });
+        applyReset(res, false);
         setError(null);
       } catch (e) {
         if (epoch !== epochRef.current) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errMsg(e));
       } finally {
         if (epoch === epochRef.current) {
           fullLoadInFlightRef.current = false;
@@ -137,7 +122,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
         }
       }
     },
-    [initialLimit],
+    [initialLimit, applyReset],
   );
 
   const syncIncremental = useCallback(
@@ -145,15 +130,11 @@ export function useJsonlLiveSession<TRaw, TMeta>({
       const key = targetKeyRef.current;
       if (!key) return;
       if (!initializedRef.current) {
-        if (!fullLoadInFlightRef.current) {
-          await loadFull(silent);
-        }
+        if (!fullLoadInFlightRef.current) await loadFull(silent);
         return;
       }
       if (syncInFlightRef.current) {
-        syncPendingRef.current = {
-          includeLive: Boolean(syncPendingRef.current?.includeLive || includeLive),
-        };
+        syncPendingRef.current = { includeLive: Boolean(syncPendingRef.current?.includeLive || includeLive) };
         return;
       }
 
@@ -165,10 +146,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
       if (!silent) setRefreshing(true);
 
       try {
-        const params = new URLSearchParams({
-          limit: String(incrementalLimit),
-          after: String(reqAfter),
-        });
+        const params = new URLSearchParams({ limit: String(incrementalLimit), after: String(reqAfter) });
         if (reqSessionId) params.set("sessionId", reqSessionId);
         if (!includeLive) params.set("includeLive", "0");
 
@@ -177,45 +155,29 @@ export function useJsonlLiveSession<TRaw, TMeta>({
         const res = callbacksRef.current.parseResponse(raw);
 
         if (res.reset) {
-          sessionIdRef.current = res.sessionId ?? "";
-          startOffsetRef.current = res.startOffset;
-          nextOffsetRef.current = res.nextOffset;
-          hasMoreRef.current = res.hasMore;
-          callbacksRef.current.onResetScroll?.();
-          setData((prev) => ({
-            meta: res.meta,
-            live: res.live !== undefined ? res.live : (prev?.live ?? null),
-            events: res.events ?? [],
-            startOffset: res.startOffset,
-            nextOffset: res.nextOffset,
-            hasMore: res.hasMore,
-          }));
+          applyReset(res, true);
         } else if (reqAfter === nextOffsetRef.current && reqSessionId === sessionIdRef.current) {
           sessionIdRef.current = res.sessionId ?? reqSessionId;
           nextOffsetRef.current = res.nextOffset;
           const incoming = res.events ?? [];
-          setData((prev) => {
-            if (!prev) return prev;
-            const nextMeta = callbacksRef.current.mergeMeta
-              ? callbacksRef.current.mergeMeta(prev.meta, res.meta)
-              : res.meta;
-            return {
-              ...prev,
-              meta: nextMeta,
-              live: includeLive && res.live !== undefined ? res.live : prev.live,
-              events: incoming.length > 0 ? [...prev.events, ...incoming] : prev.events,
-              nextOffset: res.nextOffset,
-            };
-          });
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  meta: callbacksRef.current.mergeMeta ? callbacksRef.current.mergeMeta(prev.meta, res.meta) : res.meta,
+                  live: includeLive && res.live !== undefined ? res.live : prev.live,
+                  events: incoming.length > 0 ? [...prev.events, ...incoming] : prev.events,
+                  nextOffset: res.nextOffset,
+                }
+              : prev,
+          );
         }
         setError(null);
       } catch (e) {
         if (epoch !== epochRef.current) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errMsg(e));
       } finally {
-        if (syncIdRef.current === mySyncId) {
-          syncInFlightRef.current = false;
-        }
+        if (syncIdRef.current === mySyncId) syncInFlightRef.current = false;
         if (!silent) setRefreshing(false);
         if (epoch === epochRef.current && syncPendingRef.current !== null) {
           const pending = syncPendingRef.current;
@@ -224,14 +186,12 @@ export function useJsonlLiveSession<TRaw, TMeta>({
         }
       }
     },
-    [incrementalLimit, loadFull],
+    [incrementalLimit, loadFull, applyReset],
   );
 
   const scheduleSync = useCallback(
     (includeLive = false) => {
-      if (syncTimerRef.current !== null) {
-        window.clearTimeout(syncTimerRef.current);
-      }
+      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
       syncTimerRef.current = window.setTimeout(() => {
         syncTimerRef.current = null;
         void syncIncremental(true, includeLive);
@@ -251,11 +211,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
     setLoadingMore(true);
     callbacksRef.current.onStartLoadEarlier?.();
     try {
-      const params = new URLSearchParams({
-        limit: String(initialLimit),
-        before: String(reqBefore),
-        includeLive: "0",
-      });
+      const params = new URLSearchParams({ limit: String(initialLimit), before: String(reqBefore), includeLive: "0" });
       if (reqSessionId) params.set("sessionId", reqSessionId);
 
       const raw = await apiRequest<TRaw>(callbacksRef.current.buildUrl(key, params));
@@ -266,47 +222,33 @@ export function useJsonlLiveSession<TRaw, TMeta>({
         epochRef.current += 1;
         syncInFlightRef.current = false;
         syncPendingRef.current = null;
-        sessionIdRef.current = res.sessionId ?? "";
-        startOffsetRef.current = res.startOffset;
-        nextOffsetRef.current = res.nextOffset;
-        hasMoreRef.current = res.hasMore;
-        callbacksRef.current.onResetScroll?.();
-        setData((prev) => ({
-          meta: res.meta,
-          live: res.live !== undefined ? res.live : (prev?.live ?? null),
-          events: res.events ?? [],
-          startOffset: res.startOffset,
-          nextOffset: res.nextOffset,
-          hasMore: res.hasMore,
-        }));
+        applyReset(res, true);
       } else if (reqBefore === startOffsetRef.current && reqSessionId === sessionIdRef.current) {
         startOffsetRef.current = res.startOffset;
         hasMoreRef.current = res.hasMore;
         const older = res.events ?? [];
         callbacksRef.current.onBeforePrepend?.();
-        setData((prev) => {
-          if (!prev) return prev;
-          const nextMeta = callbacksRef.current.mergeMeta
-            ? callbacksRef.current.mergeMeta(prev.meta, res.meta)
-            : res.meta;
-          return {
-            ...prev,
-            meta: nextMeta,
-            events: older.length > 0 ? [...older, ...prev.events] : prev.events,
-            startOffset: res.startOffset,
-            hasMore: res.hasMore,
-          };
-        });
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                meta: callbacksRef.current.mergeMeta ? callbacksRef.current.mergeMeta(prev.meta, res.meta) : res.meta,
+                events: older.length > 0 ? [...older, ...prev.events] : prev.events,
+                startOffset: res.startOffset,
+                hasMore: res.hasMore,
+              }
+            : prev,
+        );
       }
       setError(null);
     } catch (e) {
       if (epoch !== epochRef.current) return;
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [initialLimit]);
+  }, [initialLimit, applyReset]);
 
   useEffect(() => {
     targetKeyRef.current = targetKey;
@@ -345,10 +287,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
     (ev: WSEvent) => {
       const item = ev.data as LiveEvent | null;
       if (!item) return;
-      setData((prev) => {
-        if (!prev) return prev;
-        return { ...prev, live: applyLiveEvent(prev.live, item) };
-      });
+      setData((prev) => (prev ? { ...prev, live: applyLiveEvent(prev.live, item) } : prev));
       if (
         item.kind === "message" ||
         item.kind === "context" ||
@@ -363,15 +302,5 @@ export function useJsonlLiveSession<TRaw, TMeta>({
 
   useWSTopic(wsTopic, onLiveEvent);
 
-  return {
-    data,
-    refreshing,
-    loadingMore,
-    error,
-    setError,
-    loadFull,
-    syncIncremental,
-    scheduleSync,
-    loadEarlier,
-  };
+  return { data, refreshing, loadingMore, error, setError, loadFull, syncIncremental, scheduleSync, loadEarlier };
 }

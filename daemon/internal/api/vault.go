@@ -83,7 +83,7 @@ func (s *Server) registerVaultRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/v1/vault/enabled", s.admin(func(_ *http.Request, _ *stream) error { _, err := s.vaultManager(); return err }))
 	mux.HandleFunc("POST /admin/v1/vault/add", vaultChange(s, "已添加凭据", func(m *vault.Manager, b struct {
 		vaultName
-		Secret       string   `json:"secret"`
+		Secret        string   `json:"secret"`
 		Hosts         []string `json:"hosts"`
 		PathPrefixes  []string `json:"pathPrefixes"`
 		Placements    []string `json:"placements"`
@@ -153,20 +153,9 @@ func (s *Server) registerVaultRoutes(mux *http.ServeMux) {
 }
 
 func vaultStatusLines(info vault.RuntimeInfo, st *vault.Status) []string {
-	procText := "未运行"
-	if info.Running {
-		procText = "运行中"
-		if info.PID != nil {
-			started := ""
-			if info.StartedAt != nil {
-				started = "，启动于 " + localTime(*info.StartedAt)
-			}
-			procText += fmt.Sprintf("（PID %d%s）", *info.PID, started)
-		}
-	}
 	lines := []string{
 		"凭据库：已启用",
-		"  vault 进程：" + procText,
+		"  vault 进程：" + formatProcStatus(info.Running, info.PID, info.StartedAt),
 		fmt.Sprintf("  启动次数：%d，重启次数：%d；最近退出：%s", info.Starts, info.Restarts, cmp.Or(info.LastExit, "无")),
 		fmt.Sprintf("  vault 就绪：%s，控制连接：%s", ifElse(info.Ready, "是", "否"), ifElse(info.Connected, "已连接", "未连接")),
 	}

@@ -140,6 +140,48 @@ func (b *bed) start(extraEnv ...string) *testenv.Daemon {
 	return b.d
 }
 
+func (b *bed) startRunning(waitConsole bool, extraEnv ...string) *testenv.Daemon {
+	b.t.Helper()
+	d := b.start(extraEnv...)
+	if waitConsole {
+		d.WaitOutputContains(b.t, 90*time.Second, "控制台已连接")
+	}
+	b.waitState("running", 90*time.Second)
+	return d
+}
+
+func (b *bed) waitRecoveryLog(id, marker string, timeout time.Duration) {
+	b.t.Helper()
+	b.waitFor("recovery log "+marker, timeout, func() bool {
+		return fileExists(b.env.Paths.RecoveryLog(id)) && strings.Contains(b.readFile(b.env.Paths.RecoveryLog(id)), marker)
+	})
+}
+
+func writeModelProfile(t *testing.T, dir string, dirMode, fileMode os.FileMode, retryJSON string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models.json"), testenv.ModelsJSON(unreachableModel), fileMode); err != nil {
+		t.Fatal(err)
+	}
+	settings := `{"quietStartup": true, "defaultProjectTrust": "never", "defaultProvider": "testprovider", "defaultModel": "unreachable", "retry": ` + retryJSON + "}\n"
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), fileMode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeRecoveryOverride(t *testing.T, e *testenv.Env, retryJSON string) {
+	t.Helper()
+	writeModelProfile(t, e.Paths.RecoveryOverrideDir, 0o700, 0o600, retryJSON)
+}
+
+const (
+	retryDisabled = `{"enabled": false}`
+	retrySlow     = `{"enabled": true, "maxRetries": 5, "baseDelayMs": 4000}`
+	retryShort    = `{"enabled": true, "maxRetries": 2, "baseDelayMs": 2000}`
+)
+
 func (b *bed) dumpLogs() {
 	p := b.env.Paths
 	for _, f := range []struct {

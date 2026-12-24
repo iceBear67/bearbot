@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { ChevronDown, ChevronRight, GitBranch, Layers, Terminal } from "lucide-react";
 import { Divider } from "material/react";
 import { formatNumber, formatTime } from "../../api/client";
+import { ImageThumbnailList } from "../ImageThumbnailList";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ChatItem, SessionImage } from "./parseSession";
 
@@ -90,20 +91,13 @@ export const CustomMessageCard: React.FC<{ item: CustomItem; onPreviewImage?: (i
       {item.timestamp !== undefined && <span className="font-mono">{formatTime(item.timestamp)}</span>}
     </div>
     {item.text && <div className="whitespace-pre-wrap break-words text-md-on-surface-variant">{item.text}</div>}
-    {item.images.length > 0 && (
-      <div className="mt-2 flex flex-wrap gap-2">
-        {item.images.map((img, idx) => (
-          <button
-            key={idx}
-            type="button"
-            onClick={() => onPreviewImage?.(img)}
-            className="overflow-hidden rounded-xl"
-          >
-            <img src={`data:${img.mimeType};base64,${img.data}`} alt="扩展图片" className="max-h-36 max-w-xs object-contain" />
-          </button>
-        ))}
-      </div>
-    )}
+    <ImageThumbnailList
+      images={item.images}
+      altPrefix="扩展图片"
+      btnClassName="overflow-hidden rounded-xl"
+      imgClassName="max-h-36 max-w-xs object-contain"
+      onPreview={onPreviewImage}
+    />
   </div>
 );
 

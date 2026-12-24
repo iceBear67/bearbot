@@ -54,7 +54,7 @@ func mustMatcher(t *testing.T, snap *Snapshot, host string, scheme Scheme) *Matc
 func candidateNames(candidates []Candidate) []string {
 	names := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		names = append(names, c.Name())
+		names = append(names, c.cc.info.Name)
 	}
 	sort.Strings(names)
 	return names
@@ -63,7 +63,7 @@ func candidateNames(candidates []Candidate) []string {
 func candidateByName(t *testing.T, candidates []Candidate, name string) Candidate {
 	t.Helper()
 	for _, c := range candidates {
-		if c.Name() == name {
+		if c.cc.info.Name == name {
 			return c
 		}
 	}
@@ -233,9 +233,6 @@ func TestMatcherPathAndPlacements(t *testing.T) {
 
 	cands := mustMatcher(t, snap, "service.example", SchemeHTTPS).Candidates("/api")
 	apiCand := candidateByName(t, cands, "api")
-	if !apiCand.AllowsPath("/api") || !apiCand.AllowsPath("/api/v1") || apiCand.AllowsPath("/apiv2") || apiCand.AllowsPath("/") {
-		t.Fatal("api AllowsPath is wrong")
-	}
 	if !apiCand.AllowsHeader("authorization") || !apiCand.AllowsHeader("AUTHORIZATION") || apiCand.AllowsHeader("X-Test") {
 		t.Fatal("api AllowsHeader is wrong")
 	}
@@ -275,9 +272,6 @@ func TestStreamReplacementCrossChunkAndNonRecursive(t *testing.T) {
 	cands := catcher.Candidates("/")
 	candA := candidateByName(t, cands, "a")
 	candB := candidateByName(t, cands, "b")
-	if candA.Dummy() != dummyA || candB.Dummy() != dummyB {
-		t.Fatal("candidate dummies mismatch")
-	}
 	pairs := []ReplacePair{candA.HeaderPair(), candB.HeaderPair()}
 	input := "pre-" + dummyA + "-mid-" + dummyB + "-post"
 	expected := "pre-real-A-mid-hidden-" + dummyB + "-bbv1_literal-post"
@@ -290,10 +284,7 @@ func TestStreamReplacementCrossChunkAndNonRecursive(t *testing.T) {
 			t.Fatalf("chunk %d: NewStreamReplacer: %v", chunk, err)
 		}
 		for pos := 0; pos < len(input); pos += chunk {
-			end := pos + chunk
-			if end > len(input) {
-				end = len(input)
-			}
+			end := min(pos+chunk, len(input))
 			if _, err := r.Write([]byte(input[pos:end])); err != nil {
 				t.Fatalf("chunk %d: Write: %v", chunk, err)
 			}
@@ -301,28 +292,15 @@ func TestStreamReplacementCrossChunkAndNonRecursive(t *testing.T) {
 		if err := r.Flush(); err != nil {
 			t.Fatalf("chunk %d: Flush: %v", chunk, err)
 		}
-		if r.Replaced() != set {
-			t.Fatalf("chunk %d: Replaced() did not return the replacement record", chunk)
-		}
 		if out.String() != expected {
 			t.Fatalf("chunk %d: output = %q, want %q", chunk, out.String(), expected)
 		}
-		if names := set.Names(); !reflect.DeepEqual(names, []string{"a", "b"}) {
+		if names := set.Names(); !reflect.DeepEqual(names, []string{"a", "b"}) || set.Empty() {
 			t.Fatalf("chunk %d: names = %v", chunk, names)
-		}
-		if set.Empty() {
-			t.Fatalf("chunk %d: set is empty", chunk)
 		}
 	}
 
 	set := catcher.NewReplacedSet()
-	var streamed bytes.Buffer
-	if err := ReplaceStream(&streamed, strings.NewReader(input), pairs, set); err != nil {
-		t.Fatalf("ReplaceStream: %v", err)
-	}
-	if streamed.String() != expected {
-		t.Fatalf("ReplaceStream = %q", streamed.String())
-	}
 	outBytes, err := ReplaceBytes([]byte(input), pairs, set)
 	if err != nil || string(outBytes) != expected {
 		t.Fatalf("ReplaceBytes = %q, %v", outBytes, err)
@@ -408,72 +386,35 @@ func TestEncodingTools(t *testing.T) {
 	snap := mustSnapshot(t, 1, cred)
 	cand := candidateByName(t, mustMatcher(t, snap, "x.example", SchemeHTTPS).Candidates("/"), "enc")
 
-	if string(cand.HeaderValue()) != secret {
-		t.Fatalf("HeaderValue = %q", cand.HeaderValue())
+	if p := cand.HeaderPair(); p.Dummy != cred.Dummy || string(p.Value) != secret {
+		t.Fatalf("HeaderPair = %+v", p)
 	}
-	if string(cand.QueryValue()) != url.QueryEscape(secret) {
-		t.Fatalf("QueryValue = %q, want %q", cand.QueryValue(), url.QueryEscape(secret))
+	if p := cand.QueryPair(); p.Dummy != cred.Dummy || string(p.Value) != url.QueryEscape(secret) {
+		t.Fatalf("QueryPair = %+v", p)
 	}
-	if string(cand.PathValue()) != url.PathEscape(secret) {
-		t.Fatalf("PathValue = %q, want %q", cand.PathValue(), url.PathEscape(secret))
-	}
-	headerPair := cand.HeaderPair()
-	if headerPair.Dummy != cand.Dummy() || string(headerPair.Value) != secret {
-		t.Fatalf("HeaderPair = %+v", headerPair)
-	}
-	queryPair := cand.QueryPair()
-	if queryPair.Dummy != cand.Dummy() || string(queryPair.Value) != url.QueryEscape(secret) {
-		t.Fatalf("QueryPair = %+v", queryPair)
-	}
-	pathPair := cand.PathPair()
-	if pathPair.Dummy != cand.Dummy() || string(pathPair.Value) != url.PathEscape(secret) {
-		t.Fatalf("PathPair = %+v", pathPair)
-	}
-	pairValue := []byte("value")
-	custom := cand.Pair(pairValue)
-	pairValue[0] = 'X'
-	if string(custom.Value) != "value" {
-		t.Fatal("Pair did not copy the value")
+	if p := cand.PathPair(); p.Dummy != cred.Dummy || string(p.Value) != url.PathEscape(secret) {
+		t.Fatalf("PathPair = %+v", p)
 	}
 
-	jsonTypes := []string{"application/json", "application/json; charset=utf-8", "application/ld+json"}
-	for _, ct := range jsonTypes {
-		got, ok := cand.BodyValue(ct)
-		if !ok {
-			t.Fatalf("BodyValue(%q) unsupported", ct)
-		}
-		if !BodyContentTypeSupported(ct) {
-			t.Fatalf("BodyContentTypeSupported(%q) = false", ct)
-		}
-		var decoded string
-		if err := json.Unmarshal([]byte(`"`+string(got)+`"`), &decoded); err != nil {
-			t.Fatalf("BodyValue(%q) = %q is not a JSON string: %v", ct, got, err)
-		}
-		if decoded != secret {
-			t.Fatalf("BodyValue(%q) decoded %q", ct, decoded)
-		}
+	for _, ct := range []string{"application/json", "application/json; charset=utf-8", "application/ld+json"} {
 		pair, ok := cand.BodyPair(ct)
-		if !ok || pair.Dummy != cand.Dummy() || string(pair.Value) != string(got) {
+		if !ok || pair.Dummy != cred.Dummy {
 			t.Fatalf("BodyPair(%q) = %+v, %v", ct, pair, ok)
 		}
+		var decoded string
+		if err := json.Unmarshal([]byte(`"`+string(pair.Value)+`"`), &decoded); err != nil || decoded != secret {
+			t.Fatalf("BodyPair(%q) = %q decoded %q, %v", ct, pair.Value, decoded, err)
+		}
 	}
-	form, ok := cand.BodyValue("application/x-www-form-urlencoded")
-	if !ok || string(form) != url.QueryEscape(secret) {
-		t.Fatalf("form BodyValue = %q, %v", form, ok)
+	if form, ok := cand.BodyPair("application/x-www-form-urlencoded"); !ok || string(form.Value) != url.QueryEscape(secret) {
+		t.Fatalf("form BodyPair = %+v, %v", form, ok)
 	}
 	for _, ct := range []string{"text/plain", "text/html; charset=utf-8", "application/xml", "application/atom+xml", "application/graphql"} {
-		got, ok := cand.BodyValue(ct)
-		if !ok || string(got) != secret {
-			t.Fatalf("raw BodyValue(%q) = %q, %v", ct, got, ok)
+		if pair, ok := cand.BodyPair(ct); !ok || string(pair.Value) != secret {
+			t.Fatalf("raw BodyPair(%q) = %+v, %v", ct, pair, ok)
 		}
 	}
 	for _, ct := range []string{"", "application/octet-stream", "image/png", "application/jsonx", "not a media type"} {
-		if got, ok := cand.BodyValue(ct); ok {
-			t.Fatalf("BodyValue(%q) = %q, %v; want unsupported", ct, got, ok)
-		}
-		if BodyContentTypeSupported(ct) {
-			t.Fatalf("BodyContentTypeSupported(%q) = true", ct)
-		}
 		if _, ok := cand.BodyPair(ct); ok {
 			t.Fatalf("BodyPair(%q) supported an unsupported type", ct)
 		}
@@ -483,20 +424,16 @@ func TestEncodingTools(t *testing.T) {
 	weirdCred := testCredential(t, "weird", weird, nil, nil, []string{"body"}, false)
 	weirdSnap := mustSnapshot(t, 1, weirdCred)
 	weirdCand := candidateByName(t, mustMatcher(t, weirdSnap, "x.example", SchemeHTTPS).Candidates("/"), "weird")
-	jsonBody, ok := weirdCand.BodyValue("application/json")
+	jsonPair, ok := weirdCand.BodyPair("application/json")
 	if !ok {
 		t.Fatal("weird JSON body unsupported")
 	}
 	var decoded string
-	if err := json.Unmarshal([]byte(`"`+string(jsonBody)+`"`), &decoded); err != nil {
-		t.Fatalf("weird JSON escape %q invalid: %v", jsonBody, err)
+	if err := json.Unmarshal([]byte(`"`+string(jsonPair.Value)+`"`), &decoded); err != nil || decoded != weird {
+		t.Fatalf("weird JSON decoded %q (err=%v), want %q", decoded, err, weird)
 	}
-	if decoded != weird {
-		t.Fatalf("weird JSON decoded %q, want %q", decoded, weird)
-	}
-	rawBody, ok := weirdCand.BodyValue("text/plain")
-	if !ok || string(rawBody) != weird {
-		t.Fatalf("weird raw body = %q, %v", rawBody, ok)
+	if rawPair, ok := weirdCand.BodyPair("text/plain"); !ok || string(rawPair.Value) != weird {
+		t.Fatalf("weird raw body = %+v, %v", rawPair, ok)
 	}
 }
 
@@ -620,7 +557,7 @@ func testCleanSet(t *testing.T, snap *Snapshot, candidates ...Candidate) *Replac
 	t.Helper()
 	set := snap.NewReplacedSet()
 	for _, c := range candidates {
-		if _, err := ReplaceBytes([]byte(c.Dummy()), []ReplacePair{c.HeaderPair()}, set); err != nil {
+		if _, err := ReplaceBytes([]byte(c.cc.info.Dummy), []ReplacePair{c.HeaderPair()}, set); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -684,15 +621,12 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 	expectedStream := "pre" + credA.Dummy + "mid" + credA.Dummy + "post"
 	for _, chunk := range []int{1, 2, 3, 5, 17, len(pattern)} {
 		var out bytes.Buffer
-		cleaner, err := NewCleaner(&out, set)
+		cleaner, err := NewCleanerWithPotential(&out, set, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for pos := 0; pos < len(pattern); pos += chunk {
-			end := pos + chunk
-			if end > len(pattern) {
-				end = len(pattern)
-			}
+			end := min(pos+chunk, len(pattern))
 			if _, err := cleaner.Write([]byte(pattern[pos:end])); err != nil {
 				t.Fatalf("chunk %d: %v", chunk, err)
 			}
@@ -704,24 +638,12 @@ func TestResponseCleaningEncodingsOverlapAndStreaming(t *testing.T) {
 			t.Fatalf("chunk %d cleaned = %q, want %q", chunk, out.String(), expectedStream)
 		}
 	}
-	var streamOut bytes.Buffer
-	if err := CleanStream(&streamOut, strings.NewReader(pattern), set); err != nil {
-		t.Fatal(err)
-	}
-	if streamOut.String() != expectedStream {
-		t.Fatalf("CleanStream = %q", streamOut.String())
-	}
 
 	short := testCredential(t, "short", "abcdef", nil, nil, []string{"body"}, false)
 	long := testCredential(t, "long", "abcdefgh", nil, nil, []string{"body"}, false)
 	overlapSnap := mustSnapshot(t, 1, short, long)
 	cands := mustMatcher(t, overlapSnap, "x.example", SchemeHTTPS).Candidates("/")
-	overlapSet := overlapSnap.NewReplacedSet()
-	for _, c := range cands {
-		if _, err := ReplaceBytes([]byte(c.Dummy()), []ReplacePair{c.HeaderPair()}, overlapSet); err != nil {
-			t.Fatal(err)
-		}
-	}
+	overlapSet := testCleanSet(t, overlapSnap, cands...)
 	got, err = CleanBytes([]byte("xxabcdefghyy"), overlapSet)
 	if err != nil {
 		t.Fatal(err)
@@ -782,51 +704,34 @@ func TestResponseCleaningHugeSecret(t *testing.T) {
 			maxForm = len(form)
 		}
 	}
-	cleaner, err := NewCleaner(io.Discard, set)
+	cleaner, err := NewCleanerWithPotential(io.Discard, set, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cleaner.BufferSize() < 2*maxForm || cleaner.BufferSize() < 2*len(secret) {
 		t.Fatalf("BufferSize = %d, want at least %d", cleaner.BufferSize(), 2*maxForm)
 	}
-
 	if strings.Contains(encoded, secret) {
 		t.Fatal("test setup: raw secret appears inside its base64 form")
 	}
-	var out bytes.Buffer
-	if err := CleanStream(&out, strings.NewReader("HEAD"+secret+"TAIL"), set); err != nil {
-		t.Fatal(err)
+	if out, err := CleanBytes([]byte("HEAD"+secret+"TAIL"), set); err != nil || string(out) != "HEAD"+cred.Dummy+"TAIL" {
+		t.Fatalf("huge secret cleaning failed: len=%d err=%v", len(out), err)
 	}
-	if out.String() != "HEAD"+cred.Dummy+"TAIL" {
-		t.Fatalf("huge secret cleaning failed; output length %d", out.Len())
+	if out, err := CleanBytes([]byte("HEAD"+encoded+"TAIL"), set); err != nil || string(out) != "HEAD"+cred.Dummy+"TAIL" {
+		t.Fatalf("huge base64 cleaning failed: len=%d err=%v", len(out), err)
 	}
-	out.Reset()
-	if err := CleanStream(&out, strings.NewReader("HEAD"+encoded+"TAIL"), set); err != nil {
-		t.Fatal(err)
-	}
-	if out.String() != "HEAD"+cred.Dummy+"TAIL" {
-		t.Fatalf("huge base64 cleaning failed; output length %d", out.Len())
-	}
-
 	partial := secret[:len(secret)-1] + "X"
-	out.Reset()
-	if err := CleanStream(&out, strings.NewReader(partial), set); err != nil {
-		t.Fatal(err)
-	}
-	if out.String() != partial {
-		t.Fatal("near-match huge secret was modified")
+	if out, err := CleanBytes([]byte(partial), set); err != nil || string(out) != partial {
+		t.Fatalf("near-match huge secret modified: err=%v", err)
 	}
 
 	var chunked bytes.Buffer
-	cleaner, err = NewCleaner(&chunked, set)
+	cleaner, err = NewCleanerWithPotential(&chunked, set, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for pos := 0; pos < len(secret); pos += 4096 {
-		end := pos + 4096
-		if end > len(secret) {
-			end = len(secret)
-		}
+		end := min(pos+4096, len(secret))
 		if _, err := cleaner.Write([]byte(secret[pos:end])); err != nil {
 			t.Fatal(err)
 		}

@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Loader2, Wrench } from "lucide-react";
 import { formatMs } from "../../api/client";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { ImageThumbnailList } from "../ImageThumbnailList";
 import type { AssistantStep, SessionImage } from "./parseSession";
 
 type ToolStep = Extract<AssistantStep, { kind: "tool" }>;
@@ -69,7 +71,7 @@ function formatArgsFull(args: unknown, argsSummary?: string): string {
 export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPreviewImage }) => {
   const [open, setOpen] = useState(false);
   const [showFullResult, setShowFullResult] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1500);
 
   const running = !step.done;
   const elapsed = running && step.startedAt ? Math.max(0, nowMs - step.startedAt) : step.durationMs;
@@ -80,17 +82,6 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
   const resultText = step.resultText ?? "";
   const isLongResult = resultText.length > 2400;
   const displayedResult = isLongResult && !showFullResult ? `${resultText.slice(0, 2400)}\n…（共 ${resultText.length} 字符）` : resultText;
-
-  const handleCopyResult = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(resultText || fullArgs);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore
-    }
-  };
 
   return (
     <div
@@ -162,7 +153,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                 {resultText && (
                   <button
                     type="button"
-                    onClick={(e) => void handleCopyResult(e)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void copy(resultText || fullArgs);
+                    }}
                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
                   >
                     {copied ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3" />}
@@ -192,24 +186,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                   )}
                 </>
               )}
-              {step.resultImages && step.resultImages.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {step.resultImages.map((img, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => onPreviewImage?.(img)}
-                      className="overflow-hidden rounded-xl transition hover:opacity-90"
-                    >
-                      <img
-                        src={`data:${img.mimeType};base64,${img.data}`}
-                        alt={`工具返回图片 ${idx + 1}`}
-                        className="max-h-40 max-w-xs object-contain"
-                      />
-                    </button>
-                  ))}
-                </div>
-              )}
+              <ImageThumbnailList images={step.resultImages} altPrefix="工具返回图片" onPreview={onPreviewImage} />
             </div>
           )}
 

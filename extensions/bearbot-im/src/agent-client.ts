@@ -1,10 +1,9 @@
-import { request as httpRequest, type IncomingMessage } from "node:http";
-import { createLineReader } from "./gateway-client.ts";
+import { request as httpRequest } from "node:http";
+import { type AgentWireState, createLineReader, type StatusInfo } from "../../../packages/protocol/index.mjs";
+import { readResponseBody, unixHttpRequest } from "../../shared/daemon-socket.ts";
+import { errorMessage } from "../../shared/runtime-utils.ts";
 
-
-export type AgentWireState =
-  | "stopped" | "starting" | "running" | "draining" | "restarting"
-  | "incident" | "repairing" | "resuming" | "maintenance" | "rolling_back";
+export type { AgentWireState, StatusInfo };
 
 export type ApplyOrigin = { thread: string | null; requester: string | null };
 export type IncidentNotice = { id: string; trigger: string; summary: string; changedFiles: string[]; lesson: string; origin: ApplyOrigin };
@@ -47,16 +46,6 @@ export type CheckReport = {
   reportPath: string;
 };
 export type ApplyResult = { accepted: true; snapshot: string } | { accepted: false; report: CheckReport };
-export type StatusInfo = {
-  state: AgentWireState; reason: string | null; pid: number | null; startedAt: string | null;
-  restarts: number; crashesInWindow: number; probationUntil: string | null; sessionId: string | null;
-  runningSnapshot: string | null; lastGood: string | null;
-  pendingApply: { snapshot: string; summary: string } | null;
-  incident: { id: string; trigger: string; attempts: number } | null;
-  maintenance: { reason: string; incidentId: string | null; since: string } | null;
-  rollback: { id: number; target: string; notified: boolean } | null;
-  console: boolean;
-};
 export type SnapshotParams = { action: "list" | "diff" | "restore"; ref?: string; ref2?: string; paths?: string[] };
 export type SnapshotResult = { text: string; restored?: string[] };
 
@@ -68,50 +57,30 @@ export class AgentApiError extends Error {
 
 const EVENTS_RETRY_MS = 1000;
 
-async function readBody(res: IncomingMessage): Promise<string> {
-  res.setEncoding("utf8");
-  let text = "";
-  for await (const chunk of res) text += chunk;
-  return text;
-}
-
 export class AgentClient {
   constructor(private readonly socketPath: string) {}
 
-  request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
-    return new Promise<T>((resolve, reject) => {
-      const req = httpRequest(
-        {
-          socketPath: this.socketPath,
-          method,
-          path,
-          headers: payload === undefined ? {} : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
-        },
-        (res) => {
-          readBody(res).then((text) => {
-            const status = res.statusCode ?? 0;
-            let parsed: unknown;
-            try {
-              parsed = text === "" ? undefined : JSON.parse(text);
-            } catch (error) {
-              reject(status >= 400
-                ? new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：HTTP ${status}，响应不是合法 JSON：${text.slice(0, 200)}`)
-                : new Error(`daemon 对 ${method} ${path} 的响应不是合法 JSON：${(error as Error).message}`));
-              return;
-            }
-            if (status >= 400) {
-              reject(new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：${(parsed as { error?: string } | undefined)?.error ?? `HTTP ${status}`}`));
-              return;
-            }
-            resolve(parsed as T);
-          }, reject);
-        },
-      );
-      req.on("error", (error) => reject(new Error(`无法访问 agent.sock（${method} ${path}）：${error.message}`)));
-      if (payload !== undefined) req.write(payload);
-      req.end();
-    });
+  async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    let reply: { status: number | undefined; body: string };
+    try {
+      reply = await unixHttpRequest({ socketPath: this.socketPath, method, path, body });
+    } catch (error) {
+      throw new Error(`无法访问 agent.sock（${method} ${path}）：${errorMessage(error)}`);
+    }
+    const status = reply.status ?? 0;
+    let parsed: unknown;
+    try {
+      parsed = reply.body === "" ? undefined : JSON.parse(reply.body);
+    } catch (error) {
+      if (status >= 400) {
+        throw new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：HTTP ${status}，响应不是合法 JSON：${reply.body.slice(0, 200)}`);
+      }
+      throw new Error(`daemon 对 ${method} ${path} 的响应不是合法 JSON：${errorMessage(error)}`);
+    }
+    if (status >= 400) {
+      throw new AgentApiError(status, `daemon 拒绝了 ${method} ${path}：${(parsed as { error?: string } | undefined)?.error ?? `HTTP ${status}`}`);
+    }
+    return parsed as T;
   }
 
   ready = (tools: string[], commands: string[]): Promise<ReadyResult> => this.request("POST", "/v1/bridge/ready", { tools, commands });
@@ -139,7 +108,7 @@ export class AgentClient {
       const req = httpRequest({ socketPath: this.socketPath, method: "GET", path: "/v1/bridge/events" }, (res) => {
         const status = res.statusCode ?? 0;
         if (status !== 200) {
-          readBody(res).then(
+          readResponseBody(res).then(
             (text) => onProblem(`GET /v1/bridge/events 返回 ${status}：${text}`),
             (error: Error) => onProblem(`GET /v1/bridge/events 返回 ${status}：${error.message}`),
           );

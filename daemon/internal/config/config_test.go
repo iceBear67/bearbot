@@ -285,12 +285,31 @@ func TestDurations(t *testing.T) {
 	}
 }
 
+type loadErrCase struct {
+	name    string
+	content string
+	want    []string
+}
+
+func assertLoadErrors(t *testing.T, cases []loadErrCase, requireFilename bool) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg := loadErr(t, c.content)
+			for _, w := range c.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("error %q does not contain %q", msg, w)
+				}
+			}
+			if requireFilename && !strings.Contains(msg, "bearbot.toml") {
+				t.Errorf("error %q does not name the file", msg)
+			}
+		})
+	}
+}
+
 func TestErrors(t *testing.T) {
-	cases := []struct {
-		name    string
-		content string
-		want    []string
-	}{
+	assertLoadErrors(t, []loadErrCase{
 		{"unknown key", minimal + "[agent]\nstart_timout = \"1s\"\n", []string{"未知的配置项", "agent.start_timout", "第 5 行"}},
 		{"unknown section", minimal + "[nonsense]\na = 1\n", []string{"未知的配置项", "nonsense"}},
 		{"unknown platform", minimal + "[platforms.discord]\nenabled = true\n", []string{"未知的配置项", "platforms.discord"}},
@@ -324,100 +343,75 @@ func TestErrors(t *testing.T) {
 		{"sub-millisecond gateway duration", minimal + "[gateway]\ntoken_ttl = \"500us\"\n", []string{"[gateway] token_ttl", "必须不小于 1ms"}},
 		{"sub-millisecond classifier timeout", minimal + "[classifier]\ntimeout = \"500us\"\n", []string{"[classifier] timeout", "必须不小于 1ms"}},
 		{"sub-millisecond hold warning", minimal + "[bridge]\nhold_warn_after = \"999us\"\n", []string{"[bridge] hold_warn_after", "必须不小于 1ms"}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			msg := loadErr(t, c.content)
-			for _, w := range c.want {
-				if !strings.Contains(msg, w) {
-					t.Errorf("error %q does not contain %q", msg, w)
+	}, true)
+}
+
+func TestPlatforms(t *testing.T) {
+	cases := []struct {
+		name  string
+		env   map[string]string
+		toml  string
+		check func(*testing.T, *Config)
+	}{
+		{
+			name: "disabled platforms not expanded",
+			toml: "[platforms.telegram]\nenabled = false\nbot_token = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\n[platforms.qq]\nenabled = false\napp_id = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\n[platforms.slack]\nenabled = false\nbot_token = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\napp_token = \"${BEARBOT_TEST_SURELY_MISSING_VAR}\"\n",
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Platforms.Telegram.BotToken != "" || cfg.Platforms.Slack.BotToken != "" || cfg.Platforms.Slack.AppToken != "" {
+					t.Errorf("disabled platforms expanded: %+v", cfg.Platforms)
 				}
+			},
+		},
+		{
+			name: "qq enabled",
+			env:  map[string]string{"BB_QQ_ID": "102", "BB_QQ_SECRET": "s3cret"},
+			toml: minimal + "[platforms.qq]\nenabled = true\napp_id = \"${BB_QQ_ID}\"\nclient_secret = \"${BB_QQ_SECRET}\"\nsandbox = true\n",
+			check: func(t *testing.T, cfg *Config) {
+				q := cfg.Platforms.QQ
+				if !q.Enabled || q.AppID != "102" || q.ClientSecret != "s3cret" || !q.Sandbox || !q.Markdown {
+					t.Fatalf("qq = %+v", q)
+				}
+			},
+		},
+		{
+			name: "qq markdown off",
+			toml: minimal + "[platforms.qq]\nenabled = true\napp_id = \"102\"\nclient_secret = \"s3cret\"\nmarkdown = false\n",
+			check: func(t *testing.T, cfg *Config) {
+				if cfg.Platforms.QQ.Markdown {
+					t.Fatalf("qq = %+v", cfg.Platforms.QQ)
+				}
+			},
+		},
+		{
+			name: "slack enabled",
+			env:  map[string]string{"BB_SLACK_BOT": "xoxb-bot", "BB_SLACK_APP": "xapp-app"},
+			toml: minimal + "[platforms.slack]\nenabled = true\nbot_token = \"${BB_SLACK_BOT}\"\napp_token = \"${BB_SLACK_APP}\"\n",
+			check: func(t *testing.T, cfg *Config) {
+				s := cfg.Platforms.Slack
+				if !s.Enabled || s.BotToken != "xoxb-bot" || s.AppToken != "xapp-app" {
+					t.Fatalf("slack = %+v", s)
+				}
+			},
+		},
+		{
+			name: "slack defaults expanded",
+			env:  map[string]string{"SLACK_BOT_TOKEN": "xoxb-default", "SLACK_APP_TOKEN": "xapp-default"},
+			toml: minimal + "[platforms.slack]\nenabled = true\n",
+			check: func(t *testing.T, cfg *Config) {
+				s := cfg.Platforms.Slack
+				if !s.Enabled || s.BotToken != "xoxb-default" || s.AppToken != "xapp-default" {
+					t.Fatalf("slack = %+v", s)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
 			}
-			if !strings.Contains(msg, "bearbot.toml") {
-				t.Errorf("error %q does not name the file", msg)
-			}
+			tc.check(t, mustLoad(t, tc.toml))
 		})
-	}
-}
-
-func TestDisabledPlatformsNotExpanded(t *testing.T) {
-	cfg := mustLoad(t, `
-[platforms.telegram]
-enabled = false
-bot_token = "${BEARBOT_TEST_SURELY_MISSING_VAR}"
-[platforms.qq]
-enabled = false
-app_id = "${BEARBOT_TEST_SURELY_MISSING_VAR}"
-`)
-	if cfg.Platforms.Telegram.BotToken != "" {
-		t.Errorf("bot token = %q", cfg.Platforms.Telegram.BotToken)
-	}
-}
-
-func TestQQEnabled(t *testing.T) {
-	t.Setenv("BB_QQ_ID", "102")
-	t.Setenv("BB_QQ_SECRET", "s3cret")
-	cfg := mustLoad(t, minimal+`
-[platforms.qq]
-enabled = true
-app_id = "${BB_QQ_ID}"
-client_secret = "${BB_QQ_SECRET}"
-sandbox = true
-`)
-	if !cfg.Platforms.QQ.Enabled || cfg.Platforms.QQ.AppID != "102" || cfg.Platforms.QQ.ClientSecret != "s3cret" || !cfg.Platforms.QQ.Sandbox ||
-		!cfg.Platforms.QQ.Markdown {
-		t.Fatalf("qq = %+v", cfg.Platforms.QQ)
-	}
-}
-
-func TestQQMarkdownOff(t *testing.T) {
-	cfg := mustLoad(t, minimal+`
-[platforms.qq]
-enabled = true
-app_id = "102"
-client_secret = "s3cret"
-markdown = false
-`)
-	if cfg.Platforms.QQ.Markdown {
-		t.Fatalf("qq = %+v", cfg.Platforms.QQ)
-	}
-}
-
-func TestSlackEnabled(t *testing.T) {
-	t.Setenv("BB_SLACK_BOT", "xoxb-bot")
-	t.Setenv("BB_SLACK_APP", "xapp-app")
-	cfg := mustLoad(t, minimal+`
-[platforms.slack]
-enabled = true
-bot_token = "${BB_SLACK_BOT}"
-app_token = "${BB_SLACK_APP}"
-`)
-	if !cfg.Platforms.Slack.Enabled || cfg.Platforms.Slack.BotToken != "xoxb-bot" || cfg.Platforms.Slack.AppToken != "xapp-app" {
-		t.Fatalf("slack = %+v", cfg.Platforms.Slack)
-	}
-}
-
-func TestSlackDefaultsExpanded(t *testing.T) {
-	t.Setenv("SLACK_BOT_TOKEN", "xoxb-default")
-	t.Setenv("SLACK_APP_TOKEN", "xapp-default")
-	cfg := mustLoad(t, minimal+`
-[platforms.slack]
-enabled = true
-`)
-	if !cfg.Platforms.Slack.Enabled || cfg.Platforms.Slack.BotToken != "xoxb-default" || cfg.Platforms.Slack.AppToken != "xapp-default" {
-		t.Fatalf("slack = %+v", cfg.Platforms.Slack)
-	}
-}
-
-func TestDisabledSlackNotExpanded(t *testing.T) {
-	cfg := mustLoad(t, minimal+`
-[platforms.slack]
-enabled = false
-bot_token = "${BEARBOT_TEST_SURELY_MISSING_VAR}"
-app_token = "${BEARBOT_TEST_SURELY_MISSING_VAR}"
-`)
-	if cfg.Platforms.Slack.BotToken != "" || cfg.Platforms.Slack.AppToken != "" {
-		t.Errorf("slack = %+v", cfg.Platforms.Slack)
 	}
 }
 
@@ -492,48 +486,30 @@ func TestVaultUpstreamProxyConfig(t *testing.T) {
 }
 
 func TestVaultConfig(t *testing.T) {
-	t.Run("defaults", func(t *testing.T) {
-		cfg := mustLoad(t, minimal)
-		if cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{80, 443}) || !slices.Equal(cfg.Vault.BlockUDPPorts, []int{443}) {
-			t.Fatalf("vault = %+v", cfg.Vault)
-		}
-	})
-	t.Run("enabled keeps default ports", func(t *testing.T) {
-		cfg := mustLoad(t, minimal+"[vault]\nenabled = true\n")
-		if !cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{80, 443}) || !slices.Equal(cfg.Vault.BlockUDPPorts, []int{443}) {
-			t.Fatalf("vault = %+v", cfg.Vault)
-		}
-	})
-	t.Run("explicit", func(t *testing.T) {
-		cfg := mustLoad(t, minimal+`
-[vault]
-enabled = true
-intercept_tcp_ports = [8080, 8443, 80]
-block_udp_ports = [53, 443]
-`)
-		if !cfg.Vault.Enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, []int{8080, 8443, 80}) ||
-			!slices.Equal(cfg.Vault.BlockUDPPorts, []int{53, 443}) {
-			t.Fatalf("vault = %+v", cfg.Vault)
-		}
-	})
-	t.Run("empty lists", func(t *testing.T) {
-		cfg := mustLoad(t, minimal+`
-[vault]
-intercept_tcp_ports = []
-block_udp_ports = []
-`)
-		if cfg.Vault.Enabled || len(cfg.Vault.InterceptTCPPorts) != 0 || len(cfg.Vault.BlockUDPPorts) != 0 {
-			t.Fatalf("vault = %+v", cfg.Vault)
-		}
-	})
+	cases := []struct {
+		name    string
+		toml    string
+		enabled bool
+		tcp     []int
+		udp     []int
+	}{
+		{"defaults", minimal, false, []int{80, 443}, []int{443}},
+		{"enabled keeps default ports", minimal + "[vault]\nenabled = true\n", true, []int{80, 443}, []int{443}},
+		{"explicit", minimal + "[vault]\nenabled = true\nintercept_tcp_ports = [8080, 8443, 80]\nblock_udp_ports = [53, 443]\n", true, []int{8080, 8443, 80}, []int{53, 443}},
+		{"empty lists", minimal + "[vault]\nintercept_tcp_ports = []\nblock_udp_ports = []\n", false, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := mustLoad(t, tc.toml)
+			if cfg.Vault.Enabled != tc.enabled || !slices.Equal(cfg.Vault.InterceptTCPPorts, tc.tcp) || !slices.Equal(cfg.Vault.BlockUDPPorts, tc.udp) {
+				t.Fatalf("vault = %+v", cfg.Vault)
+			}
+		})
+	}
 }
 
 func TestVaultErrors(t *testing.T) {
-	cases := []struct {
-		name    string
-		content string
-		want    []string
-	}{
+	assertLoadErrors(t, []loadErrCase{
 		{"intercept port zero", minimal + "[vault]\nintercept_tcp_ports = [0, 443]\n", []string{"[vault] intercept_tcp_ports[0]", "1～65535"}},
 		{"intercept port too large", minimal + "[vault]\nintercept_tcp_ports = [80, 65536]\n", []string{"[vault] intercept_tcp_ports[1]", "1～65535"}},
 		{"block port negative", minimal + "[vault]\nblock_udp_ports = [-1]\n", []string{"[vault] block_udp_ports[0]", "1～65535"}},
@@ -543,17 +519,7 @@ func TestVaultErrors(t *testing.T) {
 		{"listen port", minimal + "[vault]\nintercept_tcp_ports = [80, 15001]\n", []string{"[vault] intercept_tcp_ports", "15001"}},
 		{"listen port while disabled", minimal + "[vault]\nenabled = false\nintercept_tcp_ports = [15001]\n", []string{"[vault] intercept_tcp_ports", "15001"}},
 		{"unknown field", minimal + "[vault]\nproxy_port = 15001\n", []string{"未知的配置项", "vault.proxy_port"}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			msg := loadErr(t, c.content)
-			for _, w := range c.want {
-				if !strings.Contains(msg, w) {
-					t.Errorf("error %q does not contain %q", msg, w)
-				}
-			}
-		})
-	}
+	}, false)
 }
 
 func TestUIConfig(t *testing.T) {
@@ -564,8 +530,8 @@ func TestUIConfig(t *testing.T) {
 			cfg.UI.SessionTTL != 12*time.Hour || cfg.UI.LoginTokenTTL != 5*time.Minute {
 			t.Fatalf("ui defaults = %+v", cfg.UI)
 		}
-		if cfg.UI.EffectiveRPID() != "localhost" || cfg.UI.SecureCookie() {
-			t.Fatalf("effectiveRPID=%q secure=%v", cfg.UI.EffectiveRPID(), cfg.UI.SecureCookie())
+		if cfg.UI.EffectiveRPID() != "localhost" {
+			t.Fatalf("effectiveRPID=%q", cfg.UI.EffectiveRPID())
 		}
 	})
 	t.Run("https enabled with rp_id and trailing slash normalized", func(t *testing.T) {
@@ -581,7 +547,7 @@ session_ttl = "7d"
 login_token_ttl = "10m"
 `)
 		if cfg.UI.BaseURL != "https://ui.example.com:8443" || cfg.UI.RPID != "example.com" ||
-			cfg.UI.EffectiveRPID() != "example.com" || !cfg.UI.SecureCookie() {
+			cfg.UI.EffectiveRPID() != "example.com" {
 			t.Fatalf("ui = %+v", cfg.UI)
 		}
 	})
@@ -612,11 +578,7 @@ passkey = true
 }
 
 func TestUIErrors(t *testing.T) {
-	cases := []struct {
-		name    string
-		content string
-		want    []string
-	}{
+	assertLoadErrors(t, []loadErrCase{
 		{"listen bad format", minimal + "[ui]\nlisten = \"18080\"\n", []string{"[ui] listen"}},
 		{"listen vault port", minimal + "[ui]\nlisten = \"127.0.0.1:15001\"\n", []string{"[ui] listen", "15001"}},
 		{"base_url with path", minimal + "[ui]\nbase_url = \"https://ui.example.com/ui\"\n", []string{"[ui] base_url"}},
@@ -633,15 +595,5 @@ func TestUIErrors(t *testing.T) {
 		{"empty rp_name", minimal + "[ui]\nrp_name = \"\"\n", []string{"[ui] rp_name", "不能为空"}},
 		{"enabled empty listen", minimal + "[ui]\nenabled = true\nlisten = \"\"\n", []string{"[ui] enabled = true 时 listen 不能为空"}},
 		{"enabled empty base_url", minimal + "[ui]\nenabled = true\nbase_url = \"\"\n", []string{"[ui] enabled = true 时 base_url 不能为空"}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			msg := loadErr(t, c.content)
-			for _, w := range c.want {
-				if !strings.Contains(msg, w) {
-					t.Errorf("error %q does not contain %q", msg, w)
-				}
-			}
-		})
-	}
+	}, false)
 }

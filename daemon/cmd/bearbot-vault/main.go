@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	vaultReadyTimeout  = 30 * time.Second
 	vaultShutdownWait  = 5 * time.Second
 	acceptRetryBackoff = 100 * time.Millisecond
 )
@@ -84,9 +83,9 @@ func run(ctlSock string) error {
 func attachControlConn(app *vaultApp, nc net.Conn, logger *log.Logger) *jsonrpc2.Conn {
 	conn := jsonrpc2.NewConn(app.ctx, jsonrpc2.NewPlainObjectStream(nc),
 		jsonrpc2.AsyncHandler(app), jsonrpc2.SetLogger(logger))
-	app.connMu.Lock()
+	app.mu.Lock()
 	app.conn = conn
-	app.connMu.Unlock()
+	app.mu.Unlock()
 	return conn
 }
 
@@ -103,28 +102,19 @@ func dispatchRPC[P any](raw *json.RawMessage, fn func(P) (any, error)) (any, err
 	return fn(params)
 }
 
-func dispatchAckRPC[P any](raw *json.RawMessage, fn func(P) error) (any, error) {
-	return dispatchRPC(raw, func(p P) (any, error) {
-		if err := fn(p); err != nil {
-			return nil, err
-		}
-		return vault.AckResult{OK: true}, nil
-	})
-}
-
 type vaultApp struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	logger *log.Logger
 
-	connMu, initMu, snapMu, mu sync.Mutex
-	conn                       *jsonrpc2.Conn
-	closed, initialized        bool
-	server                     *proto.Server
-	reporter                   *vault.AuditReporter
-	interceptPorts             map[uint16]struct{}
-	listeners                  []net.Listener
-	snapshot                   atomic.Pointer[vault.Snapshot]
+	mu                  sync.Mutex
+	conn                *jsonrpc2.Conn
+	closed, initialized bool
+	server              *proto.Server
+	reporter            *vault.AuditReporter
+	interceptPorts      map[uint16]struct{}
+	listeners           []net.Listener
+	snapshot            atomic.Pointer[vault.Snapshot]
 
 	wg           sync.WaitGroup
 	shutdownOnce sync.Once
@@ -145,16 +135,18 @@ func (a *vaultApp) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc
 	})
 }
 
-func (a *vaultApp) dispatch(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
+func (a *vaultApp) dispatch(_ context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) (any, error) {
 	switch req.Method {
 	case vault.MethodInit:
-		return dispatchRPC(req.Params, func(p vault.InitParams) (any, error) { return a.handleInit(ctx, conn, p) })
+		return dispatchRPC(req.Params, func(p vault.InitParams) (any, error) { return a.handleInit(conn, p) })
 	case vault.MethodSnapshotUpdate:
 		return dispatchRPC(req.Params, func(p vault.SnapshotUpdateParams) (any, error) { return a.handleSnapshotUpdate(p) })
 	case vault.MethodHostsClear:
-		return dispatchAckRPC(req.Params, a.handleHostsClear)
+		return dispatchRPC(req.Params, func(p vault.HostsClearParams) (any, error) { return struct{}{}, a.handleHostsClear(p) })
 	case vault.MethodCloseIdleConnections:
-		return dispatchAckRPC(req.Params, a.handleCloseIdleConnections)
+		return dispatchRPC(req.Params, func(p vault.CloseIdleConnectionsParams) (any, error) {
+			return struct{}{}, a.handleCloseIdleConnections(p)
+		})
 	default:
 		return nil, &vault.RPCError{Code: vault.CodeMethodNotFound, Message: "Method not found: " + req.Method}
 	}
@@ -177,140 +169,82 @@ func listenLoopback(port int, ipv6 bool) ([]net.Listener, error) {
 	return listeners, nil
 }
 
-func (a *vaultApp) handleInit(ctx context.Context, conn *jsonrpc2.Conn, params vault.InitParams) (vault.SnapshotResult, error) {
+func (a *vaultApp) handleInit(conn *jsonrpc2.Conn, params vault.InitParams) (vault.InitResult, error) {
 	if err := params.Validate(); err != nil {
-		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
+		return vault.InitResult{}, invalidParamsErr(err.Error())
 	}
 	if err := proto.ValidateUpstreamProxy(params.UpstreamProxy); err != nil {
-		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
+		return vault.InitResult{}, invalidParamsErr(err.Error())
 	}
 	if params.ListenPort != config.VaultListenPort {
-		return vault.SnapshotResult{}, invalidParamsErr(
+		return vault.InitResult{}, invalidParamsErr(
 			fmt.Sprintf("vault 监听端口必须为 %d，收到 %d", config.VaultListenPort, params.ListenPort))
 	}
 	ca, err := proto.ParseCA([]byte(params.CACertPEM), []byte(params.CAKeyPEM))
 	if err != nil {
-		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
+		return vault.InitResult{}, invalidParamsErr(err.Error())
 	}
 	snap, err := vault.NewSnapshot(params.Snapshot.Version, params.Snapshot.Credentials)
 	if err != nil {
-		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
+		return vault.InitResult{}, invalidParamsErr(err.Error())
 	}
 
-	a.initMu.Lock()
-	defer a.initMu.Unlock()
 	a.mu.Lock()
-	closed, initialized := a.closed, a.initialized
-	a.mu.Unlock()
-	if closed {
-		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
+	defer a.mu.Unlock()
+	if a.closed {
+		return vault.InitResult{}, internalRPCErr("vault 正在关闭")
 	}
-	if initialized {
-		return vault.SnapshotResult{}, invalidParamsErr("vault 已经初始化")
+	if a.initialized {
+		return vault.InitResult{}, invalidParamsErr("vault 已经初始化")
 	}
 
-	var listeners []net.Listener
-	var reporter *vault.AuditReporter
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		a.mu.Lock()
-		if a.reporter == reporter {
-			a.reporter = nil
-		}
-		if len(a.listeners) == len(listeners) {
-			a.listeners = nil
-		}
-		a.server, a.interceptPorts, a.initialized = nil, nil, false
-		a.snapshot.Store(nil)
-		a.mu.Unlock()
-		closeListeners(listeners)
-		if reporter != nil {
-			_ = reporter.Close()
-		}
-	}()
-
-	if listeners, err = listenLoopback(params.ListenPort, params.IPv6Available); err != nil {
-		return vault.SnapshotResult{}, err
+	listeners, err := listenLoopback(params.ListenPort, params.IPv6Available)
+	if err != nil {
+		return vault.InitResult{}, err
 	}
-	ports := make(map[uint16]struct{}, len(params.InterceptTCPPorts))
-	for _, port := range params.InterceptTCPPorts {
-		ports[uint16(port)] = struct{}{}
-	}
-	reporter, err = vault.NewAuditReporter(vault.AuditReporterOptions{
+	reporter, err := vault.NewAuditReporter(vault.AuditReporterOptions{
 		InitialGeneration: params.AuditGeneration,
 		ReportWithGeneration: func(rctx context.Context, events []vault.AuditEvent, generation uint64) error {
 			return vault.SendAuditReportWithGeneration(rctx, conn, events, generation)
 		},
 	})
 	if err != nil {
-		return vault.SnapshotResult{}, internalRPCErr(err.Error())
+		closeListeners(listeners)
+		return vault.InitResult{}, internalRPCErr(err.Error())
 	}
 	server, err := proto.NewServer(proto.Options{
 		Snapshot: func() *vault.Snapshot { return a.snapshot.Load() },
 		CA:       ca, Audit: reporter.Observe, UpstreamProxy: params.UpstreamProxy,
 	})
 	if err != nil {
-		return vault.SnapshotResult{}, internalRPCErr(err.Error())
+		closeListeners(listeners)
+		_ = reporter.Close()
+		return vault.InitResult{}, internalRPCErr(err.Error())
 	}
-
-	a.snapMu.Lock()
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		a.snapMu.Unlock()
-		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
+	ports := make(map[uint16]struct{}, len(params.InterceptTCPPorts))
+	for _, port := range params.InterceptTCPPorts {
+		ports[uint16(port)] = struct{}{}
 	}
 	a.snapshot.Store(snap)
-	a.server, a.reporter, a.interceptPorts, a.listeners = server, reporter, ports, listeners
-	a.mu.Unlock()
-	a.snapMu.Unlock()
-
-	readyCtx, cancel := context.WithTimeout(ctx, vaultReadyTimeout)
-	defer cancel()
-	if err := vault.CallAck(readyCtx, conn, vault.MethodReady, vault.ReadyParams{
-		Version: snap.Version(), ListenPort: params.ListenPort, IPv6Available: params.IPv6Available,
-	}, "向 daemon 报告就绪失败", "daemon 未确认就绪"); err != nil {
-		return vault.SnapshotResult{}, internalRPCErr(err.Error())
-	}
-
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return vault.SnapshotResult{}, internalRPCErr("vault 正在关闭")
-	}
-	a.initialized = true
+	a.server, a.reporter, a.interceptPorts, a.listeners, a.initialized = server, reporter, ports, listeners, true
 	a.wg.Add(len(listeners))
 	for _, ln := range listeners {
 		go a.acceptLoop(ln)
 	}
-	a.mu.Unlock()
-	committed = true
-	return vault.SnapshotResult{Version: snap.Version()}, nil
+	return vault.InitResult{Version: snap.Version(), ListenPort: params.ListenPort, IPv6Available: params.IPv6Available}, nil
 }
 
 func (a *vaultApp) handleSnapshotUpdate(params vault.SnapshotUpdateParams) (vault.SnapshotResult, error) {
 	if params.Snapshot.Credentials == nil {
 		return vault.SnapshotResult{}, invalidParamsErr("缺少凭据列表")
 	}
-	a.mu.Lock()
-	initialized := a.initialized
-	a.mu.Unlock()
-	if !initialized {
-		return vault.SnapshotResult{}, internalRPCErr("vault 尚未初始化")
-	}
 	snap, err := vault.NewSnapshot(params.Snapshot.Version, params.Snapshot.Credentials)
 	if err != nil {
 		return vault.SnapshotResult{}, invalidParamsErr(err.Error())
 	}
-	a.snapMu.Lock()
-	defer a.snapMu.Unlock()
 	a.mu.Lock()
-	stillInitialized := a.initialized && !a.closed
-	a.mu.Unlock()
-	if !stillInitialized {
+	defer a.mu.Unlock()
+	if !a.initialized || a.closed {
 		return vault.SnapshotResult{}, internalRPCErr("vault 尚未初始化")
 	}
 	if cur := a.snapshot.Load(); cur != nil {
@@ -338,7 +272,8 @@ func snapshotsEqual(a, b *vault.Snapshot) bool {
 		return false
 	}
 	return slices.EqualFunc(a.Credentials(), b.Credentials(), func(x, y vault.Credential) bool {
-		return x.Name == y.Name && x.Secret == y.Secret && x.Dummy == y.Dummy && x.ApplyToHTTP == y.ApplyToHTTP &&
+		return x.Name == y.Name && x.Secret == y.Secret && x.Dummy == y.Dummy &&
+			x.ApplyToHTTP == y.ApplyToHTTP && x.CleanResponse == y.CleanResponse &&
 			slices.Equal(x.Hosts, y.Hosts) && slices.Equal(x.PathPrefixes, y.PathPrefixes) && slices.Equal(x.Placements, y.Placements)
 	})
 }
@@ -430,18 +365,14 @@ func (a *vaultApp) handleConnection(client net.Conn) {
 func (a *vaultApp) shutdown() error {
 	a.shutdownOnce.Do(func() {
 		a.cancel()
-		a.connMu.Lock()
-		conn := a.conn
-		a.conn = nil
-		a.connMu.Unlock()
+		a.mu.Lock()
+		a.closed, a.initialized = true, false
+		conn, listeners, server, reporter := a.conn, a.listeners, a.server, a.reporter
+		a.conn, a.listeners, a.server, a.reporter, a.interceptPorts = nil, nil, nil, nil, nil
+		a.mu.Unlock()
 		if conn != nil {
 			_ = conn.Close()
 		}
-		a.mu.Lock()
-		a.closed, a.initialized = true, false
-		listeners, server, reporter := a.listeners, a.server, a.reporter
-		a.listeners, a.server, a.reporter, a.interceptPorts = nil, nil, nil, nil
-		a.mu.Unlock()
 		closeListeners(listeners)
 		if server != nil {
 			server.CloseIdleConnections()

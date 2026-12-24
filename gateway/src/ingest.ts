@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, realpathSync, writeFile, type Stats } from "node:fs";
+import { constants, realpathSync, writeFile, type Stats } from "node:fs";
 import { lstat, mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -19,8 +19,8 @@ import type { Outbound } from "./outbound.ts";
 import { GatewayQQAdapter, GatewaySlackAdapter } from "./platforms.ts";
 import { expandQQInboundMentions, qqMentionLookup, rememberQQUsers } from "./qq-mentions.ts";
 import { CONSOLE_CHANNEL_NAME, CONSOLE_OPERATOR, type Repo } from "./repo.ts";
-import { openNoFollow } from "./safe-open.ts";
-import { isoLocal, localDate } from "./time.ts";
+import { withOpenedNoFollow } from "./safe-open.ts";
+import { isoLocal, localDate, raceTimeout } from "./time.ts";
 import { TOKEN_LIKE, type Tokens } from "./tokens.ts";
 import type { InboundPayload, Role, WireActionEvent, WireAttachment, WireMessage } from "./types.ts";
 
@@ -152,15 +152,12 @@ export async function saveInboxFile(workspaceDir: string, date: string, fileName
   await realDirectory(inbox);
   await realDirectory(dir);
   const tmp = join(dir, `.${fileName}.${randomBytes(8).toString("hex")}.tmp`);
-  const opened = openNoFollow(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o664);
-  try {
+  await withOpenedNoFollow(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o664, async (opened) => {
     if (opened.path !== tmp || !opened.stats.isFile()) {
       throw new Error(`临时文件 ${tmp} 不在 inbox 目录中（实际为 ${opened.path}），附件没有保存`);
     }
     await writeFd(opened.fd, data);
-  } finally {
-    closeSync(opened.fd);
-  }
+  });
   await rename(tmp, join(dir, fileName));
 }
 
@@ -232,6 +229,29 @@ export class Ingest {
     return { id: row.messageId, sender: sender.id, name: sender.name, text };
   }
 
+  private runBbCommand(
+    adapter: Adapter,
+    threadId: string,
+    channelId: string,
+    isDM: boolean,
+    sender: Sender,
+    args: string,
+    raw: unknown,
+    replyTo: Message | undefined,
+  ): void {
+    void this.deps.commands.run({
+      adapter,
+      platform: adapter.name,
+      threadId,
+      channelId,
+      isDM,
+      sender: { identity: sender.identity, name: sender.name },
+      args,
+      channelName: this.channelNameFor(adapter, threadId, raw),
+      replyTarget: replyTargetOf(adapter.name, raw, replyTo),
+    });
+  }
+
   async message(thread: Thread, message: Message): Promise<void> {
     const adapter = thread.adapter;
     const platform = adapter.name;
@@ -251,17 +271,7 @@ export class Ingest {
       const cmd = cmdMatch[1]!.toLowerCase();
       const args = (cmdMatch[3] ?? "").trim();
       if (cmd === "/bb") {
-        void this.deps.commands.run({
-          adapter,
-          platform,
-          threadId: thread.id,
-          channelId: thread.channelId,
-          isDM: thread.isDM,
-          sender: { identity: sender.identity, name: sender.name },
-          args,
-          channelName: this.channelNameFor(adapter, thread.id, message.raw),
-          replyTarget: replyTargetOf(platform, message.raw, message.replyTo),
-        });
+        this.runBbCommand(adapter, thread.id, thread.channelId, thread.isDM, sender, args, message.raw, message.replyTo);
         return;
       }
       if (cmd === "!bb") {
@@ -340,17 +350,7 @@ export class Ingest {
     const parsed = event.raw != null ? adapter.parseMessage(platform === "console" ? (event.raw as ConsoleRaw) : event.raw) : null;
 
     if (event.command.toLowerCase() === "/bb") {
-      void this.deps.commands.run({
-        adapter,
-        platform,
-        threadId,
-        channelId,
-        isDM,
-        sender: { identity: sender.identity, name: sender.name },
-        args,
-        channelName: this.channelNameFor(adapter, threadId, event.raw),
-        replyTarget: replyTargetOf(platform, event.raw, parsed?.replyTo),
-      });
+      this.runBbCommand(adapter, threadId, channelId, isDM, sender, args, event.raw, parsed?.replyTo);
       return;
     }
 
@@ -520,11 +520,14 @@ export class Ingest {
       if (source.url) return downloadAttachment(source.url, { adapter: platform, timeoutMs });
       throw new Error("平台没有提供附件内容");
     })();
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new DownloadTimeout()), timeoutMs);
-    });
     fetching.catch((e: unknown) => this.deps.logger.debug({ err: e }, "late attachment download result"));
-    return Promise.race([fetching, timeout]).finally(() => clearTimeout(timer));
+    return raceTimeout(
+      fetching,
+      timeoutMs,
+      () => {
+        throw new DownloadTimeout();
+      },
+      false,
+    );
   }
 }

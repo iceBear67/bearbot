@@ -15,6 +15,13 @@ function encode(value: unknown): string {
 const expiry = (now: number, ttlMs: number | undefined): number | null => (ttlMs ? now + ttlMs : null);
 const generateToken = (): string => `sqlite_${Date.now()}_${randomBytes(8).toString("hex")}`;
 
+const PURGE_TABLES = [
+  ["kv", "sdk_kv", true],
+  ["lists", "sdk_lists", true],
+  ["locks", "sdk_locks", false],
+  ["queues", "sdk_queues", false],
+] as const;
+
 function prepareStatements(s: Database.Database) {
   return {
     subscribe: s.prepare("INSERT OR IGNORE INTO sdk_subscriptions (thread_id) VALUES (?)"),
@@ -30,22 +37,19 @@ function prepareStatements(s: Database.Database) {
     kvPut: s.prepare("INSERT OR REPLACE INTO sdk_kv (key, value, expires_at) VALUES (?, ?, ?)"),
     kvDelete: s.prepare("DELETE FROM sdk_kv WHERE key = ?"),
     listGet: s.prepare<[string], { value: string; expires_at: number | null }>("SELECT value, expires_at FROM sdk_lists WHERE key = ? ORDER BY idx"),
-    listMaxIdx: s.prepare<[string], number | null>("SELECT MAX(idx) FROM sdk_lists WHERE key = ?").pluck(),
     listCount: s.prepare<[string], number>("SELECT COUNT(*) FROM sdk_lists WHERE key = ?").pluck(),
-    listInsert: s.prepare("INSERT INTO sdk_lists (key, idx, value, expires_at) VALUES (?, ?, ?, ?)"),
+    listInsert: s.prepare("INSERT INTO sdk_lists (key, idx, value, expires_at) VALUES (?, COALESCE((SELECT MAX(idx) + 1 FROM sdk_lists WHERE key = ?), 0), ?, ?)"),
     listTrim: s.prepare("DELETE FROM sdk_lists WHERE key = ? AND idx IN (SELECT idx FROM sdk_lists WHERE key = ? ORDER BY idx LIMIT ?)"),
     listTouch: s.prepare("UPDATE sdk_lists SET expires_at = ? WHERE key = ?"),
     listDelete: s.prepare("DELETE FROM sdk_lists WHERE key = ?"),
-    queueMaxIdx: s.prepare<[string], number | null>("SELECT MAX(idx) FROM sdk_queues WHERE thread_id = ?").pluck(),
     queueCount: s.prepare<[string], number>("SELECT COUNT(*) FROM sdk_queues WHERE thread_id = ?").pluck(),
-    queueInsert: s.prepare("INSERT INTO sdk_queues (thread_id, idx, entry, expires_at) VALUES (?, ?, ?, ?)"),
+    queueInsert: s.prepare("INSERT INTO sdk_queues (thread_id, idx, entry, expires_at) VALUES (?, COALESCE((SELECT MAX(idx) + 1 FROM sdk_queues WHERE thread_id = ?), 0), ?, ?)"),
     queueTrim: s.prepare("DELETE FROM sdk_queues WHERE thread_id = ? AND idx IN (SELECT idx FROM sdk_queues WHERE thread_id = ? ORDER BY idx LIMIT ?)"),
     queueFirst: s.prepare<[string], { idx: number; entry: string }>("SELECT idx, entry FROM sdk_queues WHERE thread_id = ? ORDER BY idx LIMIT 1"),
     queueDelete: s.prepare("DELETE FROM sdk_queues WHERE thread_id = ? AND idx = ?"),
-    purgeKv: s.prepare("DELETE FROM sdk_kv WHERE expires_at IS NOT NULL AND expires_at <= ?"),
-    purgeLists: s.prepare("DELETE FROM sdk_lists WHERE expires_at IS NOT NULL AND expires_at <= ?"),
-    purgeLocks: s.prepare("DELETE FROM sdk_locks WHERE expires_at <= ?"),
-    purgeQueues: s.prepare("DELETE FROM sdk_queues WHERE expires_at <= ?"),
+    purge: PURGE_TABLES.map(
+      ([name, table, nullable]) => [name, s.prepare(`DELETE FROM ${table} WHERE ${nullable ? "expires_at IS NOT NULL AND " : ""}expires_at <= ?`)] as const,
+    ),
   };
 }
 
@@ -167,10 +171,9 @@ export class SqliteStateAdapter implements StateAdapter {
       if (entry?.kind === "kv") {
         this.q.kvDelete.run(key);
         const base = Array.isArray(entry.value) ? (entry.value as unknown[]) : [];
-        base.forEach((item, i) => this.q.listInsert.run(key, i, encode(item), expiresAt));
+        for (const item of base) this.q.listInsert.run(key, key, encode(item), expiresAt);
       }
-      const max = this.q.listMaxIdx.get(key);
-      this.q.listInsert.run(key, max == null ? 0 : max + 1, json, expiresAt);
+      this.q.listInsert.run(key, key, json, expiresAt);
       if (options?.maxLength) {
         const count = this.q.listCount.get(key) ?? 0;
         if (count > options.maxLength) this.q.listTrim.run(key, key, count - options.maxLength);
@@ -187,9 +190,7 @@ export class SqliteStateAdapter implements StateAdapter {
 
   async enqueue(threadId: string, entry: QueueEntry, maxSize: number): Promise<number> {
     return this.tx(() => {
-      const json = encode(entry);
-      const max = this.q.queueMaxIdx.get(threadId);
-      this.q.queueInsert.run(threadId, max == null ? 0 : max + 1, json, entry.expiresAt);
+      this.q.queueInsert.run(threadId, threadId, encode(entry), entry.expiresAt);
       const count = this.q.queueCount.get(threadId) ?? 0;
       if (count > maxSize) {
         this.q.queueTrim.run(threadId, threadId, count - maxSize);
@@ -210,12 +211,15 @@ export class SqliteStateAdapter implements StateAdapter {
 
   purgeExpired(now: number = Date.now()): { kv: number; lists: number; locks: number; queues: number } {
     return this.sqlite
-      .transaction(() => ({
-        kv: this.q.purgeKv.run(now).changes,
-        lists: this.q.purgeLists.run(now).changes,
-        locks: this.q.purgeLocks.run(now).changes,
-        queues: this.q.purgeQueues.run(now).changes,
-      }))
+      .transaction(
+        () =>
+          Object.fromEntries(this.q.purge.map(([name, stmt]) => [name, stmt.run(now).changes])) as {
+            kv: number;
+            lists: number;
+            locks: number;
+            queues: number;
+          },
+      )
       .immediate();
   }
 

@@ -30,13 +30,9 @@ const (
 var (
 	auditPragmas        = []string{"journal_mode(WAL)", "synchronous(NORMAL)", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeout)}
 	auditInitSQLs       = []string{createAuditHostsSQL, createAuditIndexSQL}
-	auditExpectedSchema = map[string][]expectedColumn{
-		"audit_hosts": {
-			{name: "id", typ: "INTEGER", notNull: false, pk: 1},
-			{name: "credential", typ: "TEXT", notNull: true},
-			{name: "host", typ: "TEXT", notNull: true},
-			{name: "last_seen_at", typ: "INTEGER", notNull: true},
-		},
+	auditExpectedSchema = map[[2]string]string{
+		{"table", "audit_hosts"}:              createAuditHostsSQL,
+		{"index", "audit_hosts_last_seen_at"}: createAuditIndexSQL,
 	}
 )
 
@@ -67,10 +63,7 @@ func OpenAuditStore(path string, opts AuditOptions) (*AuditStore, error) {
 		if err := migrateAuditSchema(db); err != nil {
 			return err
 		}
-		if err := validateSQLiteSchema(db, "主机审计数据库", auditExpectedSchema, []string{"audit_hosts_last_seen_at"}); err != nil {
-			return err
-		}
-		if err := sqliteCheckIndex(db, "audit_hosts", "audit_hosts_last_seen_at", false, []string{"last_seen_at"}, "缺少索引 audit_hosts_last_seen_at"); err != nil {
+		if err := validateSQLiteSchema(db, "主机审计数据库", auditExpectedSchema); err != nil {
 			return err
 		}
 		s = &AuditStore{sqliteHandle: sqliteHandle{db: db, path: path, skipOwnerCheck: opts.SkipOwnerCheck}}
@@ -84,13 +77,7 @@ func OpenAuditStore(path string, opts AuditOptions) (*AuditStore, error) {
 }
 
 func migrateAuditSchema(db *sql.DB) error {
-	cols, err := scanRows(db, "PRAGMA table_info("+quoteSQLiteIdent("audit_hosts")+")", func(r *sql.Rows) (string, bool, error) {
-		var cid, notNull, pk int
-		var name, typ string
-		var dflt sql.NullString
-		err := r.Scan(&cid, &name, &typ, &notNull, &dflt, &pk)
-		return name, true, err
-	})
+	cols, err := tableColumns(db, "audit_hosts")
 	if err != nil {
 		return fmt.Errorf("检查 audit_hosts 表结构失败：%w", err)
 	}
@@ -98,7 +85,7 @@ func migrateAuditSchema(db *sql.DB) error {
 		return nil
 	}
 	if slices.Contains(cols, "credential") {
-		return execTx(db, "主机审计数据库迁移",
+		return execSQLs(db, "主机审计数据库迁移",
 			`ALTER TABLE audit_hosts RENAME TO audit_hosts_old`,
 			createAuditHostsSQL,
 			`INSERT INTO audit_hosts (credential, host, last_seen_at) SELECT credential, host, last_seen_at FROM audit_hosts_old ORDER BY last_seen_at ASC, credential ASC, host ASC`,
@@ -106,7 +93,7 @@ func migrateAuditSchema(db *sql.DB) error {
 			createAuditIndexSQL,
 		)
 	}
-	return execTx(db, "主机审计数据库迁移",
+	return execSQLs(db, "主机审计数据库迁移",
 		`DROP TABLE audit_hosts`,
 		createAuditHostsSQL,
 		createAuditIndexSQL,
@@ -122,21 +109,6 @@ func (s *AuditStore) checkpointTruncate() error {
 	}
 	if busy != 0 {
 		return errors.New("截断 WAL 时数据库正忙")
-	}
-	return nil
-}
-
-func (s *AuditStore) execTx(label string, fn func(*sql.Tx) error) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("开始%s事务失败：%w", label, err)
-	}
-	defer tx.Rollback()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("提交%s事务失败：%w", label, err)
 	}
 	return nil
 }
@@ -176,7 +148,7 @@ func (s *AuditStore) UpsertEvents(events []AuditEvent, now time.Time) (int64, er
 	}
 	var total int64
 	err = s.withLocked("主机审计数据库", func() error {
-		if err := s.execTx("审计写入", func(tx *sql.Tx) error {
+		if err := withTx(s.db, "审计写入", true, func(tx *sql.Tx) error {
 			if len(normalized) > 0 {
 				stmt, err := tx.Prepare(`INSERT INTO audit_hosts (credential, host, last_seen_at) VALUES (?, ?, ?)`)
 				if err != nil {
@@ -225,13 +197,7 @@ func (s *AuditStore) HostEntries() ([]HostEntry, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if entries == nil {
-		return []HostEntry{}, nil
-	}
-	return entries, nil
+	return entries, err
 }
 
 func (s *AuditStore) Hosts() ([]string, error) {
@@ -248,13 +214,7 @@ func (s *AuditStore) Hosts() ([]string, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if hosts == nil {
-		return []string{}, nil
-	}
-	return hosts, nil
+	return hosts, err
 }
 
 func (s *AuditStore) Count() (int64, error) {
@@ -275,7 +235,7 @@ func (e *auditTruncateError) Unwrap() error { return e.err }
 
 func (s *AuditStore) runMaintenance(label string, vacuum, wrapTruncate bool, fn func(*sql.Tx) error) error {
 	return s.withLocked("主机审计数据库", func() error {
-		if err := s.execTx(label, fn); err != nil {
+		if err := withTx(s.db, label, true, fn); err != nil {
 			return err
 		}
 		if vacuum {
@@ -452,15 +412,12 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 	defer ticker.Stop()
 	var retryTimer *time.Timer
 	var retryC <-chan time.Time
-	stopRetry := func() {
+	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
-			retryTimer = nil
 		}
-		retryC = nil
-	}
-	defer stopRetry()
-	scheduleRetry := func(err error) {
+	}()
+	armRetry := func(err error) {
 		if retryTimer == nil {
 			retryTimer = time.NewTimer(backoff)
 		} else {
@@ -470,8 +427,10 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 		a.setCleanupState(err, true)
 	}
 	resume := func() {
-		pending, backoff = cleanupNone, a.opts.RetryInitial
-		stopRetry()
+		pending, backoff, retryC = cleanupNone, a.opts.RetryInitial, nil
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
 		a.setCleanupState(nil, false)
 		a.accepting.Store(true)
 	}
@@ -490,7 +449,7 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 			} else {
 				backoff = min(backoff*2, a.opts.RetryMax)
 			}
-			scheduleRetry(err)
+			armRetry(err)
 			return
 		}
 		resume()
@@ -499,7 +458,7 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 		a.statusMu.Lock()
 		initErr := a.lastErr
 		a.statusMu.Unlock()
-		scheduleRetry(initErr)
+		armRetry(initErr)
 	}
 
 	for {
@@ -542,13 +501,9 @@ func (a *AuditLog) loop(pending cleanupKind, backoff time.Duration) {
 			}
 		case <-retryC:
 			retryC = nil
-			if pending == cleanupNone {
-				a.statusMu.Lock()
-				a.retryScheduled = false
-				a.statusMu.Unlock()
-				continue
+			if pending != cleanupNone {
+				runCleanup(pending, false)
 			}
-			runCleanup(pending, false)
 		}
 	}
 }

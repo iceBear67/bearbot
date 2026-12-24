@@ -25,48 +25,27 @@ import {
   CLOCK,
   GATEWAY_DIR,
   GatewayProcess,
+  PNG,
   RpcPeer,
   connectBridge,
   connectDaemon,
   gatewayDate,
+  gatewayHarness,
   makeEnv,
   removeEnv,
   requireBuild,
   sleep,
   waitFor,
   writeConfig,
-  type Env,
 } from "./helpers.ts";
 
 const ISO_LOCAL = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/;
 const ID = /^\d+-\d+$/;
-const PNG = Buffer.from(
-  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" + "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082",
-  "hex",
-);
 
 beforeAll(() => requireBuild());
 
-const cleanups: (() => Promise<void> | void)[] = [];
-afterEach(async () => {
-  while (cleanups.length > 0) {
-    await cleanups.pop()!();
-  }
-});
-
-async function start(overrides: Record<string, unknown> = {}, env?: Env): Promise<{ env: Env; gw: GatewayProcess }> {
-  const e = env ?? makeEnv(overrides);
-  if (!env) cleanups.push(() => removeEnv(e));
-  const gw = new GatewayProcess(e);
-  cleanups.push(() => gw.kill());
-  await gw.ready();
-  return { env: e, gw };
-}
-
-function track<T extends { close(): Promise<void> }>(peer: T): T {
-  cleanups.push(() => void peer.close());
-  return peer;
-}
+const { cleanups, cleanup, track, start } = gatewayHarness();
+afterEach(cleanup);
 
 function nthOf(gw: GatewayProcess): number {
   return gw.consoleOut.length;

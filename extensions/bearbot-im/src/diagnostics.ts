@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { Type } from "typebox";
+import { checkRecordSchema, writeFileAtomic } from "../../shared/record-store.ts";
+import { errorDetail, errorMessage } from "../../shared/runtime-utils.ts";
 import { escapeText, localIso } from "./render.ts";
+
+export { errorDetail, errorMessage };
 
 export type DiagnosticLevel = "error" | "warning";
 
@@ -30,30 +35,27 @@ const KEPT_DELIVERED = 500;
 const DETAIL_LIMIT_IN_TURN = 4000;
 const ADMIN_NOTICE_LIMIT = 1500;
 const ADMIN_NOTICE_TRUNCATED = "…（已截断）";
-const RECORD_KEYS = new Set(["id", "time", "source", "level", "message", "detail", "delivered"]);
-
-export const errorDetail = (error: unknown): string =>
-  error instanceof Error ? (error.stack ?? error.message) : String(error);
-
-export const errorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
+const DiagnosticRecordSchema = Type.Object(
+  {
+    id: Type.String(),
+    time: Type.String(),
+    source: Type.String(),
+    level: Type.Union([Type.Literal("error"), Type.Literal("warning")]),
+    message: Type.String(),
+    detail: Type.Optional(Type.String()),
+    delivered: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
 
 export const diagnosticsFile = (workspaceDir: string): string =>
   join(workspaceDir, ".bearbot", "diagnostics.jsonl");
 
 function parseDiagnosticRecord(raw: unknown, lineNo: number): DiagnosticRecord {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`diagnostics.jsonl 第 ${lineNo} 行不是 JSON 对象`);
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!RECORD_KEYS.has(key)) throw new Error(`diagnostics.jsonl 第 ${lineNo} 行包含未知字段 ${key}`);
+  if (!checkRecordSchema(DiagnosticRecordSchema, raw)) {
+    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行不符合诊断记录格式`);
   }
-  if (["id", "time", "source", "message"].some((k) => typeof obj[k] !== "string")) {
-    throw new Error(`diagnostics.jsonl 第 ${lineNo} 行缺少合法的字符串字段`);
-  }
-  if (obj.level !== "error" && obj.level !== "warning") throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 level 不合法`);
-  if (typeof obj.delivered !== "boolean") throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 delivered 不是布尔值`);
-  if (obj.detail !== undefined && typeof obj.detail !== "string") throw new Error(`diagnostics.jsonl 第 ${lineNo} 行的 detail 不是字符串`);
-  return obj as unknown as DiagnosticRecord;
+  return raw;
 }
 
 export class Diagnostics {
@@ -116,9 +118,7 @@ export class Diagnostics {
     for (let i = 0; i < this.records.length && toDrop > 0;) {
       if (this.records[i].delivered) { this.records.splice(i, 1); toDrop -= 1; } else i += 1;
     }
-    const temp = `${this.file}.${process.pid}.tmp`;
-    writeFileSync(temp, this.records.map((r) => `${JSON.stringify(r)}\n`).join(""));
-    renameSync(temp, this.file);
+    writeFileAtomic(this.file, this.records.map((r) => `${JSON.stringify(r)}\n`).join(""));
   }
 }
 

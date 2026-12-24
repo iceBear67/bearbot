@@ -46,8 +46,7 @@ func otherPython(t *testing.T, e *testenv.Env) string {
 func TestPythonVersionChange(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 	ctx := context.Background()
 	if _, err := proc.RunChecked(ctx, proc.RunSpec{
 		Path:    b.env.Paths.Uv,
@@ -86,8 +85,7 @@ func TestPythonVersionChange(t *testing.T) {
 	if len(backups) != 1 {
 		t.Fatalf("old environments %v", backups)
 	}
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	res, err := proc.RunChecked(ctx, proc.RunSpec{Path: b.env.Paths.PythonBin, Args: []string{"-c", "import six, sys; print(six.__version__, sys.version_info[:2])"}, Env: b.env.Paths.ToolEnv(nil), Dir: "/", Timeout: time.Minute})
 	if err != nil || !strings.HasPrefix(string(res.Stdout), "1.17.0") {
 		t.Fatalf("six in the new environment: %s %v", res.Stdout, err)

@@ -1,11 +1,16 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Search as SearchIcon, Terminal, X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Terminal, X } from "lucide-react";
 import { Button, IconButton, TextField } from "material/react";
 import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
 import type { ThreadMessage, ThreadSummary, TurnMetric, UsageEvent } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { PlatformBadge } from "../components/Badges";
 import { iconHtml } from "../components/iconHtml";
+import { PillSearchInput } from "../components/PillSearchInput";
+import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
+import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
+import { errMsg } from "../hooks/errMsg";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 const THREAD_LIST_INITIAL_LIMIT = 40;
 const THREAD_LIST_STEP = 40;
@@ -22,43 +27,32 @@ export const ThreadsPage: React.FC = () => {
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
   const [unread, setUnread] = useState<Record<string, boolean>>({});
   const [threadSearch, setThreadSearch] = useState("");
-  const [debouncedThreadSearch, setDebouncedThreadSearch] = useState("");
+  const debouncedThreadSearch = useDebouncedValue(threadSearch, SEARCH_DEBOUNCE_MS);
   const [msgSearch, setMsgSearch] = useState("");
-  const [debouncedMsgSearch, setDebouncedMsgSearch] = useState("");
+  const debouncedMsgSearch = useDebouncedValue(msgSearch, SEARCH_DEBOUNCE_MS);
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
   const [turns, setTurns] = useState<TurnMetric[]>([]);
   const [usages, setUsages] = useState<UsageEvent[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [atBottom, setAtBottom] = useState(true);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [savingName, setSavingName] = useState(false);
 
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const autoFollowRef = useRef(true);
-  const pendingScrollRef = useRef<"bottom" | "preserve" | null>("bottom");
-  const scrollAnchorRef = useRef({ scrollHeight: 0, scrollTop: 0 });
   const loadReqIdRef = useRef(0);
   const threadsReqIdRef = useRef(0);
   const lastSeqRef = useRef<Record<string, number>>({});
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedThreadSearch(threadSearch);
-      setThreadLimit(THREAD_LIST_INITIAL_LIMIT);
-    }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [threadSearch]);
+  const scroll = useAutoFollowScroll<HTMLDivElement>({
+    threshold: 80,
+    deps: [messages, selectedId, mobileView],
+  });
+  const { enableAutoFollow, disableAutoFollow, captureScrollPosition } = scroll;
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedMsgSearch(msgSearch);
-    }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [msgSearch]);
+    setThreadLimit(THREAD_LIST_INITIAL_LIMIT);
+  }, [debouncedThreadSearch]);
 
   const loadThreads = useCallback(
     async (limit = threadLimit) => {
@@ -82,7 +76,7 @@ export const ThreadsPage: React.FC = () => {
         setError(null);
       } catch (e) {
         if (reqId !== threadsReqIdRef.current) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errMsg(e));
       } finally {
         if (reqId === threadsReqIdRef.current) {
           setLoadingMoreThreads(false);
@@ -100,12 +94,8 @@ export const ThreadsPage: React.FC = () => {
 
   const loadMessages = useCallback(async (threadId: string, search = "", before?: number) => {
     const reqId = ++loadReqIdRef.current;
-    if (before === undefined) {
-      autoFollowRef.current = true;
-      setAtBottom(true);
-    } else {
-      autoFollowRef.current = false;
-    }
+    if (before === undefined) enableAutoFollow();
+    else disableAutoFollow();
     try {
       const limit = before === undefined ? MESSAGE_INITIAL_LIMIT : MESSAGE_INCREMENTAL_LIMIT;
       const params = new URLSearchParams({ limit: String(limit) });
@@ -124,15 +114,10 @@ export const ThreadsPage: React.FC = () => {
         setThreads((prev) => prev.map((t) => (t.threadId === updated.threadId ? updated : t)));
       }
       if (before !== undefined) {
-        const el = listRef.current;
-        scrollAnchorRef.current = {
-          scrollHeight: el?.scrollHeight ?? 0,
-          scrollTop: el?.scrollTop ?? 0,
-        };
-        pendingScrollRef.current = "preserve";
+        captureScrollPosition();
         setMessages((prev) => [...res.messages, ...prev]);
       } else {
-        pendingScrollRef.current = "bottom";
+        enableAutoFollow();
         setMessages(res.messages ?? []);
         setTurns(res.turns ?? []);
         setUsages(res.usages ?? []);
@@ -141,9 +126,9 @@ export const ThreadsPage: React.FC = () => {
       setError(null);
     } catch (e) {
       if (reqId !== loadReqIdRef.current) return;
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
-  }, []);
+  }, [enableAutoFollow, disableAutoFollow, captureScrollPosition]);
 
   useEffect(() => {
     void loadThreads(threadLimit);
@@ -199,51 +184,6 @@ export const ThreadsPage: React.FC = () => {
 
   const selectedThread = useMemo(() => threads.find((t) => t.threadId === selectedId) ?? null, [threads, selectedId]);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
-    const el = listRef.current;
-    if (!el) return;
-    autoFollowRef.current = true;
-    setAtBottom(true);
-    el.scrollTo({ top: el.scrollHeight, behavior });
-  }, []);
-
-  const handleScroll = useCallback(() => {
-    const el = listRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distance < 80;
-    autoFollowRef.current = nearBottom;
-    setAtBottom(nearBottom);
-  }, []);
-
-  useLayoutEffect(() => {
-    const el = listRef.current;
-    if (!el) return;
-    if (pendingScrollRef.current === "preserve") {
-      const delta = Math.max(0, el.scrollHeight - scrollAnchorRef.current.scrollHeight);
-      el.scrollTop = scrollAnchorRef.current.scrollTop + delta;
-      pendingScrollRef.current = null;
-      return;
-    }
-    if (pendingScrollRef.current === "bottom" || autoFollowRef.current) {
-      el.scrollTop = el.scrollHeight;
-      pendingScrollRef.current = null;
-      setAtBottom(true);
-    }
-  }, [messages, selectedId, mobileView]);
-
-  useEffect(() => {
-    const content = contentRef.current;
-    if (!content || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (!autoFollowRef.current || pendingScrollRef.current === "preserve") return;
-      const el = listRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, []);
-
   const metricForMessage = useCallback(
     (msg: ThreadMessage): { turn?: TurnMetric; usage?: UsageEvent } => {
       if (msg.direction !== "out") return {};
@@ -289,7 +229,7 @@ export const ThreadsPage: React.FC = () => {
       setEditingName(false);
       setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setSavingName(false);
     }
@@ -306,27 +246,12 @@ export const ThreadsPage: React.FC = () => {
         } w-full shrink-0 flex-col overflow-hidden rounded-[24px] bg-md-surface-container-low lg:w-80 xl:w-88`}
       >
         <div className="px-3 pt-3 pb-2">
-          <div className="flex h-10 w-full min-w-0 items-center gap-2 rounded-full bg-md-surface-container-high px-3.5 transition-colors focus-within:ring-2 focus-within:ring-md-primary/40">
-            <SearchIcon className="h-4 w-4 shrink-0 text-md-on-surface-variant" />
-            <input
-              type="text"
-              value={threadSearch}
-              onChange={(e) => setThreadSearch(e.target.value)}
-              placeholder="搜索讨论串或频道..."
-              aria-label="搜索讨论串或频道"
-              className="min-w-0 flex-1 bg-transparent text-xs text-md-on-surface placeholder:text-md-on-surface-variant focus:outline-none"
-            />
-            {threadSearch && (
-              <button
-                type="button"
-                onClick={() => setThreadSearch("")}
-                aria-label="清空搜索"
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-container-highest hover:text-md-on-surface"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <PillSearchInput
+            value={threadSearch}
+            onChange={setThreadSearch}
+            placeholder="搜索讨论串或频道..."
+            ariaLabel="搜索讨论串或频道"
+          />
         </div>
         <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
           {threads.length === 0 ? (
@@ -469,35 +394,21 @@ export const ThreadsPage: React.FC = () => {
           </div>
 
           <div className="w-full min-w-0 sm:w-64 sm:shrink-0">
-            <div className="flex h-10 w-full min-w-0 items-center gap-2 rounded-full bg-md-surface-container-high px-3.5 transition-colors focus-within:ring-2 focus-within:ring-md-primary/40">
-              <SearchIcon className="h-4 w-4 shrink-0 text-md-on-surface-variant" />
-              <input
-                type="text"
-                value={msgSearch}
-                onChange={(e) => setMsgSearch(e.target.value)}
-                placeholder="筛选本串消息关键字..."
-                aria-label="筛选本串消息关键字"
-                className="min-w-0 flex-1 bg-transparent text-xs text-md-on-surface placeholder:text-md-on-surface-variant focus:outline-none"
-              />
-              {msgSearch && (
-                <button
-                  type="button"
-                  onClick={() => setMsgSearch("")}
-                  aria-label="清空筛选"
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-md-on-surface-variant hover:bg-md-surface-container-highest hover:text-md-on-surface"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+            <PillSearchInput
+              value={msgSearch}
+              onChange={setMsgSearch}
+              placeholder="筛选本串消息关键字..."
+              ariaLabel="筛选本串消息关键字"
+              clearLabel="清空筛选"
+            />
           </div>
         </div>
 
         {error && <div className="bg-md-error-container px-4 py-2 text-xs text-md-on-error-container">{error}</div>}
 
         <div className="relative flex min-h-0 flex-1 flex-col">
-          <div ref={listRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
-            <div ref={contentRef} className="space-y-3.5">
+          <div ref={scroll.scrollRef} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+            <div ref={scroll.contentRef} className="space-y-3.5">
               {hasMore && (
                 <div className="text-center">
                   <Button
@@ -576,18 +487,10 @@ export const ThreadsPage: React.FC = () => {
             </div>
           </div>
 
-          {!atBottom && messages.length > 0 && (
-            <div className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2">
-              <Button
-                variant="elevated"
-                size="xs"
-                icon={iconHtml(ArrowDown, 15)}
-                onClick={() => scrollToBottom("smooth")}
-              >
-                回到底部
-              </Button>
-            </div>
-          )}
+          <ScrollToBottomButton
+            visible={!scroll.atBottom && messages.length > 0}
+            onClick={() => scroll.scrollToBottom("smooth")}
+          />
         </div>
       </div>
     </div>

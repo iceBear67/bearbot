@@ -60,30 +60,26 @@ export function normalizeRange(start: string, end: string, maxDate?: string): Lo
   return { start: s, end: e };
 }
 
+const PRESET_OFFSETS: Record<DatePreset, [number, number]> = {
+  today: [0, 0],
+  yesterday: [-1, -1],
+  "7d": [-6, 0],
+  "14d": [-13, 0],
+  "30d": [-29, 0],
+};
+
 export function presetToRange(preset: DatePreset, today: string): LocalDateRange {
-  switch (preset) {
-    case "today":
-      return { start: today, end: today };
-    case "yesterday": {
-      const y = shiftLocalDate(today, -1);
-      return { start: y, end: y };
-    }
-    case "7d":
-      return { start: shiftLocalDate(today, -6), end: today };
-    case "14d":
-      return { start: shiftLocalDate(today, -13), end: today };
-    case "30d":
-      return { start: shiftLocalDate(today, -29), end: today };
-  }
+  const [sOff, eOff] = PRESET_OFFSETS[preset];
+  return {
+    start: sOff === 0 ? today : shiftLocalDate(today, sOff),
+    end: eOff === 0 ? today : shiftLocalDate(today, eOff),
+  };
 }
 
 export function detectPreset(range: LocalDateRange, today: string): DatePreset | "custom" {
-  const presets: DatePreset[] = ["today", "yesterday", "7d", "14d", "30d"];
-  for (const p of presets) {
+  for (const p of Object.keys(PRESET_OFFSETS) as DatePreset[]) {
     const r = presetToRange(p, today);
-    if (r.start === range.start && r.end === range.end) {
-      return p;
-    }
+    if (r.start === range.start && r.end === range.end) return p;
   }
   return "custom";
 }
@@ -128,6 +124,12 @@ export interface RangeCopy {
   isSingleDay: boolean;
 }
 
+const MULTI_DAY_LABELS: Partial<Record<DatePreset, string>> = {
+  "7d": "近 7 天",
+  "14d": "近 14 天",
+  "30d": "近 30 天",
+};
+
 export function describeRange(range: LocalDateRange, today: string): RangeCopy {
   const days = countDaysInclusive(range.start, range.end);
   const isSingleDay = days === 1;
@@ -135,48 +137,26 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
   const shortStart = range.start.slice(5);
   const shortEnd = range.end.slice(5);
 
-  if (preset === "today") {
-    return {
-      shortLabel: "今日",
-      compactBadge: range.start,
-      heroTitle: "Token 与费用",
-      pieTitle: "今日 Token 构成",
-      trendTitle: "近 14 天用量趋势",
-      trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
-      days,
-      isSingleDay: true,
-    };
-  }
-  if (preset === "yesterday") {
-    return {
-      shortLabel: "昨日",
-      compactBadge: range.start,
-      heroTitle: "Token 与费用",
-      pieTitle: "昨日 Token 构成",
-      trendTitle: "用量趋势（截至昨日 14 天）",
-      trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
-      days,
-      isSingleDay: true,
-    };
-  }
   if (isSingleDay) {
+    const shortLabel = preset === "today" ? "今日" : preset === "yesterday" ? "昨日" : shortStart;
+    const trendTitle =
+      preset === "today"
+        ? "近 14 天用量趋势"
+        : preset === "yesterday"
+          ? "用量趋势（截至昨日 14 天）"
+          : `用量趋势（截至 ${shortStart} 的 14 天）`;
     return {
-      shortLabel: shortStart,
+      shortLabel,
       compactBadge: range.start,
       heroTitle: "Token 与费用",
-      pieTitle: `${shortStart} Token 构成`,
-      trendTitle: `用量趋势（截至 ${shortStart} 的 14 天）`,
+      pieTitle: `${shortLabel} Token 构成`,
+      trendTitle,
       trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
       days,
       isSingleDay: true,
     };
   }
-  const presetNames: Partial<Record<DatePreset, string>> = {
-    "7d": "近 7 天",
-    "14d": "近 14 天",
-    "30d": "近 30 天",
-  };
-  const label = preset !== "custom" && presetNames[preset] ? presetNames[preset]! : `${shortStart} ~ ${shortEnd}`;
+  const label = (preset !== "custom" && MULTI_DAY_LABELS[preset]) || `${shortStart} ~ ${shortEnd}`;
   return {
     shortLabel: label,
     compactBadge: `${range.start} ~ ${range.end}`,

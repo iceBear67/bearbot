@@ -71,31 +71,12 @@ func run(ctlSock, listenAddr, baseURL string, sessionTTL time.Duration) error {
 	defer cancel()
 
 	// Pump daemon real-time events to WebSocket hub & handle auth_revoked.
-	go func() {
-		backoff := 500 * time.Millisecond
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			started := time.Now()
-			err := ctl.StreamEvents(ctx, srv.HandleDaemonEvent, srv.RevalidateSessions)
-			if ctx.Err() != nil {
-				return
-			}
-			if time.Since(started) >= 60*time.Second {
-				backoff = 500 * time.Millisecond
-			}
-			logger.Printf("事件流中断，将在 %s 后重连：%v", backoff, err)
-			timer := time.NewTimer(backoff)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			}
-			backoff = min(backoff*2, 10*time.Second)
-		}
-	}()
+	go ctlclient.ReconnectLoop(ctx, 60*time.Second, func() error {
+		return ctl.StreamEvents(ctx, srv.HandleDaemonEvent, srv.RevalidateSessions)
+	}, func(backoff time.Duration, err error) bool {
+		logger.Printf("事件流中断，将在 %s 后重连：%v", backoff, err)
+		return true
+	})
 
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)

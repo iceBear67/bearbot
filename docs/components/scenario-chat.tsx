@@ -31,16 +31,60 @@ export interface ScenarioDefinition {
 export function TypingDots() {
   return (
     <span className="inline-flex items-center gap-0.5 pl-0.5" aria-hidden>
-      <span className="animate-typing-dot size-1 rounded-full bg-current" />
-      <span
-        className="animate-typing-dot size-1 rounded-full bg-current"
-        style={{ animationDelay: '160ms' }}
-      />
-      <span
-        className="animate-typing-dot size-1 rounded-full bg-current"
-        style={{ animationDelay: '320ms' }}
-      />
+      {[0, 160, 320].map((delay) => (
+        <span
+          key={delay}
+          className="animate-typing-dot size-1 rounded-full bg-current"
+          style={delay ? { animationDelay: `${delay}ms` } : undefined}
+        />
+      ))}
     </span>
+  );
+}
+
+export function TimeStamp({ text, animate = false }: { text: string; animate?: boolean }) {
+  return (
+    <div className={`${animate ? 'animate-chat-divider ' : ''}text-center text-[11px] text-fd-muted-foreground`}>
+      {text}
+    </div>
+  );
+}
+
+export function BotCard({
+  header,
+  right,
+  headerClass = 'text-[11px] text-fd-muted-foreground',
+  children,
+}: {
+  header: ReactNode;
+  right?: ReactNode;
+  headerClass?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="animate-chat-msg-delay w-full max-w-md rounded-2xl border border-fd-border bg-fd-card p-3.5 shadow-2xs">
+      <div className={`flex items-center justify-between gap-2 ${headerClass}`}>
+        {header}
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function StatusPill({ children }: { children: ReactNode }) {
+  return (
+    <div className="animate-chat-msg-delay inline-flex flex-wrap items-center gap-2 rounded-xl border border-fd-border bg-fd-card px-3 py-1.5 text-[11px] text-fd-muted-foreground">
+      {children}
+    </div>
+  );
+}
+
+export function CodeBlock({ children }: { children: ReactNode }) {
+  return (
+    <code className="mt-2 block overflow-x-auto rounded-lg bg-fd-muted px-2.5 py-1.5 font-mono text-xs text-fd-foreground">
+      {children}
+    </code>
   );
 }
 
@@ -278,42 +322,44 @@ export function ScenarioWindow({
         {/* 对话顶栏：中间带左右切换场景箭头 */}
         <div className="flex items-center justify-between gap-2 border-b border-fd-border/60 px-4 py-3 sm:px-5">
           <div className="flex shrink-0 items-center gap-1.5">
-            <span className="size-2.5 rounded-full bg-[#ff5f57]" />
-            <span className="size-2.5 rounded-full bg-[#febc2e]" />
-            <span className="size-2.5 rounded-full bg-[#28c840]" />
+            {['bg-[#ff5f57]', 'bg-[#febc2e]', 'bg-[#28c840]'].map((c) => (
+              <span key={c} className={`size-2.5 rounded-full ${c}`} />
+            ))}
           </div>
 
           <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onPrevScenario}
-              disabled={!interactive}
-              aria-label="上一个场景"
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-fd-border/80 bg-fd-card text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground disabled:pointer-events-none"
-            >
-              <ChevronLeft className="size-3.5" />
-            </button>
-
-            <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-fd-border bg-fd-card px-3.5 py-1 text-xs font-medium shadow-2xs">
-              <img
-                src={withBasePath('/logo.png')}
-                alt=""
-                width={18}
-                height={18}
-                className="size-4.5 shrink-0 rounded-sm bg-white p-0.5"
-              />
-              <span className="truncate">{scenario.channelTitle}</span>
-            </div>
-
-            <button
-              type="button"
-              onClick={onNextScenario}
-              disabled={!interactive}
-              aria-label="下一个场景"
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-fd-border/80 bg-fd-card text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground disabled:pointer-events-none"
-            >
-              <ChevronRight className="size-3.5" />
-            </button>
+            {[
+              { label: '上一个场景', onClick: onPrevScenario, Icon: ChevronLeft },
+              null,
+              { label: '下一个场景', onClick: onNextScenario, Icon: ChevronRight },
+            ].map((btn) =>
+              btn ? (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onClick={btn.onClick}
+                  disabled={!interactive}
+                  aria-label={btn.label}
+                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-fd-border/80 bg-fd-card text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground disabled:pointer-events-none"
+                >
+                  <btn.Icon className="size-3.5" />
+                </button>
+              ) : (
+                <div
+                  key="title"
+                  className="inline-flex min-w-0 items-center gap-2 rounded-full border border-fd-border bg-fd-card px-3.5 py-1 text-xs font-medium shadow-2xs"
+                >
+                  <img
+                    src={withBasePath('/logo.png')}
+                    alt=""
+                    width={18}
+                    height={18}
+                    className="size-4.5 shrink-0 rounded-sm bg-white p-0.5"
+                  />
+                  <span className="truncate">{scenario.channelTitle}</span>
+                </div>
+              ),
+            )}
           </div>
 
           <button

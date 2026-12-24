@@ -288,7 +288,7 @@ CREATE INDEX audit_hosts_last_seen_at ON audit_hosts(last_seen_at);
 
 透明端口收到连接后，先读取原始目标地址和端口，再在首字节探测超时（2 秒）内从连接读取并识别协议：
 
-1. 首字节符合 TLS 记录格式（握手记录）时，按 TLS 记录头中的长度字段循环读取完整 ClientHello（支持跨多条 TLS Handshake 记录分片，读取上限至少 16 KiB，兼容 `X25519MLKEM768` 等后量子混合密钥交换产生的大尺寸 ClientHello），提取 SNI、ALPN 和协议版本，进入 HTTPS 处理；
+1. 首字节符合 TLS 记录格式（握手记录）时，按 TLS 记录头中的长度字段循环读取完整 ClientHello（支持跨多条 TLS Handshake 记录分片，读取上限至少 16 KiB，兼容 `X25519MLKEM768` 等后量子混合密钥交换产生的大尺寸 ClientHello），提取 SNI 和 ALPN，进入 HTTPS 处理；
 2. 在探测窗口内读到完整首行（含换行符 `\n`）并符合 HTTP/1.1 请求行格式（排除明文 h2c 前言 `PRI * HTTP/2.0`）时，进入 HTTP 处理；未读到换行符时按原始字节转发；
 3. 其他内容不继续读取协议，直接进入原始字节转发。
 
@@ -305,27 +305,21 @@ HTTPS 连接只有同时满足以下条件才终止 TLS：
 
 终止 TLS 时，vault 使用 SNI 对应的动态证书完成客户端握手，解析 HTTP 请求后再次检查 Host、路径和替换位置条件。连接上游时连接到原始目标 IP 和端口（配置 `upstream_proxy` 时经代理的 CONNECT 隧道，第 7.4 节），TLS SNI 使用请求主机名，ALPN 根据上游支持协商 `h2` 或 `http/1.1`，并验证上游证书链。上游长连接与 HTTP/2 连接池以 `(原始目标 IP, 端口, SNI, 规范化主机名)` 作为隔离键，避免同一 CDN IP 上不同域名复用错误连接，并使明文 HTTP 连接同样可按主机后缀关闭空闲连接。客户端与上游使用不同 HTTP 版本时由代理转换请求和响应语义。
 
-### 7.3 协议扩展接口
+### 7.3 协议分发与原始字节转发
 
-协议处理包含以下组件：
+`Server.ServeConn` 在探测阶段只解析一次连接前缀，并直接分发到对应的处理分支：
 
-```go
-type ProtocolHandler interface {
-    Name() string
-    Detect(prefix []byte, dst Addr) bool
-    Serve(ctx Context, stream Stream) error
-}
-```
+1. 首字节为 TLS 握手记录且成功解析出合法 SNI、客户端 ALPN 满足第 7.2 节条件、并且当前快照中存在该主机的 HTTPS 候选凭据时，进入 HTTPS 处理（按协商的 ALPN 分发到 HTTP/2 或 HTTP/1.1）；
+2. 读取到合法 HTTP/1.1 请求行时，进入明文 HTTP/1.1 处理；
+3. 其他连接（包括未命中凭据、ALPN 不支持、ClientHello 畸形或探测超时的连接）直接进入原始字节转发。
 
-`stream` 提供已经读取的前缀字节、客户端连接、原始目标地址、上游拨号函数、当前凭据匹配器和流式读写器。处理器在向客户端写出任何响应之前可以返回 `ErrNotHandled`，分发器随后尝试下一个处理器；全部处理器都不接受时进入原始字节转发。处理器可以在注册时声明自己接受的端口和优先级，配置中的 `intercept_tcp_ports` 决定哪些 TCP 端口进入 vault，未被拦截的端口在内核直接转发。
-
-以后增加 gRPC、其他基于 HTTP/2 或自定义 TLS 的协议、动态 OAuth 令牌交换或 mTLS 客户端证书时，实现新的 `ProtocolHandler` 并在启动时注册。TCP 端口保持未拦截的协议不经过用户态；被拦截但无法识别的连接按原始字节转发。
+配置中的 `intercept_tcp_ports` 决定哪些 TCP 端口进入 vault，未被拦截的端口在内核直接转发。
 
 原始字节转发使用两个方向并发复制，Go 的 `net.TCPConn` 在 Linux 上使用 `splice` 系统调用，不经过用户态缓冲区。转发过程中不解析报文，不修改字节。
 
 ### 7.4 上游代理
 
-vault 转发到上游的所有 TCP 连接，包括 TLS 终止后的 MITM 上游连接、明文 HTTP、未识别协议的原始字节转发以及自定义协议处理器的拨号，在配置 `[vault] upstream_proxy` 后都先连接该 HTTP 代理，并以 `CONNECT 原始目标 IP:端口 HTTP/1.1` 建立隧道，再在隧道中执行 TLS 握手、HTTP 转发或原始字节复制；未配置时直接连接原始目标。选择 HTTP CONNECT 代理而不使用 TPROXY：代理只处理 vault 自身的上游连接，不需要给 vault 增加 `CAP_NET_ADMIN`、策略路由或透明套接字，代理的认证、超时与失败路径都在用户态显式处理，上游 TLS 校验与连接池隔离键保持不变。
+vault 转发到上游的所有 TCP 连接，包括 TLS 终止后的 MITM 上游连接、明文 HTTP 以及未识别协议的原始字节转发，在配置 `[vault] upstream_proxy` 后都先连接该 HTTP 代理，并以 `CONNECT 原始目标 IP:端口 HTTP/1.1` 建立隧道，再在隧道中执行 TLS 握手、HTTP 转发或原始字节复制；未配置时直接连接原始目标。选择 HTTP CONNECT 代理而不使用 TPROXY：代理只处理 vault 自身的上游连接，不需要给 vault 增加 `CAP_NET_ADMIN`、策略路由或透明套接字，代理的认证、超时与失败路径都在用户态显式处理，上游 TLS 校验与连接池隔离键保持不变。
 
 代理地址格式为 `http://[用户:密码@]主机[:端口]`，省略端口时为 80，只支持 HTTP 代理（不支持 `https://` 代理、SOCKS、路径、查询或片段）。存在用户信息时，每个 `CONNECT` 请求携带 `Proxy-Authorization: Basic ...`。代理地址可以解析到回环或内网地址；vault 以 `bearbot-vault` 用户连接代理，nftables 只匹配 `bearbot` 用户，因此 vault 到代理的连接不命中重定向规则。代理连接与 `CONNECT` 响应受 `dialTimeout` 与请求上下文截止时间限制；连接失败、超时或非 2xx 响应直接关闭该上游连接，不回退到直连，HTTP 请求返回 502，原始字节转发关闭连接。上游 TLS 证书仍在隧道内按系统根证书和请求主机名校验，连接池仍按 `(原始目标 IP, 端口, SNI)` 隔离。代理地址中的密码只保存在配置文件与进程内存中，不写入日志、错误响应或 agent 环境变量，配置与初始化错误不回显密码。
 

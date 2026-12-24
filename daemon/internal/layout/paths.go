@@ -1,7 +1,6 @@
 package layout
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -123,14 +122,3 @@ func (p Paths) ChildPATH() string {
 func (p Paths) IncidentDir(id string) string { return filepath.Join(p.IncidentsDir, id) }
 func (p Paths) CheckDir(id string) string    { return filepath.Join(p.ChecksDir, id) }
 func (p Paths) RecoveryLog(id string) string { return filepath.Join(p.RecoveryLogDir, id+".log") }
-
-func (p Paths) WorkTreeRel(path string) (string, error) {
-	rel, err := filepath.Rel(p.SnapshotWorkTree, filepath.Clean(path))
-	if err != nil {
-		return "", err
-	}
-	if rel == ".." || strings.HasPrefix(rel, "../") {
-		return "", errors.New(path + " 不在 " + p.SnapshotWorkTree + " 中")
-	}
-	return rel, nil
-}

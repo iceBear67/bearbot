@@ -39,6 +39,7 @@ type Env struct {
 var symlinks = [][2]string{
 	{"/opt/bearbot/gateway", "@gateway"},
 	{"/opt/bearbot/extensions", "@extensions"},
+	{"/opt/bearbot/packages", "@packages"},
 	{"/opt/bearbot/sdk", "@sdk"},
 	{"/opt/bearbot/skills", "@skills"},
 	{"/opt/bearbot/recovery-profile", "@recovery-profile"},

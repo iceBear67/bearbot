@@ -1,40 +1,17 @@
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
-import {
-  GatewayProcess,
-  connectBridge,
-  connectDaemon,
-  makeEnv,
-  removeEnv,
-  requireBuild,
-  waitFor,
-  type Env,
-} from "./helpers.ts";
+import { connectBridge, connectDaemon, gatewayHarness, requireBuild, waitFor } from "./helpers.ts";
 
 beforeAll(() => requireBuild());
 
-const cleanups: (() => Promise<void> | void)[] = [];
-afterEach(async () => {
-  while (cleanups.length > 0) {
-    await cleanups.pop()!();
-  }
-});
-
-async function start(overrides: Record<string, unknown> = {}): Promise<{ env: Env; gw: GatewayProcess }> {
-  const env = makeEnv(overrides);
-  cleanups.push(() => removeEnv(env));
-  const gw = new GatewayProcess(env);
-  cleanups.push(() => gw.kill());
-  await gw.ready();
-  return { env, gw };
-}
+const { cleanup, track, start } = gatewayHarness();
+afterEach(cleanup);
 
 describe("threads RPC and ui.threadEvent push", () => {
   test("lists threads, paginates messages, pushes ui.threadEvent, and ignores bbui- tokens in chat", async () => {
     const { env, gw } = await start({ uiThreadEvents: true });
-    const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    const ctl = track(await connectDaemon(env));
     const { peer } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    track(peer);
 
     // Send a normal message and a bbui- token message via console; neither should be intercepted as a UI token.
     gw.type("first message");

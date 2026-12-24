@@ -1,4 +1,4 @@
-import type { AssistantMessage, Context, Model, Usage, Api } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Model, Usage, Api } from "@earendil-works/pi-ai";
 import {
   convertToLlm,
   serializeConversation,
@@ -6,7 +6,9 @@ import {
   type SessionBeforeCompactEvent,
   type SessionBeforeCompactResult,
 } from "@earendil-works/pi-coding-agent";
+import { completeSingleTurn } from "../../shared/runtime-utils.ts";
 import { isSubagentSessionId } from "../../shared/subagent-session.ts";
+import { assistantText } from "./render.ts";
 
 const RECENT_OUTCOMES_LIMIT = 5;
 
@@ -156,11 +158,7 @@ function extractSummaryText(response: AssistantMessage, label: string): string {
   if (response.content.some((block) => block.type === "toolCall")) {
     throw new Error(`${label} attempted to call a tool`);
   }
-  return response.content
-    .filter((block): block is { type: "text"; text: string } => block.type === "text")
-    .map((block) => block.text)
-    .join("")
-    .trim();
+  return assistantText(response.content).trim();
 }
 
 async function summarize(
@@ -170,11 +168,12 @@ async function summarize(
   signal: AbortSignal,
   label: string,
 ): Promise<{ text: string; usage: Usage }> {
-  const context: Context = {
+  const { message: response } = await completeSingleTurn(ctx.modelRegistry, model, {
     systemPrompt: COMPACTION_SYSTEM_PROMPT,
-    messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-  };
-  const response = await ctx.modelRegistry.complete(model, context, { signal, cacheRetention: "none" });
+    text: promptText,
+    signal,
+    options: { cacheRetention: "none" },
+  });
   return { text: extractSummaryText(response, label), usage: response.usage };
 }
 

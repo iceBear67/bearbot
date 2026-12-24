@@ -1,4 +1,3 @@
-import { cpSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import {
@@ -6,109 +5,64 @@ import {
   EXTENSION_DIR as IM_EXTENSION_DIR,
   piLayout,
   removeTempDirs,
-  REPO,
   RpcProcess,
   tempDir,
   TEST_DIR as IM_TEST_DIR,
 } from "../../bearbot-im/test/helpers.ts";
+import { commandNames, createIsolatedInstallDir, toolProbeSource } from "../../shared/test-helpers.ts";
 
 const SUBAGENT_EXTENSION_DIR = resolve(IM_TEST_DIR, "..", "..", "bearbot-subagent");
+const PROBE = toolProbeSource("subagentprobe");
 
 afterAll(removeTempDirs);
-
-const PROBE = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
-export default function (pi: ExtensionAPI) {
-  pi.registerCommand("subagentprobe", {
-    description: "report subagent extension registration",
-    handler: async (_args, ctx) => {
-      ctx.ui.notify(JSON.stringify({
-        tools: pi.getAllTools().map((tool) => tool.name),
-        active: pi.getActiveTools(),
-      }), "info");
-    },
-  });
-}
-`;
 
 const running: RpcProcess[] = [];
 afterEach(async () => {
   for (const proc of running.splice(0)) await proc.stop();
 });
 
+async function runProbe(prefix: string, extensionDirs: string[]) {
+  const layout = piLayout(prefix, { "probe.ts": PROBE });
+  const env = agentEnv(layout.root, layout.workspace, { BEARBOT_TRIAL: "1" });
+  const proc = new RpcProcess(
+    ["--no-session", "--tools", "+grep,+find,+ls", ...extensionDirs.flatMap((dir) => ["-e", dir])],
+    { cwd: layout.workspace, env },
+  );
+  running.push(proc);
+  const state = await proc.request("boot", { type: "get_state" });
+  expect(state.success).toBe(true);
+  const cmdsResp = await proc.request("cmds", { type: "get_commands" });
+  expect(cmdsResp.success).toBe(true);
+  expect(commandNames(cmdsResp)).toContain("skill:bearbot-subagent");
+  const before = proc.notifications().length;
+  const response = await proc.request("probe", { type: "prompt", message: "/subagentprobe" });
+  expect(response.success).toBe(true);
+  const message = await proc.waitFor(() => proc.notifications()[before], "subagentprobe 结果");
+  expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
+  expect(proc.stderr).not.toContain("bearbot-subagent");
+  return JSON.parse(message) as { tools: string[]; active: string[] };
+}
+
 describe("bearbot-subagent in the real pi (trial mode)", () => {
   test("loads with bearbot-im, registers tools and stays silent in trial mode", async () => {
-    const layout = piLayout("bb-subagent-rpc-", { "probe.ts": PROBE });
-    const env = agentEnv(layout.root, layout.workspace, { BEARBOT_TRIAL: "1" });
-    const proc = new RpcProcess(
-      ["--no-session", "--tools", "+grep,+find,+ls", "-e", IM_EXTENSION_DIR, "-e", SUBAGENT_EXTENSION_DIR],
-      { cwd: layout.workspace, env },
-    );
-    running.push(proc);
-    const state = await proc.request("boot", { type: "get_state" });
-    expect(state.success).toBe(true);
-    const cmdsResp = await proc.request("cmds", { type: "get_commands" });
-    expect(cmdsResp.success).toBe(true);
-    const cmdNames = ((cmdsResp.data as { commands: Array<{ name: string }> }).commands ?? []).map((c) => c.name);
-    expect(cmdNames).toContain("skill:bearbot-subagent");
-    const before = proc.notifications().length;
-    const response = await proc.request("probe", { type: "prompt", message: "/subagentprobe" });
-    expect(response.success).toBe(true);
-    const message = await proc.waitFor(() => proc.notifications()[before], "subagentprobe 结果");
-    const result = JSON.parse(message) as { tools: string[]; active: string[] };
-    expect(result.tools).toContain("subagent");
-    expect(result.tools).toContain("subagent_list");
-    expect(result.tools).toContain("subagent_resume");
-    expect(result.tools).toContain("subagent_stop");
-    expect(result.active).toContain("subagent");
-    expect(result.active).toContain("subagent_list");
-    expect(result.active).toContain("subagent_resume");
-    expect(result.active).toContain("subagent_stop");
-    expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
-    expect(proc.stderr).not.toContain("bearbot-subagent");
+    const result = await runProbe("bb-subagent-rpc-", [IM_EXTENSION_DIR, SUBAGENT_EXTENSION_DIR]);
+    for (const tool of ["subagent", "subagent_list", "subagent_resume", "subagent_stop"]) {
+      expect(result.tools).toContain(tool);
+      expect(result.active).toContain(tool);
+    }
   });
 
   test("loads from an isolated /opt/bearbot container layout using /opt/bearbot/node_modules", async () => {
-    const installDir = join(tempDir("bb-subagent-install-"), "opt", "bearbot");
-    const skipTests = (src: string) => !src.endsWith("/test");
-    cpSync(join(REPO, "extensions", "bearbot-im"), join(installDir, "extensions", "bearbot-im"), { recursive: true, filter: skipTests });
-    cpSync(join(REPO, "extensions", "bearbot-subagent"), join(installDir, "extensions", "bearbot-subagent"), { recursive: true, filter: skipTests });
-    cpSync(join(REPO, "extensions", "shared"), join(installDir, "extensions", "shared"), { recursive: true });
-    cpSync(join(REPO, "sdk"), join(installDir, "sdk"), { recursive: true });
-    cpSync(join(REPO, "skills", "bearbot-subagent"), join(installDir, "skills", "bearbot-subagent"), { recursive: true });
-    mkdirSync(join(installDir, "node_modules", "@agentclientprotocol"), { recursive: true });
-    cpSync(join(REPO, "node_modules", "@agentclientprotocol", "sdk"), join(installDir, "node_modules", "@agentclientprotocol", "sdk"), { recursive: true });
-    cpSync(join(REPO, "node_modules", "zod"), join(installDir, "node_modules", "zod"), { recursive: true });
-
-    const layout = piLayout("bb-subagent-isolated-", { "probe.ts": PROBE });
-    const env = agentEnv(layout.root, layout.workspace, { BEARBOT_TRIAL: "1" });
-    const proc = new RpcProcess(
-      [
-        "--no-session",
-        "--tools",
-        "+grep,+find,+ls",
-        "-e",
-        join(installDir, "extensions", "bearbot-im"),
-        "-e",
-        join(installDir, "extensions", "bearbot-subagent"),
-      ],
-      { cwd: layout.workspace, env },
-    );
-    running.push(proc);
-    const state = await proc.request("boot", { type: "get_state" });
-    expect(state.success).toBe(true);
-    const cmdsResp = await proc.request("cmds", { type: "get_commands" });
-    expect(cmdsResp.success).toBe(true);
-    const cmdNames = ((cmdsResp.data as { commands: Array<{ name: string }> }).commands ?? []).map((c) => c.name);
-    expect(cmdNames).toContain("skill:bearbot-subagent");
-    const before = proc.notifications().length;
-    const response = await proc.request("probe", { type: "prompt", message: "/subagentprobe" });
-    expect(response.success).toBe(true);
-    const message = await proc.waitFor(() => proc.notifications()[before], "subagentprobe 结果");
-    const result = JSON.parse(message) as { tools: string[]; active: string[] };
+    const installDir = createIsolatedInstallDir(tempDir("bb-subagent-install-"), {
+      extensions: ["bearbot-im", "bearbot-subagent"],
+      skills: ["bearbot-subagent"],
+      nodeModules: ["@agentclientprotocol/sdk", "zod"],
+    });
+    const result = await runProbe("bb-subagent-isolated-", [
+      join(installDir, "extensions", "bearbot-im"),
+      join(installDir, "extensions", "bearbot-subagent"),
+    ]);
     expect(result.tools).toContain("subagent");
     expect(result.active).toContain("subagent");
-    expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
-    expect(proc.stderr).not.toContain("bearbot-subagent");
   });
 });

@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Terminal, X } from "lucide-react";
 import { Chip, Chips, IconButton, SideSheet } from "material/react";
 import { formatMs, formatTime } from "../../api/client";
 import type { LiveEvent } from "../../api/types";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { iconHtml } from "../iconHtml";
 
 interface TelemetryDrawerProps {
@@ -12,24 +13,10 @@ interface TelemetryDrawerProps {
 }
 
 const KIND_FILTERS = ["all", "state", "thinking", "text_delta", "tool_start", "tool_end", "message", "context"] as const;
-const DESKTOP_MEDIA_QUERY = "(min-width: 64rem)";
 
 export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, onClose }) => {
   const [filter, setFilter] = useState<string>("all");
-  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(DESKTOP_MEDIA_QUERY).matches
-      : true,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
-    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
-    setIsDesktop(mql.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, []);
+  const isDesktop = useMediaQuery("(min-width: 64rem)", true);
 
   const filtered = useMemo(() => {
     const rev = [...events].reverse();

@@ -11,9 +11,13 @@ import {
 } from "material/react";
 import { apiRequest } from "../api/client";
 import type { AuthConfig, ChallengeInfo } from "../api/types";
+import { AlertBanner } from "../components/AlertBanner";
 import { iconHtml } from "../components/iconHtml";
+import { useNowTick } from "../components/session/useNowTick";
 import { ThemeCycleButton } from "../components/ThemeSelector";
 import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
+import { useCopyFeedback } from "../hooks/useCopyFeedback";
 
 interface LoginPageProps {
   config: AuthConfig;
@@ -34,22 +38,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
     return "管理员设备";
   });
   const [challenge, setChallenge] = useState<ChallengeInfo | null>(null);
-  const [nowMs, setNowMs] = useState(Date.now());
+  const nowMs = useNowTick(1000);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(2000);
   const [error, setError] = useState<string | null>(null);
   const pollAbort = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      pollAbort.current?.abort();
-    };
-  }, []);
+  useEffect(() => () => pollAbort.current?.abort(), []);
 
   const stopPolling = () => {
     pollAbort.current?.abort();
@@ -75,7 +70,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
         }
       } catch (e) {
         if (ctrl.signal.aborted) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errMsg(e));
         return;
       }
     }
@@ -93,7 +88,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
       setChallenge(ch);
       void pollChallenge(ch);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setBusy(false);
     }
@@ -111,7 +106,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
       await apiRequest("/auth/passkey/login/finish", { method: "POST", body: assertion });
       onAuthenticated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setBusy(false);
     }
@@ -133,7 +128,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
       await apiRequest("/auth/passkey/register/finish", { method: "POST", body: attestation });
       onAuthenticated();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setBusy(false);
     }
@@ -141,13 +136,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
 
   const approveCmd = challenge?.token ? `bearbotd ui approve ${challenge.token}` : "";
   const remainingSec = challenge ? Math.max(0, Math.ceil((challenge.expiresAt - nowMs) / 1000)) : 0;
-
-  const copyCommand = async () => {
-    if (!approveCmd) return;
-    await navigator.clipboard.writeText(approveCmd);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
-  };
 
   const renderChallengeBox = (purpose: "passkey_register" | "token_login", waitingText: string) => (
     <div className="space-y-3">
@@ -171,7 +159,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
             icon={iconHtml(copied ? Check : Copy, 18)}
             ariaLabel="复制命令"
             title="复制命令"
-            onClick={() => void copyCommand()}
+            onClick={() => void copy(approveCmd)}
           />
         </div>
       </div>
@@ -240,11 +228,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
             </div>
           )}
 
-          {error && (
-            <div className="mt-4 rounded-2xl bg-md-error-container px-4 py-3 text-xs leading-relaxed text-md-on-error-container">
-              {error}
-            </div>
-          )}
+          {error && <AlertBanner className="mt-4 py-3 leading-relaxed">{error}</AlertBanner>}
 
           {config.passkeyEnabled && tab === "login" && (
             <div className="mt-6 space-y-4">

@@ -35,9 +35,7 @@ func (b *bed) marker(name string) {
 func TestProbationExitAndDefaultRollback(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = "5s" })
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b.startRunning(true)
 	b.waitFor("last-good at init", 30*time.Second, func() bool {
 		info, _ := b.agentStatus()
 		return info.LastGood != nil && *info.LastGood == "init"
@@ -114,8 +112,7 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 func TestRollbackNpmFailure(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	dir := b.env.Paths.WorkspaceDir + "/.pi/extensions/dep"
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/index.ts", goodExtension)
 	b.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/dep/package.json", `{"name": "dep", "version": "1.0.0", "private": true, "dependencies": {"bearbot-e2e-no-such-package-7f3a": "workspace:*"}}`+"\n")
@@ -155,8 +152,7 @@ func TestRollbackNpmFailure(t *testing.T) {
 func TestRollbackDuringApplyCheck(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	original := b.readFile(b.env.Paths.ClassifierMD)
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "member-turn", "senders": []string{"telegram:9"}}, nil); code != 200 {
 		t.Fatalf("turn start: %d", code)
@@ -198,8 +194,7 @@ func commandExtension(name string) string { return strings.ReplaceAll(goodExtens
 func TestRequestsQueuedBehindRollback(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	good := b.ext("good.ts", goodExtension)
 	b.apply("添加 e2e-good 命令", "apply/1")
 	b.waitRunningWith(0, "apply/1", 60*time.Second)
@@ -243,8 +238,7 @@ func TestRequestsQueuedBehindRollback(t *testing.T) {
 func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.ext("outside.ts", throwOutsideTrialExtension)
 	b.apply("启动时抛出异常的扩展", "apply/1")
 	b.waitMaintenance(90 * time.Second)
@@ -265,9 +259,7 @@ func TestNoAppliedAfterFailedApplyStart(t *testing.T) {
 func TestRollbackDocumentsAndSecondApply(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	first := b.ext("first.ts", commandExtension("e2e-first"))
 	b.apply("第一次应用", "apply/1")
 	b.waitRunningWith(0, "apply/1", 60*time.Second)

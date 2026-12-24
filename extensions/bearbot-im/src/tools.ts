@@ -7,10 +7,8 @@ import type { CheckReport } from "./agent-client.ts";
 import type { Bridge } from "./bridge.ts";
 import type { TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
 import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage, type SenderIdDisplay } from "./render.ts";
+import { textToolResult as text } from "../../shared/runtime-utils.ts";
 
-
-const text = (content: string, details: unknown = undefined): AgentToolResult<unknown> =>
-  ({ content: [{ type: "text", text: content }], details });
 
 const EMPTY_PARAMS = Type.Object({});
 const REF_SCHEMA = Type.String({ minLength: 1, description: "消息引用，格式为 <会话串 id>|<消息 id>" });

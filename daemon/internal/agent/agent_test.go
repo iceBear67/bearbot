@@ -35,20 +35,59 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestSubscribeSeesTheNewestState(t *testing.T) {
+func newTestSupervisor(t *testing.T, ensureDirs, withRepo bool) (*testenv.Env, *Supervisor) {
+	t.Helper()
 	e := testenv.New(t)
 	u := e.Users(t)
+	if ensureDirs {
+		for _, d := range e.Paths.Dirs() {
+			if d.Path == e.Paths.RunDir {
+				continue
+			}
+			if _, err := layout.EnsureDir(d, u); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	cfg, err := config.Load(e.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var repo *snapshot.Repo
+	if withRepo {
+		if repo, err = snapshot.Open(e.Paths, u, cfg); err != nil {
+			t.Fatal(err)
+		}
 	}
 	log := slog.New(slog.DiscardHandler)
 	gw, err := gateway.New(gateway.Options{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(Options{Paths: e.Paths, Users: u, Config: cfg, Gateway: gw, Logger: log, State: state.New()})
-	defer s.Close()
+	s := New(Options{Paths: e.Paths, Users: u, Config: cfg, Repo: repo, Gateway: gw, Logger: log, State: state.New()})
+	t.Cleanup(func() { _ = s.Close() })
+	return e, s
+}
+
+func startShellAgentProc(t *testing.T, s *Supervisor, e *testenv.Env, gen int, script string, waitExit bool) *agentProc {
+	t.Helper()
+	p, err := proc.Start(proc.Spec{Path: "/bin/sh", Args: []string{"-c", script}, Dir: e.Paths.WorkspaceDir, StdinPipe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waitExit {
+		<-p.Done()
+	} else {
+		t.Cleanup(func() { _ = p.Stop(time.Second) })
+	}
+	return &agentProc{
+		s: s, gen: gen, p: p, rpc: pirpc.New(p.Stdin, p.Stdout, pirpc.Options{}),
+		stderr: proc.NewRing(10), readyCh: make(chan struct{}), activity: make(chan struct{}, 1),
+	}
+}
+
+func TestSubscribeSeesTheNewestState(t *testing.T) {
+	_, s := newTestSupervisor(t, false, false)
 	for i := range 200000 {
 		s.setWire(wire.Running, "")
 		var sub *Subscription
@@ -79,48 +118,9 @@ func TestSubscribeSeesTheNewestState(t *testing.T) {
 }
 
 func TestExitedProcessNotMarkedExpectedOnStopOrRollback(t *testing.T) {
-	e := testenv.New(t)
-	u := e.Users(t)
-	for _, d := range e.Paths.Dirs() {
-		if d.Path == e.Paths.RunDir {
-			continue
-		}
-		if _, err := layout.EnsureDir(d, u); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cfg, err := config.Load(e.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := slog.New(slog.DiscardHandler)
-	gw, err := gateway.New(gateway.Options{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(Options{Paths: e.Paths, Users: u, Config: cfg, Gateway: gw, Logger: log, State: state.New()})
-	defer s.Close()
+	e, s := newTestSupervisor(t, true, false)
 
-	p, err := proc.Start(proc.Spec{
-		Path:      "/bin/sh",
-		Args:      []string{"-c", "exit 1"},
-		Dir:       e.Paths.WorkspaceDir,
-		StdinPipe: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-p.Done()
-
-	ap := &agentProc{
-		s:        s,
-		gen:      1,
-		p:        p,
-		rpc:      pirpc.New(p.Stdin, p.Stdout, pirpc.Options{}),
-		stderr:   proc.NewRing(10),
-		readyCh:  make(chan struct{}),
-		activity: make(chan struct{}, 1),
-	}
+	ap := startShellAgentProc(t, s, e, 1, "exit 1", true)
 	if err := s.stopAgent(ap, false); !errors.Is(err, errAlreadyExited) {
 		t.Fatalf("stopAgent on exited process = %v, want errAlreadyExited", err)
 	}
@@ -151,26 +151,8 @@ func TestExitedProcessNotMarkedExpectedOnStopOrRollback(t *testing.T) {
 		t.Fatalf("unexpected exit not recorded: lastExit=%v crashes=%v", st.Deliver.LastExit, st.Crashes)
 	}
 
-	p2, err := proc.Start(proc.Spec{
-		Path:      "/bin/sh",
-		Args:      []string{"-c", "exit 1"},
-		Dir:       e.Paths.WorkspaceDir,
-		StdinPipe: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-p2.Done()
-	ap2 := &agentProc{
-		s:        s,
-		gen:      2,
-		p:        p2,
-		rpc:      pirpc.New(p2.Stdin, p2.Stdout, pirpc.Options{}),
-		stderr:   proc.NewRing(10),
-		readyCh:  make(chan struct{}),
-		activity: make(chan struct{}, 1),
-		readyAt:  time.Now(),
-	}
+	ap2 := startShellAgentProc(t, s, e, 2, "exit 1", true)
+	ap2.readyAt = time.Now()
 	s.mu.Lock()
 	s.cur = ap2
 	s.wire = wire.Running
@@ -204,24 +186,7 @@ func TestExitedProcessNotMarkedExpectedOnStopOrRollback(t *testing.T) {
 }
 
 func TestSnapshotRestoreEmptyPaths(t *testing.T) {
-	e := testenv.New(t)
-	u := e.Users(t)
-	for _, d := range e.Paths.Dirs() {
-		if d.Path == e.Paths.RunDir {
-			continue
-		}
-		if _, err := layout.EnsureDir(d, u); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cfg, err := config.Load(e.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repo, err := snapshot.Open(e.Paths, u, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e, s := newTestSupervisor(t, true, true)
 	ctx := context.Background()
 	extDir := filepath.Join(e.Paths.WorkspaceDir, ".pi", "extensions")
 	if err := os.MkdirAll(extDir, 0o755); err != nil {
@@ -231,7 +196,7 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 	if err := os.WriteFile(extFile, []byte("v1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.Init(ctx); err != nil {
+	if _, err := s.repo.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,14 +207,6 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 	if err := os.WriteFile(extraFile, []byte("extra\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	log := slog.New(slog.DiscardHandler)
-	gw, err := gateway.New(gateway.Options{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(Options{Paths: e.Paths, Users: u, Config: cfg, Repo: repo, Gateway: gw, Logger: log, State: state.New()})
-	defer s.Close()
 
 	s.mu.Lock()
 	s.wire = wire.Running
@@ -297,39 +254,12 @@ func TestSnapshotRestoreEmptyPaths(t *testing.T) {
 }
 
 func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
-	e := testenv.New(t)
-	u := e.Users(t)
-	for _, d := range e.Paths.Dirs() {
-		if d.Path == e.Paths.RunDir {
-			continue
-		}
-		if _, err := layout.EnsureDir(d, u); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cfg, err := config.Load(e.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e, s := newTestSupervisor(t, true, false)
 	if err := os.WriteFile(e.Paths.ClassifierMD, []byte("initial rules\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	log := slog.New(slog.DiscardHandler)
-	gw, err := gateway.New(gateway.Options{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := New(Options{Paths: e.Paths, Users: u, Config: cfg, Gateway: gw, Logger: log, State: state.New()})
-	defer s.Close()
 
-	p1, err := proc.Start(proc.Spec{Path: "/bin/sh", Args: []string{"-c", "sleep 5"}, Dir: e.Paths.WorkspaceDir, StdinPipe: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ap1 := &agentProc{
-		s: s, gen: 1, p: p1, rpc: pirpc.New(p1.Stdin, p1.Stdout, pirpc.Options{}),
-		stderr: proc.NewRing(10), readyCh: make(chan struct{}), activity: make(chan struct{}, 1),
-	}
+	ap1 := startShellAgentProc(t, s, e, 1, "sleep 5", false)
 	s.mu.Lock()
 	s.cur = ap1
 	s.wire = wire.Running
@@ -340,7 +270,7 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 		t.Fatalf("RequireGen = %d, %v", gen1, err)
 	}
 
-	_ = p1.Stop(time.Second)
+	_ = ap1.p.Stop(time.Second)
 	if err := s.afterExit(ap1); err != nil {
 		t.Fatal(err)
 	}
@@ -357,15 +287,7 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 		t.Fatalf("state.ClassifierTurn = %+v, want nil", st.ClassifierTurn)
 	}
 
-	p2, err := proc.Start(proc.Spec{Path: "/bin/sh", Args: []string{"-c", "sleep 5"}, Dir: e.Paths.WorkspaceDir, StdinPipe: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p2.Stop(time.Second)
-	ap2 := &agentProc{
-		s: s, gen: 2, p: p2, rpc: pirpc.New(p2.Stdin, p2.Stdout, pirpc.Options{}),
-		stderr: proc.NewRing(10), readyCh: make(chan struct{}), activity: make(chan struct{}, 1),
-	}
+	ap2 := startShellAgentProc(t, s, e, 2, "sleep 5", false)
 	s.mu.Lock()
 	s.cur = ap2
 	s.wire = wire.Running

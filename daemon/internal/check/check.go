@@ -367,35 +367,25 @@ func (c *Checker) Trial(ctx context.Context, dir string) (Trial, error) {
 			}
 		},
 	})
-	answered := make(chan error, 1)
-	callCtx, cancel := context.WithTimeout(ctx, c.Config.Agent.StartTimeout)
-	defer cancel()
-	go func() { _, err := client.GetState(callCtx, "boot"); answered <- err }()
+	go func() { <-p.Done(); client.Close() }()
 	exitedEarly := false
-	select {
-	case err := <-answered:
-		switch {
-		case err == nil:
-			window := time.NewTimer(WarningWindow)
-			defer window.Stop()
-			select {
-			case <-window.C:
-			case <-p.Done():
-				exitedEarly = true
-			case <-ctx.Done():
-				return Trial{}, errors.Join(ctx.Err(), p.KillTree())
-			}
-		case errors.Is(err, context.DeadlineExceeded):
-			tr.TimedOut = true
-		case errors.Is(err, pirpc.ErrStreamEnded), errors.Is(err, pirpc.ErrClosed):
+	switch _, err := client.Boot(ctx, c.Config.Agent.StartTimeout); {
+	case err == nil:
+		window := time.NewTimer(WarningWindow)
+		defer window.Stop()
+		select {
+		case <-window.C:
+		case <-p.Done():
 			exitedEarly = true
-		default:
-			return Trial{}, errors.Join(err, p.KillTree())
+		case <-ctx.Done():
+			return Trial{}, errors.Join(ctx.Err(), p.KillTree())
 		}
-	case <-p.Done():
+	case errors.Is(err, context.DeadlineExceeded):
+		tr.TimedOut = true
+	case errors.Is(err, pirpc.ErrStreamEnded), errors.Is(err, pirpc.ErrClosed):
 		exitedEarly = true
-		client.Close()
-		<-answered
+	default:
+		return Trial{}, errors.Join(err, p.KillTree())
 	}
 	evMu.Lock()
 	evClosed = true

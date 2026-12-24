@@ -11,15 +11,14 @@ import (
 	"net"
 	"net/netip"
 	"slices"
-	"sync"
+	"strings"
 	"time"
 
 	"bearbot/daemon/internal/vault"
+	"golang.org/x/net/http/httpguts"
 )
 
 type Addr = netip.AddrPort
-
-var ErrNotHandled = errors.New("protocol not handled")
 
 const (
 	defaultProbeTimeout          = 2 * time.Second
@@ -41,121 +40,17 @@ type Options struct {
 	Audit           func(credential, host string)
 	UpstreamRootCAs *x509.CertPool
 	UpstreamProxy   string
-	Handlers        []ProtocolHandler
-
-	ProbeTimeout          time.Duration
-	HeaderTimeout         time.Duration
-	IdleTimeout           time.Duration
-	DialTimeout           time.Duration
-	HandshakeTimeout      time.Duration
-	ResponseHeaderTimeout time.Duration
-	MaxHeaderBytes        int
-	MaxClientHelloSize    int
-	MaxSmallBody          int
-	MaxSSEEventSize       int
-	MaxPoolEntries        int
-}
-
-type Context interface {
-	context.Context
-	Snapshot() *vault.Snapshot
-	Audit(credential, host string)
-}
-
-type Stream interface {
-	Prefix() []byte
-	ClientConn() net.Conn
-	OriginalDst() Addr
-	Reader() io.Reader
-	Writer() io.Writer
-	Dial(ctx context.Context, dst Addr) (net.Conn, error)
-	Matcher(host string, scheme vault.Scheme) (*vault.Matcher, error)
-	Snapshot() *vault.Snapshot
-}
-
-type ProtocolHandler interface {
-	Name() string
-	Detect(prefix []byte, dst Addr) bool
-	Serve(ctx Context, stream Stream) error
-}
-
-type Dispatcher struct {
-	mu       sync.RWMutex
-	handlers []ProtocolHandler
-}
-
-func NewDispatcher(handlers ...ProtocolHandler) *Dispatcher {
-	d := &Dispatcher{}
-	for _, h := range handlers {
-		if err := d.Register(h); err != nil {
-			panic(err)
-		}
-	}
-	return d
-}
-
-func (d *Dispatcher) Register(h ProtocolHandler) error {
-	if h == nil {
-		return errors.New("协议处理器不能为空")
-	}
-	name := h.Name()
-	if name == "" {
-		return errors.New("协议处理器名称不能为空")
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if slices.ContainsFunc(d.handlers, func(e ProtocolHandler) bool { return e.Name() == name }) {
-		return fmt.Errorf("协议处理器 %q 重复注册", name)
-	}
-	d.handlers = append(d.handlers, h)
-	return nil
-}
-
-func (d *Dispatcher) Serve(ctx Context, stream Stream) error {
-	if ctx == nil || stream == nil {
-		return errors.New("协议处理上下文或流不能为空")
-	}
-	d.mu.RLock()
-	handlers := slices.Clone(d.handlers)
-	d.mu.RUnlock()
-	prefix, dst := stream.Prefix(), stream.OriginalDst()
-	for _, h := range handlers {
-		if !h.Detect(prefix, dst) {
-			continue
-		}
-		if err := h.Serve(ctx, stream); !errors.Is(err, ErrNotHandled) {
-			return err
-		}
-	}
-	return rawForward(ctx, stream.ClientConn(), prefix, dst, stream.Dial)
+	ProbeTimeout    time.Duration
+	MaxPoolEntries  int
 }
 
 type Server struct {
-	opts       Options
-	rootCAs    *x509.CertPool
-	dispatcher *Dispatcher
-	tlsConfig  *tls.Config
-	pool       *upstreamPools
-	proxy      *upstreamProxy
-
-	probeTimeout          time.Duration
-	headerTimeout         time.Duration
-	idleTimeout           time.Duration
-	dialTimeout           time.Duration
-	handshakeTimeout      time.Duration
-	responseHeaderTimeout time.Duration
-	maxHeaderBytes        int
-	maxClientHelloSize    int
-	maxSmallBody          int
-	maxSSEEventSize       int
-}
-
-func withDefault[T comparable](v, def T) T {
-	var zero T
-	if v == zero {
-		return def
-	}
-	return v
+	opts         Options
+	rootCAs      *x509.CertPool
+	tlsConfig    *tls.Config
+	pool         *upstreamPools
+	proxy        *upstreamProxy
+	probeTimeout time.Duration
 }
 
 func NewServer(opts Options) (*Server, error) {
@@ -165,124 +60,52 @@ func NewServer(opts Options) (*Server, error) {
 	if opts.CA == nil {
 		return nil, errors.New("Options.CA 不能为空")
 	}
-	s := &Server{
-		opts:                  opts,
-		rootCAs:               opts.UpstreamRootCAs,
-		probeTimeout:          withDefault(opts.ProbeTimeout, defaultProbeTimeout),
-		headerTimeout:         withDefault(opts.HeaderTimeout, defaultHeaderTimeout),
-		idleTimeout:           withDefault(opts.IdleTimeout, defaultIdleTimeout),
-		dialTimeout:           withDefault(opts.DialTimeout, defaultDialTimeout),
-		handshakeTimeout:      withDefault(opts.HandshakeTimeout, defaultHandshakeTimeout),
-		responseHeaderTimeout: withDefault(opts.ResponseHeaderTimeout, defaultResponseHeaderTimeout),
-		maxHeaderBytes:        withDefault(opts.MaxHeaderBytes, defaultMaxHeaderBytes),
-		maxClientHelloSize:    withDefault(opts.MaxClientHelloSize, defaultMaxClientHelloSize),
-		maxSmallBody:          withDefault(opts.MaxSmallBody, defaultMaxSmallBody),
-		maxSSEEventSize:       withDefault(opts.MaxSSEEventSize, defaultMaxSSEEventSize),
-	}
-	if min(s.probeTimeout, s.headerTimeout, s.idleTimeout, s.dialTimeout, s.handshakeTimeout, s.responseHeaderTimeout) < 0 ||
-		min(s.maxHeaderBytes, s.maxClientHelloSize, s.maxSmallBody, s.maxSSEEventSize, opts.MaxPoolEntries) < 0 {
+	if opts.ProbeTimeout < 0 || opts.MaxPoolEntries < 0 {
 		return nil, errors.New("Options 中的超时和容量不能为负")
 	}
-	for _, lim := range []struct {
-		name     string
-		val, min int
-	}{
-		{"MaxHeaderBytes", s.maxHeaderBytes, 1024},
-		{"MaxClientHelloSize", s.maxClientHelloSize, 1024},
-		{"MaxSmallBody", s.maxSmallBody, 1},
-		{"MaxSSEEventSize", s.maxSSEEventSize, 1024},
-	} {
-		if lim.val < lim.min {
-			return nil, fmt.Errorf("%s 必须至少为 %d，当前为 %d", lim.name, lim.min, lim.val)
-		}
-	}
-
 	proxy, err := parseUpstreamProxy(opts.UpstreamProxy)
 	if err != nil {
 		return nil, err
 	}
-	s.proxy = proxy
-	s.dispatcher = NewDispatcher()
-	for _, h := range append(slices.Clone(opts.Handlers), &httpsHandler{server: s}, &httpHandler{server: s}) {
-		if err := s.dispatcher.Register(h); err != nil {
-			return nil, err
-		}
+	probeTimeout := opts.ProbeTimeout
+	if probeTimeout == 0 {
+		probeTimeout = defaultProbeTimeout
 	}
-	s.tlsConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"h2", "http/1.1"},
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if hello == nil || hello.ServerName == "" {
-				return nil, errors.New("TLS 客户端未提供 SNI")
-			}
-			return s.opts.CA.LeafCertificate(hello.ServerName)
+	s := &Server{
+		opts:         opts,
+		rootCAs:      opts.UpstreamRootCAs,
+		proxy:        proxy,
+		probeTimeout: probeTimeout,
+		tlsConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"h2", "http/1.1"},
+			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if hello == nil || hello.ServerName == "" {
+					return nil, errors.New("TLS 客户端未提供 SNI")
+				}
+				return opts.CA.LeafCertificate(hello.ServerName)
+			},
 		},
 	}
 	s.pool = newUpstreamPools(s, opts.MaxPoolEntries)
 	return s, nil
 }
 
-func (s *Server) Dispatcher() *Dispatcher { return s.dispatcher }
-
 func (s *Server) snapshot() *vault.Snapshot { return s.opts.Snapshot() }
-
-func (s *Server) auditUsage(credential, host string) {
-	if s.opts.Audit == nil || credential == "" || host == "" {
-		return
-	}
-	if normalized, err := vault.NormalizeHost(host); err == nil {
-		s.opts.Audit(credential, normalized)
-	}
-}
 
 func (s *Server) auditReplaced(host string, replaced *vault.ReplacedSet) {
 	if s.opts.Audit == nil || host == "" || replaced == nil {
 		return
 	}
+	normalized, err := vault.NormalizeHost(host)
+	if err != nil {
+		return
+	}
 	for _, name := range replaced.Names() {
-		s.auditUsage(name, host)
+		if name != "" {
+			s.opts.Audit(name, normalized)
+		}
 	}
-}
-
-func (s *Server) dialRaw(ctx context.Context, dst Addr) (net.Conn, error) {
-	if !dst.IsValid() || dst.Port() == 0 {
-		return nil, errors.New("目标地址或端口无效")
-	}
-	return s.dialTarget(ctx, netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port()))
-}
-
-type connSession struct {
-	context.Context
-	server   *Server
-	prefix   []byte
-	conn     net.Conn
-	dst      Addr
-	snapshot *vault.Snapshot
-}
-
-func (c *connSession) Snapshot() *vault.Snapshot     { return c.snapshot }
-func (c *connSession) Audit(credential, host string) { c.server.auditUsage(credential, host) }
-func (c *connSession) Prefix() []byte                { return c.prefix }
-func (c *connSession) ClientConn() net.Conn          { return c.conn }
-func (c *connSession) OriginalDst() Addr             { return c.dst }
-func (c *connSession) Writer() io.Writer             { return c.conn }
-
-func (c *connSession) Reader() io.Reader {
-	if len(c.prefix) == 0 {
-		return c.conn
-	}
-	return io.MultiReader(bytes.NewReader(c.prefix), c.conn)
-}
-
-func (c *connSession) Dial(ctx context.Context, dst Addr) (net.Conn, error) {
-	return c.server.dialRaw(ctx, dst)
-}
-
-func (c *connSession) Matcher(host string, scheme vault.Scheme) (*vault.Matcher, error) {
-	if c.snapshot == nil {
-		return nil, errors.New("连接没有凭据快照")
-	}
-	return c.snapshot.Matcher(host, scheme)
 }
 
 func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrPort) error {
@@ -315,22 +138,19 @@ func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrP
 	}
 	firstByte := first[0]
 	prefix := []byte{firstByte}
+	var hello *clientHello
 	var sniffedHost string
 
 	if firstByte == tlsRecordTypeHandshake {
-		raw, hello, _ := readTLSClientHello(client, firstByte, s.maxClientHelloSize)
-		prefix = raw
+		prefix, hello, _ = readTLSClientHello(client, firstByte, defaultMaxClientHelloSize)
 		sniffedHost = hello.normalizedSNI()
 	} else if firstByte >= 'A' && firstByte <= 'Z' {
 		lineBuf := make([]byte, 4096)
-		for bytes.IndexByte(prefix, '\n') < 0 && len(prefix) <= s.maxHeaderBytes {
+		for bytes.IndexByte(prefix, '\n') < 0 && len(prefix) <= defaultMaxHeaderBytes {
 			m, rerr := client.Read(lineBuf)
 			if m > 0 {
 				prefix = append(prefix, lineBuf[:m]...)
-				if bytes.IndexByte(prefix, '\n') >= 0 {
-					break
-				}
-				if slices.ContainsFunc(lineBuf[:m], func(b byte) bool {
+				if bytes.IndexByte(prefix, '\n') >= 0 || slices.ContainsFunc(lineBuf[:m], func(b byte) bool {
 					return b != '\r' && b != '\n' && (b < 0x20 || b > 0x7e)
 				}) {
 					break
@@ -345,14 +165,76 @@ func (s *Server) ServeConn(ctx context.Context, client net.Conn, dst netip.AddrP
 	if err := client.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
-	session := &connSession{Context: ctx, server: s, prefix: prefix, conn: client, dst: dst, snapshot: snap}
-	if err := s.dispatcher.Serve(session, session); err != nil {
-		if sniffedHost != "" {
-			return fmt.Errorf("主机 %s：%w", sniffedHost, err)
+	var serveErr error
+	switch {
+	case sniffedHost != "" && hello.allowsALPN():
+		if m, merr := snap.Matcher(sniffedHost, vault.SchemeHTTPS); merr == nil && m.HasCandidates() {
+			serveErr = s.serveHTTPS(ctx, client, prefix, dst, sniffedHost)
+			break
 		}
-		return err
+		serveErr = s.rawForward(ctx, client, prefix, dst)
+	case isHTTP1Prefix(prefix):
+		serveErr = s.serveH1(ctx, client, io.MultiReader(bytes.NewReader(prefix), client), dst, connParams{scheme: vault.SchemeHTTP})
+	default:
+		serveErr = s.rawForward(ctx, client, prefix, dst)
 	}
-	return nil
+	if serveErr != nil && sniffedHost != "" {
+		return fmt.Errorf("主机 %s：%w", sniffedHost, serveErr)
+	}
+	return serveErr
+}
+
+func (s *Server) serveHTTPS(ctx context.Context, rawConn net.Conn, prefix []byte, dst Addr, sni string) error {
+	pc := &readerConn{Conn: rawConn, r: io.MultiReader(bytes.NewReader(prefix), rawConn)}
+	tlsConn := tls.Server(pc, s.tlsConfig)
+	handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+		return fmt.Errorf("TLS 握手失败：%w", err)
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	state := tlsConn.ConnectionState()
+	connSNI, err := normalizeSNI(state.ServerName)
+	if err != nil || connSNI != sni {
+		_ = tlsConn.Close()
+		return errors.New("TLS 握手后的 SNI 与 ClientHello 不一致")
+	}
+	defer tlsConn.Close()
+
+	switch state.NegotiatedProtocol {
+	case "h2":
+		return s.serveH2(ctx, tlsConn, dst, sni)
+	case "", "http/1.1":
+		return s.serveH1(ctx, tlsConn, tlsConn, dst, connParams{scheme: vault.SchemeHTTPS, sni: sni})
+	default:
+		return fmt.Errorf("协商出未支持的 ALPN 协议 %q", state.NegotiatedProtocol)
+	}
+}
+
+func isHTTP1Prefix(prefix []byte) bool {
+	idx := bytes.IndexByte(prefix, '\n')
+	if idx < 0 {
+		return false
+	}
+	_, _, ok := parseRequestLine(strings.TrimSuffix(string(prefix[:idx]), "\r"))
+	return ok
+}
+
+func parseRequestLine(line string) (method, target string, ok bool) {
+	if line == "" || strings.ContainsRune(line, '\r') {
+		return "", "", false
+	}
+	method, rest, found1 := strings.Cut(line, " ")
+	target, proto, found2 := strings.Cut(rest, " ")
+	if !found1 || !found2 || !httpguts.ValidHeaderFieldName(method) || target == "" || proto != "HTTP/1.1" {
+		return "", "", false
+	}
+	for i := range len(target) {
+		if c := target[i]; c < 0x21 || c == 0x7f {
+			return "", "", false
+		}
+	}
+	return method, target, true
 }
 
 type closeWriter interface {
@@ -387,17 +269,14 @@ func relayConns(ctx context.Context, client net.Conn, clientReader io.Reader, up
 	return err1
 }
 
-func rawForward(ctx context.Context, client net.Conn, prefix []byte, dst Addr, dial func(context.Context, Addr) (net.Conn, error)) error {
-	if client == nil || dial == nil {
-		return errors.New("客户端连接或上游拨号函数不能为空")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func (s *Server) rawForward(ctx context.Context, client net.Conn, prefix []byte, dst Addr) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	upstream, err := dial(ctx, dst)
+	if !dst.IsValid() || dst.Port() == 0 {
+		return errors.New("目标地址或端口无效")
+	}
+	upstream, err := s.dialTarget(ctx, netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port()))
 	if err != nil {
 		return fmt.Errorf("连接原始目标 %s 失败：%w", dst, err)
 	}

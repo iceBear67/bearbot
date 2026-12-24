@@ -1,123 +1,35 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { encodeCallbackData } from "@chat-adapter/shared";
 import type { TelegramMessage, TelegramUpdate, TelegramUser } from "@chat-adapter/telegram";
-import { Chat, type WebhookOptions } from "chat";
+import type { WebhookOptions } from "chat";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
-import { AgentState } from "../src/agent-state.ts";
-import { BridgeServer } from "../src/bridge-server.ts";
-import { Btw } from "../src/btw.ts";
-import { Commands } from "../src/commands.ts";
-import { parseConfig } from "../src/config.ts";
-import { CtlServer } from "../src/ctl-server.ts";
-import { openDb, type Db } from "../src/db/index.ts";
-import { Ingest } from "../src/ingest.ts";
-import { createLogger, toChatLogger } from "../src/log.ts";
-import { MessageLog } from "../src/message-log.ts";
-import { Outbound } from "../src/outbound.ts";
-import { Platforms } from "../src/platforms.ts";
-import { UserProfiles } from "../src/profiles.ts";
-import { Repo } from "../src/repo.ts";
-import { createSqliteState } from "../src/state/sqlite-state.ts";
-import { Tokens } from "../src/tokens.ts";
-import { RpcPeer, sleep } from "./helpers.ts";
+import { createInProcessGateway, putBinding, sleep, type InProcessGateway } from "./helpers.ts";
 
 type UpdateFeed = { processUpdate(update: TelegramUpdate, options?: WebhookOptions): Promise<void>[] | void };
 
-let root: string;
-let db: Db;
-let repo: Repo;
-let log: MessageLog;
-let tokens: Tokens;
-let platforms: Platforms;
-let agentState: AgentState;
-let bridge: BridgeServer;
-let peer: RpcPeer;
-let bot: Chat;
+let gw: InProcessGateway;
 let updateId = 1;
 let messageId = 1;
 
 beforeAll(async () => {
   process.env.TELEGRAM_API_BASE_URL = "http://127.0.0.1:9";
-  root = mkdtempSync("/tmp/bbtg");
-  mkdirSync(join(root, "ws"));
-  const cfg = parseConfig(
-    "telegram-ingest",
-    JSON.stringify({
-      logLevel: "error",
-      userName: "bearbot",
-      gatewaySocket: join(root, "gw.sock"),
-      ctlSocket: join(root, "ctl.sock"),
-      socketGroupGid: process.getgid!(),
-      database: join(root, "gateway.db"),
-      consoleFilesDir: join(root, "console-files"),
-      workspaceDir: join(root, "ws"),
-      tokenTtlMs: 600000,
-      replayWindowMs: 600000,
-      messageRetentionMs: 2592000000,
-      attachmentTimeoutMs: 60000,
-      imageMaxBytes: 5242880,
-      maintenanceNotice: "bearbot 正在修复，暂时无法回复。",
-      classifierEnabledDefault: true,
-      platforms: { telegram: { botToken: "123456:offline-test-token" } },
-    }),
-  );
-  const logger = createLogger("silent");
-  const chatLogger = toChatLogger(logger);
-  db = openDb(cfg.database);
-  log = new MessageLog(db);
-  platforms = new Platforms(cfg, logger, chatLogger);
-  repo = new Repo(db, { consoleEnabled: false, classifierEnabledDefault: true, platforms: platforms.names() });
-  tokens = new Tokens(db);
-  agentState = new AgentState(repo);
-  agentState.update("running", null);
-  const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
-  const profiles = new UserProfiles({ cfg, platforms, log, logger });
-  bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
-  const ctl = new CtlServer({
-    cfg,
-    repo,
-    log,
-    tokens,
-    outbound,
-    platforms,
-    agentState,
-    notifier: bridge,
-    drain: () => platforms.stopReceiving(),
-    logger,
+  gw = await createInProcessGateway({
+    prefix: "/tmp/bbtg",
+    name: "telegram-ingest",
+    config: { platforms: { telegram: { botToken: "123456:offline-test-token" } } },
+    listenBridge: true,
   });
-  const commands = new Commands({ cfg, repo, outbound, platforms, agentState, daemon: ctl, notifier: bridge, logger });
-  const btw = new Btw({ repo, outbound, agentState, asker: bridge, logger });
-  const ingest = new Ingest({ cfg, repo, log, tokens, commands, btw, outbound, agentState, delivery: bridge, logger });
-  bot = new Chat({ userName: cfg.userName, adapters: platforms.adapters, state: createSqliteState(db), concurrency: "concurrent", logger: chatLogger });
-  bot.onDirectMessage((thread, message) => ingest.message(thread, message));
-  bot.onNewMention((thread, message) => ingest.message(thread, message));
-  bot.onNewMessage(/[\s\S]*/, (thread, message) => ingest.message(thread, message));
-  bot.onSlashCommand((event) => ingest.command(event));
-  bot.onAction((event) => ingest.action(event));
-  await bot.initialize();
-  await bridge.listen();
-  peer = await RpcPeer.connect(cfg.gatewaySocket);
-  await peer.request("hello", {});
 });
 
-afterAll(async () => {
-  await peer.close();
-  await bridge.close();
-  await platforms.stopReceiving();
-  await bot.shutdown();
-  db.$client.close();
-  rmSync(root, { recursive: true, force: true });
-});
+afterAll(() => gw.close());
 
 beforeEach(() => {
-  for (const identity of repo.adminIdentities()) repo.removeAdmin(identity);
-  repo.setClassifierEnabled(true, "test");
+  for (const identity of gw.repo.adminIdentities()) gw.repo.removeAdmin(identity);
+  gw.repo.setClassifierEnabled(true, "test");
 });
 
 async function feed(message: Omit<TelegramMessage, "message_id" | "date"> & { message_id?: number }): Promise<TelegramMessage> {
   const full: TelegramMessage = { message_id: messageId++, date: Math.floor(Date.now() / 1000), ...message };
-  const tasks = (platforms.telegram as unknown as UpdateFeed).processUpdate({ update_id: updateId++, message: full }, { deduplicate: false });
+  const tasks = (gw.platforms.telegram as unknown as UpdateFeed).processUpdate({ update_id: updateId++, message: full }, { deduplicate: false });
   await Promise.all(tasks ?? []);
   return full;
 }
@@ -134,27 +46,27 @@ const CHANNEL_BOT: TelegramUser = { id: 136817688, is_bot: true, first_name: "Ch
 const FORUM = { id: -100777, type: "supergroup" as const, title: "forum", is_forum: true };
 
 function admins(): string[] {
-  return repo.adminIdentities().sort();
+  return gw.repo.adminIdentities().sort();
 }
 
 test("an admin can detach a group from a private chat or detach the current group", async () => {
   const channelId = `telegram:${FORUM.id}`;
   const dm = { id: ALICE.id, type: "private" as const };
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   await feed({ chat: FORUM, from: ALICE, ...command("/bb attach") });
   await feed({ chat: { id: BOB.id, type: "private" }, from: BOB, ...command(`/bb detach ${channelId}`) });
-  expect(repo.binding(channelId)).toBeDefined();
+  expect(gw.repo.binding(channelId)).toBeDefined();
   await feed({ chat: dm, from: ALICE, ...command(`/bb detach ${channelId}`) });
-  expect(repo.binding(channelId)).toBeUndefined();
+  expect(gw.repo.binding(channelId)).toBeUndefined();
 
   await feed({ chat: FORUM, from: ALICE, ...command("/bb attach") });
-  expect(repo.binding(channelId)).toBeDefined();
+  expect(gw.repo.binding(channelId)).toBeDefined();
   await feed({ chat: FORUM, from: ALICE, ...command("/bb detach") });
-  expect(repo.binding(channelId)).toBeUndefined();
+  expect(gw.repo.binding(channelId)).toBeUndefined();
 });
 
 test("in a forum topic only an explicit reply selects the user for /bb admin add", async () => {
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   const root = { message_id: 7, date: 1, chat: FORUM, from: TOPIC_CREATOR, text: "topic" };
   const inTopic = { chat: FORUM, from: ALICE, is_topic_message: true, message_thread_id: 7, reply_to_message: root };
   await feed({ ...inTopic, ...command("/bb admin add") });
@@ -168,21 +80,12 @@ test("in a forum topic only an explicit reply selects the user for /bb admin add
 
 test("!bb from a non-admin and !bb for another bot reach neither bearbot-im nor message_log", async () => {
   const group = { id: -100333, type: "supergroup" as const, title: "btw" };
-  repo.putBinding({
-    channelId: "telegram:-100333",
-    platform: "telegram",
-    channelName: "btw",
-    trigger: "all",
-    prefix: null,
-    replyMode: "final",
-    interrupt: "queue",
-    createdBy: "test",
-  });
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  putBinding(gw.repo, "telegram:-100333", { channelName: "btw" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   await feed({ chat: group, from: BOB, text: "!bb 你在做什么" });
   await feed({ chat: group, from: ALICE, text: "!bb@other_bot 你在做什么" });
   await feed({ chat: group, from: BOB, text: "普通消息" });
-  const texts = log
+  const texts = gw.log
     .inboundAfter(0, 100)
     .filter((r) => r.payload.channel.id === "telegram:-100333")
     .map((r) => r.payload.text);
@@ -192,17 +95,8 @@ test("!bb from a non-admin and !bb for another bot reach neither bearbot-im nor 
 test("!steer of an admin triggers without a mention and keeps entities as markdown; edited, formatted, non-admin and unbound ones", async () => {
   const group = { id: -100444, type: "supergroup" as const, title: "steer" };
   const unbound = { id: -100445, type: "supergroup" as const, title: "unbound" };
-  repo.putBinding({
-    channelId: "telegram:-100444",
-    platform: "telegram",
-    channelName: "steer",
-    trigger: "mention",
-    prefix: null,
-    replyMode: "final",
-    interrupt: "queue",
-    createdBy: "test",
-  });
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  putBinding(gw.repo, "telegram:-100444", { channelName: "steer", trigger: "mention" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   await feed({ chat: group, from: ALICE, text: "!steer 换成表格" });
   await feed({
     chat: group,
@@ -215,7 +109,7 @@ test("!steer of an admin triggers without a mention and keeps entities as markdo
   await feed({ chat: group, from: BOB, text: "!steer 我也要插入" });
   await feed({ chat: unbound, from: ALICE, text: "!steer 未绑定" });
   await feed({ chat: group, from: ALICE, text: "没有提及" });
-  const rows = log
+  const rows = gw.log
     .inboundAfter(0, 100)
     .filter((r) => r.payload.channel.id === "telegram:-100444" || r.payload.channel.id === "telegram:-100445")
     .map((r) => ({ text: r.payload.text, trigger: r.payload.trigger, steer: r.payload.steer, role: r.payload.sender.role }));
@@ -231,36 +125,27 @@ test("a message sent on behalf of a chat has the chat as sender, not the shared 
   const legit = { id: -100111, type: "supergroup" as const, title: "legit" };
   const other = { id: -100222, type: "supergroup" as const, title: "attacker" };
 
-  const { token } = tokens.create(600_000);
+  const { token } = gw.tokens.create(600_000);
   await feed({ chat: legit, sender_chat: legit, from: GROUP_ANONYMOUS_BOT, text: token });
   expect(admins()).toEqual(["telegram:chat:-100111"]);
-  expect(repo.adminRow("telegram:chat:-100111")).toMatchObject({ displayName: "legit", notifyThread: "telegram:-100111" });
+  expect(gw.repo.adminRow("telegram:chat:-100111")).toMatchObject({ displayName: "legit", notifyThread: "telegram:-100111" });
 
   await feed({ chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, ...command("/bb classifier off") });
   await feed({ chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, text: "/bb@bearbot classifier off" });
-  expect(repo.classifier().enabled).toBe(true);
+  expect(gw.repo.classifier().enabled).toBe(true);
   await feed({ chat: legit, sender_chat: legit, from: GROUP_ANONYMOUS_BOT, ...command("/bb classifier off") });
-  expect(repo.classifier().enabled).toBe(false);
+  expect(gw.repo.classifier().enabled).toBe(false);
 
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
   const anonymous = { message_id: 30, date: 1, chat: other, sender_chat: other, from: GROUP_ANONYMOUS_BOT, text: "我是匿名管理员" };
   await feed({ chat: other, from: ALICE, reply_to_message: anonymous, ...command("/bb admin add") });
   expect(admins()).toEqual(["telegram:111", "telegram:chat:-100111", "telegram:chat:-100222"]);
 
-  repo.putBinding({
-    channelId: "telegram:-100111",
-    platform: "telegram",
-    channelName: "legit",
-    trigger: "all",
-    prefix: null,
-    replyMode: "final",
-    interrupt: "queue",
-    createdBy: "test",
-  });
+  putBinding(gw.repo, "telegram:-100111", { channelName: "legit" });
   const channel = { id: -100999, type: "channel" as const, title: "公告频道" };
   const post = { message_id: 40, date: 1, chat: legit, sender_chat: channel, from: CHANNEL_BOT, text: "频道公告" };
   await feed({ chat: legit, sender_chat: legit, from: GROUP_ANONYMOUS_BOT, reply_to_message: post, text: "大家好" });
-  const row = log.inboundAfter(0, 10).find((r) => r.payload.text === "大家好")!;
+  const row = gw.log.inboundAfter(0, 10).find((r) => r.payload.text === "大家好")!;
   expect(row.payload.sender).toEqual({ id: "telegram:chat:-100111", name: "legit", role: "admin", isBot: false });
   expect(row.payload.replyTo).toEqual({ id: "-100111:40", sender: "telegram:chat:-100999", name: "公告频道", text: "频道公告" });
 });
@@ -269,20 +154,11 @@ test("Telegram callback_query emits a standalone action notification without wri
   const group = { id: -100555, type: "supergroup" as const, title: "buttons" };
   const unbound = { id: -100556, type: "supergroup" as const, title: "unbound-buttons" };
   const dm = { id: ALICE.id, type: "private" as const, first_name: "Alice" };
-  repo.putBinding({
-    channelId: "telegram:-100555",
-    platform: "telegram",
-    channelName: "buttons",
-    trigger: "mention",
-    prefix: null,
-    replyMode: "final",
-    interrupt: "queue",
-    createdBy: "test",
-  });
-  repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  putBinding(gw.repo, "telegram:-100555", { channelName: "buttons", trigger: "mention" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
 
   const feedCallback = async (chat: TelegramMessage["chat"], from: TelegramUser, msgId: number, actionId: string, value?: string) => {
-    const tasks = (platforms.telegram as unknown as UpdateFeed).processUpdate(
+    const tasks = (gw.platforms.telegram as unknown as UpdateFeed).processUpdate(
       {
         update_id: updateId++,
         callback_query: {
@@ -298,10 +174,10 @@ test("Telegram callback_query emits a standalone action notification without wri
     await Promise.all(tasks ?? []);
   };
 
-  const countBefore = log.inboundAfter(0, 1000).length;
+  const countBefore = gw.log.inboundAfter(0, 1000).length;
 
   await feedCallback(group, BOB, 77, "approve", "42");
-  const groupAction = await peer.waitNotification("action", (a) => a.actionId === "approve" && a.thread === "telegram:-100555");
+  const groupAction = await gw.peer!.waitNotification("action", (a) => a.actionId === "approve" && a.thread === "telegram:-100555");
   expect(groupAction).toMatchObject({
     platform: "telegram",
     channel: { id: "telegram:-100555", name: "buttons", isDM: false },
@@ -313,7 +189,7 @@ test("Telegram callback_query emits a standalone action notification without wri
   });
 
   await feedCallback(dm, ALICE, 88, "ack_alert");
-  const dmAction = await peer.waitNotification("action", (a) => a.actionId === "ack_alert");
+  const dmAction = await gw.peer!.waitNotification("action", (a) => a.actionId === "ack_alert");
   expect(dmAction).toMatchObject({
     platform: "telegram",
     channel: { id: "telegram:111", name: "Alice", isDM: true },
@@ -325,13 +201,13 @@ test("Telegram callback_query emits a standalone action notification without wri
   expect(dmAction.value).toBeUndefined();
 
   await feedCallback(unbound, BOB, 99, "ignored_unbound", "1");
-  agentState.update("draining", null);
+  gw.agentState.update("draining", null);
   await feedCallback(group, BOB, 100, "ignored_draining", "2");
-  agentState.update("running", null);
+  gw.agentState.update("running", null);
   await sleep(50);
 
-  const actions = peer.notifications.filter((n) => n.method === "action").map((n) => n.params.actionId);
+  const actions = gw.peer!.notifications.filter((n) => n.method === "action").map((n) => n.params.actionId);
   expect(actions).not.toContain("ignored_unbound");
   expect(actions).not.toContain("ignored_draining");
-  expect(log.inboundAfter(0, 1000).length).toBe(countBefore);
+  expect(gw.log.inboundAfter(0, 1000).length).toBe(countBefore);
 });

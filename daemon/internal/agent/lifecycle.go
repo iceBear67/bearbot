@@ -7,9 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/pirpc"
-	"bearbot/daemon/internal/rollback"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/wire"
 )
@@ -47,7 +45,7 @@ func (c command) reject(err error) {
 }
 
 type rollbackCmd struct {
-	req    rollback.Request
+	req    RollbackRequest
 	target string
 	reply  chan opResult
 }
@@ -66,7 +64,7 @@ type startStep struct {
 	replies   []startReply
 }
 type monitorStep struct{}
-type incidentStep struct{ failure *incident.Failure }
+type incidentStep struct{ failure *Failure }
 type continueStep struct{}
 type resumeStep struct{}
 type maintenanceStep struct{}
@@ -82,9 +80,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		case monitorStep:
 			next, err = s.monitor(ctx)
 		case incidentStep:
-			next, err = flowStep(s.incidents.Open(ctx, n.failure))
+			next, err = s.openIncident(ctx, n.failure)
 		case continueStep:
-			next, err = flowStep(s.incidents.Continue(ctx))
+			next, err = s.continueIncident(ctx)
 		case resumeStep:
 			next, err = s.runResume(ctx)
 		case maintenanceStep:
@@ -137,20 +135,6 @@ func (s *Supervisor) initialStep() step {
 	}
 }
 
-func flowStep(o incident.Outcome, err error) (step, error) {
-	if err != nil {
-		return nil, err
-	}
-	switch o {
-	case incident.Running:
-		return monitorStep{}, nil
-	case incident.Resuming:
-		return resumeStep{}, nil
-	default:
-		return maintenanceStep{}, nil
-	}
-}
-
 func (s *Supervisor) resolveResumeWaiters(res opResult, extra ...chan opResult) {
 	s.mu.Lock()
 	waiters := s.resumeWaiters
@@ -185,8 +169,8 @@ func (s *Supervisor) removeResumeWaiter(target chan opResult) bool {
 }
 
 func (s *Supervisor) runResume(ctx context.Context, extra ...chan opResult) (step, error) {
-	text, err := s.incidents.Resume(ctx)
-	var f *incident.Failure
+	text, err := s.resumeIncident(ctx)
+	var f *Failure
 	if err != nil && !errors.As(err, &f) {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			s.rejectResumeWaiters(errors.New("bearbotd 正在关闭"), extra...)
@@ -212,9 +196,9 @@ func (s *Supervisor) runStart(ctx context.Context, n startStep) (step, error) {
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return nil, err
 	}
-	var f *incident.Failure
+	var f *Failure
 	if !errors.As(err, &f) {
-		f = &incident.Failure{Trigger: incident.TriggerStartFailure, Detail: err.Error()}
+		f = &Failure{Trigger: TriggerStartFailure, Detail: err.Error()}
 	}
 	return incidentStep{failure: f}, nil
 }
@@ -224,7 +208,7 @@ func (s *Supervisor) replyStart(replies []startReply, err error) {
 		return
 	}
 	var text string
-	var f *incident.Failure
+	var f *Failure
 	switch {
 	case err == nil:
 		s.mu.Lock()
@@ -533,8 +517,8 @@ func (s *Supervisor) forceRepair(ctx context.Context, ap *agentProc, dr *drain, 
 		c.reject(err)
 		return nil, err
 	}
-	outcome, text, err := s.incidents.ForceRepair(ctx, c.note, ap.stderr.Lines(incidentStderrLines))
-	return s.finishRepair(c, outcome, text, err)
+	next, text, err := s.forceRepairIncident(ctx, c.note, ap.stderr.Lines(incidentStderrLines))
+	return s.finishRepair(c, next, text, err)
 }
 
 func (s *Supervisor) killAndExit(ap *agentProc, dr *drain, extra string) (step, error) {
@@ -544,13 +528,13 @@ func (s *Supervisor) killAndExit(ap *agentProc, dr *drain, extra string) (step, 
 	return s.unexpectedExit(ap, extra, dr.takeReplies())
 }
 
-func (s *Supervisor) finishRepair(c command, outcome incident.Outcome, text string, err error) (step, error) {
+func (s *Supervisor) finishRepair(c command, next step, text string, err error) (step, error) {
 	if err != nil {
 		c.reject(err)
 		return nil, err
 	}
 	c.reply <- opResult{text: text}
-	return flowStep(outcome, nil)
+	return next, nil
 }
 
 func (s *Supervisor) unexpectedExit(ap *agentProc, extra string, replies []startReply) (step, error) {
@@ -562,18 +546,18 @@ func (s *Supervisor) unexpectedExit(ap *agentProc, extra string, replies []start
 	exit := ap.p.Exit()
 	detail := fmt.Sprintf("agent 进程意外退出（%s）%s", exit, extra)
 	rejectReplies(replies, errors.New(detail+"，按意外退出处理"))
-	f := &incident.Failure{Detail: detail, Exit: &exit, Stderr: ap.stderr.Lines(incidentStderrLines)}
+	f := &Failure{Detail: detail, Exit: &exit, Stderr: ap.stderr.Lines(incidentStderrLines)}
 	count, err := s.recordUnexpectedExit(ap)
 	if err != nil {
 		return nil, err
 	}
 	s.log.Warn("unexpected agent exit", "pid", ap.p.PID(), "exit", exit.String(), "probation", ap.probation, "crashesInWindow", count)
 	if ap.probation {
-		f.Trigger = incident.TriggerProbationExit
+		f.Trigger = TriggerProbationExit
 		return incidentStep{failure: f}, nil
 	}
 	if count >= s.cfg.Agent.CrashLimit {
-		f.Trigger = incident.TriggerRepeatedExit
+		f.Trigger = TriggerRepeatedExit
 		f.Detail += fmt.Sprintf("；crash_window（%s）内意外退出 %d 次，达到 crash_limit", s.cfg.Agent.CrashWindow, count)
 		return incidentStep{failure: f}, nil
 	}
@@ -613,7 +597,7 @@ func (s *Supervisor) probationEnded(ctx context.Context, ap *agentProc) error {
 		return err
 	}
 	s.log.Info("probation ended, last-good moved", "lastGood", name)
-	notice, err := s.incidents.ProbationEnded()
+	notice, err := s.probationEndedIncident()
 	if err != nil || notice == nil {
 		return err
 	}
@@ -668,8 +652,8 @@ func (s *Supervisor) maintenance(ctx context.Context) (step, error) {
 			switch c.kind {
 			case cmdRepair:
 				s.setListening(false)
-				outcome, text, err := s.incidents.Repair(ctx, c.note)
-				return s.finishRepair(c, outcome, text, err)
+				next, text, err := s.repairFromMaintenance(ctx, c.note)
+				return s.finishRepair(c, next, text, err)
 			case cmdResume:
 				s.setListening(false)
 				return s.runResume(ctx, c.reply)
@@ -689,18 +673,11 @@ func (s *Supervisor) runRollback(ctx context.Context, rb *rollbackCmd, fromMaint
 	s.mu.Lock()
 	s.rollbacks++
 	s.mu.Unlock()
-	res, err := rollback.Run(ctx, s.incidents, rb.req, rb.target, fromMaintenance)
+	next, text, err := s.executeRollback(ctx, rb.req, rb.target, fromMaintenance)
 	if err != nil {
 		rb.reply <- opResult{err: err}
 		return nil, err
 	}
-	rb.reply <- opResult{text: res.Text}
-	switch {
-	case res.Maintenance:
-		return maintenanceStep{}, nil
-	case res.Failure != nil:
-		return incidentStep{failure: res.Failure}, nil
-	default:
-		return monitorStep{}, nil
-	}
+	rb.reply <- opResult{text: text}
+	return next, nil
 }

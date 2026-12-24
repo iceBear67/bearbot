@@ -15,6 +15,7 @@ import {
   type RequestPermissionResponse,
   type SessionNotification,
 } from "@agentclientprotocol/sdk";
+import { errorMessage, signalProcessGroup } from "../../shared/runtime-utils.ts";
 
 /** ACP 协议版本（来自 @agentclientprotocol/sdk）。 */
 export const ACP_PROTOCOL_VERSION = PROTOCOL_VERSION;
@@ -38,23 +39,18 @@ export function buildAcpChildEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of SAFE_ENV_KEYS) {
-    const value = base[key];
-    if (value !== undefined) env[key] = value;
+    if (base[key] !== undefined) env[key] = base[key];
   }
   return { ...env, ...extra };
 }
 
 /** 从子进程输出/错误文本里抹掉定义声明的 env 值，避免密钥进入事件、通知或产物。 */
 export function redactSecrets(text: string, env: Record<string, string>): string {
-  let out = text;
-  // 长值先替换，避免短值先命中把长密钥截成 `***后缀`；长度小于 4 的值会误伤普通文本，直接跳过（文档已说明）。
-  const entries = Object.entries(env)
-    .filter(([, value]) => value.length >= 4)
-    .sort((a, b) => b[1].length - a[1].length);
-  for (const [, value] of entries) {
-    out = out.split(value).join("***");
-  }
-  return out;
+  // 长值先替换，避免短值先命中把长密钥截成 `***后缀`；长度小于 4 的值会误伤普通文本，直接跳过。
+  return Object.values(env)
+    .filter((value) => value.length >= 4)
+    .sort((a, b) => b.length - a.length)
+    .reduce((out, value) => out.split(value).join("***"), text);
 }
 
 function redactUnknown(value: unknown, env: Record<string, string>, depth = 0): unknown {
@@ -62,27 +58,19 @@ function redactUnknown(value: unknown, env: Record<string, string>, depth = 0): 
   if (typeof value === "string") return redactSecrets(value, env);
   if (Array.isArray(value)) return value.map((item) => redactUnknown(item, env, depth + 1));
   if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) out[key] = redactUnknown(item, env, depth + 1);
-    return out;
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactUnknown(v, env, depth + 1)]));
   }
   return value;
 }
 
 export function resolveAcpSessionCwd(configured: string | null, dispatchCwd: string): string {
-  if (configured === null || configured.trim() === "") return resolve(dispatchCwd);
-  return resolve(dispatchCwd, configured.trim());
+  return configured === null || configured.trim() === "" ? resolve(dispatchCwd) : resolve(dispatchCwd, configured.trim());
 }
 
 export class AcpRpcError extends Error {
-  readonly code: number;
-  readonly data?: unknown;
-
-  constructor(code: number, message: string, data?: unknown) {
+  constructor(readonly code: number, message: string, readonly data?: unknown) {
     super(message);
     this.name = "AcpRpcError";
-    this.code = code;
-    this.data = data;
   }
 }
 
@@ -115,23 +103,18 @@ export interface AcpClientOptions {
   args: string[];
   cwd: string;
   env: Record<string, string>;
-  /** 定义声明的环境变量（用于 stderr 脱敏）。 */
   definitionEnv: Record<string, string>;
   onUpdate: (update: Record<string, unknown>, replaying: boolean) => void;
 }
 
-function textFromError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+type SessionParams = { cwd: string; mcpServers: AcpMcpServerDeclaration[]; systemPrompt?: Record<string, unknown> };
 
 /**
  * 基于 @agentclientprotocol/sdk 的 ACP v1 stdio 客户端：
  * spawn(argv) 启动外部 agent，经 ndJsonStream + ClientConnection 通信，
- * 并在边界保留 stdout 单行上限、非 JSON 警告脱敏、stderr 尾部收集与进程组清理。
+ * 保留 stdout 单行上限、非 JSON 警告脱敏、stderr 尾部收集与进程组清理。
  */
 export class AcpClient {
-  private readonly child: ChildProcessWithoutNullStreams;
-  private readonly options: AcpClientOptions;
   private readonly connection: ClientConnection;
   private readonly replayingSessions = new Set<string>();
   private readonly abortController = new AbortController();
@@ -145,46 +128,41 @@ export class AcpClient {
   private exitWaiters: Array<() => void> = [];
   capabilities: AcpAgentCapabilities | null = null;
 
-  private constructor(child: ChildProcessWithoutNullStreams, options: AcpClientOptions) {
-    this.child = child;
-    this.options = options;
-    const maxSecret = Math.max(0, ...Object.values(options.definitionEnv).map((value) => value.length));
+  private constructor(
+    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly options: AcpClientOptions,
+  ) {
+    const maxSecret = Math.max(0, ...Object.values(options.definitionEnv).map((v) => v.length));
     // 多保留一个最长密钥长度的重叠区，避免密钥跨 16KB 环形截断边界时残留尾部。
     this.stderrBufferLimit = STDERR_MAX_BYTES + Math.min(maxSecret, STDERR_MAX_BYTES);
 
-    const input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
-    const guardedInput = input.pipeThrough(this.createStdoutGuard());
+    const guardedInput = (Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>).pipeThrough(this.createStdoutGuard());
     const output = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
     const stream = ndJsonStream(output, guardedInput, { maxMessageBytes: ACP_STDOUT_MAX_LINE_CHARS * 4 });
 
-    const app = createAcpClient()
+    this.connection = createAcpClient()
       .onRequest(CLIENT_METHODS.session_request_permission, ({ params }) => this.permissionOutcome(params))
-      .onNotification(CLIENT_METHODS.session_update, ({ params }) => this.handleSessionUpdate(params));
-    this.connection = app.connect(stream);
+      .onNotification(CLIENT_METHODS.session_update, ({ params }) => this.handleSessionUpdate(params))
+      .connect(stream);
     this.attach();
   }
 
   static async connect(options: AcpClientOptions): Promise<AcpClient> {
-    const env = buildAcpChildEnv(options.env, process.env);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(options.command, options.args, {
         cwd: options.cwd,
-        env,
+        env: buildAcpChildEnv(options.env, process.env),
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
-        // POSIX 下让外部命令成为独立进程组，停止/关闭时能一并终止包装脚本的子进程。
         detached: process.platform !== "win32",
       }) as ChildProcessWithoutNullStreams;
     } catch (error) {
-      throw new Error(`启动 ACP agent 失败（${basename(options.command)}）：${textFromError(error)}`);
+      throw new Error(`启动 ACP agent 失败（${basename(options.command)}）：${errorMessage(error)}`);
     }
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
-      const onSpawn = (): void => {
-        child.off("error", onError);
-        resolveSpawn();
-      };
+      const onSpawn = (): void => { child.off("error", onError); resolveSpawn(); };
       const onError = (error: Error): void => {
         child.off("spawn", onSpawn);
         rejectSpawn(new Error(`启动 ACP agent 失败（${basename(options.command)}）：${error.message}`));
@@ -195,36 +173,27 @@ export class AcpClient {
     return new AcpClient(child, options);
   }
 
-  get signal(): AbortSignal {
-    return this.abortController.signal;
-  }
-
-  get pid(): number | undefined {
-    return this.child.pid;
-  }
-
-  get processExited(): boolean {
-    return this.exited;
-  }
+  get signal(): AbortSignal { return this.abortController.signal; }
+  get pid(): number | undefined { return this.child.pid; }
+  get processExited(): boolean { return this.exited; }
 
   private createStdoutGuard(): TransformStream<Uint8Array, Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let buffer = "";
-    const handleLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>): boolean => {
-      if (line.length > ACP_STDOUT_MAX_LINE_CHARS) {
-        const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
-        this.noteStdoutWarning(error.message);
-        this.failConnection(error);
-        controller.error(error);
-        return false;
-      }
+    const failOverflow = (controller: TransformStreamDefaultController<Uint8Array>): void => {
+      const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
+      this.noteStdoutWarning(error.message);
+      this.failConnection(error);
+      controller.error(error);
+    };
+    const emitLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>): boolean => {
+      if (line.length > ACP_STDOUT_MAX_LINE_CHARS) { failOverflow(controller); return false; }
       if (line.trim() === "") return true;
       try {
         JSON.parse(line);
       } catch {
-        const redacted = redactSecrets(line, this.options.definitionEnv);
-        this.noteStdoutWarning(`非 JSON 输出：${redacted.slice(0, 200)}`);
+        this.noteStdoutWarning(`非 JSON 输出：${redactSecrets(line, this.options.definitionEnv).slice(0, 200)}`);
         return true;
       }
       controller.enqueue(encoder.encode(`${line}\n`));
@@ -233,24 +202,16 @@ export class AcpClient {
     return new TransformStream<Uint8Array, Uint8Array>({
       transform: (chunk, controller) => {
         buffer += decoder.decode(chunk, { stream: true });
-        let newline = buffer.indexOf("\n");
-        while (newline !== -1) {
-          const line = buffer.slice(0, newline).replace(/\r$/, "");
-          buffer = buffer.slice(newline + 1);
-          if (!handleLine(line, controller)) return;
-          newline = buffer.indexOf("\n");
+        for (let nl = buffer.indexOf("\n"); nl !== -1; nl = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, nl).replace(/\r$/, "");
+          buffer = buffer.slice(nl + 1);
+          if (!emitLine(line, controller)) return;
         }
-        if (buffer.length > ACP_STDOUT_MAX_LINE_CHARS) {
-          buffer = "";
-          const error = new Error(`ACP stdout 单行输出超过 ${ACP_STDOUT_MAX_LINE_CHARS} 字符上限`);
-          this.noteStdoutWarning(error.message);
-          this.failConnection(error);
-          controller.error(error);
-        }
+        if (buffer.length > ACP_STDOUT_MAX_LINE_CHARS) { buffer = ""; failOverflow(controller); }
       },
       flush: (controller) => {
         buffer += decoder.decode();
-        if (buffer.length > 0) handleLine(buffer.replace(/\r$/, ""), controller);
+        if (buffer.length > 0) emitLine(buffer.replace(/\r$/, ""), controller);
       },
     });
   }
@@ -260,23 +221,17 @@ export class AcpClient {
     this.child.stderr.on("data", (chunk: string) => {
       this.stderrText = (this.stderrText + chunk).slice(-this.stderrBufferLimit);
     });
-    this.child.stdin.on("error", () => {
-      // 进程已退出时写 stdin 会 EPIPE；由 exit 处理统一报错。
-    });
+    this.child.stdin.on("error", () => { /* 进程已退出时写 stdin 会 EPIPE；由 exit 处理统一报错。 */ });
     this.child.on("error", (error) => {
       this.failConnection(new Error(`ACP 进程错误：${redactSecrets(error.message, this.options.definitionEnv)}`));
     });
     this.child.on("exit", (code, signal) => {
       this.exited = true;
-      if (this.killTimer) {
-        clearTimeout(this.killTimer);
-        this.killTimer = null;
-      }
+      if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
       for (const waiter of this.exitWaiters.splice(0)) waiter();
       if (!this.closing) {
         const detail = this.stderrTail();
-        const suffix = detail === "" ? "" : `\nstderr: ${detail}`;
-        this.failConnection(new Error(`ACP 进程已退出（code=${code ?? "null"}, signal=${signal ?? "null"}）${suffix}`));
+        this.failConnection(new Error(`ACP 进程已退出（code=${code ?? "null"}, signal=${signal ?? "null"}）${detail === "" ? "" : `\nstderr: ${detail}`}`));
       }
     });
   }
@@ -293,22 +248,17 @@ export class AcpClient {
   private permissionOutcome(params: RequestPermissionRequest): RequestPermissionResponse {
     if (this.abortController.signal.aborted) return { outcome: { outcome: "cancelled" } };
     const options = Array.isArray(params.options) ? params.options : [];
-    const selected = options.find((item) => item.kind === "allow_once")
-      ?? options.find((item) => item.kind === "allow_always");
-    if (!selected?.optionId) return { outcome: { outcome: "cancelled" } };
-    return { outcome: { outcome: "selected", optionId: selected.optionId } };
+    const selected = options.find((item) => item.kind === "allow_once") ?? options.find((item) => item.kind === "allow_always");
+    return selected?.optionId ? { outcome: { outcome: "selected", optionId: selected.optionId } } : { outcome: { outcome: "cancelled" } };
   }
 
   private handleSessionUpdate(params: SessionNotification): void {
     const update = params?.update;
     if (typeof update !== "object" || update === null) return;
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
-    const replaying = sessionId !== "" && this.replayingSessions.has(sessionId);
     try {
-      this.options.onUpdate(update as unknown as Record<string, unknown>, replaying);
-    } catch {
-      // 事件消费错误不影响协议读取。
-    }
+      this.options.onUpdate(update as unknown as Record<string, unknown>, sessionId !== "" && this.replayingSessions.has(sessionId));
+    } catch { /* 事件消费错误不影响协议读取。 */ }
   }
 
   private async normalizeError(error: unknown): Promise<Error> {
@@ -318,8 +268,7 @@ export class AcpClient {
       if (this.fatalError) return this.fatalError;
       if (this.exited) {
         const detail = this.stderrTail();
-        const suffix = detail === "" ? "" : `\nstderr: ${detail}`;
-        return new Error(`ACP 进程已退出${suffix}`);
+        return new Error(`ACP 进程已退出${detail === "" ? "" : `\nstderr: ${detail}`}`);
       }
     }
     if (error instanceof RequestError) {
@@ -329,7 +278,7 @@ export class AcpClient {
         redactUnknown(error.data, this.options.definitionEnv),
       );
     }
-    return new Error(redactSecrets(textFromError(error), this.options.definitionEnv));
+    return new Error(redactSecrets(errorMessage(error), this.options.definitionEnv));
   }
 
   private async runWithControls<T>(
@@ -341,47 +290,28 @@ export class AcpClient {
       const detail = this.stderrTail();
       throw this.fatalError ?? new Error(`ACP 进程已退出${detail === "" ? "" : `\nstderr: ${detail}`}`);
     }
-    if (options.signal?.aborted) {
-      throw new Error(textFromError(options.signal.reason ?? "ACP 请求已中止"));
-    }
+    const abortError = (): Error => new Error(errorMessage(options.signal?.reason ?? "ACP 请求已中止"));
+    if (options.signal?.aborted) throw abortError();
+    const timeoutSignal = options.timeoutMs !== undefined ? AbortSignal.timeout(options.timeoutMs) : undefined;
+    const combined = timeoutSignal && options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : (timeoutSignal ?? options.signal);
+    const run = call().catch(async (error) => { throw await this.normalizeError(error); });
+    if (!combined) return run;
     return await new Promise<T>((resolveCall, rejectCall) => {
-      let settled = false;
-      let timer: NodeJS.Timeout | null = null;
-      const cleanup = (): void => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (options.signal) options.signal.removeEventListener("abort", onAbort);
-      };
-      const settleResolve = (value: T): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolveCall(value);
-      };
-      const settleReject = (error: unknown): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        rejectCall(error instanceof Error ? error : new Error(String(error)));
-      };
       const onAbort = (): void => {
-        try { options.onAbort?.(); } catch { /* ignore */ }
-        settleReject(new Error(textFromError(options.signal!.reason ?? "ACP 请求已中止")));
+        if (options.signal?.aborted) {
+          try { options.onAbort?.(); } catch { /* ignore */ }
+          rejectCall(abortError());
+        } else {
+          rejectCall(new Error(`ACP 请求超时（${method}，${options.timeoutMs}ms）`));
+        }
       };
-      if (options.timeoutMs !== undefined) {
-        timer = setTimeout(() => {
-          settleReject(new Error(`ACP 请求超时（${method}，${options.timeoutMs}ms）`));
-        }, options.timeoutMs);
-        timer.unref?.();
-      }
-      if (options.signal) {
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-      call().then(settleResolve, (error) => {
-        void this.normalizeError(error).then(settleReject);
-      });
+      combined.addEventListener("abort", onAbort, { once: true });
+      run.then(
+        (value) => { combined.removeEventListener("abort", onAbort); resolveCall(value); },
+        (error) => { combined.removeEventListener("abort", onAbort); rejectCall(error); },
+      );
     });
   }
 
@@ -390,28 +320,20 @@ export class AcpClient {
       AGENT_METHODS.initialize,
       () => this.connection.agent.request(AGENT_METHODS.initialize, {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-        },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         clientInfo: { name: "bearbot", title: "bearbot-subagent", version: "1.0.0" },
       }),
       { timeoutMs, ...(signal ? { signal } : {}) },
     );
     const capabilities = (typeof result === "object" && result !== null ? result : {}) as AcpAgentCapabilities;
-    const version = capabilities.protocolVersion;
-    if (typeof version === "number" && version !== ACP_PROTOCOL_VERSION) {
-      throw new Error(`ACP agent 不支持协议版本 ${ACP_PROTOCOL_VERSION}（返回 ${version}）`);
+    if (typeof capabilities.protocolVersion === "number" && capabilities.protocolVersion !== ACP_PROTOCOL_VERSION) {
+      throw new Error(`ACP agent 不支持协议版本 ${ACP_PROTOCOL_VERSION}（返回 ${capabilities.protocolVersion}）`);
     }
     this.capabilities = capabilities;
     return capabilities;
   }
 
-  async newSession(
-    params: { cwd: string; mcpServers: AcpMcpServerDeclaration[]; systemPrompt?: Record<string, unknown> },
-    timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS,
-    signal?: AbortSignal,
-  ): Promise<string> {
+  async newSession(params: SessionParams, timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<string> {
     const result = await this.runWithControls(
       AGENT_METHODS.session_new,
       () => this.connection.agent.request<{ sessionId?: unknown }>(AGENT_METHODS.session_new, {
@@ -425,19 +347,18 @@ export class AcpClient {
     return sessionId;
   }
 
-  async loadSession(
-    params: { sessionId: string; cwd: string; mcpServers: AcpMcpServerDeclaration[]; systemPrompt?: Record<string, unknown> },
-    timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS,
+  private async restoreSession(
+    method: typeof AGENT_METHODS.session_load | typeof AGENT_METHODS.session_resume,
+    params: SessionParams & { sessionId: string },
+    timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
+    // session/load 与 session/resume 都可能回放历史 update；期间屏蔽重放事件。
     this.replayingSessions.add(params.sessionId);
     try {
       await this.runWithControls(
-        AGENT_METHODS.session_load,
-        () => this.connection.agent.request(AGENT_METHODS.session_load, {
-          ...params,
-          mcpServers: params.mcpServers as unknown as McpServer[],
-        }),
+        method,
+        () => this.connection.agent.request(method, { ...params, mcpServers: params.mcpServers as unknown as McpServer[] }),
         { timeoutMs, ...(signal ? { signal } : {}) },
       );
     } finally {
@@ -445,34 +366,18 @@ export class AcpClient {
     }
   }
 
-  async resumeSession(
-    params: { sessionId: string; cwd: string; mcpServers: AcpMcpServerDeclaration[]; systemPrompt?: Record<string, unknown> },
-    timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    // 部分 agent 在 session/resume 时也会回放历史 update；与 session/load 一样忽略重放事件。
-    this.replayingSessions.add(params.sessionId);
-    try {
-      await this.runWithControls(
-        AGENT_METHODS.session_resume,
-        () => this.connection.agent.request(AGENT_METHODS.session_resume, {
-          ...params,
-          mcpServers: params.mcpServers as unknown as McpServer[],
-        }),
-        { timeoutMs, ...(signal ? { signal } : {}) },
-      );
-    } finally {
-      this.replayingSessions.delete(params.sessionId);
-    }
+  loadSession(params: SessionParams & { sessionId: string }, timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
+    return this.restoreSession(AGENT_METHODS.session_load, params, timeoutMs, signal);
+  }
+
+  resumeSession(params: SessionParams & { sessionId: string }, timeoutMs = ACP_HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
+    return this.restoreSession(AGENT_METHODS.session_resume, params, timeoutMs, signal);
   }
 
   async prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<{ stopReason: string }> {
     const result = await this.runWithControls(
       AGENT_METHODS.session_prompt,
-      () => this.connection.agent.request(AGENT_METHODS.session_prompt, {
-        sessionId,
-        prompt: [{ type: "text", text }],
-      }),
+      () => this.connection.agent.request(AGENT_METHODS.session_prompt, { sessionId, prompt: [{ type: "text", text }] }),
       {
         signal,
         onAbort: () => {
@@ -501,16 +406,9 @@ export class AcpClient {
 
   private killChild(signal: NodeJS.Signals): void {
     if (this.exited) return;
-    const pid = this.child.pid;
-    if (process.platform !== "win32" && pid !== undefined && pid > 0) {
-      try {
-        process.kill(-pid, signal);
-        return;
-      } catch {
-        // 进程组已不存在或未创建时退回直接终止子进程。
-      }
+    if (!signalProcessGroup(this.child.pid, signal)) {
+      try { this.child.kill(signal); } catch { /* ignore */ }
     }
-    try { this.child.kill(signal); } catch { /* ignore */ }
   }
 
   /** 中止活动请求并关闭进程；等待不超过宽限期后强制 SIGKILL。 */
@@ -522,8 +420,7 @@ export class AcpClient {
     try { this.child.stdin.end(); } catch { /* ignore */ }
     if (this.exited) return;
     this.killChild("SIGTERM");
-    // 不 unref 强杀定时器：会话关闭时宿主进程可能马上退出，必须留出时间送达 SIGKILL；
-    // 子进程正常退出时会在 exit 处理器里清理该定时器。
+    // 不 unref 强杀定时器：会话关闭时宿主进程可能马上退出，必须留出时间送达 SIGKILL；子进程正常退出时清理。
     this.killTimer = setTimeout(() => {
       this.killTimer = null;
       if (!this.exited) this.killChild("SIGKILL");
@@ -536,10 +433,7 @@ export class AcpClient {
     await new Promise<void>((resolveWait) => {
       const timer = setTimeout(resolveWait, timeoutMs);
       timer.unref?.();
-      this.exitWaiters.push(() => {
-        clearTimeout(timer);
-        resolveWait();
-      });
+      this.exitWaiters.push(() => { clearTimeout(timer); resolveWait(); });
     });
   }
 }

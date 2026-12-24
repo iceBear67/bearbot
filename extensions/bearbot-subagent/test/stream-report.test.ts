@@ -1,41 +1,27 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModelRegistry, ModelRuntime, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
+import {
+  createTestModelRegistry,
+  createTestScope,
+  listenServer,
+  startJsonHttpServer,
+  waitFor as waitUntil,
+  writeOpenAISse,
+} from "../../shared/test-helpers.ts";
 import { ThrottledStreamEmitter } from "../src/backend.ts";
 import type { SubagentDefinition } from "../src/definitions.ts";
 import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
 import { subagentSessionDir } from "../src/resume.ts";
 import { SubagentRun } from "../src/runner.ts";
 
-const dirs: string[] = [];
-const cleanups: Array<() => Promise<void> | void> = [];
-
-const temp = (prefix = "bb-subagent-stream-"): string => {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  dirs.push(dir);
-  return dir;
-};
-
-afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) {
-    await fn();
-  }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+const scope = createTestScope();
+afterEach(() => scope.cleanup());
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
-const waitFor = async (check: () => boolean, timeoutMs = 4000): Promise<void> => {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("等待条件超时");
-    await sleep(15);
-  }
-};
+const waitFor = (check: () => boolean, timeoutMs = 4000): Promise<boolean> => waitUntil(check, "等待条件超时", timeoutMs);
 
 describe("ThrottledStreamEmitter", () => {
   test("flushes pending thinking tail before emitting text and does not duplicate on repeated flush", async () => {
@@ -96,7 +82,7 @@ describe("ThrottledStreamEmitter", () => {
 
 describe("SubagentReporter", () => {
   test("delivers events for a run in strict FIFO order without concurrent overlap and coalesces queued stream updates", async () => {
-    const dir = temp("bb-subagent-sock-");
+    const dir = scope.tempDir("bb-subagent-sock-");
     const socketPath = join(dir, "agent.sock");
     const received: SubagentEvent[] = [];
     let inFlight = 0;
@@ -120,8 +106,8 @@ describe("SubagentReporter", () => {
       });
     });
 
-    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    await listenServer(server, socketPath);
+    scope.addCleanup(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
     const reporter = new SubagentReporter(socketPath, false);
     reporter.publish({ runId: "sa-order", ts: 1, kind: "started", agent: "worker", task: "t" });
@@ -150,131 +136,53 @@ describe("SubagentReporter", () => {
 describe("piSubagentBackend event stream ordering", () => {
   test("does not duplicate thinking or text across tool execution and second turn", async () => {
     let requests = 0;
-    const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        requests += 1;
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "close",
-        });
-        const send = (chunk: unknown): void => {
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-        };
-        const now = Math.floor(Date.now() / 1000);
-        if (requests === 1) {
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "第一轮思考前半" }, finish_reason: null }],
-          });
-          // 紧接着发出思考后半与正文，复现思考节流窗口内切到正文以及随后工具调用的场景
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { reasoning_content: "和后半" }, finish_reason: null }],
-          });
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { content: "明白" }, finish_reason: null }],
-          });
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { content: "，开始检查。" }, finish_reason: null }],
-          });
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{
-              index: 0,
-              delta: {
+    const server = await startJsonHttpServer((_req, res) => {
+      requests += 1;
+      const now = Math.floor(Date.now() / 1000);
+      const chunk = (id: string, delta: Record<string, unknown>, finish_reason: string | null = null) => ({
+        id,
+        object: "chat.completion.chunk",
+        created: now,
+        model: "stream-test",
+        choices: [{ index: 0, delta, finish_reason }],
+      });
+      writeOpenAISse(
+        res,
+        requests === 1
+          ? [
+              chunk("chatcmpl-1", { role: "assistant", reasoning_content: "第一轮思考前半" }),
+              // 紧接着发出思考后半与正文，复现思考节流窗口内切到正文以及随后工具调用的场景
+              chunk("chatcmpl-1", { reasoning_content: "和后半" }),
+              chunk("chatcmpl-1", { content: "明白" }),
+              chunk("chatcmpl-1", { content: "，开始检查。" }),
+              chunk("chatcmpl-1", {
                 tool_calls: [{
                   index: 0,
                   id: "call_1",
                   type: "function",
                   function: { name: "echo_probe", arguments: JSON.stringify({ value: "hi" }) },
                 }],
-              },
-              finish_reason: null,
-            }],
-          });
-          send({
-            id: "chatcmpl-1",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-          });
-        } else {
-          send({
-            id: "chatcmpl-2",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "第二轮思考" }, finish_reason: null }],
-          });
-          send({
-            id: "chatcmpl-2",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: { content: "检查完成。" }, finish_reason: null }],
-          });
-          send({
-            id: "chatcmpl-2",
-            object: "chat.completion.chunk",
-            created: now,
-            model: "stream-test",
-            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-          });
-        }
-        res.write("data: [DONE]\n\n");
-        res.end();
-      });
-    });
+              }),
+              chunk("chatcmpl-1", {}, "tool_calls"),
+            ]
+          : [
+              chunk("chatcmpl-2", { role: "assistant", reasoning_content: "第二轮思考" }),
+              chunk("chatcmpl-2", { content: "检查完成。" }),
+              chunk("chatcmpl-2", {}, "stop"),
+            ],
+      );
+    }, scope);
 
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-
-    const root = temp("bb-subagent-pi-stream-");
+    const root = scope.tempDir("bb-subagent-pi-stream-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
     mkdirSync(workspace, { recursive: true });
     mkdirSync(agentDir, { recursive: true });
     const sessionDir = subagentSessionDir(agentDir, workspace);
 
-    const runtime = await ModelRuntime.create({ allowModelNetwork: false });
-    runtime.registerProvider("localstream", {
-      baseUrl,
-      apiKey: "test-key",
-      api: "openai-completions",
-      models: [{
-        id: "stream-test",
-        name: "Stream Test",
-        reasoning: true,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32000,
-        maxTokens: 4096,
-      }],
+    const registry = await createTestModelRegistry({
+      localstream: { baseUrl: server.baseUrl, apiKey: "test-key", models: [{ id: "stream-test", reasoning: true, maxTokens: 4096 }] },
     });
-    await runtime.refresh({ allowNetwork: false });
-    const registry = new ModelRegistry(runtime);
     const model = registry.find("localstream", "stream-test");
     if (!model) throw new Error("missing localstream/stream-test model");
 
@@ -289,8 +197,8 @@ describe("piSubagentBackend event stream ordering", () => {
         res.end('{"ok":true}');
       });
     });
-    await new Promise<void>((resolve) => agentServer.listen(sockPath, resolve));
-    cleanups.push(() => new Promise<void>((resolve) => agentServer.close(() => resolve())));
+    await listenServer(agentServer, sockPath);
+    scope.addCleanup(() => new Promise<void>((resolve) => agentServer.close(() => resolve())));
 
     const echoTool = {
       name: "echo_probe",

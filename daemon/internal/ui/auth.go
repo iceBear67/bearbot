@@ -181,8 +181,7 @@ func generateToken() string {
 	if _, err := rand.Read(raw[:]); err != nil {
 		panic(err)
 	}
-	enc := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:]))
-	return "bbui-" + enc
+	return "bbui-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:]))
 }
 
 func randomHex(n int) string {
@@ -193,13 +192,8 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func sha256Sum(s string) [32]byte {
-	return sha256.Sum256([]byte(s))
-}
-
-func constantTimeHashEqual(a, b [32]byte) bool {
-	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
-}
+func sha256Sum(s string) [32]byte              { return sha256.Sum256([]byte(s)) }
+func constantTimeHashEqual(a, b [32]byte) bool { return subtle.ConstantTimeCompare(a[:], b[:]) == 1 }
 
 func (m *AuthManager) pruneLocked(now time.Time) {
 	for id, c := range m.challenges {
@@ -260,7 +254,7 @@ func (m *AuthManager) CreateChallenge(purpose, deviceName, browserSecret string)
 	token := generateToken()
 	id := randomHex(16)
 	expires := now.Add(m.cfg.LoginTokenTTL)
-	c := &challenge{
+	m.challenges[id] = &challenge{
 		id:         id,
 		purpose:    purpose,
 		deviceName: deviceName,
@@ -270,7 +264,6 @@ func (m *AuthManager) CreateChallenge(purpose, deviceName, browserSecret string)
 		expiresAt:  expires,
 		notify:     make(chan struct{}),
 	}
-	m.challenges[id] = c
 	m.log.Info("ui auth challenge created", "id", id, "purpose", purpose, "device", deviceName)
 	return &ChallengeInfo{
 		ID:         id,
@@ -318,11 +311,35 @@ func (m *AuthManager) ApproveToken(rawToken string) (*ApprovalInfo, error) {
 	matched.approvedAt = now
 	close(matched.notify)
 	m.log.Info("ui auth token approved via cli", "challengeId", matched.id, "purpose", matched.purpose, "device", matched.deviceName)
-	return &ApprovalInfo{
-		ID:         matched.id,
-		Purpose:    matched.purpose,
-		DeviceName: matched.deviceName,
-	}, nil
+	return &ApprovalInfo{ID: matched.id, Purpose: matched.purpose, DeviceName: matched.deviceName}, nil
+}
+
+func (m *AuthManager) challengeInfoLocked(c *challenge, status string) *ChallengeInfo {
+	return &ChallengeInfo{
+		ID:         c.id,
+		Purpose:    c.purpose,
+		DeviceName: c.deviceName,
+		Status:     status,
+		ExpiresAt:  c.expiresAt.UnixMilli(),
+	}
+}
+
+func (m *AuthManager) challengeStatusLocked(id string, now time.Time) (*ChallengeInfo, *challenge) {
+	c, ok := m.challenges[id]
+	if !ok {
+		return &ChallengeInfo{ID: id, Status: "expired"}, nil
+	}
+	switch {
+	case c.consumed:
+		return m.challengeInfoLocked(c, "consumed"), nil
+	case now.After(c.expiresAt):
+		delete(m.challenges, id)
+		return m.challengeInfoLocked(c, "expired"), nil
+	case c.approved:
+		return m.challengeInfoLocked(c, "approved"), nil
+	default:
+		return m.challengeInfoLocked(c, "pending"), c
+	}
 }
 
 func (m *AuthManager) WaitChallenge(ctx context.Context, id, browserSecret string) (*ChallengeInfo, error) {
@@ -340,27 +357,13 @@ func (m *AuthManager) WaitChallenge(ctx context.Context, id, browserSecret strin
 		m.mu.Unlock()
 		return nil, authErr(ErrForbidden, "浏览器挑战绑定校验失败")
 	}
-	now := m.now()
-	if c.consumed {
-		info := m.challengeInfoLocked(c, "consumed")
+	info, pending := m.challengeStatusLocked(id, m.now())
+	if pending == nil {
 		m.mu.Unlock()
 		return info, nil
 	}
-	if now.After(c.expiresAt) {
-		delete(m.challenges, id)
-		m.mu.Unlock()
-		return &ChallengeInfo{ID: id, Purpose: c.purpose, DeviceName: c.deviceName, Status: "expired", ExpiresAt: c.expiresAt.UnixMilli()}, nil
-	}
-	if c.approved {
-		info := m.challengeInfoLocked(c, "approved")
-		m.mu.Unlock()
-		return info, nil
-	}
-	notify := c.notify
-	remaining := time.Until(c.expiresAt)
-	if remaining > 25*time.Second {
-		remaining = 25 * time.Second
-	}
+	notify := pending.notify
+	remaining := min(time.Until(pending.expiresAt), 25*time.Second)
 	m.mu.Unlock()
 
 	timer := time.NewTimer(max(remaining, 10*time.Millisecond))
@@ -375,32 +378,29 @@ func (m *AuthManager) WaitChallenge(ctx context.Context, id, browserSecret strin
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok = m.challenges[id]
-	if !ok {
-		return &ChallengeInfo{ID: id, Status: "expired"}, nil
-	}
-	now = m.now()
-	switch {
-	case c.consumed:
-		return m.challengeInfoLocked(c, "consumed"), nil
-	case now.After(c.expiresAt):
-		delete(m.challenges, id)
-		return m.challengeInfoLocked(c, "expired"), nil
-	case c.approved:
-		return m.challengeInfoLocked(c, "approved"), nil
-	default:
-		return m.challengeInfoLocked(c, "pending"), nil
-	}
+	info, _ = m.challengeStatusLocked(id, m.now())
+	return info, nil
 }
 
-func (m *AuthManager) challengeInfoLocked(c *challenge, status string) *ChallengeInfo {
-	return &ChallengeInfo{
-		ID:         c.id,
-		Purpose:    c.purpose,
-		DeviceName: c.deviceName,
-		Status:     status,
-		ExpiresAt:  c.expiresAt.UnixMilli(),
+func (m *AuthManager) validateChallengeLocked(id, browserSecret, purpose string, now time.Time) (*challenge, error) {
+	c, ok := m.challenges[id]
+	if !ok || now.After(c.expiresAt) {
+		delete(m.challenges, id)
+		return nil, authErr(ErrExpired, "挑战不存在或已过期")
 	}
+	if !constantTimeHashEqual(c.secretHash, sha256Sum(browserSecret)) {
+		return nil, authErr(ErrForbidden, "浏览器挑战绑定校验失败")
+	}
+	if c.purpose != purpose {
+		return nil, authErr(ErrForbidden, "挑战用途不匹配")
+	}
+	if !c.approved {
+		return nil, authErr(ErrForbidden, "挑战尚未通过 CLI 批准")
+	}
+	if c.consumed {
+		return nil, authErr(ErrInvalid, "挑战已被使用")
+	}
+	return c, nil
 }
 
 func (m *AuthManager) ConsumeTokenLogin(id, browserSecret string) (*ApprovalInfo, error) {
@@ -410,27 +410,11 @@ func (m *AuthManager) ConsumeTokenLogin(id, browserSecret string) (*ApprovalInfo
 	if id == "" || browserSecret == "" {
 		return nil, authErr(ErrInvalid, "缺少挑战标识或浏览器绑定密钥")
 	}
-	secretHash := sha256Sum(browserSecret)
-	now := m.now()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	c, ok := m.challenges[id]
-	if !ok || now.After(c.expiresAt) {
-		delete(m.challenges, id)
-		return nil, authErr(ErrExpired, "登录挑战不存在或已过期")
-	}
-	if !constantTimeHashEqual(c.secretHash, secretHash) {
-		return nil, authErr(ErrForbidden, "浏览器挑战绑定校验失败")
-	}
-	if c.purpose != PurposeTokenLogin {
-		return nil, authErr(ErrForbidden, "该挑战不能用于纯令牌登录")
-	}
-	if !c.approved {
-		return nil, authErr(ErrForbidden, "登录挑战尚未获得 CLI 批准")
-	}
-	if c.consumed {
-		return nil, authErr(ErrInvalid, "登录挑战已被使用")
+	c, err := m.validateChallengeLocked(id, browserSecret, PurposeTokenLogin, m.now())
+	if err != nil {
+		return nil, err
 	}
 	c.consumed = true
 	m.log.Info("ui token login completed", "challengeId", c.id)
@@ -449,48 +433,78 @@ func (m *AuthManager) loadWAUser() (waUser, map[string]PasskeyRecord, error) {
 	return waUser{id: handle, displayName: m.cfg.RPName, creds: creds}, byCredID, nil
 }
 
+func (m *AuthManager) requirePasskey() error {
+	if !m.cfg.Passkey || m.wa == nil {
+		return authErr(ErrForbidden, "当前未启用 Passkey 认证")
+	}
+	return nil
+}
+
+func (m *AuthManager) checkCeremonyCapacityLocked(now time.Time) error {
+	m.pruneLocked(now)
+	if len(m.ceremonies) >= maxCeremonies {
+		return authErr(ErrInvalid, "待处理的 Passkey 认证会话数量已达上限（%d），请稍后再试", maxCeremonies)
+	}
+	return nil
+}
+
+func (m *AuthManager) storeCeremony(kind, challengeID, deviceName, ceremonySecret string, session webauthn.SessionData) (string, error) {
+	cerID := randomHex(16)
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkCeremonyCapacityLocked(now); err != nil {
+		return "", err
+	}
+	m.ceremonies[cerID] = &ceremony{
+		id:          cerID,
+		kind:        kind,
+		challengeID: challengeID,
+		deviceName:  deviceName,
+		secretHash:  sha256Sum(ceremonySecret),
+		session:     session,
+		expiresAt:   now.Add(ceremonyTTL),
+	}
+	return cerID, nil
+}
+
+func (m *AuthManager) takeCeremony(ceremonyID, ceremonySecret, kind string, now time.Time) (*ceremony, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cer, ok := m.ceremonies[ceremonyID]
+	if !ok || now.After(cer.expiresAt) || cer.kind != kind {
+		delete(m.ceremonies, ceremonyID)
+		return nil, authErr(ErrExpired, "Passkey 会话不存在或已过期")
+	}
+	if !constantTimeHashEqual(cer.secretHash, sha256Sum(ceremonySecret)) {
+		return nil, authErr(ErrForbidden, "Passkey 会话校验失败")
+	}
+	delete(m.ceremonies, ceremonyID)
+	return cer, nil
+}
+
 type CeremonyBeginResult struct {
 	CeremonyID string `json:"ceremonyId"`
 	Options    any    `json:"options"`
 }
 
 func (m *AuthManager) BeginPasskeyRegister(challengeID, browserSecret, ceremonySecret string) (*CeremonyBeginResult, error) {
-	if !m.cfg.Passkey || m.wa == nil {
-		return nil, authErr(ErrForbidden, "当前未启用 Passkey 认证")
+	if err := m.requirePasskey(); err != nil {
+		return nil, err
 	}
 	if challengeID == "" || browserSecret == "" || ceremonySecret == "" {
 		return nil, authErr(ErrInvalid, "缺少注册所需参数")
 	}
-	secretHash := sha256Sum(browserSecret)
 	now := m.now()
-
 	m.mu.Lock()
-	m.pruneLocked(now)
-	if len(m.ceremonies) >= maxCeremonies {
+	if err := m.checkCeremonyCapacityLocked(now); err != nil {
 		m.mu.Unlock()
-		return nil, authErr(ErrInvalid, "待处理的 Passkey 认证会话数量已达上限（%d），请稍后再试", maxCeremonies)
+		return nil, err
 	}
-	c, ok := m.challenges[challengeID]
-	if !ok || now.After(c.expiresAt) {
-		delete(m.challenges, challengeID)
+	c, err := m.validateChallengeLocked(challengeID, browserSecret, PurposePasskeyRegister, now)
+	if err != nil {
 		m.mu.Unlock()
-		return nil, authErr(ErrExpired, "注册挑战不存在或已过期")
-	}
-	if !constantTimeHashEqual(c.secretHash, secretHash) {
-		m.mu.Unlock()
-		return nil, authErr(ErrForbidden, "浏览器挑战绑定校验失败")
-	}
-	if c.purpose != PurposePasskeyRegister {
-		m.mu.Unlock()
-		return nil, authErr(ErrForbidden, "挑战用途不匹配")
-	}
-	if !c.approved {
-		m.mu.Unlock()
-		return nil, authErr(ErrForbidden, "注册挑战尚未通过 CLI 批准")
-	}
-	if c.consumed {
-		m.mu.Unlock()
-		return nil, authErr(ErrInvalid, "注册挑战已被使用")
+		return nil, err
 	}
 	deviceName := c.deviceName
 	m.mu.Unlock()
@@ -507,48 +521,25 @@ func (m *AuthManager) BeginPasskeyRegister(challengeID, browserSecret, ceremonyS
 	if err != nil {
 		return nil, fmt.Errorf("生成 Passkey 注册挑战失败：%w", err)
 	}
-
-	cerID := randomHex(16)
-	m.mu.Lock()
-	m.pruneLocked(m.now())
-	if len(m.ceremonies) >= maxCeremonies {
-		m.mu.Unlock()
-		return nil, authErr(ErrInvalid, "待处理的 Passkey 认证会话数量已达上限（%d），请稍后再试", maxCeremonies)
+	cerID, err := m.storeCeremony("register", challengeID, deviceName, ceremonySecret, *session)
+	if err != nil {
+		return nil, err
 	}
-	m.ceremonies[cerID] = &ceremony{
-		id:          cerID,
-		kind:        "register",
-		challengeID: challengeID,
-		deviceName:  deviceName,
-		secretHash:  sha256Sum(ceremonySecret),
-		session:     *session,
-		expiresAt:   m.now().Add(ceremonyTTL),
-	}
-	m.mu.Unlock()
 	return &CeremonyBeginResult{CeremonyID: cerID, Options: creation.Response}, nil
 }
 
 func (m *AuthManager) FinishPasskeyRegister(ceremonyID, ceremonySecret string, rawResponse []byte) (*PasskeyRecord, error) {
-	if !m.cfg.Passkey || m.wa == nil {
-		return nil, authErr(ErrForbidden, "当前未启用 Passkey 认证")
+	if err := m.requirePasskey(); err != nil {
+		return nil, err
 	}
 	if ceremonyID == "" || ceremonySecret == "" {
 		return nil, authErr(ErrInvalid, "缺少注册验证参数")
 	}
 	now := m.now()
-	m.mu.Lock()
-	cer, ok := m.ceremonies[ceremonyID]
-	if !ok || now.After(cer.expiresAt) || cer.kind != "register" {
-		delete(m.ceremonies, ceremonyID)
-		m.mu.Unlock()
-		return nil, authErr(ErrExpired, "Passkey 注册会话不存在或已过期")
+	cer, err := m.takeCeremony(ceremonyID, ceremonySecret, "register", now)
+	if err != nil {
+		return nil, err
 	}
-	if !constantTimeHashEqual(cer.secretHash, sha256Sum(ceremonySecret)) {
-		m.mu.Unlock()
-		return nil, authErr(ErrForbidden, "Passkey 注册会话校验失败")
-	}
-	delete(m.ceremonies, ceremonyID)
-	m.mu.Unlock()
 
 	parsed, err := protocol.ParseCredentialCreationResponseBytes(rawResponse)
 	if err != nil {
@@ -581,19 +572,18 @@ func (m *AuthManager) FinishPasskeyRegister(ceremonyID, ceremonySecret string, r
 }
 
 func (m *AuthManager) BeginPasskeyLogin(ceremonySecret string) (*CeremonyBeginResult, error) {
-	if !m.cfg.Passkey || m.wa == nil {
-		return nil, authErr(ErrForbidden, "当前未启用 Passkey 认证")
+	if err := m.requirePasskey(); err != nil {
+		return nil, err
 	}
 	if ceremonySecret == "" {
 		return nil, authErr(ErrInvalid, "缺少登录会话密钥")
 	}
 	m.mu.Lock()
-	m.pruneLocked(m.now())
-	if len(m.ceremonies) >= maxCeremonies {
-		m.mu.Unlock()
-		return nil, authErr(ErrInvalid, "待处理的 Passkey 认证会话数量已达上限（%d），请稍后再试", maxCeremonies)
-	}
+	err := m.checkCeremonyCapacityLocked(m.now())
 	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	user, _, err := m.loadWAUser()
 	if err != nil {
 		return nil, err
@@ -605,46 +595,25 @@ func (m *AuthManager) BeginPasskeyLogin(ceremonySecret string) (*CeremonyBeginRe
 	if err != nil {
 		return nil, fmt.Errorf("生成 Passkey 登录挑战失败：%w", err)
 	}
-	cerID := randomHex(16)
-	now := m.now()
-	m.mu.Lock()
-	m.pruneLocked(now)
-	if len(m.ceremonies) >= maxCeremonies {
-		m.mu.Unlock()
-		return nil, authErr(ErrInvalid, "待处理的 Passkey 认证会话数量已达上限（%d），请稍后再试", maxCeremonies)
+	cerID, err := m.storeCeremony("login", "", "", ceremonySecret, *session)
+	if err != nil {
+		return nil, err
 	}
-	m.ceremonies[cerID] = &ceremony{
-		id:         cerID,
-		kind:       "login",
-		secretHash: sha256Sum(ceremonySecret),
-		session:    *session,
-		expiresAt:  now.Add(ceremonyTTL),
-	}
-	m.mu.Unlock()
 	return &CeremonyBeginResult{CeremonyID: cerID, Options: assertion.Response}, nil
 }
 
 func (m *AuthManager) FinishPasskeyLogin(ceremonyID, ceremonySecret string, rawResponse []byte) (*PasskeyRecord, error) {
-	if !m.cfg.Passkey || m.wa == nil {
-		return nil, authErr(ErrForbidden, "当前未启用 Passkey 认证")
+	if err := m.requirePasskey(); err != nil {
+		return nil, err
 	}
 	if ceremonyID == "" || ceremonySecret == "" {
 		return nil, authErr(ErrInvalid, "缺少登录验证参数")
 	}
 	now := m.now()
-	m.mu.Lock()
-	cer, ok := m.ceremonies[ceremonyID]
-	if !ok || now.After(cer.expiresAt) || cer.kind != "login" {
-		delete(m.ceremonies, ceremonyID)
-		m.mu.Unlock()
-		return nil, authErr(ErrExpired, "Passkey 登录会话不存在或已过期")
+	cer, err := m.takeCeremony(ceremonyID, ceremonySecret, "login", now)
+	if err != nil {
+		return nil, err
 	}
-	if !constantTimeHashEqual(cer.secretHash, sha256Sum(ceremonySecret)) {
-		m.mu.Unlock()
-		return nil, authErr(ErrForbidden, "Passkey 登录会话校验失败")
-	}
-	delete(m.ceremonies, ceremonyID)
-	m.mu.Unlock()
 
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(rawResponse)
 	if err != nil {

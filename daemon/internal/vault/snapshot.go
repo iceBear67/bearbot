@@ -171,19 +171,15 @@ func (s *Snapshot) buildMatcher(host string, scheme Scheme) *Matcher {
 	for _, cc := range candidates {
 		dummies[cc.info.Dummy] = cc
 	}
-	return &Matcher{snapshot: s, host: host, scheme: scheme, candidates: candidates, dummies: dummies}
+	return &Matcher{snapshot: s, candidates: candidates, dummies: dummies}
 }
 
 type Matcher struct {
 	snapshot   *Snapshot
-	host       string
-	scheme     Scheme
 	candidates []*compiledCredential
 	dummies    map[string]*compiledCredential
 }
 
-func (m *Matcher) Host() string        { return m.host }
-func (m *Matcher) Scheme() Scheme      { return m.scheme }
 func (m *Matcher) HasCandidates() bool { return len(m.candidates) > 0 }
 func (m *Matcher) HasCleanCandidates() bool {
 	for _, cc := range m.candidates {
@@ -209,36 +205,24 @@ type Candidate struct {
 	cc   *compiledCredential
 }
 
-func (c Candidate) Name() string  { return c.cc.info.Name }
-func (c Candidate) Dummy() string { return c.cc.info.Dummy }
-func (c Candidate) AllowsPath(requestPath string) bool {
-	return pathAllowed(c.cc.info.PathPrefixes, requestPath)
-}
 func (c Candidate) AllowsHeader(name string) bool { return c.cc.flags.allowsHeaderName(name) }
 func (c Candidate) AllowsQuery(name string) bool  { return c.cc.flags.allowsQueryName(name) }
 func (c Candidate) AllowsBasicAuth() bool         { return c.cc.flags.allowsBasic() }
 func (c Candidate) AllowsBearerAuth() bool        { return c.cc.flags.allowsBearer() }
 func (c Candidate) AllowsPathPlacement() bool     { return c.cc.flags.allowsPath() }
 func (c Candidate) AllowsBody() bool              { return c.cc.flags.allowsBody() }
-func (c Candidate) CleanResponse() bool           { return c.cc.info.CleanResponse }
-func (c Candidate) HeaderValue() []byte           { return []byte(c.cc.info.Secret) }
-func (c Candidate) QueryValue() []byte            { return []byte(url.QueryEscape(c.cc.info.Secret)) }
-func (c Candidate) PathValue() []byte             { return []byte(url.PathEscape(c.cc.info.Secret)) }
-func (c Candidate) BodyValue(contentType string) ([]byte, bool) {
-	return encodeBodyValue(c.cc.info.Secret, contentType)
+func (c Candidate) pair(value []byte) ReplacePair {
+	return ReplacePair{Dummy: c.cc.info.Dummy, Value: value, snap: c.snap}
 }
-func (c Candidate) Pair(value []byte) ReplacePair {
-	return ReplacePair{Dummy: c.Dummy(), Value: append([]byte(nil), value...), snap: c.snap}
-}
-func (c Candidate) HeaderPair() ReplacePair { return c.Pair(c.HeaderValue()) }
-func (c Candidate) QueryPair() ReplacePair  { return c.Pair(c.QueryValue()) }
-func (c Candidate) PathPair() ReplacePair   { return c.Pair(c.PathValue()) }
+func (c Candidate) HeaderPair() ReplacePair { return c.pair([]byte(c.cc.info.Secret)) }
+func (c Candidate) QueryPair() ReplacePair  { return c.pair([]byte(url.QueryEscape(c.cc.info.Secret))) }
+func (c Candidate) PathPair() ReplacePair   { return c.pair([]byte(url.PathEscape(c.cc.info.Secret))) }
 func (c Candidate) BodyPair(contentType string) (ReplacePair, bool) {
-	value, ok := c.BodyValue(contentType)
+	value, ok := encodeBodyValue(c.cc.info.Secret, contentType)
 	if !ok {
 		return ReplacePair{}, false
 	}
-	return c.Pair(value), true
+	return c.pair(value), true
 }
 
 // ReplaceBasicAuthorization records the replaced credentials and the Base64 payload for response cleaning.
@@ -333,11 +317,6 @@ func bodyContentEncoding(contentType string) (bodyEncoding, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func BodyContentTypeSupported(contentType string) bool {
-	_, ok := bodyContentEncoding(contentType)
-	return ok
 }
 
 func encodeBodyValue(secret, contentType string) ([]byte, bool) {

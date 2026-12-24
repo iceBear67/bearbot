@@ -27,9 +27,7 @@ type turnEnd struct {
 func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(true)
 	original := b.readFile(b.env.Paths.ClassifierMD)
 
 	var start turnStart
@@ -159,8 +157,7 @@ func TestClassifierTurnAndGatewayRestart(t *testing.T) {
 func TestClassifierRestoreAfterApply(t *testing.T) {
 	t.Parallel()
 	b := newBed(t, nil)
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	original := b.readFile(b.env.Paths.ClassifierMD)
 	if code := b.call("POST", "/v1/classifier/turn", map[string]any{"phase": "start", "turnId": "member-apply", "senders": []string{"telegram:9"}}, nil); code != 200 {
 		t.Fatalf("turn start: %d", code)

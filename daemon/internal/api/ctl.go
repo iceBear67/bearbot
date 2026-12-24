@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"bearbot/daemon/internal/agent"
 	"bearbot/daemon/internal/gateway"
-	"bearbot/daemon/internal/rollback"
 )
 
 func (s *Server) HandleCtl(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -49,7 +49,7 @@ func (s *Server) HandleCtl(ctx context.Context, method string, params json.RawMe
 			if p.Requester == "" || p.Thread == "" {
 				return "", &gateway.CtlError{Code: gateway.CodeInvalidParams, Message: "requester 与 thread 不能为空"}
 			}
-			return s.Sup.Rollback(ctx, rollback.Request{Snapshot: orDefault(p.Snapshot, ""), Requester: &p.Requester, Thread: &p.Thread})
+			return s.Sup.Rollback(ctx, agent.RollbackRequest{Snapshot: orDefault(p.Snapshot, ""), Requester: &p.Requester, Thread: &p.Thread})
 		})
 	case "snapshot.diff":
 		return ctlText(params, func(p struct {

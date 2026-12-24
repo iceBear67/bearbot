@@ -129,9 +129,9 @@ func (c *readerConn) CloseWrite() error {
 }
 
 func (s *Server) dialTarget(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: s.dialTimeout, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: defaultDialTimeout, KeepAlive: 30 * time.Second}
 	if s.proxy != nil {
-		return s.proxy.dial(ctx, dialer, target, s.dialTimeout)
+		return s.proxy.dial(ctx, dialer, target, defaultDialTimeout)
 	}
 	network := "tcp4"
 	if target.Addr().Is6() {

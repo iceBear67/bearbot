@@ -3,13 +3,12 @@ import {
   buildSessionContext,
   createAgentSession,
   createExtensionRuntime,
-  ModelRuntime,
   SessionManager,
   type AgentSession,
-  type CreateAgentSessionOptions,
   type ExtensionContext,
   type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
+import { modelRuntimeOptions } from "../../shared/runtime-utils.ts";
 import { escapeAttr, escapeText } from "./render.ts";
 
 /** Calls in the btw session do not pass the classifier, so it gets pi's read-only built-in tools only. */
@@ -46,24 +45,6 @@ export const btwSeedMessages = (ctx: ExtensionContext): Message[] =>
     const { toolsAdded: _a, toolsRemoved: _r, ...rest } = m;
     return rest;
   });
-
-async function modelRuntimeOptions(ctx: ExtensionContext, provider: string): Promise<Pick<CreateAgentSessionOptions, "modelRuntime">> {
-  const registry = ctx.modelRegistry;
-  const nativeProvider = registry.getRegisteredNativeProvider(provider);
-  const providerConfig = registry.getRegisteredProviderConfig(provider);
-  const runtimeKey = registry.getProviderAuthStatus(provider).source === "runtime";
-  if (!nativeProvider && !providerConfig && !runtimeKey) return {};
-  const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false });
-  if (nativeProvider) modelRuntime.registerNativeProvider(nativeProvider);
-  else if (providerConfig) modelRuntime.registerProvider(provider, providerConfig);
-  await modelRuntime.refresh({ allowNetwork: false });
-  if (runtimeKey) {
-    const apiKey = await registry.getApiKeyForProvider(provider);
-    if (apiKey === undefined) throw new Error(`服务 ${provider} 的运行时 API key 读取失败`);
-    await modelRuntime.setRuntimeApiKey(provider, apiKey);
-  }
-  return { modelRuntime };
-}
 
 function resourceLoader(systemPrompt: string, instructions: string): ResourceLoader {
   const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
@@ -105,7 +86,7 @@ export class Btw {
         sessionManager,
         model: ctx.model,
         ...(ctx.thinkingLevel !== undefined ? { thinkingLevel: ctx.thinkingLevel } : {}),
-        ...(await modelRuntimeOptions(ctx, ctx.model.provider)),
+        ...(await modelRuntimeOptions(ctx.modelRegistry, ctx.model.provider)),
         tools: [...BTW_TOOLS],
         resourceLoader: resourceLoader(ctx.getSystemPrompt(), this.deps.instructions),
       }));

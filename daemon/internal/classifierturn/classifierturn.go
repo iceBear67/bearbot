@@ -2,7 +2,6 @@ package classifierturn
 
 import (
 	"bytes"
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +18,7 @@ import (
 	udiff "github.com/aymanbagabas/go-udiff"
 	"golang.org/x/sys/unix"
 
+	"bearbot/daemon/internal/fsutil"
 	"bearbot/daemon/internal/layout"
 )
 
@@ -222,7 +222,7 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 	}
 	rec := &Record{TurnID: turnID, StartedAt: time.Now(), Senders: append([]string{}, senders...), File: st}
 	if st.Type == TypeRegular {
-		if err := writeAtomic(r.contentPath(), ".tmp-*", st.Content, 0, nil); err != nil {
+		if err := fsutil.WriteFileAtomic(r.contentPath(), st.Content, fsutil.AtomicOptions{}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -230,7 +230,7 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := writeAtomic(r.recordPath(), ".tmp-*", data, 0, nil); err != nil {
+	if err := fsutil.WriteFileAtomic(r.recordPath(), data, fsutil.AtomicOptions{}); err != nil {
 		return nil, nil, err
 	}
 	res := &StartResult{Exists: st.Type != TypeMissing, Regular: st.Type == TypeRegular, Size: st.Size}
@@ -239,41 +239,6 @@ func (r *Recorder) Start(turnID string, senders []string, rulesMaxBytes int64) (
 		res.Content = &content
 	}
 	return res, rec, nil
-}
-
-func writeAtomic(dst, pattern string, data []byte, mode os.FileMode, owner *layout.Users) (retErr error) {
-	f, err := os.CreateTemp(filepath.Dir(dst), pattern)
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-		if retErr != nil {
-			os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if mode != 0 {
-		if err := f.Chmod(mode); err != nil {
-			return err
-		}
-	}
-	if owner != nil && !owner.Rootless {
-		if err := f.Chown(int(owner.Bearbot.UID), int(owner.Bearbot.GID)); err != nil {
-			return err
-		}
-	}
-	closed := f
-	f = nil
-	if err := cmp.Or(closed.Sync(), closed.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
 }
 
 func changed(start, end FileState) bool {
@@ -346,9 +311,15 @@ func (r *Recorder) restore(start, end FileState) error {
 		}
 	}
 	if start.Type != TypeMissing {
-		if err := writeAtomic(path, ".CLASSIFIER.md.restore-*", start.Content, 0o664, r.users); err != nil {
+		if err := fsutil.WriteFileAtomic(path, start.Content, fsutil.AtomicOptions{
+			Pattern: ".CLASSIFIER.md.restore-*",
+			Mode:    0o664,
+			Chown:   func(p string) error { return r.users.Chown(p, r.users.Bearbot) },
+			SyncDir: true,
+		}); err != nil {
 			return fmt.Errorf("恢复 %s 失败：%w", path, err)
 		}
+		return nil
 	}
 	d, err := os.Open(r.paths.WorkspaceDir)
 	if err != nil {

@@ -1,7 +1,6 @@
 package proto
 
 import (
-	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -19,9 +18,8 @@ var (
 )
 
 type clientHello struct {
-	supportedVersions []uint16
-	sni               string
-	alpn              []string
+	sni  string
+	alpn []string
 }
 
 func (h *clientHello) normalizedSNI() string {
@@ -53,17 +51,15 @@ func (c *readOnlyConn) Read(p []byte) (int, error) {
 		c.prefix = c.prefix[n:]
 		return n, nil
 	}
-	if c.raw != nil {
-		rem := c.maxBytes - len(*c.raw)
-		if rem <= 0 {
-			return 0, errClientHelloTooLarge
-		}
-		if len(p) > rem {
-			p = p[:rem]
-		}
+	rem := c.maxBytes - len(*c.raw)
+	if rem <= 0 {
+		return 0, errClientHelloTooLarge
+	}
+	if len(p) > rem {
+		p = p[:rem]
 	}
 	n, err := c.r.Read(p)
-	if n > 0 && c.raw != nil {
+	if n > 0 {
 		*c.raw = append(*c.raw, p[:n]...)
 	}
 	return n, err
@@ -71,42 +67,25 @@ func (c *readOnlyConn) Read(p []byte) (int, error) {
 
 func (*readOnlyConn) Write([]byte) (int, error) { return 0, errReadOnlyConn }
 
-func parseClientHelloConn(c net.Conn) (*clientHello, error) {
-	var hello *clientHello
-	srv := tls.Server(c, &tls.Config{
-		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
-			hello = &clientHello{
-				sni:               chi.ServerName,
-				alpn:              chi.SupportedProtos,
-				supportedVersions: chi.SupportedVersions,
-			}
-			return nil, errStopClientHello
-		},
-	})
-	err := srv.Handshake()
-	if hello != nil {
-		return hello, nil
-	}
-	return nil, err
-}
-
 func readTLSClientHello(conn net.Conn, firstByte byte, maxBytes int) (raw []byte, hello *clientHello, err error) {
 	if firstByte != tlsRecordTypeHandshake {
 		return []byte{firstByte}, nil, fmt.Errorf("首字节 0x%02x 不是 TLS 握手记录", firstByte)
 	}
 	raw = []byte{firstByte}
-	hello, err = parseClientHelloConn(&readOnlyConn{
+	srv := tls.Server(&readOnlyConn{
 		r:        conn,
 		prefix:   []byte{firstByte},
 		raw:      &raw,
 		maxBytes: max(maxBytes, 5),
+	}, &tls.Config{
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			hello = &clientHello{sni: chi.ServerName, alpn: chi.SupportedProtos}
+			return nil, errStopClientHello
+		},
 	})
-	return raw, hello, err
-}
-
-func parseClientHelloRaw(raw []byte) (*clientHello, error) {
-	if len(raw) < 5 || raw[0] != tlsRecordTypeHandshake {
-		return nil, errors.New("TLS 握手记录不完整")
+	err = srv.Handshake()
+	if hello != nil {
+		return raw, hello, nil
 	}
-	return parseClientHelloConn(&readOnlyConn{r: bytes.NewReader(raw)})
+	return raw, nil, err
 }

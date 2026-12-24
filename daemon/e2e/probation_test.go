@@ -70,9 +70,7 @@ func TestProbationWindowAcrossAgentRestarts(t *testing.T) {
 	t.Parallel()
 	const probation = 60 * time.Second
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
-	d := b.start()
-	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
-	b.waitState("running", 90*time.Second)
+	b.startRunning(true)
 
 	b.ext("good.ts", goodExtension)
 	applying := time.Now()
@@ -121,8 +119,7 @@ func TestProbationWindowAcrossDaemonRestart(t *testing.T) {
 	t.Parallel()
 	const probation = 30 * time.Second
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 
 	b.ext("good.ts", goodExtension)
 	b.apply("第一次应用", "apply/1")
@@ -145,8 +142,7 @@ func TestProbationWindowAcrossDaemonRestart(t *testing.T) {
 	if got := b.probationUntil(); !got.Equal(end) {
 		t.Fatalf("probationUntil %s after the shutdown, want %s", got, end)
 	}
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.requireProbation(end)
 	b.lastGoodMovesAt("resume/1", end)
 	b.requireNoProbation()
@@ -160,8 +156,7 @@ func TestProbationExpiredWhileStopped(t *testing.T) {
 	t.Parallel()
 	const probation = 2 * time.Second
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
-	d := b.start()
-	b.waitState("running", 90*time.Second)
+	d := b.startRunning(false)
 	b.waitFor("last-good at init", 10*time.Second, func() bool { return b.lastGoodIs("init") })
 
 	b.ext("good.ts", goodExtension)
@@ -172,8 +167,7 @@ func TestProbationExpiredWhileStopped(t *testing.T) {
 	if rem := time.Until(end.Add(100 * time.Millisecond)); rem > 0 {
 		time.Sleep(rem)
 	}
-	b.start()
-	b.waitState("running", 90*time.Second)
+	b.startRunning(false)
 	b.requireNoProbation()
 	if !b.lastGoodIs("init") {
 		t.Fatal("last-good moved at the start after the probation ended")

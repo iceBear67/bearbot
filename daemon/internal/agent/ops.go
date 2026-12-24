@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,10 +13,8 @@ import (
 
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/classifierturn"
-	"bearbot/daemon/internal/incident"
 	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
-	"bearbot/daemon/internal/rollback"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/wire"
@@ -105,7 +102,7 @@ func (s *Supervisor) Resume() (string, error) {
 		s.resumeWaiters = append(s.resumeWaiters, ch)
 		s.mu.Unlock()
 		if st == wire.Repairing {
-			ok, err := s.incidents.RequestResume()
+			ok, err := s.requestRepairResume()
 			if err != nil {
 				s.removeResumeWaiter(ch)
 				return "", err
@@ -128,7 +125,7 @@ func (s *Supervisor) Resume() (string, error) {
 	return "", &StateError{State: st, Op: "resume"}
 }
 
-func (s *Supervisor) Rollback(ctx context.Context, req rollback.Request) (string, error) {
+func (s *Supervisor) Rollback(ctx context.Context, req RollbackRequest) (string, error) {
 	allowed := []wire.AgentState{wire.Running, wire.Draining, wire.Maintenance}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -157,7 +154,7 @@ func (s *Supervisor) Rollback(ctx context.Context, req rollback.Request) (string
 		}
 		return &StateError{State: s.CurrentState(), Op: "rollback"}
 	}
-	if _, err := rollback.Target(ctx, s.repo, req.Snapshot); err != nil {
+	if _, err := rollbackTarget(ctx, s.repo, req.Snapshot); err != nil {
 		return "", &UserError{err}
 	}
 	s.log.Info("rollback waits for the change lock", "snapshot", req.Snapshot)
@@ -165,7 +162,7 @@ func (s *Supervisor) Rollback(ctx context.Context, req rollback.Request) (string
 		return "", rejected()
 	}
 	defer s.change.unlock()
-	target, err := rollback.Target(ctx, s.repo, req.Snapshot)
+	target, err := rollbackTarget(ctx, s.repo, req.Snapshot)
 	if err != nil {
 		return "", &UserError{err}
 	}
@@ -336,16 +333,23 @@ func (s *Supervisor) SnapshotListing(ctx context.Context) (*snapshot.Listing, er
 	return s.repo.List(ctx, s.stateCopy().RunningSnapshot)
 }
 
-func (s *Supervisor) SnapshotDiffUnified(ctx context.Context, ref, ref2 string) (string, error) {
+func (s *Supervisor) validateDiffRefs(ctx context.Context, ref, ref2 string) error {
 	if ref == "" {
-		return "", userErr("需要快照引用")
+		return userErr("需要快照引用")
 	}
 	for _, r := range []string{ref, ref2} {
 		if r != "" {
 			if err := s.validateRef(ctx, r); err != nil {
-				return "", err
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (s *Supervisor) SnapshotDiffUnified(ctx context.Context, ref, ref2 string) (string, error) {
+	if err := s.validateDiffRefs(ctx, ref, ref2); err != nil {
+		return "", err
 	}
 	return s.repo.DiffUnified(ctx, ref, ref2)
 }
@@ -361,15 +365,8 @@ func (s *Supervisor) validateRef(ctx context.Context, ref string) error {
 }
 
 func (s *Supervisor) SnapshotDiff(ctx context.Context, ref, ref2 string) (string, error) {
-	if ref == "" {
-		return "", userErr("需要快照引用")
-	}
-	for _, r := range []string{ref, ref2} {
-		if r != "" {
-			if err := s.validateRef(ctx, r); err != nil {
-				return "", err
-			}
-		}
+	if err := s.validateDiffRefs(ctx, ref, ref2); err != nil {
+		return "", err
 	}
 	return s.repo.DiffStat(ctx, ref, ref2)
 }
@@ -619,44 +616,30 @@ func (s *Supervisor) RecoveryReport(r wire.RecoveryReport) error {
 	if err := r.Validate(); err != nil {
 		return &UserError{err}
 	}
-	if err := s.incidents.SubmitReport(r); err != nil {
+	if err := s.submitRecoveryReport(r); err != nil {
 		return &ConflictError{err.Error()}
 	}
 	s.log.Info("recovery report received", "status", r.Status)
 	return nil
 }
 
-func (s *Supervisor) IncidentList() (string, error) { return incident.ListText(s.paths) }
+func (s *Supervisor) IncidentList() (string, error) { return ListIncidentsText(s.paths) }
 
-func (s *Supervisor) Incidents() ([]*incident.Record, error) { return incident.List(s.paths) }
+func (s *Supervisor) Incidents() ([]*IncidentRecord, error) { return ListIncidents(s.paths) }
 
-func (s *Supervisor) Incident(id string) (*incident.Record, error) {
-	if !incident.ValidID(id) {
+func (s *Supervisor) Incident(id string) (*IncidentRecord, error) {
+	if !ValidIncidentID(id) {
 		return nil, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
 	}
-	rec, err := incident.Load(s.paths, id)
+	rec, err := LoadIncident(s.paths, id)
 	if err != nil {
 		return nil, &UserError{err}
 	}
 	return rec, nil
 }
 
-func (s *Supervisor) SessionEvents(sessionID string, limit int) ([]json.RawMessage, error) {
-	if sessionID == "" {
-		sessionID = s.CurrentSessionID()
-	}
-	return readSessionJSONL(s.paths.AgentSessionsDir, sessionID, limit)
-}
-
-func (s *Supervisor) RecoverySessionEvents(incidentID string, limit int) ([]json.RawMessage, error) {
-	if !incident.ValidID(incidentID) {
-		return nil, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", incidentID)
-	}
-	return readSessionJSONL(s.paths.RecoverySessionsDir, incidentID, limit)
-}
-
 func (s *Supervisor) RecoverySessionEventsPage(incidentID string, q SessionEventsQuery) (SessionEventsPage, error) {
-	if !incident.ValidID(incidentID) {
+	if !ValidIncidentID(incidentID) {
 		return SessionEventsPage{}, userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", incidentID)
 	}
 	return readSessionJSONLPage(s.paths.RecoverySessionsDir, incidentID, q)
@@ -692,42 +675,11 @@ func findSessionJSONL(dir, sessionID string) (string, error) {
 	return matches[len(matches)-1], nil
 }
 
-func readSessionJSONL(dir, sessionID string, limit int) ([]json.RawMessage, error) {
-	if limit <= 0 {
-		limit = 200
-	}
-	if limit > 2000 {
-		limit = 2000
-	}
-	target, err := findSessionJSONL(dir, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if target == "" {
-		return []json.RawMessage{}, nil
-	}
-	lines, err := proc.TailFile(target, limit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]json.RawMessage, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if json.Valid([]byte(trimmed)) {
-			out = append(out, json.RawMessage(trimmed))
-		}
-	}
-	return out, nil
-}
-
 func (s *Supervisor) IncidentShow(id string) (string, error) {
-	if !incident.ValidID(id) {
+	if !ValidIncidentID(id) {
 		return "", userErr("无效的故障 id %q（格式为 inc-<14 位数字>）", id)
 	}
-	text, err := incident.ShowText(s.paths, id)
+	text, err := ShowIncidentText(s.paths, id)
 	if err != nil {
 		return "", &UserError{err}
 	}

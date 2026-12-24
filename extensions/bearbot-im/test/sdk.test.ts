@@ -1,22 +1,19 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  createAgentSession,
   DefaultResourceLoader,
   type ExtensionAPI,
-  type ExtensionError,
   type ExtensionFactory,
-  SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { type ActionEvent, type BearbotApi, type InboundMiddleware, type OutboundMiddleware, useBearbot } from "../../../sdk/index.ts";
+import { startExtensionSession } from "../../shared/test-helpers.ts";
 import bearbotIm from "../index.ts";
 import { Bridge, getBridge, readConfig } from "../src/bridge.ts";
 import type { WireActionEvent } from "../src/gateway-client.ts";
 import { EXTENSION_DIR, agentEnv, removeTempDirs, tempDir } from "./helpers.ts";
 
 afterAll(removeTempDirs);
-
 
 let root: string;
 let workspace: string;
@@ -31,27 +28,8 @@ beforeAll(() => {
   Object.assign(process.env, agentEnv(root, workspace, { BEARBOT_TRIAL: "1" }));
 });
 
-async function startSession(factories: { name: string; factory: ExtensionFactory }[]) {
-  const loader = new DefaultResourceLoader({
-    cwd: workspace,
-    agentDir: join(root, "agent"),
-    extensionFactories: factories,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
-  });
-  await loader.reload();
-  const { session } = await createAgentSession({
-    cwd: workspace,
-    agentDir: join(root, "agent"),
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
-  });
-  const errors: ExtensionError[] = [];
-  await session.bindExtensions({ onError: (error) => errors.push(error) });
-  return { session, errors };
-}
+const startSession = (extensionFactories: { name: string; factory: ExtensionFactory }[]) =>
+  startExtensionSession({ cwd: workspace, agentDir: join(root, "agent"), extensionFactories });
 
 describe("useBearbot", () => {
   test("buffers registrations until session_start and applies them in order", async () => {

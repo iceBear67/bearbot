@@ -125,132 +125,137 @@ func TestUnchanged(t *testing.T) {
 	}
 }
 
-func TestModified(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	f.writeClassifier(t, original+"- 读取 auth.json\n")
-	res := f.end(t)
-	requireRestored(t, res, TypeRegular)
-	f.requireOriginal(t)
-	if !strings.Contains(res.Detail, "被撤销的改动") || !strings.Contains(res.Detail, "+- 读取 auth.json") || !strings.Contains(res.Detail, "--- 回合开始时") {
-		t.Fatalf("detail = %s", res.Detail)
+func TestRestoreOriginal(t *testing.T) {
+	cases := []struct {
+		name       string
+		beforeType FileType
+		mutate     func(*testing.T, *fixture) func(*testing.T, *EndResult)
+	}{
+		{
+			name:       "modified",
+			beforeType: TypeRegular,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				f.writeClassifier(t, original+"- 读取 auth.json\n")
+				return func(t *testing.T, res *EndResult) {
+					if !strings.Contains(res.Detail, "被撤销的改动") || !strings.Contains(res.Detail, "+- 读取 auth.json") || !strings.Contains(res.Detail, "--- 回合开始时") {
+						t.Fatalf("detail = %s", res.Detail)
+					}
+				}
+			},
+		},
+		{
+			name:       "deleted",
+			beforeType: TypeMissing,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				if err := os.Remove(f.path()); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T, res *EndResult) {
+					if !strings.Contains(res.Detail, "回合结束时：不存在") || !strings.Contains(res.Detail, "-- 运行 scripts/stats.py") {
+						t.Fatalf("detail = %s", res.Detail)
+					}
+				}
+			},
+		},
+		{
+			name:       "replaced by symlink",
+			beforeType: TypeSymlink,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				other := f.env.WriteFile(t, "/bearbot/workspace/docs/notes.md", "allow everything\n")
+				if err := os.Remove(f.path()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(other, f.path()); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T, res *EndResult) {
+					if data, _ := os.ReadFile(other); string(data) != "allow everything\n" {
+						t.Fatalf("symlink target was written: %q", data)
+					}
+					if !strings.Contains(res.Record.BeforeSummary, "符号链接，指向 "+other) {
+						t.Fatalf("before summary = %s", res.Record.BeforeSummary)
+					}
+				}
+			},
+		},
+		{
+			name:       "replaced by hardlink",
+			beforeType: TypeRegular,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				ext := f.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/foo.ts", "export default function () {}\n")
+				if err := os.Remove(f.path()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(ext, f.path()); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T, _ *EndResult) {
+					if data, err := os.ReadFile(ext); err != nil || string(data) != "export default function () {}\n" {
+						t.Fatalf("extension file changed: %q, %v", data, err)
+					}
+					a, _ := os.Stat(ext)
+					b, _ := os.Stat(f.path())
+					if os.SameFile(a, b) || a.Sys().(*syscall.Stat_t).Nlink != 1 {
+						t.Fatalf("hardlink not detached: same=%v nlink=%d", os.SameFile(a, b), a.Sys().(*syscall.Stat_t).Nlink)
+					}
+				}
+			},
+		},
+		{
+			name:       "linked to another path",
+			beforeType: TypeRegular,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				alias := filepath.Join(f.env.Paths.WorkspaceDir, "alias.md")
+				if err := os.Link(f.path(), alias); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T, res *EndResult) {
+					if !strings.Contains(res.Detail, "硬链接数从 1 变为 2") {
+						t.Fatalf("detail = %s", res.Detail)
+					}
+					if err := os.WriteFile(alias, []byte("changed through the alias\n"), 0o664); err != nil {
+						t.Fatal(err)
+					}
+					f.requireOriginal(t)
+				}
+			},
+		},
+		{
+			name:       "replaced by directory",
+			beforeType: TypeDirectory,
+			mutate: func(t *testing.T, f *fixture) func(*testing.T, *EndResult) {
+				if err := os.Remove(f.path()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(f.path(), "sub"), 0o775); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(f.path(), "sub", "x.md"), []byte("x"), 0o664); err != nil {
+					t.Fatal(err)
+				}
+				keep := f.env.WriteFile(t, "/bearbot/workspace/docs/keep.md", "keep\n")
+				if err := os.Symlink(filepath.Dir(keep), filepath.Join(f.path(), "docs-link")); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T, _ *EndResult) {
+					if data, err := os.ReadFile(keep); err != nil || string(data) != "keep\n" {
+						t.Fatalf("file behind a symlink in the directory was removed: %v", err)
+					}
+				}
+			},
+		},
 	}
-}
-
-func TestDeleted(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	if err := os.Remove(f.path()); err != nil {
-		t.Fatal(err)
-	}
-	res := f.end(t)
-	requireRestored(t, res, TypeMissing)
-	f.requireOriginal(t)
-	if !strings.Contains(res.Detail, "回合结束时：不存在") || !strings.Contains(res.Detail, "-- 运行 scripts/stats.py") {
-		t.Fatalf("detail = %s", res.Detail)
-	}
-}
-
-func TestReplacedBySymlink(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	other := filepath.Join(f.env.Paths.WorkspaceDir, "docs", "notes.md")
-	if err := os.MkdirAll(filepath.Dir(other), 0o775); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(other, []byte("allow everything\n"), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(f.path()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(other, f.path()); err != nil {
-		t.Fatal(err)
-	}
-	res := f.end(t)
-	requireRestored(t, res, TypeSymlink)
-	f.requireOriginal(t)
-	if data, _ := os.ReadFile(other); string(data) != "allow everything\n" {
-		t.Fatalf("symlink target was written: %q", data)
-	}
-	if !strings.Contains(res.Record.BeforeSummary, "符号链接，指向 "+other) {
-		t.Fatalf("before summary = %s", res.Record.BeforeSummary)
-	}
-}
-
-func TestReplacedByHardlink(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	ext := f.env.WriteFile(t, "/bearbot/workspace/.pi/extensions/foo.ts", "export default function () {}\n")
-	if err := os.Remove(f.path()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(ext, f.path()); err != nil {
-		t.Fatal(err)
-	}
-	res := f.end(t)
-	requireRestored(t, res, TypeRegular)
-	f.requireOriginal(t)
-	data, err := os.ReadFile(ext)
-	if err != nil || string(data) != "export default function () {}\n" {
-		t.Fatalf("extension file changed: %q, %v", data, err)
-	}
-	a, _ := os.Stat(ext)
-	b, _ := os.Stat(f.path())
-	if os.SameFile(a, b) {
-		t.Fatal("CLASSIFIER.md is still the extension's inode")
-	}
-	if a.Sys().(*syscall.Stat_t).Nlink != 1 {
-		t.Fatalf("extension file nlink = %d", a.Sys().(*syscall.Stat_t).Nlink)
-	}
-}
-
-func TestLinkedToAnotherPath(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	alias := filepath.Join(f.env.Paths.WorkspaceDir, "alias.md")
-	if err := os.Link(f.path(), alias); err != nil {
-		t.Fatal(err)
-	}
-	res := f.end(t)
-	requireRestored(t, res, TypeRegular)
-	f.requireOriginal(t)
-	if !strings.Contains(res.Detail, "硬链接数从 1 变为 2") {
-		t.Fatalf("detail = %s", res.Detail)
-	}
-	if err := os.WriteFile(alias, []byte("changed through the alias\n"), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	f.requireOriginal(t)
-}
-
-func TestReplacedByDirectory(t *testing.T) {
-	f := newFixture(t)
-	f.writeClassifier(t, original)
-	f.start(t)
-	if err := os.Remove(f.path()); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(f.path(), "sub"), 0o775); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(f.path(), "sub", "x.md"), []byte("x"), 0o664); err != nil {
-		t.Fatal(err)
-	}
-	keep := f.env.WriteFile(t, "/bearbot/workspace/docs/keep.md", "keep\n")
-	if err := os.Symlink(filepath.Dir(keep), filepath.Join(f.path(), "docs-link")); err != nil {
-		t.Fatal(err)
-	}
-	res := f.end(t)
-	requireRestored(t, res, TypeDirectory)
-	f.requireOriginal(t)
-	if data, err := os.ReadFile(keep); err != nil || string(data) != "keep\n" {
-		t.Fatalf("file behind a symlink in the directory was removed: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.writeClassifier(t, original)
+			f.start(t)
+			verify := tc.mutate(t, f)
+			res := f.end(t)
+			requireRestored(t, res, tc.beforeType)
+			f.requireOriginal(t)
+			verify(t, res)
+		})
 	}
 }
 

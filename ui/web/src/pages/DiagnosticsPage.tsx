@@ -24,18 +24,49 @@ import {
 } from "material/react";
 import { apiRequest, formatTime } from "../api/client";
 import type { AdminInfo, CheckReport, PasskeyRecord, SnapshotListing } from "../api/types";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DiffViewer } from "../components/DiffViewer";
 import { iconHtml } from "../components/iconHtml";
 import { Pagination } from "../components/Pagination";
+import { ResponsiveTable } from "../components/ResponsiveTable";
 import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { paginate } from "../utils/pagination";
 
 type SubTab = "snapshots" | "classifier" | "checks" | "admins" | "passkeys";
+type ConfirmAction =
+  | { kind: "rollback"; ref: string }
+  | { kind: "revokeAdmin"; id: string }
+  | { kind: "revokePasskey"; id: string };
+
 const CHECKS_PAGE_SIZE = 10;
+const TABS: Array<[SubTab, string]> = [
+  ["snapshots", "快照与差异"],
+  ["classifier", "分类器决策"],
+  ["checks", "检查报告"],
+  ["admins", "IM 管理员"],
+  ["passkeys", "Passkey 设备"],
+];
+
+const CheckSection: React.FC<{ title: string; badge: React.ReactNode; children?: React.ReactNode }> = ({
+  title,
+  badge,
+  children,
+}) => (
+  <div className="rounded-2xl bg-md-surface-container p-3.5">
+    <div className="flex items-center justify-between gap-2">
+      <span className="font-semibold text-md-on-surface">{title}</span>
+      {badge}
+    </div>
+    {children}
+  </div>
+);
 
 export const DiagnosticsPage: React.FC = () => {
+  const isSm = useMediaQuery("(min-width: 640px)", true);
   const [subTab, setSubTab] = useState<SubTab>("snapshots");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -48,7 +79,6 @@ export const DiagnosticsPage: React.FC = () => {
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
-  const [rollbackRef, setRollbackRef] = useState<string | null>(null);
 
   // Classifier
   const [decisions, setDecisions] = useState<Array<Record<string, unknown>>>([]);
@@ -61,14 +91,11 @@ export const DiagnosticsPage: React.FC = () => {
   const [runningCheck, setRunningCheck] = useState(false);
   const [checksPage, setChecksPage] = useState(1);
 
-  // Admins
+  // Admins & Passkeys
   const [admins, setAdmins] = useState<AdminInfo[]>([]);
   const [newAdminToken, setNewAdminToken] = useState<{ token: string; expiresAt: string } | null>(null);
-  const [revokeAdmin, setRevokeAdmin] = useState<string | null>(null);
-
-  // Passkeys
   const [passkeys, setPasskeys] = useState<PasskeyRecord[]>([]);
-  const [revokePasskeyId, setRevokePasskeyId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadCurrent = useCallback(async () => {
@@ -93,7 +120,7 @@ export const DiagnosticsPage: React.FC = () => {
         setPasskeys(res.passkeys ?? []);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
   }, [subTab, diffRef]);
 
@@ -110,10 +137,9 @@ export const DiagnosticsPage: React.FC = () => {
     try {
       const q = new URLSearchParams({ ref: r1 });
       if (r2) q.set("ref2", r2);
-      const res = await apiRequest<{ stat: string; unified: string }>(`/snapshots/diff?${q.toString()}`);
-      setDiffData(res);
+      setDiffData(await apiRequest<{ stat: string; unified: string }>(`/snapshots/diff?${q.toString()}`));
     } catch (e) {
-      setDiffError(e instanceof Error ? e.message : String(e));
+      setDiffError(errMsg(e));
     } finally {
       setDiffLoading(false);
     }
@@ -128,7 +154,7 @@ export const DiagnosticsPage: React.FC = () => {
       setChecksPage(1);
       await loadCurrent();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setRunningCheck(false);
     }
@@ -137,63 +163,32 @@ export const DiagnosticsPage: React.FC = () => {
   const handleCreateAdminToken = async () => {
     setError(null);
     try {
-      const res = await apiRequest<{ token: string; expiresAt: string }>("/admins/token", { method: "POST", body: {} });
-      setNewAdminToken(res);
+      setNewAdminToken(await apiRequest<{ token: string; expiresAt: string }>("/admins/token", { method: "POST", body: {} }));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     }
   };
 
-  const confirmRollback = async () => {
-    if (!rollbackRef) return;
+  const runConfirm = async () => {
+    if (!confirmAction) return;
     setBusy(true);
     try {
-      const res = await apiRequest<{ text: string }>("/rollback", { method: "POST", body: { snapshot: rollbackRef } });
-      setNotice(res.text);
-      setRollbackRef(null);
+      if (confirmAction.kind === "rollback") {
+        const res = await apiRequest<{ text: string }>("/rollback", { method: "POST", body: { snapshot: confirmAction.ref } });
+        setNotice(res.text);
+      } else if (confirmAction.kind === "revokeAdmin") {
+        await apiRequest(`/admins/${encodeURIComponent(confirmAction.id)}`, { method: "DELETE" });
+      } else {
+        await apiRequest(`/auth/passkeys/${encodeURIComponent(confirmAction.id)}`, { method: "DELETE" });
+      }
+      setConfirmAction(null);
       await loadCurrent();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setBusy(false);
     }
   };
-
-  const confirmRevokeAdmin = async () => {
-    if (!revokeAdmin) return;
-    setBusy(true);
-    try {
-      await apiRequest(`/admins/${encodeURIComponent(revokeAdmin)}`, { method: "DELETE" });
-      setRevokeAdmin(null);
-      await loadCurrent();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const confirmRevokePasskey = async () => {
-    if (!revokePasskeyId) return;
-    setBusy(true);
-    try {
-      await apiRequest(`/auth/passkeys/${encodeURIComponent(revokePasskeyId)}`, { method: "DELETE" });
-      setRevokePasskeyId(null);
-      await loadCurrent();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const tabs: Array<[SubTab, string]> = [
-    ["snapshots", "快照与差异"],
-    ["classifier", "分类器决策"],
-    ["checks", "检查报告"],
-    ["admins", "IM 管理员"],
-    ["passkeys", "Passkey 设备"],
-  ];
 
   const checksPageData = useMemo(() => paginate(checks, checksPage, CHECKS_PAGE_SIZE), [checks, checksPage]);
 
@@ -211,61 +206,50 @@ export const DiagnosticsPage: React.FC = () => {
         JSON.stringify(d).toLowerCase().includes(decisionSearch.trim().toLowerCase()),
     );
 
+  const openSnapshotDiff = (ref: string) => {
+    setDiffRef(ref);
+    setDiffRef2("");
+    void loadDiff(ref, "");
+  };
+
+  const confirmModalCopy = confirmAction
+    ? confirmAction.kind === "rollback"
+      ? { title: `回滚至快照 ${confirmAction.ref}`, description: "将恢复工作区与配置到该快照状态并重启 Agent。", confirmLabel: "确认回滚" }
+      : confirmAction.kind === "revokeAdmin"
+        ? { title: `撤销管理员 ${confirmAction.id}`, description: "撤销后该身份将失去 IM 管理命令权限。", confirmLabel: "确认撤销" }
+        : { title: `撤销 Passkey ${confirmAction.id}`, description: "撤销后该 Passkey 无法继续登录，关联的活跃会话将立即失效。", confirmLabel: "确认撤销" }
+    : null;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1 overflow-x-auto">
-          <div className="hidden sm:block">
-            <Tabs
-              variant="secondary"
-              ariaLabel="诊断模块"
-              value={subTab}
-              onChange={(e) => {
-                const next = e.detail.value as SubTab | null;
-                if (next && tabs.some(([id]) => id === next)) setSubTab(next);
-              }}
-            >
-              {tabs.map(([id, label]) => (
-                <Tab key={id} value={id} label={label} />
-              ))}
-            </Tabs>
-          </div>
-          <div className="sm:hidden">
-            <Tabs
-              variant="secondary"
-              scrollable
-              ariaLabel="诊断模块"
-              value={subTab}
-              onChange={(e) => {
-                const next = e.detail.value as SubTab | null;
-                if (next && tabs.some(([id]) => id === next)) setSubTab(next);
-              }}
-            >
-              {tabs.map(([id, label]) => (
-                <Tab key={id} value={id} label={label} />
-              ))}
-            </Tabs>
-          </div>
+          <Tabs
+            variant="secondary"
+            scrollable={!isSm}
+            ariaLabel="诊断模块"
+            value={subTab}
+            onChange={(e) => {
+              const next = e.detail.value as SubTab | null;
+              if (next && TABS.some(([id]) => id === next)) setSubTab(next);
+            }}
+          >
+            {TABS.map(([id, label]) => (
+              <Tab key={id} value={id} label={label} />
+            ))}
+          </Tabs>
         </div>
         <Button variant="tonal" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void loadCurrent()}>
           刷新
         </Button>
       </div>
 
-      {notice && (
-        <div className="rounded-2xl bg-md-success-container px-4 py-2.5 text-xs text-md-on-success-container">
-          {notice}
-        </div>
-      )}
-      {error && (
-        <div className="rounded-2xl bg-md-error-container px-4 py-2.5 text-xs text-md-on-error-container">
-          {error}
-        </div>
-      )}
+      {notice && <AlertBanner tone="success">{notice}</AlertBanner>}
+      {error && <AlertBanner>{error}</AlertBanner>}
 
       {subTab === "snapshots" && (
         <div className="space-y-4">
-          <TonalCard tone="container" className="w-full rounded-[24px]!">
+          <TonalCard tone="container" className="w-full">
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-md-on-surface-variant">
               <span>
                 当前运行：<strong className="font-mono text-md-on-surface">{snapshots?.Running || "—"}</strong>
@@ -279,106 +263,62 @@ export const DiagnosticsPage: React.FC = () => {
             </div>
           </TonalCard>
 
-          {/* Mobile snapshot cards */}
-          <div className="space-y-2.5 md:hidden">
-            {(snapshots?.Entries ?? []).length === 0 ? (
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
-                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无快照记录</div>
-              </TonalCard>
-            ) : (
-              (snapshots?.Entries ?? []).map((e) => (
-                <TonalCard key={e.Ref} tone="low" className="w-full rounded-[24px]!">
-                  <div className="space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-md-on-surface">{e.Ref}</span>
-                      <span className="font-mono text-[11px] text-md-on-surface-variant">{formatTime(e.Time)}</span>
-                    </div>
-                    <div className="text-md-on-surface">{e.Summary}</div>
-                    <div className="font-mono text-[11px] text-md-on-surface-variant">发起者：{e.Requester || "—"}</div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <Button
-                        variant="tonal"
-                        size="xs"
-                        icon={iconHtml(GitCompare, 14)}
-                        onClick={() => {
-                          setDiffRef(e.Ref);
-                          setDiffRef2("");
-                          void loadDiff(e.Ref, "");
-                        }}
-                      >
-                        差异
-                      </Button>
-                      <Button
-                        variant="tonal"
-                        size="xs"
-                        icon={iconHtml(RotateCcw, 14)}
-                        className="mtrl-danger-button"
-                        onClick={() => setRollbackRef(e.Ref)}
-                      >
-                        回滚
-                      </Button>
-                    </div>
-                  </div>
-                </TonalCard>
-              ))
+          <ResponsiveTable
+            rows={snapshots?.Entries ?? []}
+            rowKey={(e) => e.Ref}
+            emptyText="暂无快照记录"
+            renderCard={(e) => (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-md-on-surface">{e.Ref}</span>
+                  <span className="font-mono text-[11px] text-md-on-surface-variant">{formatTime(e.Time)}</span>
+                </div>
+                <div className="text-md-on-surface">{e.Summary}</div>
+                <div className="font-mono text-[11px] text-md-on-surface-variant">发起者：{e.Requester || "—"}</div>
+                <div className="flex items-center gap-2 pt-1">
+                  <Button variant="tonal" size="xs" icon={iconHtml(GitCompare, 14)} onClick={() => openSnapshotDiff(e.Ref)}>
+                    差异
+                  </Button>
+                  <Button
+                    variant="tonal"
+                    size="xs"
+                    icon={iconHtml(RotateCcw, 14)}
+                    className="mtrl-danger-button"
+                    onClick={() => setConfirmAction({ kind: "rollback", ref: e.Ref })}
+                  >
+                    回滚
+                  </Button>
+                </div>
+              </div>
             )}
-          </div>
-
-          {/* Desktop snapshot table */}
-          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="text-md-on-surface-variant">
-                    <th className="px-3 py-2.5 font-medium">引用</th>
-                    <th className="px-3 py-2.5 font-medium">时间</th>
-                    <th className="px-3 py-2.5 font-medium">摘要</th>
-                    <th className="px-3 py-2.5 font-medium">发起者</th>
-                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-md-outline-variant/30">
-                  {(snapshots?.Entries ?? []).map((e) => (
-                    <tr key={e.Ref} className="transition-colors hover:bg-md-surface-container/70">
-                      <td className="whitespace-nowrap px-3 py-3 font-mono font-semibold text-md-on-surface">{e.Ref}</td>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
-                        {formatTime(e.Time)}
-                      </td>
-                      <td className="px-3 py-3 text-md-on-surface">{e.Summary}</td>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
-                        {e.Requester || "—"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                          <Button
-                            variant="tonal"
-                            size="xs"
-                            icon={iconHtml(GitCompare, 13)}
-                            onClick={() => {
-                              setDiffRef(e.Ref);
-                              setDiffRef2("");
-                              void loadDiff(e.Ref, "");
-                            }}
-                          >
-                            差异
-                          </Button>
-                          <Button
-                            variant="tonal"
-                            size="xs"
-                            icon={iconHtml(RotateCcw, 13)}
-                            className="mtrl-danger-button"
-                            onClick={() => setRollbackRef(e.Ref)}
-                          >
-                            回滚
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </TonalCard>
+            columns={[
+              { header: "引用", tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (e) => e.Ref },
+              { header: "时间", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => formatTime(e.Time) },
+              { header: "摘要", tdClassName: "text-md-on-surface", render: (e) => e.Summary },
+              { header: "发起者", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => e.Requester || "—" },
+              {
+                header: "操作",
+                thClassName: "whitespace-nowrap text-right",
+                tdClassName: "whitespace-nowrap text-right",
+                render: (e) => (
+                  <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <Button variant="tonal" size="xs" icon={iconHtml(GitCompare, 13)} onClick={() => openSnapshotDiff(e.Ref)}>
+                      差异
+                    </Button>
+                    <Button
+                      variant="tonal"
+                      size="xs"
+                      icon={iconHtml(RotateCcw, 13)}
+                      className="mtrl-danger-button"
+                      onClick={() => setConfirmAction({ kind: "rollback", ref: e.Ref })}
+                    >
+                      回滚
+                    </Button>
+                  </div>
+                ),
+              },
+            ]}
+          />
         </div>
       )}
 
@@ -412,68 +352,33 @@ export const DiagnosticsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Mobile classifier cards */}
-          <div className="space-y-2.5 md:hidden">
-            {filteredDecisions.length === 0 ? (
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
-                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无匹配决策记录</div>
-              </TonalCard>
-            ) : (
-              filteredDecisions.map((d, i) => (
-                <TonalCard key={i} tone="low" className="w-full rounded-[24px]!">
-                  <div className="space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-md-on-surface">{String(d.tool ?? "—")}</span>
-                      <StatusBadge value={String(d.decision ?? "")} />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-md-on-surface-variant">
-                      <span>依据：{String(d.basis ?? "—")}</span>
-                      <span>{formatTime(String(d.time ?? ""))}</span>
-                    </div>
-                    {Boolean(d.reason) && (
-                      <div className="leading-relaxed text-md-on-surface-variant">{String(d.reason)}</div>
-                    )}
-                  </div>
-                </TonalCard>
-              ))
+          <ResponsiveTable
+            rows={filteredDecisions}
+            rowKey={(_, i) => i}
+            emptyText="暂无匹配决策记录"
+            renderCard={(d) => (
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-md-on-surface">{String(d.tool ?? "—")}</span>
+                  <StatusBadge value={String(d.decision ?? "")} />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-md-on-surface-variant">
+                  <span>依据：{String(d.basis ?? "—")}</span>
+                  <span>{formatTime(String(d.time ?? ""))}</span>
+                </div>
+                {Boolean(d.reason) && (
+                  <div className="leading-relaxed text-md-on-surface-variant">{String(d.reason)}</div>
+                )}
+              </div>
             )}
-          </div>
-
-          {/* Desktop classifier table */}
-          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="text-md-on-surface-variant">
-                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">时间</th>
-                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">工具</th>
-                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">决策</th>
-                    <th className="whitespace-nowrap px-3 py-2.5 font-medium">依据</th>
-                    <th className="px-3 py-2.5 font-medium">理由</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-md-outline-variant/30">
-                  {filteredDecisions.map((d, i) => (
-                    <tr key={i} className="transition-colors hover:bg-md-surface-container/70">
-                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
-                        {formatTime(String(d.time ?? ""))}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono font-semibold text-md-on-surface">
-                        {String(d.tool ?? "—")}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3">
-                        <StatusBadge value={String(d.decision ?? "")} />
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono text-md-on-surface-variant">
-                        {String(d.basis ?? "—")}
-                      </td>
-                      <td className="px-3 py-3 text-md-on-surface">{String(d.reason ?? "")}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </TonalCard>
+            columns={[
+              { header: "时间", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => formatTime(String(d.time ?? "")) },
+              { header: "工具", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (d) => String(d.tool ?? "—") },
+              { header: "决策", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap", render: (d) => <StatusBadge value={String(d.decision ?? "")} /> },
+              { header: "依据", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => String(d.basis ?? "—") },
+              { header: "理由", tdClassName: "text-md-on-surface", render: (d) => String(d.reason ?? "") },
+            ]}
+          />
           <div className="text-right text-[11px] text-md-on-surface-variant">仅展示最近 30 条决策记录</div>
         </div>
       )}
@@ -493,7 +398,7 @@ export const DiagnosticsPage: React.FC = () => {
             </Button>
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <TonalCard tone="low" className="w-full rounded-[24px]!">
+            <TonalCard tone="low" className="w-full">
               <div className="space-y-1">
                 {checks.length === 0 ? (
                   <div className="p-6 text-center text-xs text-md-on-surface-variant">暂无历史检查报告</div>
@@ -523,7 +428,7 @@ export const DiagnosticsPage: React.FC = () => {
                 onPageChange={setChecksPage}
               />
             </TonalCard>
-            <TonalCard tone="low" className="w-full rounded-[24px]! lg:col-span-2">
+            <TonalCard tone="low" className="w-full lg:col-span-2">
               {selectedCheck ? (
                 <div className="space-y-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
@@ -541,38 +446,36 @@ export const DiagnosticsPage: React.FC = () => {
                     />
                   </div>
 
-                  {/* Location check section */}
-                  <div className="rounded-2xl bg-md-surface-container p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-md-on-surface">位置检查</span>
+                  <CheckSection
+                    title="位置检查"
+                    badge={
                       <StatusBadge
                         value={selectedCheck.location.passed ? "completed" : "error"}
                         label={selectedCheck.location.passed ? "通过" : "失败"}
                       />
-                    </div>
+                    }
+                  >
                     {selectedCheck.location.message && (
                       <p className="mt-2 text-md-on-surface-variant">{selectedCheck.location.message}</p>
                     )}
                     {(selectedCheck.location.violations?.length ?? 0) > 0 && (
                       <ul className="mt-2 space-y-1 rounded-xl bg-md-error-container p-2.5 font-mono text-[11px] text-md-on-error-container">
                         {selectedCheck.location.violations.map((v, i) => (
-                          <li key={i} className="break-words">
-                            {v}
-                          </li>
+                          <li key={i} className="break-words">{v}</li>
                         ))}
                       </ul>
                     )}
-                  </div>
+                  </CheckSection>
 
-                  {/* Typecheck section */}
-                  <div className="rounded-2xl bg-md-surface-container p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-md-on-surface">类型检查</span>
+                  <CheckSection
+                    title="类型检查"
+                    badge={
                       <StatusBadge
                         value={!selectedCheck.typecheck.ran ? "idle" : selectedCheck.typecheck.passed ? "completed" : "error"}
                         label={!selectedCheck.typecheck.ran ? "未运行" : selectedCheck.typecheck.passed ? "通过" : "失败"}
                       />
-                    </div>
+                    }
+                  >
                     {selectedCheck.typecheck.ran &&
                       (selectedCheck.typecheck.errors?.length ?? 0) === 0 &&
                       selectedCheck.typecheck.passed && (
@@ -604,12 +507,11 @@ export const DiagnosticsPage: React.FC = () => {
                         {selectedCheck.typecheck.output}
                       </pre>
                     )}
-                  </div>
+                  </CheckSection>
 
-                  {/* Trial run section */}
-                  <div className="rounded-2xl bg-md-surface-container p-3.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-md-on-surface">试运行</span>
+                  <CheckSection
+                    title="试运行"
+                    badge={
                       <div className="flex items-center gap-1.5">
                         {selectedCheck.trial.timedOut && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2.5 py-0.5 text-[11px] font-medium text-md-on-warning-container">
@@ -621,7 +523,8 @@ export const DiagnosticsPage: React.FC = () => {
                           label={!selectedCheck.trial.ran ? "未运行" : selectedCheck.trial.passed ? "通过" : "失败"}
                         />
                       </div>
-                    </div>
+                    }
+                  >
                     {selectedCheck.trial.ran &&
                       selectedCheck.trial.passed &&
                       (selectedCheck.trial.extensionErrors?.length ?? 0) === 0 &&
@@ -650,9 +553,7 @@ export const DiagnosticsPage: React.FC = () => {
                         <div className="text-[11px] font-medium text-md-warning">警告</div>
                         <ul className="space-y-1 rounded-xl bg-md-warning-container/70 p-2.5 font-mono text-[11px] text-md-on-warning-container">
                           {selectedCheck.trial.warnings.map((w, i) => (
-                            <li key={i} className="break-words">
-                              {w}
-                            </li>
+                            <li key={i} className="break-words">{w}</li>
                           ))}
                         </ul>
                       </div>
@@ -665,7 +566,7 @@ export const DiagnosticsPage: React.FC = () => {
                         </pre>
                       </div>
                     )}
-                  </div>
+                  </CheckSection>
                 </div>
               ) : (
                 <div className="py-8 text-center text-xs text-md-on-surface-variant">选择检查报告查看详情</div>
@@ -677,7 +578,7 @@ export const DiagnosticsPage: React.FC = () => {
 
       {subTab === "admins" && (
         <div className="space-y-4">
-          <TonalCard tone="low" className="w-full rounded-[24px]!">
+          <TonalCard tone="low" className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
                 <Shield className="h-4 w-4 text-md-primary" /> IM 平台管理员
@@ -698,82 +599,64 @@ export const DiagnosticsPage: React.FC = () => {
             </div>
           )}
 
-          {/* Mobile admins cards */}
-          <div className="space-y-2.5 md:hidden">
-            {admins.map((a) => (
-              <TonalCard key={a.identity} tone="low" className="w-full rounded-[24px]!">
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="break-all font-mono font-semibold text-md-on-surface">{a.identity}</span>
-                    {!a.builtin && (
-                      <Button
-                        variant="tonal"
-                        size="xs"
-                        icon={iconHtml(Trash2, 13)}
-                        className="mtrl-danger-button"
-                        onClick={() => setRevokeAdmin(a.identity)}
-                      >
-                        撤销
-                      </Button>
-                    )}
-                  </div>
-                  <div className="text-md-on-surface-variant">显示名：{a.displayName || "—"}</div>
-                  <div className="break-all font-mono text-[11px] text-md-on-surface-variant">
-                    通知讨论串：{a.notifyThread || "—"}
-                  </div>
-                  <div className="font-mono text-[11px] text-md-on-surface-variant">
-                    添加时间：{a.builtin ? "内置" : formatTime(a.addedAt)}
-                  </div>
+          <ResponsiveTable
+            rows={admins}
+            rowKey={(a) => a.identity}
+            renderCard={(a) => (
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="break-all font-mono font-semibold text-md-on-surface">{a.identity}</span>
+                  {!a.builtin && (
+                    <Button
+                      variant="tonal"
+                      size="xs"
+                      icon={iconHtml(Trash2, 13)}
+                      className="mtrl-danger-button"
+                      onClick={() => setConfirmAction({ kind: "revokeAdmin", id: a.identity })}
+                    >
+                      撤销
+                    </Button>
+                  )}
                 </div>
-              </TonalCard>
-            ))}
-          </div>
-
-          {/* Desktop admins table */}
-          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="text-md-on-surface-variant">
-                  <th className="px-3 py-2.5 font-medium">身份</th>
-                  <th className="px-3 py-2.5 font-medium">显示名</th>
-                  <th className="px-3 py-2.5 font-medium">通知讨论串</th>
-                  <th className="px-3 py-2.5 font-medium">添加时间</th>
-                  <th className="px-3 py-2.5 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-md-outline-variant/30">
-                {admins.map((a) => (
-                  <tr key={a.identity} className="transition-colors hover:bg-md-surface-container/70">
-                    <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{a.identity}</td>
-                    <td className="px-3 py-3 text-md-on-surface">{a.displayName || "—"}</td>
-                    <td className="px-3 py-3 font-mono text-md-on-surface-variant">{a.notifyThread || "—"}</td>
-                    <td className="px-3 py-3 font-mono text-md-on-surface-variant">
-                      {a.builtin ? "内置" : formatTime(a.addedAt)}
-                    </td>
-                    <td className="px-3 py-3 text-right">
-                      {!a.builtin && (
-                        <Button
-                          variant="tonal"
-                          size="xs"
-                          icon={iconHtml(Trash2, 13)}
-                          className="mtrl-danger-button"
-                          onClick={() => setRevokeAdmin(a.identity)}
-                        >
-                          撤销
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </TonalCard>
+                <div className="text-md-on-surface-variant">显示名：{a.displayName || "—"}</div>
+                <div className="break-all font-mono text-[11px] text-md-on-surface-variant">
+                  通知讨论串：{a.notifyThread || "—"}
+                </div>
+                <div className="font-mono text-[11px] text-md-on-surface-variant">
+                  添加时间：{a.builtin ? "内置" : formatTime(a.addedAt)}
+                </div>
+              </div>
+            )}
+            columns={[
+              { header: "身份", tdClassName: "font-mono font-semibold text-md-on-surface", render: (a) => a.identity },
+              { header: "显示名", tdClassName: "text-md-on-surface", render: (a) => a.displayName || "—" },
+              { header: "通知讨论串", tdClassName: "font-mono text-md-on-surface-variant", render: (a) => a.notifyThread || "—" },
+              { header: "添加时间", tdClassName: "font-mono text-md-on-surface-variant", render: (a) => (a.builtin ? "内置" : formatTime(a.addedAt)) },
+              {
+                header: "操作",
+                thClassName: "text-right",
+                tdClassName: "text-right",
+                render: (a) =>
+                  !a.builtin && (
+                    <Button
+                      variant="tonal"
+                      size="xs"
+                      icon={iconHtml(Trash2, 13)}
+                      className="mtrl-danger-button"
+                      onClick={() => setConfirmAction({ kind: "revokeAdmin", id: a.identity })}
+                    >
+                      撤销
+                    </Button>
+                  ),
+              },
+            ]}
+          />
         </div>
       )}
 
       {subTab === "passkeys" && (
         <div className="space-y-4">
-          <TonalCard tone="low" className="w-full rounded-[24px]!">
+          <TonalCard tone="low" className="w-full">
             <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
               <Fingerprint className="h-4 w-4 text-md-primary" /> 已注册的 Passkey 设备（{passkeys.length}）
             </div>
@@ -782,82 +665,54 @@ export const DiagnosticsPage: React.FC = () => {
             </p>
           </TonalCard>
 
-          {/* Mobile passkeys cards */}
-          <div className="space-y-2.5 md:hidden">
-            {passkeys.length === 0 ? (
-              <TonalCard tone="low" className="w-full rounded-[24px]!">
-                <div className="py-6 text-center text-xs text-md-on-surface-variant">暂无已注册的 Passkey 设备</div>
-              </TonalCard>
-            ) : (
-              passkeys.map((pk) => (
-                <TonalCard key={pk.keyId} tone="low" className="w-full rounded-[24px]!">
-                  <div className="space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-md-on-surface">{pk.keyId}</span>
-                      <Button
-                        variant="tonal"
-                        size="xs"
-                        icon={iconHtml(Trash2, 13)}
-                        className="mtrl-danger-button"
-                        onClick={() => setRevokePasskeyId(pk.keyId)}
-                      >
-                        撤销
-                      </Button>
-                    </div>
-                    <div className="text-md-on-surface">{pk.name}</div>
-                    <div className="flex flex-wrap justify-between gap-1 font-mono text-[11px] text-md-on-surface-variant">
-                      <span>注册：{formatTime(pk.createdAt)}</span>
-                      <span>最近：{formatTime(pk.lastUsedAt)}</span>
-                    </div>
-                  </div>
-                </TonalCard>
-              ))
+          <ResponsiveTable
+            rows={passkeys}
+            rowKey={(pk) => pk.keyId}
+            emptyText="暂无已注册的 Passkey 设备"
+            renderCard={(pk) => (
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-md-on-surface">{pk.keyId}</span>
+                  <Button
+                    variant="tonal"
+                    size="xs"
+                    icon={iconHtml(Trash2, 13)}
+                    className="mtrl-danger-button"
+                    onClick={() => setConfirmAction({ kind: "revokePasskey", id: pk.keyId })}
+                  >
+                    撤销
+                  </Button>
+                </div>
+                <div className="text-md-on-surface">{pk.name}</div>
+                <div className="flex flex-wrap justify-between gap-1 font-mono text-[11px] text-md-on-surface-variant">
+                  <span>注册：{formatTime(pk.createdAt)}</span>
+                  <span>最近：{formatTime(pk.lastUsedAt)}</span>
+                </div>
+              </div>
             )}
-          </div>
-
-          {/* Desktop passkeys table */}
-          <TonalCard tone="low" className="hidden w-full rounded-[24px]! md:block">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="text-md-on-surface-variant">
-                  <th className="px-3 py-2.5 font-medium">标识</th>
-                  <th className="px-3 py-2.5 font-medium">设备名称</th>
-                  <th className="px-3 py-2.5 font-medium">注册时间</th>
-                  <th className="px-3 py-2.5 font-medium">最近使用</th>
-                  <th className="px-3 py-2.5 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-md-outline-variant/30">
-                {passkeys.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-3 py-8 text-center text-md-on-surface-variant">
-                      暂无已注册的 Passkey 设备
-                    </td>
-                  </tr>
-                ) : (
-                  passkeys.map((pk) => (
-                    <tr key={pk.keyId} className="transition-colors hover:bg-md-surface-container/70">
-                      <td className="px-3 py-3 font-mono font-semibold text-md-on-surface">{pk.keyId}</td>
-                      <td className="px-3 py-3 text-md-on-surface">{pk.name}</td>
-                      <td className="px-3 py-3 font-mono text-md-on-surface-variant">{formatTime(pk.createdAt)}</td>
-                      <td className="px-3 py-3 font-mono text-md-on-surface-variant">{formatTime(pk.lastUsedAt)}</td>
-                      <td className="px-3 py-3 text-right">
-                        <Button
-                          variant="tonal"
-                          size="xs"
-                          icon={iconHtml(Trash2, 13)}
-                          className="mtrl-danger-button"
-                          onClick={() => setRevokePasskeyId(pk.keyId)}
-                        >
-                          撤销
-                        </Button>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </TonalCard>
+            columns={[
+              { header: "标识", tdClassName: "font-mono font-semibold text-md-on-surface", render: (pk) => pk.keyId },
+              { header: "设备名称", tdClassName: "text-md-on-surface", render: (pk) => pk.name },
+              { header: "注册时间", tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.createdAt) },
+              { header: "最近使用", tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.lastUsedAt) },
+              {
+                header: "操作",
+                thClassName: "text-right",
+                tdClassName: "text-right",
+                render: (pk) => (
+                  <Button
+                    variant="tonal"
+                    size="xs"
+                    icon={iconHtml(Trash2, 13)}
+                    className="mtrl-danger-button"
+                    onClick={() => setConfirmAction({ kind: "revokePasskey", id: pk.keyId })}
+                  >
+                    撤销
+                  </Button>
+                ),
+              },
+            ]}
+          />
         </div>
       )}
 
@@ -908,46 +763,20 @@ export const DiagnosticsPage: React.FC = () => {
               <span>正在加载差异...</span>
             </div>
           )}
-          {!diffLoading && diffError && (
-            <div className="rounded-2xl bg-md-error-container px-4 py-3 text-xs text-md-on-error-container">
-              {diffError}
-            </div>
-          )}
+          {!diffLoading && diffError && <AlertBanner className="py-3">{diffError}</AlertBanner>}
           {!diffLoading && !diffError && diffData && <DiffViewer unified={diffData.unified} stat={diffData.stat} />}
         </div>
       </Dialog>
 
       <ConfirmModal
-        open={rollbackRef !== null}
-        title={`回滚至快照 ${rollbackRef}`}
-        description="将恢复工作区与配置到该快照状态并重启 Agent。"
-        confirmLabel="确认回滚"
+        open={confirmModalCopy !== null}
+        title={confirmModalCopy?.title ?? ""}
+        description={confirmModalCopy?.description ?? ""}
+        confirmLabel={confirmModalCopy?.confirmLabel ?? "确认"}
         danger
         busy={busy}
-        onConfirm={confirmRollback}
-        onCancel={() => setRollbackRef(null)}
-      />
-
-      <ConfirmModal
-        open={revokeAdmin !== null}
-        title={`撤销管理员 ${revokeAdmin}`}
-        description="撤销后该身份将失去 IM 管理命令权限。"
-        confirmLabel="确认撤销"
-        danger
-        busy={busy}
-        onConfirm={confirmRevokeAdmin}
-        onCancel={() => setRevokeAdmin(null)}
-      />
-
-      <ConfirmModal
-        open={revokePasskeyId !== null}
-        title={`撤销 Passkey ${revokePasskeyId}`}
-        description="撤销后该 Passkey 无法继续登录，关联的活跃会话将立即失效。"
-        confirmLabel="确认撤销"
-        danger
-        busy={busy}
-        onConfirm={confirmRevokePasskey}
-        onCancel={() => setRevokePasskeyId(null)}
+        onConfirm={runConfirm}
+        onCancel={() => setConfirmAction(null)}
       />
     </div>
   );

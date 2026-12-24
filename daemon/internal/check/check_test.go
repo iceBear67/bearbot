@@ -380,24 +380,8 @@ func requireTrialFailure(t *testing.T, rep *Report, stderrPart string) {
 	}
 }
 
-func TestTrialFactoryThrows(t *testing.T) {
-	f := newFixture(t)
-	f.requireBearbotIM(t)
-	f.ext(t, "throws.ts", "export default function (): void {\n  throw new Error(\"factory boom\");\n}\n")
-	rep := f.run(t)
-	requireTrialFailure(t, rep, "factory boom")
-	if rep.Trial.ExitCode == nil || *rep.Trial.ExitCode != 1 || rep.Trial.TimedOut {
-		t.Fatalf("trial = %+v", rep.Trial)
-	}
-	if !strings.Contains(rep.Trial.Stderr, "Failed to load extension") {
-		t.Fatalf("stderr = %s", rep.Trial.Stderr)
-	}
-}
-
-func TestTrialDuplicateTool(t *testing.T) {
-	f := newFixture(t)
-	f.requireBearbotIM(t)
-	tool := `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+func TestTrialFailures(t *testing.T) {
+	dupTool := `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 export default function (pi: ExtensionAPI) {
   pi.registerTool({
@@ -405,29 +389,42 @@ export default function (pi: ExtensionAPI) {
     label: "Dup",
     description: "dup",
     parameters: Type.Object({}),
-    async execute() {
-      return { content: [{ type: "text", text: "x" }], details: {} };
-    },
+    async execute() { return { content: [{ type: "text", text: "x" }], details: {} }; },
   });
 }
 `
-	f.ext(t, "tool-a.ts", tool)
-	f.ext(t, "tool-b.ts", tool)
-	rep := f.run(t)
-	requireTrialFailure(t, rep, "dup_tool")
-	if !strings.Contains(rep.Trial.Stderr, "conflicts") {
-		t.Fatalf("stderr = %s", rep.Trial.Stderr)
+	cases := []struct {
+		name     string
+		files    map[string]string
+		stderr   []string
+		wantExit int // >0 exact exit code, -1 non-zero
+	}{
+		{"factory throws", map[string]string{"throws.ts": "export default function (): void {\n  throw new Error(\"factory boom\");\n}\n"}, []string{"factory boom", "Failed to load extension"}, 1},
+		{"duplicate tool", map[string]string{"tool-a.ts": dupTool, "tool-b.ts": dupTool}, []string{"dup_tool", "conflicts"}, 0},
+		{"syntax error", map[string]string{"broken.js": "export default function (pi) {\n  const x = { a: };\n}\n"}, []string{"Failed to load extension", "broken.js"}, 0},
+		{"crash in window", map[string]string{"timer.ts": "export default function (): void {\n  setTimeout(() => { throw new Error(\"timer boom\"); }, 500);\n}\n"}, []string{"timer boom"}, -1},
 	}
-}
-
-func TestTrialSyntaxError(t *testing.T) {
-	f := newFixture(t)
-	f.requireBearbotIM(t)
-	f.ext(t, "broken.js", "export default function (pi) {\n  const x = { a: };\n}\n")
-	rep := f.run(t)
-	requireTrialFailure(t, rep, "Failed to load extension")
-	if !strings.Contains(rep.Trial.Stderr, "broken.js") {
-		t.Fatalf("stderr = %s", rep.Trial.Stderr)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.requireBearbotIM(t)
+			for name, content := range tc.files {
+				f.ext(t, name, content)
+			}
+			rep := f.run(t)
+			requireTrialFailure(t, rep, "")
+			for _, part := range tc.stderr {
+				if !strings.Contains(rep.Trial.Stderr, part) {
+					t.Fatalf("stderr lacks %q:\n%s", part, rep.Trial.Stderr)
+				}
+			}
+			if tc.wantExit > 0 && (rep.Trial.TimedOut || rep.Trial.ExitCode == nil || *rep.Trial.ExitCode != tc.wantExit) {
+				t.Fatalf("trial = %+v", rep.Trial)
+			}
+			if tc.wantExit < 0 && (rep.Trial.TimedOut || rep.Trial.ExitCode == nil || *rep.Trial.ExitCode == 0) {
+				t.Fatalf("trial = %+v", rep.Trial)
+			}
+		})
 	}
 }
 
@@ -449,52 +446,36 @@ export default function (pi: ExtensionAPI) {
 	}
 }
 
-func TestTrialCrashInWindow(t *testing.T) {
-	f := newFixture(t)
-	f.requireBearbotIM(t)
-	f.ext(t, "timer.ts", `export default function (): void {
-  setTimeout(() => {
-    throw new Error("timer boom");
-  }, 500);
-}
-`)
-	rep := f.run(t)
-	requireTrialFailure(t, rep, "timer boom")
-	if rep.Trial.TimedOut || rep.Trial.ExitCode == nil || *rep.Trial.ExitCode == 0 {
-		t.Fatalf("trial = %+v", rep.Trial)
-	}
-}
-
 func TestLocationSymlinkLoopAndENOTDIR(t *testing.T) {
-	t.Run("symlink-loop", func(t *testing.T) {
-		f := newFixture(t)
-		extPath := filepath.Join(f.env.Paths.AgentDir, "extensions")
-		if err := os.Symlink("extensions", extPath); err != nil {
-			t.Fatal(err)
-		}
-		loc, err := CheckLocation(f.env.Paths)
-		if err != nil {
-			t.Fatalf("CheckLocation 不应返回错误：%v", err)
-		}
-		if loc.Passed || len(loc.Violations) == 0 {
-			t.Fatalf("符号链接环应计入位置检查失败：%#v", loc)
-		}
-	})
-
-	t.Run("enotdir", func(t *testing.T) {
-		f := newFixture(t)
-		if err := os.RemoveAll(f.env.Paths.AgentDir); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(f.env.Paths.AgentDir, []byte("not-a-dir"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		loc, err := CheckLocation(f.env.Paths)
-		if err != nil {
-			t.Fatalf("CheckLocation 不应返回错误：%v", err)
-		}
-		if loc.Passed || len(loc.Violations) == 0 {
-			t.Fatalf("ENOTDIR 应计入位置检查失败：%#v", loc)
-		}
-	})
+	cases := []struct {
+		name  string
+		setup func(*testing.T, *fixture)
+	}{
+		{"symlink-loop", func(t *testing.T, f *fixture) {
+			if err := os.Symlink("extensions", filepath.Join(f.env.Paths.AgentDir, "extensions")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"enotdir", func(t *testing.T, f *fixture) {
+			if err := os.RemoveAll(f.env.Paths.AgentDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(f.env.Paths.AgentDir, []byte("not-a-dir"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(t, f)
+			loc, err := CheckLocation(f.env.Paths)
+			if err != nil {
+				t.Fatalf("CheckLocation 不应返回错误：%v", err)
+			}
+			if loc.Passed || len(loc.Violations) == 0 {
+				t.Fatalf("应计入位置检查失败：%#v", loc)
+			}
+		})
+	}
 }

@@ -4,7 +4,8 @@ import { TonalCard } from "./components/TonalCard";
 import { apiRequest, onUnauthorized } from "./api/client";
 import type { AuthConfig, AuthMe } from "./api/types";
 import { useWSStatus, useWSTopic, wsManager, type WSEvent } from "./api/ws";
-import { Layout, type PageId } from "./components/Layout";
+import { isPageId, Layout, type PageId } from "./components/Layout";
+import { errMsg } from "./hooks/errMsg";
 import { AuditLogsPage } from "./pages/AuditLogsPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { IncidentsPage } from "./pages/IncidentsPage";
@@ -16,21 +17,9 @@ import { SubagentsPage } from "./pages/SubagentsPage";
 import { ThreadsPage } from "./pages/ThreadsPage";
 import { WorkflowsPage } from "./pages/WorkflowsPage";
 
-const VALID_PAGES: PageId[] = [
-  "overview",
-  "threads",
-  "session",
-  "subagents",
-  "workflows",
-  "secrets",
-  "logs",
-  "incidents",
-  "diagnostics",
-];
-
 function pageFromLocation(): PageId {
-  const path = window.location.pathname.replace(/^\/ui\/?/, "").split("/")[0] as PageId;
-  return VALID_PAGES.includes(path) ? path : "overview";
+  const path = window.location.pathname.replace(/^\/ui\/?/, "").split("/")[0];
+  return isPageId(path) ? path : "overview";
 }
 
 export const App: React.FC = () => {
@@ -53,7 +42,7 @@ export const App: React.FC = () => {
       setMe(session);
       setBootErr(null);
     } catch (e) {
-      setBootErr(e instanceof Error ? e.message : String(e));
+      setBootErr(errMsg(e));
     }
   }, []);
 

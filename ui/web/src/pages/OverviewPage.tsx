@@ -27,10 +27,13 @@ import { Button, ButtonGroup, ButtonGroupItem, Datepicker, IconButton, LoadingIn
 import { apiRequest, formatBytes, formatDurationSec, formatMs, formatNumber, formatTime } from "../api/client";
 import type { DailyUsage, OverviewResponse, SysmonSample } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
+import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { Gauge } from "../components/Gauge";
 import { iconHtml } from "../components/iconHtml";
+import { ResponsiveTable } from "../components/ResponsiveTable";
 import { TonalCard } from "../components/TonalCard";
+import { errMsg } from "../hooks/errMsg";
 import { useTheme } from "../theme/ThemeProvider";
 import {
   describeRange,
@@ -46,6 +49,81 @@ import {
 } from "../utils/dateRange";
 
 type DatepickerHost = HTMLElement & { show?: () => void; close?: () => void };
+
+const LATENCY_PHASES: Array<[string, string]> = [
+  ["total", "总耗时"],
+  ["model", "模型"],
+  ["tool", "工具"],
+  ["send", "发送"],
+];
+
+const HERO_TONE = {
+  primary: {
+    colSpan: "md:col-span-6 xl:col-span-5",
+    accentBg: "bg-md-primary text-md-on-primary",
+    fg: "text-md-on-primary-container",
+    fgMuted: "text-md-on-primary-container/70",
+    topBadge: "font-mono tabular-nums",
+    valSize: "text-[4rem] sm:text-[4.75rem] md:text-[3.75rem] lg:text-[4.75rem] xl:text-[5.25rem]",
+    unitSize: "text-sm sm:text-base",
+  },
+  tertiary: {
+    colSpan: "md:col-span-6 xl:col-span-4",
+    accentBg: "bg-md-tertiary text-md-on-tertiary",
+    fg: "text-md-on-tertiary-container",
+    fgMuted: "text-md-on-tertiary-container/70",
+    topBadge: "",
+    valSize: "text-[3.5rem] sm:text-[4.25rem] md:text-[3.5rem] lg:text-[4.25rem] xl:text-[4.75rem]",
+    unitSize: "text-xs sm:text-sm",
+  },
+} as const;
+
+const TokenHeroCard: React.FC<{
+  tone: keyof typeof HERO_TONE;
+  icon: React.ReactNode;
+  title: string;
+  topBadge: string;
+  tokens: number;
+  costUsd: number;
+  countLabel: string;
+  extraChip?: string;
+}> = ({ tone, icon, title, topBadge, tokens, costUsd, countLabel, extraChip }) => {
+  const t = HERO_TONE[tone];
+  return (
+    <TonalCard
+      tone={tone}
+      padding="lg"
+      className={`flex min-h-[228px] flex-col justify-between overflow-hidden rounded-[28px]! ${t.colSpan}`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${t.accentBg}`}>{icon}</span>
+          <span className={`truncate text-sm font-semibold tracking-tight ${t.fg}`}>{title}</span>
+        </div>
+        <span className={`shrink-0 whitespace-nowrap rounded-full bg-md-surface/70 px-2.5 py-1 text-[11px] font-medium text-md-on-surface ${t.topBadge}`}>
+          {topBadge}
+        </span>
+      </div>
+      <div className="my-4 flex flex-1 flex-col justify-center">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+          <span className={`font-extrabold leading-[0.9] tracking-[-0.04em] tabular-nums ${t.fg} ${t.valSize}`}>
+            {formatNumber(tokens)}
+          </span>
+          <span className={`font-semibold uppercase tracking-wider ${t.fgMuted} ${t.unitSize}`}>tokens</span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className={`rounded-full px-3 py-1 font-mono font-semibold tabular-nums ${t.accentBg}`}>
+          ${costUsd.toFixed(4)}
+        </span>
+        <span className="rounded-full bg-md-surface/70 px-3 py-1 font-medium text-md-on-surface">{countLabel}</span>
+        {extraChip && (
+          <span className={`rounded-full bg-md-surface/55 px-3 py-1 font-mono tabular-nums ${t.fg}`}>{extraChip}</span>
+        )}
+      </div>
+    </TonalCard>
+  );
+};
 
 export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> = ({ onAgentState }) => {
   const { chartPalette } = useTheme();
@@ -83,7 +161,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
         if (res.agent?.state) onAgentState?.(res.agent.state);
       } catch (e) {
         if (seq !== reqSeqRef.current) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(errMsg(e));
       } finally {
         if (seq === reqSeqRef.current) {
           setLoading(false);
@@ -205,12 +283,12 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
   });
 
   const phaseMap = new Map((latencies?.phases ?? []).map((p) => [p.phase, p]));
-  const latencySummaryPills = [
-    { key: "total", label: "总耗时", p50: phaseMap.get("total")?.p50Ms ?? 0, p90: phaseMap.get("total")?.p90Ms ?? 0 },
-    { key: "model", label: "模型", p50: phaseMap.get("model")?.p50Ms ?? 0, p90: phaseMap.get("model")?.p90Ms ?? 0 },
-    { key: "tool", label: "工具", p50: phaseMap.get("tool")?.p50Ms ?? 0, p90: phaseMap.get("tool")?.p90Ms ?? 0 },
-    { key: "send", label: "发送", p50: phaseMap.get("send")?.p50Ms ?? 0, p90: phaseMap.get("send")?.p90Ms ?? 0 },
-  ];
+  const latencySummaryPills = LATENCY_PHASES.map(([key, label]) => ({
+    key,
+    label,
+    p50: phaseMap.get(key)?.p50Ms ?? 0,
+    p90: phaseMap.get(key)?.p90Ms ?? 0,
+  }));
 
   const selectedTotalTokens = selected?.totalTokens ?? 0;
   const cumulativeTotalTokens = total?.totalTokens ?? 0;
@@ -241,12 +319,16 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
   return (
     <div className="space-y-4 sm:space-y-5">
       {error && (
-        <div className="flex items-center justify-between gap-3 rounded-[24px] bg-md-error-container px-4 py-3 text-sm text-md-on-error-container">
-          <span className="min-w-0 break-words">{error}</span>
-          <Button variant="text" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void load()}>
-            重试
-          </Button>
-        </div>
+        <AlertBanner
+          className="rounded-[24px] py-3 text-sm"
+          action={
+            <Button variant="text" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void load()}>
+              重试
+            </Button>
+          }
+        >
+          <span className="break-words">{error}</span>
+        </AlertBanner>
       )}
 
       {/* Expressive Date & Range Control Strip */}
@@ -329,97 +411,27 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
 
       {/* Material 3 Expressive Bento Hero Grid */}
       <div className={`grid grid-cols-1 gap-4 transition-opacity md:grid-cols-12 ${refreshing ? "opacity-80" : "opacity-100"}`}>
-        {/* Hero 1: Selected Period Token & Cost (~2/3 giant colored display metric) */}
-        <TonalCard
+        <TokenHeroCard
           tone="primary"
-          padding="lg"
-          className="flex min-h-[228px] flex-col justify-between overflow-hidden rounded-[28px]! md:col-span-6 xl:col-span-5"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-primary text-md-on-primary">
-                <Coins className="h-4 w-4" />
-              </span>
-              <span className="truncate text-sm font-semibold tracking-tight text-md-on-primary-container">
-                {rangeCopy.heroTitle}
-              </span>
-            </div>
-            <span className="shrink-0 whitespace-nowrap rounded-full bg-md-surface/70 px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums text-md-on-surface">
-              {rangeCopy.shortLabel}
-            </span>
-          </div>
+          icon={<Coins className="h-4 w-4" />}
+          title={rangeCopy.heroTitle}
+          topBadge={rangeCopy.shortLabel}
+          tokens={selectedTotalTokens}
+          costUsd={selected?.costUsd ?? 0}
+          countLabel={`${selected?.messages ?? 0} 条助手消息`}
+          extraChip={selectedTotalTokens > 0 ? `缓存命中 ${cacheHitPct}%` : undefined}
+        />
 
-          <div className="my-4 flex flex-1 flex-col justify-center">
-            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-              <span className="text-[4rem] font-extrabold leading-[0.9] tracking-[-0.04em] tabular-nums text-md-on-primary-container sm:text-[4.75rem] md:text-[3.75rem] lg:text-[4.75rem] xl:text-[5.25rem]">
-                {formatNumber(selectedTotalTokens)}
-              </span>
-              <span className="text-sm font-semibold uppercase tracking-wider text-md-on-primary-container/70 sm:text-base">
-                tokens
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="rounded-full bg-md-primary px-3 py-1 font-mono font-semibold tabular-nums text-md-on-primary">
-              ${(selected?.costUsd ?? 0).toFixed(4)}
-            </span>
-            <span className="rounded-full bg-md-surface/70 px-3 py-1 font-medium text-md-on-surface">
-              {selected?.messages ?? 0} 条助手消息
-            </span>
-            {selectedTotalTokens > 0 && (
-              <span className="rounded-full bg-md-surface/55 px-3 py-1 font-mono tabular-nums text-md-on-primary-container">
-                缓存命中 {cacheHitPct}%
-              </span>
-            )}
-          </div>
-        </TonalCard>
-
-        {/* Hero 2: Cumulative Token & Cost (~2/3 giant colored display metric) */}
-        <TonalCard
+        <TokenHeroCard
           tone="tertiary"
-          padding="lg"
-          className="flex min-h-[228px] flex-col justify-between overflow-hidden rounded-[28px]! md:col-span-6 xl:col-span-4"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-md-tertiary text-md-on-tertiary">
-                <Layers className="h-4 w-4" />
-              </span>
-              <span className="truncate text-sm font-semibold tracking-tight text-md-on-tertiary-container">
-                累计 Token 与费用
-              </span>
-            </div>
-            <span className="shrink-0 whitespace-nowrap rounded-full bg-md-surface/70 px-2.5 py-1 text-[11px] font-medium text-md-on-surface">
-              近 90 天留存
-            </span>
-          </div>
-
-          <div className="my-4 flex flex-1 flex-col justify-center">
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-              <span className="text-[3.5rem] font-extrabold leading-[0.9] tracking-[-0.04em] tabular-nums text-md-on-tertiary-container sm:text-[4.25rem] md:text-[3.5rem] lg:text-[4.25rem] xl:text-[4.75rem]">
-                {formatNumber(cumulativeTotalTokens)}
-              </span>
-              <span className="text-xs font-semibold uppercase tracking-wider text-md-on-tertiary-container/70 sm:text-sm">
-                tokens
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="rounded-full bg-md-tertiary px-3 py-1 font-mono font-semibold tabular-nums text-md-on-tertiary">
-              ${(total?.costUsd ?? 0).toFixed(4)}
-            </span>
-            <span className="rounded-full bg-md-surface/70 px-3 py-1 font-medium text-md-on-surface">
-              共 {total?.messages ?? 0} 条
-            </span>
-            {cumulativeTotalTokens > 0 && (
-              <span className="rounded-full bg-md-surface/55 px-3 py-1 font-mono tabular-nums text-md-on-tertiary-container">
-                当前占 {periodSharePct}%
-              </span>
-            )}
-          </div>
-        </TonalCard>
+          icon={<Layers className="h-4 w-4" />}
+          title="累计 Token 与费用"
+          topBadge="近 90 天留存"
+          tokens={cumulativeTotalTokens}
+          costUsd={total?.costUsd ?? 0}
+          countLabel={`共 ${total?.messages ?? 0} 条`}
+          extraChip={cumulativeTotalTokens > 0 ? `当前占 ${periodSharePct}%` : undefined}
+        />
 
         {/* Side Expressive Stack: Threads + Active Model */}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-12 xl:col-span-3 xl:grid-cols-1">
@@ -542,43 +554,39 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   }}
                 />
                 <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
-                {metric === "tokens" && (
-                  <Bar dataKey="inputTokens" name="输入" stackId="a" fill={chartPalette.input} onClick={handleBarClick} className="cursor-pointer" />
-                )}
-                {metric === "tokens" && (
-                  <Bar dataKey="outputTokens" name="输出" stackId="a" fill={chartPalette.output} onClick={handleBarClick} className="cursor-pointer" />
-                )}
-                {metric === "tokens" && (
-                  <Bar dataKey="cacheReadTokens" name="缓存命中" stackId="a" fill={chartPalette.cacheRead} onClick={handleBarClick} className="cursor-pointer" />
-                )}
-                {metric === "tokens" && (
+                {metric === "tokens" ? (
+                  (
+                    [
+                      ["inputTokens", "输入", chartPalette.input],
+                      ["outputTokens", "输出", chartPalette.output],
+                      ["cacheReadTokens", "缓存命中", chartPalette.cacheRead],
+                      ["cacheWriteTokens", "缓存写入", chartPalette.cacheWrite, [6, 6, 0, 0]],
+                    ] as const
+                  ).map(([dataKey, name, fill, radius]) => (
+                    <Bar
+                      key={dataKey}
+                      dataKey={dataKey}
+                      name={name}
+                      stackId="a"
+                      fill={fill}
+                      radius={radius ? [...radius] : undefined}
+                      onClick={handleBarClick}
+                      className="cursor-pointer"
+                    />
+                  ))
+                ) : (
                   <Bar
-                    dataKey="cacheWriteTokens"
-                    name="缓存写入"
-                    stackId="a"
-                    fill={chartPalette.cacheWrite}
-                    radius={[6, 6, 0, 0]}
+                    dataKey={metric === "cost" ? "costUsd" : "messages"}
+                    name={metric === "cost" ? "费用 (USD)" : "消息数"}
+                    fill={metric === "cost" ? chartPalette.cost : chartPalette.messages}
+                    radius={[8, 8, 0, 0]}
                     onClick={handleBarClick}
                     className="cursor-pointer"
-                  />
-                )}
-                {metric === "cost" && (
-                  <Bar dataKey="costUsd" name="费用 (USD)" fill={chartPalette.cost} radius={[8, 8, 0, 0]} onClick={handleBarClick} className="cursor-pointer">
+                  >
                     {daily.map((d) => (
                       <Cell
                         key={d.date}
-                        fill={chartPalette.cost}
-                        fillOpacity={rangeCopy.isSingleDay && d.date !== range.end ? 0.45 : 1}
-                      />
-                    ))}
-                  </Bar>
-                )}
-                {metric === "messages" && (
-                  <Bar dataKey="messages" name="消息数" fill={chartPalette.messages} radius={[8, 8, 0, 0]} onClick={handleBarClick} className="cursor-pointer">
-                    {daily.map((d) => (
-                      <Cell
-                        key={d.date}
-                        fill={chartPalette.messages}
+                        fill={metric === "cost" ? chartPalette.cost : chartPalette.messages}
                         fillOpacity={rangeCopy.isSingleDay && d.date !== range.end ? 0.45 : 1}
                       />
                     ))}
@@ -706,10 +714,23 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                     formatter={(value: number) => formatMs(value)}
                   />
                   <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
-                  <Bar dataKey="modelMs" name="模型生成" stackId="turn" fill={chartPalette.input} />
-                  <Bar dataKey="toolMs" name="工具调用" stackId="turn" fill={chartPalette.output} />
-                  <Bar dataKey="sendMs" name="发送消息" stackId="turn" fill={chartPalette.cacheRead} />
-                  <Bar dataKey="otherMs" name="其他阶段" stackId="turn" fill={chartPalette.cacheWrite} radius={[6, 6, 0, 0]} />
+                  {(
+                    [
+                      ["modelMs", "模型生成", chartPalette.input],
+                      ["toolMs", "工具调用", chartPalette.output],
+                      ["sendMs", "发送消息", chartPalette.cacheRead],
+                      ["otherMs", "其他阶段", chartPalette.cacheWrite, [6, 6, 0, 0]],
+                    ] as const
+                  ).map(([dataKey, name, fill, radius]) => (
+                    <Bar
+                      key={dataKey}
+                      dataKey={dataKey}
+                      name={name}
+                      stackId="turn"
+                      fill={fill}
+                      radius={radius ? [...radius] : undefined}
+                    />
+                  ))}
                 </BarChart>
               </ResponsiveContainer>
             )}
@@ -750,13 +771,14 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             />
           </div>
 
-          {/* Mobile process cards */}
-          <div className="mt-4 space-y-2 md:hidden">
-            {(sys?.processes ?? []).map((p) => (
-              <div
-                key={p.name}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-md-surface-container px-3.5 py-2.5 text-xs"
-              >
+          <ResponsiveTable
+            rows={sys?.processes ?? []}
+            rowKey={(p) => p.name}
+            layout="inset"
+            tableRowClassName=""
+            tableBodyDivideClassName="divide-y divide-md-outline-variant/25"
+            renderCard={(p) => (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-md-surface-container px-3.5 py-2.5 text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-mono font-semibold text-md-on-surface">{p.name}</span>
                   <StatusBadge value={p.status} />
@@ -767,40 +789,15 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   <span>{p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—"}</span>
                 </div>
               </div>
-            ))}
-          </div>
-
-          {/* Desktop process table */}
-          <div className="mt-4 hidden overflow-x-auto rounded-2xl bg-md-surface-container px-4 py-2 md:block">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="text-md-on-surface-variant">
-                  <th className="py-2 font-medium">进程</th>
-                  <th className="py-2 font-medium">状态</th>
-                  <th className="py-2 font-medium">PID</th>
-                  <th className="py-2 font-medium">RSS 内存</th>
-                  <th className="py-2 font-medium">运行时长</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-md-outline-variant/25">
-                {(sys?.processes ?? []).map((p) => (
-                  <tr key={p.name}>
-                    <td className="py-2.5 font-mono font-medium text-md-on-surface">{p.name}</td>
-                    <td className="py-2.5">
-                      <StatusBadge value={p.status} />
-                    </td>
-                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">{p.pid ?? "—"}</td>
-                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">
-                      {p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—"}
-                    </td>
-                    <td className="py-2.5 font-mono tabular-nums text-md-on-surface-variant">
-                      {p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+            )}
+            columns={[
+              { header: "进程", tdClassName: "font-mono font-medium text-md-on-surface", render: (p) => p.name },
+              { header: "状态", render: (p) => <StatusBadge value={p.status} /> },
+              { header: "PID", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => p.pid ?? "—" },
+              { header: "RSS 内存", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—") },
+              { header: "运行时长", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—") },
+            ]}
+          />
         </TonalCard>
       </div>
 

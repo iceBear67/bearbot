@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult, ToolInfo } from "@earendil-works/pi-coding-agent";
+import { useEventRuntime } from "./runtime-utils.ts";
 
 /** 进程内 classifier 运行时服务发现事件名（供预装扩展跨 jiti 实例连接 bearbot-im 的 classifier）。 */
 export const BEARBOT_CLASSIFIER_CONNECT_EVENT = "bearbot-classifier:connect";
@@ -60,33 +61,11 @@ export interface ClassifierConnectRequest {
   resolve(api: ClassifierRuntimeApi): void;
 }
 
-export function useClassifierRuntime(
+export const useClassifierRuntime = (
   pi: ExtensionAPI,
   options: { name: string },
-): { getRuntime(): ClassifierRuntimeApi | null } {
-  if (typeof options?.name !== "string" || options.name.trim() === "") {
-    throw new Error("useClassifierRuntime 需要非空的 name");
-  }
-  const name = options.name;
-  let api: ClassifierRuntimeApi | undefined;
-
-  pi.on("session_start", () => {
-    if (api) return;
-    let answered: ClassifierRuntimeApi | undefined;
-    const request: ClassifierConnectRequest = {
-      apiVersion: 1,
-      name,
-      resolve: (value: ClassifierRuntimeApi) => {
-        if (answered === undefined) answered = value;
-      },
-    };
-    pi.events.emit(BEARBOT_CLASSIFIER_CONNECT_EVENT, request);
-    if (answered) api = answered;
+): { getRuntime(): ClassifierRuntimeApi | null } =>
+  useEventRuntime<ClassifierRuntimeApi>(pi, BEARBOT_CLASSIFIER_CONNECT_EVENT, {
+    name: options?.name,
+    helperName: "useClassifierRuntime",
   });
-
-  return {
-    getRuntime(): ClassifierRuntimeApi | null {
-      return api ?? null;
-    },
-  };
-}

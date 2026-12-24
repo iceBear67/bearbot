@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import { AlertTriangle, Ban, Bot, Check, Clock, Coins, Copy, Timer, Zap } from "lucide-react";
 import { formatMs, formatNumber, formatTime } from "../../api/client";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { MarkdownContent } from "./MarkdownContent";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallCard } from "./ToolCallCard";
@@ -28,35 +29,21 @@ function buildTtftTooltip(speed: AssistantSpeedSummary): string {
 
 function buildTpsTooltip(speed: AssistantSpeedSummary): string {
   const timedCalls = speed.calls.filter((c) => c.tps !== undefined && c.durationMs !== undefined);
-  const lines: string[] = [];
-  if (speed.tpsKind === "decode" && speed.decodeMs !== undefined && speed.overallTps !== undefined) {
-    if (timedCalls.length > 1) {
-      lines.push(
-        `${timedCalls.length} 次请求平均解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs)} 解码）· 整体 ${formatTps(speed.overallTps)}`,
-      );
-    } else {
-      lines.push(
-        `解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs)} 解码）· 整体 ${formatTps(speed.overallTps)}（含首字延迟 ${formatMs(speed.ttftMs!)}，总耗时 ${formatMs(speed.durationMs)}）`,
-      );
-    }
-  } else if (timedCalls.length > 1) {
-    lines.push(
-      `${timedCalls.length} 次请求整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`,
-    );
-  } else {
-    lines.push(
-      `整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`,
-    );
-  }
-  if (timedCalls.length > 1) {
-    timedCalls.forEach((c, idx) => {
-      const durText =
-        c.tpsKind === "decode" && c.decodeMs !== undefined ? `${formatMs(c.decodeMs)} 解码` : formatMs(c.durationMs!);
+  const multi = timedCalls.length > 1;
+  const prefix = multi ? `${timedCalls.length} 次请求` : "";
+  const isDecode = speed.tpsKind === "decode" && speed.decodeMs !== undefined && speed.overallTps !== undefined;
+  const head = isDecode
+    ? `${prefix}${multi ? "平均" : ""}解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs!)} 解码）· 整体 ${formatTps(speed.overallTps!)}${multi ? "" : `（含首字延迟 ${formatMs(speed.ttftMs!)}，总耗时 ${formatMs(speed.durationMs)}）`}`
+    : `${prefix}整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`;
+  if (!multi) return head;
+  return [
+    head,
+    ...timedCalls.map((c, idx) => {
+      const durText = c.tpsKind === "decode" && c.decodeMs !== undefined ? `${formatMs(c.decodeMs)} 解码` : formatMs(c.durationMs!);
       const ttftText = c.ttftMs !== undefined ? `，TTFT ${formatMs(c.ttftMs)}` : "";
-      lines.push(`#${idx + 1}：${formatTps(c.tps!)}（${formatNumber(c.outputTokens)} tok / ${durText}${ttftText}）`);
-    });
-  }
-  return lines.join("\n");
+      return `#${idx + 1}：${formatTps(c.tps!)}（${formatNumber(c.outputTokens)} tok / ${durText}${ttftText}）`;
+    }),
+  ].join("\n");
 }
 
 interface AssistantMessageViewProps {
@@ -74,7 +61,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
   streamingPhase,
   onPreviewImage,
 }) => {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1600);
 
   const plainResponseText = useMemo(
     () =>
@@ -84,17 +71,6 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
         .join("\n\n"),
     [item.steps],
   );
-
-  const handleCopy = async () => {
-    if (!plainResponseText) return;
-    try {
-      await navigator.clipboard.writeText(plainResponseText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
-  };
 
   const modelLabel = item.provider && item.model ? `${item.provider}/${item.model}` : item.model || "";
   const isWaitingForFirstToken = streaming && item.steps.length === 0;
@@ -172,7 +148,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
             {plainResponseText && (
               <button
                 type="button"
-                onClick={() => void handleCopy()}
+                onClick={() => void copy(plainResponseText)}
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
               >
                 {copied ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3" />}

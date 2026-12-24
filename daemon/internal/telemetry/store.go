@@ -5,14 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
-	"os"
 	"slices"
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-	_ "modernc.org/sqlite"
+	"bearbot/daemon/internal/sqliteutil"
 )
 
 const (
@@ -22,6 +19,12 @@ const (
 	maxQueryDays      = 366
 	latencySampleSize = 200
 	recentTurnsLimit  = 20
+
+	usageSumCols = `COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+		COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)`
+	turnMetricCols = `id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms,
+		queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status`
 )
 
 var ErrInvalidDateRange = errors.New("日期区间无效")
@@ -112,33 +115,14 @@ type Store struct {
 }
 
 func OpenStore(path string, rootless bool) (*Store, error) {
-	if path == "" {
-		return nil, errors.New("遥测数据库路径为空")
-	}
-	if err := ensurePrivateFile(path, rootless); err != nil {
+	db, err := sqliteutil.Open(path, sqliteutil.Options{
+		Rootless:    rootless,
+		Synchronous: "NORMAL",
+		Label:       "遥测数据库",
+	}, initSchema)
+	if err != nil {
 		return nil, err
 	}
-	params := url.Values{}
-	params.Add("_pragma", "journal_mode(WAL)")
-	params.Add("_pragma", "synchronous(NORMAL)")
-	params.Add("_pragma", "busy_timeout(5000)")
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: params.Encode()}).String()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("打开遥测数据库 %s 失败：%w", path, err)
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("连接遥测数据库 %s 失败：%w", path, err)
-	}
-	if err := initSchema(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("初始化遥测数据库表结构失败：%w", err)
-	}
-	_ = hardenCompanions(path, rootless)
-
 	s := &Store{
 		db:       db,
 		path:     path,
@@ -149,60 +133,6 @@ func OpenStore(path string, rootless bool) (*Store, error) {
 	_ = s.Cleanup(time.Now())
 	go s.cleanupLoop()
 	return s, nil
-}
-
-func ensurePrivateFile(path string, rootless bool) error {
-	info, err := os.Lstat(path)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s 不是普通文件", path)
-		}
-		if err := os.Chmod(path, 0o600); err != nil {
-			return fmt.Errorf("修改 %s 权限失败：%w", path, err)
-		}
-		if !rootless && os.Geteuid() == 0 {
-			if err := os.Chown(path, 0, 0); err != nil {
-				return fmt.Errorf("修改 %s 属主失败：%w", path, err)
-			}
-		}
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("检查 %s 失败：%w", path, err)
-	}
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return fmt.Errorf("创建 %s 失败：%w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return err
-	}
-	if !rootless && os.Geteuid() == 0 {
-		if err := f.Chown(0, 0); err != nil {
-			f.Close()
-			return err
-		}
-	}
-	return f.Close()
-}
-
-func hardenCompanions(path string, rootless bool) error {
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		info, err := os.Lstat(p)
-		if err != nil {
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		_ = os.Chmod(p, 0o600)
-		if !rootless && os.Geteuid() == 0 {
-			_ = os.Chown(p, 0, 0)
-		}
-	}
-	return nil
 }
 
 func initSchema(db *sql.DB) error {
@@ -243,17 +173,14 @@ func initSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_turn_metrics_ts ON turn_metrics(ts)`,
 		`CREATE INDEX IF NOT EXISTS idx_turn_metrics_thread ON turn_metrics(thread_id, ts)`,
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, stmt := range stmts {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
+	return sqliteutil.WithTx(db, func(tx *sql.Tx) error {
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 func (s *Store) cleanupLoop() {
@@ -283,7 +210,7 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.db.Close()
-	_ = hardenCompanions(s.path, s.rootless)
+	_ = sqliteutil.HardenCompanions(s.path, s.rootless)
 	return err
 }
 
@@ -340,11 +267,10 @@ func (s *Store) Cleanup(now time.Time) error {
 	if s.closed {
 		return nil
 	}
-	if _, err := s.db.Exec(`DELETE FROM usage_events WHERE ts < ?`, cutoff); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(`DELETE FROM turn_metrics WHERE ts < ?`, cutoff); err != nil {
-		return err
+	for _, table := range []string{"usage_events", "turn_metrics"} {
+		if _, err := s.db.Exec(`DELETE FROM `+table+` WHERE ts < ?`, cutoff); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -396,6 +322,46 @@ func resolveDateRange(now time.Time, startStr, endStr string) (startTime, endTim
 	return startTime, endTime, DateRange{Start: startStr, End: endStr, Days: days}, true, nil
 }
 
+func (s *Store) queryUsageTotalsLocked(where string, args ...any) (UsageTotals, error) {
+	q := `SELECT ` + usageSumCols + ` FROM usage_events`
+	if where != "" {
+		q += ` WHERE ` + where
+	}
+	var t UsageTotals
+	err := s.db.QueryRow(q, args...).Scan(
+		&t.InputTokens, &t.OutputTokens,
+		&t.CacheReadTokens, &t.CacheWriteTokens,
+		&t.TotalTokens, &t.CostUSD, &t.Messages,
+	)
+	return t, err
+}
+
+func (s *Store) queryTurnMetricsLocked(where, orderBy string, args ...any) ([]TurnMetric, error) {
+	q := `SELECT ` + turnMetricCols + ` FROM turn_metrics`
+	if where != "" {
+		q += ` WHERE ` + where
+	}
+	q += ` ORDER BY ` + orderBy + ` LIMIT ?`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TurnMetric{}
+	for rows.Next() {
+		var m TurnMetric
+		if err := rows.Scan(
+			&m.ID, &m.TS, &m.ThreadID, &m.ChannelID,
+			&m.TotalMs, &m.ModelMs, &m.ToolMs, &m.QueueWaitMs, &m.ClassifierMs, &m.SettleMs, &m.SendMs,
+			&m.ToolCalls, &m.Status,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) Summary(now time.Time) (*Summary, error) {
 	return s.SummaryRange(now, "", "")
 }
@@ -413,70 +379,30 @@ func (s *Store) SummaryRange(now time.Time, startStr, endStr string) (*Summary, 
 	}
 	todayStr := now.Local().Format("2006-01-02")
 
-	var out Summary
-	out.Range = dr
-	if err := s.db.QueryRow(
-		`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-		        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
-		 FROM usage_events`,
-	).Scan(
-		&out.Total.InputTokens, &out.Total.OutputTokens,
-		&out.Total.CacheReadTokens, &out.Total.CacheWriteTokens,
-		&out.Total.TotalTokens, &out.Total.CostUSD, &out.Total.Messages,
-	); err != nil {
+	out := Summary{Range: dr}
+	if out.Total, err = s.queryUsageTotalsLocked(""); err != nil {
 		return nil, err
 	}
-
-	if err := s.db.QueryRow(
-		`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-		        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
-		 FROM usage_events WHERE date_local = ?`, todayStr,
-	).Scan(
-		&out.Today.InputTokens, &out.Today.OutputTokens,
-		&out.Today.CacheReadTokens, &out.Today.CacheWriteTokens,
-		&out.Today.TotalTokens, &out.Today.CostUSD, &out.Today.Messages,
-	); err != nil {
+	if out.Today, err = s.queryUsageTotalsLocked("date_local = ?", todayStr); err != nil {
 		return nil, err
 	}
-
 	if dr.Start == todayStr && dr.End == todayStr {
 		out.Selected = out.Today
-	} else {
-		if err := s.db.QueryRow(
-			`SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-			        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-			        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
-			 FROM usage_events WHERE date_local >= ? AND date_local <= ?`, dr.Start, dr.End,
-		).Scan(
-			&out.Selected.InputTokens, &out.Selected.OutputTokens,
-			&out.Selected.CacheReadTokens, &out.Selected.CacheWriteTokens,
-			&out.Selected.TotalTokens, &out.Selected.CostUSD, &out.Selected.Messages,
-		); err != nil {
-			return nil, err
-		}
+	} else if out.Selected, err = s.queryUsageTotalsLocked("date_local >= ? AND date_local <= ?", dr.Start, dr.End); err != nil {
+		return nil, err
 	}
 
-	windowStart := startTime
-	windowDays := dr.Days
+	windowStart, windowDays := startTime, dr.Days
 	if dr.Days == 1 {
 		windowStart = endTime.AddDate(0, 0, -(dailyWindowDays - 1))
 		windowDays = dailyWindowDays
 	}
-	windowStartStr := windowStart.Format("2006-01-02")
-	windowEndStr := endTime.Format("2006-01-02")
-
 	byDate := make(map[string]UsageTotals, windowDays)
 	rows, err := s.db.Query(
-		`SELECT date_local,
-		        COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-		        COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*)
-		 FROM usage_events
+		`SELECT date_local, `+usageSumCols+` FROM usage_events
 		 WHERE date_local >= ? AND date_local <= ?
-		 GROUP BY date_local
-		 ORDER BY date_local ASC`, windowStartStr, windowEndStr,
+		 GROUP BY date_local ORDER BY date_local ASC`,
+		windowStart.Format("2006-01-02"), endTime.Format("2006-01-02"),
 	)
 	if err != nil {
 		return nil, err
@@ -490,11 +416,11 @@ func (s *Store) SummaryRange(now time.Time, startStr, endStr string) (*Summary, 
 		}
 		byDate[d] = t
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
 		return nil, err
 	}
-	rows.Close()
 
 	out.Daily = make([]DailyUsage, 0, windowDays)
 	for i := 0; i < windowDays; i++ {
@@ -502,85 +428,52 @@ func (s *Store) SummaryRange(now time.Time, startStr, endStr string) (*Summary, 
 		out.Daily = append(out.Daily, DailyUsage{Date: d, UsageTotals: byDate[d]})
 	}
 
-	var startMs, endMs *int64
+	var turns []TurnMetric
 	if explicit {
-		sMs := startTime.UnixMilli()
-		eMs := endTime.AddDate(0, 0, 1).UnixMilli()
-		startMs = &sMs
-		endMs = &eMs
+		turns, err = s.queryTurnMetricsLocked("ts >= ? AND ts < ?", "ts DESC, id DESC",
+			startTime.UnixMilli(), endTime.AddDate(0, 0, 1).UnixMilli(), latencySampleSize)
+	} else {
+		turns, err = s.queryTurnMetricsLocked("", "ts DESC, id DESC", latencySampleSize)
 	}
-	lat, recentTurns, err := s.queryLatenciesLocked(startMs, endMs)
 	if err != nil {
 		return nil, err
 	}
-	out.Latencies = lat
-	out.RecentTurns = recentTurns
+	out.Latencies, out.RecentTurns = summarizeTurns(turns)
 	return &out, nil
 }
 
-func (s *Store) queryLatenciesLocked(startMs, endMs *int64) (LatencySummary, []TurnMetric, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if startMs != nil && endMs != nil {
-		rows, err = s.db.Query(
-			`SELECT id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status
-			 FROM turn_metrics
-			 WHERE ts >= ? AND ts < ?
-			 ORDER BY ts DESC, id DESC
-			 LIMIT ?`, *startMs, *endMs, latencySampleSize,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status
-			 FROM turn_metrics
-			 ORDER BY ts DESC, id DESC
-			 LIMIT ?`, latencySampleSize,
-		)
+func summarizeTurns(turns []TurnMetric) (LatencySummary, []TurnMetric) {
+	phaseSpecs := []struct {
+		phase, label string
+		get          func(TurnMetric) int64
+	}{
+		{"total", "总耗时", func(m TurnMetric) int64 { return m.TotalMs }},
+		{"model", "模型生成", func(m TurnMetric) int64 { return m.ModelMs }},
+		{"tool", "工具调用", func(m TurnMetric) int64 { return m.ToolMs }},
+		{"queueWait", "排队等待", func(m TurnMetric) int64 { return m.QueueWaitMs }},
+		{"classifier", "准入判断", func(m TurnMetric) int64 { return m.ClassifierMs }},
+		{"settle", "收尾处理", func(m TurnMetric) int64 { return m.SettleMs }},
+		{"send", "发送消息", func(m TurnMetric) int64 { return m.SendMs }},
 	}
-	if err != nil {
-		return LatencySummary{}, nil, err
-	}
-	defer rows.Close()
-	var total, model, tool, queueWait, classifier, settle, send []int64
-	recent := make([]TurnMetric, 0, recentTurnsLimit)
-	for rows.Next() {
-		var m TurnMetric
-		if err := rows.Scan(
-			&m.ID, &m.TS, &m.ThreadID, &m.ChannelID,
-			&m.TotalMs, &m.ModelMs, &m.ToolMs, &m.QueueWaitMs, &m.ClassifierMs, &m.SettleMs, &m.SendMs,
-			&m.ToolCalls, &m.Status,
-		); err != nil {
-			return LatencySummary{}, nil, err
+	phases := make([]PhaseLatency, len(phaseSpecs))
+	vals := make([]int64, len(turns))
+	for i, sp := range phaseSpecs {
+		for j, m := range turns {
+			vals[j] = sp.get(m)
 		}
-		total = append(total, m.TotalMs)
-		model = append(model, m.ModelMs)
-		tool = append(tool, m.ToolMs)
-		queueWait = append(queueWait, m.QueueWaitMs)
-		classifier = append(classifier, m.ClassifierMs)
-		settle = append(settle, m.SettleMs)
-		send = append(send, m.SendMs)
-		if len(recent) < recentTurnsLimit {
-			recent = append(recent, m)
+		phases[i] = PhaseLatency{
+			Phase: sp.phase,
+			Label: sp.label,
+			P50Ms: percentile(vals, 50),
+			P90Ms: percentile(vals, 90),
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return LatencySummary{}, nil, err
+	recentN := min(len(turns), recentTurnsLimit)
+	recent := make([]TurnMetric, recentN)
+	for i := 0; i < recentN; i++ {
+		recent[recentN-1-i] = turns[i]
 	}
-	slices.Reverse(recent)
-	return LatencySummary{
-		SampleCount: len(total),
-		Phases: []PhaseLatency{
-			{Phase: "total", Label: "总耗时", P50Ms: percentile(total, 50), P90Ms: percentile(total, 90)},
-			{Phase: "model", Label: "模型生成", P50Ms: percentile(model, 50), P90Ms: percentile(model, 90)},
-			{Phase: "tool", Label: "工具调用", P50Ms: percentile(tool, 50), P90Ms: percentile(tool, 90)},
-			{Phase: "queueWait", Label: "排队等待", P50Ms: percentile(queueWait, 50), P90Ms: percentile(queueWait, 90)},
-			{Phase: "classifier", Label: "准入判断", P50Ms: percentile(classifier, 50), P90Ms: percentile(classifier, 90)},
-			{Phase: "settle", Label: "收尾处理", P50Ms: percentile(settle, 50), P90Ms: percentile(settle, 90)},
-			{Phase: "send", Label: "发送消息", P50Ms: percentile(send, 50), P90Ms: percentile(send, 90)},
-		},
-	}, recent, nil
+	return LatencySummary{SampleCount: len(turns), Phases: phases}, recent
 }
 
 func percentile(vals []int64, p int) int64 {
@@ -589,60 +482,24 @@ func percentile(vals []int64, p int) int64 {
 	}
 	cp := slices.Clone(vals)
 	slices.Sort(cp)
-	rank := int(math.Ceil(float64(p)/100.0*float64(len(cp)))) - 1
-	if rank < 0 {
-		rank = 0
-	}
-	if rank >= len(cp) {
-		rank = len(cp) - 1
-	}
+	rank := max(0, min(len(cp)-1, int(math.Ceil(float64(p)/100.0*float64(len(cp))))-1))
 	return cp[rank]
-}
-
-type ThreadMetric struct {
-	TS          int64   `json:"ts"`
-	TotalMs     int64   `json:"totalMs"`
-	ModelMs     int64   `json:"modelMs"`
-	ToolMs      int64   `json:"toolMs"`
-	ToolCalls   int64   `json:"toolCalls"`
-	Status      string  `json:"status"`
-	TotalTokens int64   `json:"totalTokens"`
-	CostUSD     float64 `json:"costUsd"`
 }
 
 func (s *Store) ThreadMetrics(threadID string, limit int) ([]TurnMetric, []UsageEvent, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 500 {
-		limit = 500
-	}
+	limit = min(limit, 500)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, nil, errors.New("遥测数据库已关闭")
 	}
-	tRows, err := s.db.Query(
-		`SELECT id, ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status
-		 FROM turn_metrics WHERE thread_id = ? ORDER BY ts DESC LIMIT ?`, threadID, limit,
-	)
+	turns, err := s.queryTurnMetricsLocked("thread_id = ?", "ts DESC", threadID, limit)
 	if err != nil {
 		return nil, nil, err
 	}
-	turns := []TurnMetric{}
-	for tRows.Next() {
-		var m TurnMetric
-		if err := tRows.Scan(&m.ID, &m.TS, &m.ThreadID, &m.ChannelID, &m.TotalMs, &m.ModelMs, &m.ToolMs, &m.QueueWaitMs, &m.ClassifierMs, &m.SettleMs, &m.SendMs, &m.ToolCalls, &m.Status); err != nil {
-			tRows.Close()
-			return nil, nil, err
-		}
-		turns = append(turns, m)
-	}
-	tRows.Close()
-	if err := tRows.Err(); err != nil {
-		return nil, nil, err
-	}
-
 	uRows, err := s.db.Query(
 		`SELECT id, ts, date_local, provider, model, thinking_level, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, thread_id
 		 FROM usage_events WHERE thread_id = ? ORDER BY ts DESC LIMIT ?`, threadID, limit,
@@ -650,18 +507,14 @@ func (s *Store) ThreadMetrics(threadID string, limit int) ([]TurnMetric, []Usage
 	if err != nil {
 		return nil, nil, err
 	}
+	defer uRows.Close()
 	usages := []UsageEvent{}
 	for uRows.Next() {
 		var u UsageEvent
 		if err := uRows.Scan(&u.ID, &u.TS, &u.DateLocal, &u.Provider, &u.Model, &u.ThinkingLevel, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens, &u.TotalTokens, &u.CostUSD, &u.ThreadID); err != nil {
-			uRows.Close()
 			return nil, nil, err
 		}
 		usages = append(usages, u)
 	}
-	uRows.Close()
-	if err := uRows.Err(); err != nil {
-		return nil, nil, err
-	}
-	return turns, usages, nil
+	return turns, usages, uRows.Err()
 }

@@ -1,5 +1,4 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +11,14 @@ import {
   type WorkflowSubmitRequest,
   type WorkflowSubmitResult,
 } from "../../sdk/index.ts";
+import {
+  createDiagnosticThrottle,
+  errorDetail,
+  errorMessage,
+  parsePositiveInt,
+  resolveNotificationOrigin,
+  toolResult,
+} from "../shared/runtime-utils.ts";
 import { useSubagentRuntime, type SubagentRuntimeContext } from "../shared/subagent-bridge.ts";
 import { isSubagentSessionId } from "../shared/subagent-session.ts";
 import {
@@ -20,16 +27,15 @@ import {
   formatWorkflowCompletionPrompt,
   formatWorkflowTimeout,
   HARD_MAX_SUBAGENTS,
-  parsePositiveInt,
   resolveWorkflowTimeoutMs,
   WORKFLOW_NOTIFY_ORIGIN_ENV,
   WorkflowRun,
   type WorkflowCompletion,
 } from "./src/engine.ts";
-import type { WorkflowRole } from "./src/store.ts";
 import { WorkflowReporter } from "./src/report.ts";
 import { validateWorkflowScript } from "./src/sandbox.ts";
 import {
+  formatPhaseSubagentLine,
   isResumableWorkflowStatus,
   listWorkflowRecords,
   readWorkflowRecord,
@@ -39,6 +45,7 @@ import {
   workflowStoreDir,
   writeWorkflowRecord,
   type WorkflowRecord,
+  type WorkflowRole,
 } from "./src/store.ts";
 
 const EXTENSION_NAME = "bearbot-workflow";
@@ -61,31 +68,8 @@ const toSubmitResult = (c: WorkflowCompletion): WorkflowSubmitResult => ({
   totalTokens: c.totalTokens,
 });
 
-const resolveMaxWorkflows = (): number => {
-  const parsed = parsePositiveInt(process.env[MAX_WORKFLOWS_ENV]);
-  if (parsed === null) return DEFAULT_MAX_WORKFLOWS;
-  return Math.min(parsed, HARD_MAX_WORKFLOWS);
-};
-
-const resolveNotifyOrigin = (
-  runOrigin?: string | null,
-  turnOrigin?: string | null,
-  envValue: string | undefined = process.env[WORKFLOW_NOTIFY_ORIGIN_ENV],
-): string => {
-  for (const candidate of [runOrigin, turnOrigin, envValue]) {
-    if (typeof candidate === "string") {
-      const trimmed = candidate.trim();
-      if (trimmed !== "") return trimmed;
-    }
-  }
-  return "";
-};
-
-const toolResult = (text: string, details: unknown = undefined) => {
-  const t = truncateHead(text, { maxBytes: DEFAULT_MAX_BYTES, maxLines: DEFAULT_MAX_LINES });
-  const content = t.truncated ? `${t.content}\n…（输出已截断）` : t.content;
-  return { content: [{ type: "text" as const, text: content }], details };
-};
+const resolveMaxWorkflows = (): number =>
+  Math.min(parsePositiveInt(process.env[MAX_WORKFLOWS_ENV]) ?? DEFAULT_MAX_WORKFLOWS, HARD_MAX_WORKFLOWS);
 
 const formatWorkflowLine = (rec: WorkflowRecord): string => {
   const completedPhases = rec.phases.filter((p) => p.status === "completed").length;
@@ -107,31 +91,24 @@ const formatWorkflowDetail = (rec: WorkflowRecord): string => {
     `工作目录：${rec.cwd || "—"}`,
     `统计：${rec.phases.length} 个阶段，${rec.subagentCount}/${rec.maxSubagents} 次子代理，${rec.turns} 轮，${rec.toolCalls} 次工具调用，${rec.totalTokens} tokens`,
     `超时：${formatWorkflowTimeout(rec.timeoutMs)}（${rec.timeoutMs}ms），并发上限：${rec.maxConcurrency}，恢复次数：${rec.resumeCount}`,
+    ...(rec.artifactPath ? [`产物：${rec.artifactPath}`] : []),
+    ...(rec.error ? [`错误：${rec.error}`] : []),
+    "",
   ];
-  if (rec.artifactPath) lines.push(`产物：${rec.artifactPath}`);
-  if (rec.error) lines.push(`错误：${rec.error}`);
-  lines.push("");
   if (rec.phases.length === 0) {
     lines.push("阶段：尚未进入任何阶段");
   } else {
     lines.push("阶段明细：");
     for (const p of rec.phases) {
       lines.push(`- ${p.index + 1}. ${p.name}（${p.key}）：${workflowStatusLabel(p.status)}`);
-      for (const sa of p.subagents) {
-        const label = sa.label ? ` [${sa.label}]` : "";
-        const modelPart = sa.model ? `，模型：${sa.model}` : "";
-        const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
-        lines.push(`  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${modelPart}${artifact}`);
-      }
+      for (const sa of p.subagents) lines.push(formatPhaseSubagentLine(sa, false));
       if (p.error) lines.push(`  - 错误：${p.error}`);
     }
   }
   if (rec.logs.length > 0) {
-    lines.push("", "最近日志（最多 15 条）：");
-    for (const entry of rec.logs.slice(-15)) {
-      const phasePart = entry.phase ? ` [${entry.phase}]` : "";
-      lines.push(`- [${entry.level}]${phasePart} ${entry.message}`);
-    }
+    lines.push("", "最近日志（最多 15 条）：", ...rec.logs.slice(-15).map((entry) =>
+      `- [${entry.level}]${entry.phase ? ` [${entry.phase}]` : ""} ${entry.message}`,
+    ));
   }
   return lines.join("\n");
 };
@@ -168,46 +145,26 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
   let sessionClosed = false;
   let lastOrigin: string | null = null;
   let currentTurnRole: WorkflowRole = "member";
-  let lastDiagnosticAt = 0;
 
   pi.on("resources_discover", () => (existsSync(workflowSkillDir) ? { skillPaths: [workflowSkillDir] } : undefined));
 
-  const reportDiagnostic = (message: string, detail?: string): void => {
-    const now = Date.now();
-    if (now - lastDiagnosticAt < DIAGNOSTIC_THROTTLE_MS) return;
-    lastDiagnosticAt = now;
-    try {
-      bearbot.diagnostic({
-        level: "warning",
-        message: `${EXTENSION_NAME}：${message}`,
-        ...(detail === undefined ? {} : { detail }),
-      });
-    } catch {
-      // 试运行或未连接时丢弃诊断。
-    }
-  };
-
+  const reportDiagnostic = createDiagnosticThrottle(bearbot, EXTENSION_NAME, DIAGNOSTIC_THROTTLE_MS);
   const agentDir = (): string => process.env.PI_CODING_AGENT_DIR ?? "";
   const workspaceDirOf = (ctx: SubagentRuntimeContext): string => {
-    try {
-      return bearbot.workspace.dir;
-    } catch {
-      return process.env.BEARBOT_WORKSPACE_DIR ?? ctx.cwd;
-    }
+    try { return bearbot.workspace.dir; } catch { return process.env.BEARBOT_WORKSPACE_DIR ?? ctx.cwd; }
   };
   const storeDirOf = (cwd: string): string => workflowStoreDir(agentDir(), cwd);
+  const notifyOrigin = (runOrigin?: string | null, turnOrigin?: string | null): string =>
+    resolveNotificationOrigin(runOrigin, turnOrigin, process.env[WORKFLOW_NOTIFY_ORIGIN_ENV]);
 
   bearbot.onTurnStart((turn) => {
     if (turn.origin !== "") lastOrigin = turn.origin;
     currentTurnRole = turn.role === "admin" ? "admin" : "member";
   });
-
-  bearbot.onTurnEnd(() => {
-    currentTurnRole = "member";
-  });
+  bearbot.onTurnEnd(() => { currentTurnRole = "member"; });
 
   const notifyCompletion = (completion: WorkflowCompletion): void => {
-    const origin = resolveNotifyOrigin(completion.origin);
+    const origin = notifyOrigin(completion.origin);
     if (origin === "") {
       const artifact = completion.artifactPath === "" ? "" : `（产物：${completion.artifactPath}）`;
       reportDiagnostic(
@@ -219,9 +176,25 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     void bearbot.prompt({ role: completion.role, origin, text }).catch((error: unknown) => {
       reportDiagnostic(
         `工作流完成通知发送失败（workflowId：${completion.workflowId}，产物：${completion.artifactPath || "无"}）`,
-        error instanceof Error ? (error.stack ?? error.message) : String(error),
+        errorDetail(error),
       );
     });
+  };
+
+  const assertCanMutate = (ctx: SubagentRuntimeContext, action: string): void => {
+    if (trial) throw new Error(`试运行中不能${action}`);
+    if (isSubagentSessionId(ctx.sessionManager.getSessionId())) throw new Error(`子代理会话不能${action}`);
+  };
+
+  const withValidatedSubmit = async <T>(script: string, action: string, create: () => T): Promise<T> => {
+    pendingSubmits += 1;
+    try {
+      await validateWorkflowScript(script);
+      if (sessionClosed) throw new Error(`bearbot-workflow 会话已关闭，无法${action}`);
+      return create();
+    } finally {
+      pendingSubmits -= 1;
+    }
   };
 
   const launchWorkflow = async (
@@ -236,20 +209,13 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     maxSubagents: number;
     maxConcurrency: number;
   }> => {
-    if (trial) throw new Error("试运行中不能启动工作流");
+    assertCanMutate(opts.ctx, "启动工作流");
     if (sessionClosed) throw new Error("bearbot-workflow 会话已关闭，无法启动工作流");
-    if (isSubagentSessionId(opts.ctx.sessionManager.getSessionId())) {
-      throw new Error("子代理会话不能启动工作流");
-    }
     if (typeof params.name !== "string") throw new Error("name 必须是字符串");
     const name = params.name.trim();
     if (name === "") throw new Error("name 不能为空");
-    if (name.length > MAX_WORKFLOW_NAME_LENGTH) {
-      throw new Error(`name 长度不能超过 ${MAX_WORKFLOW_NAME_LENGTH} 个字符`);
-    }
-    if (typeof params.script !== "string" || params.script.trim() === "") {
-      throw new Error("script 必须是非空字符串");
-    }
+    if (name.length > MAX_WORKFLOW_NAME_LENGTH) throw new Error(`name 长度不能超过 ${MAX_WORKFLOW_NAME_LENGTH} 个字符`);
+    if (typeof params.script !== "string" || params.script.trim() === "") throw new Error("script 必须是非空字符串");
     if (params.model !== undefined && (typeof params.model !== "string" || params.model.trim() === "")) {
       throw new Error("model 如果提供，必须是非空字符串");
     }
@@ -257,13 +223,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       throw new Error(`同时运行的工作流已达上限 ${maxWorkflows}，请等待已有工作流结束后再启动`);
     }
 
-    pendingSubmits += 1;
-    try {
-      await validateWorkflowScript(params.script);
-      if (sessionClosed) {
-        throw new Error("bearbot-workflow 会话已关闭，无法启动工作流");
-      }
-
+    return await withValidatedSubmit(params.script, "启动工作流", () => {
       const timeoutMs = resolveWorkflowTimeoutMs(params.timeoutMs);
       let maxSubagents = DEFAULT_MAX_SUBAGENTS;
       if (params.maxSubagents !== undefined) {
@@ -274,9 +234,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         maxSubagents = parsed;
       }
       const runtime = subagentBridge.getRuntime();
-      const defaultModel = params.model !== undefined
-        ? runtime.resolveModel(params.model.trim(), opts.ctx.modelRegistry)
-        : undefined;
+      const defaultModel = params.model !== undefined ? runtime.resolveModel(params.model.trim(), opts.ctx.modelRegistry) : undefined;
       let maxConcurrency = Math.min(DEFAULT_MAX_CONCURRENCY, runtime.maxConcurrent);
       if (params.maxConcurrency !== undefined) {
         const parsed = parsePositiveInt(params.maxConcurrency);
@@ -285,16 +243,11 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         }
         maxConcurrency = parsed;
       }
-
       let cleanInput: unknown = undefined;
       if (params.input !== undefined) {
-        try {
-          cleanInput = JSON.parse(JSON.stringify(params.input)) as unknown;
-        } catch (error) {
-          throw new Error(`input 必须可 JSON 序列化：${error instanceof Error ? error.message : String(error)}`);
-        }
+        try { cleanInput = JSON.parse(JSON.stringify(params.input)) as unknown; }
+        catch (error) { throw new Error(`input 必须可 JSON 序列化：${errorMessage(error)}`); }
       }
-
       const run = new WorkflowRun({
         name,
         script: params.script,
@@ -316,18 +269,8 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       });
       running.set(run.workflowId, run);
       const done = run.start();
-      return {
-        run,
-        done,
-        name,
-        ...(defaultModel === undefined ? {} : { defaultModel }),
-        timeoutMs,
-        maxSubagents,
-        maxConcurrency,
-      };
-    } finally {
-      pendingSubmits -= 1;
-    }
+      return { run, done, name, ...(defaultModel === undefined ? {} : { defaultModel }), timeoutMs, maxSubagents, maxConcurrency };
+    });
   };
 
   pi.events.on(BEARBOT_WORKFLOW_SUBMIT_EVENT, (raw: unknown) => {
@@ -342,12 +285,8 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     }
     ev.accept((async (): Promise<WorkflowSubmitHandle> => {
       if (trial) throw new Error("试运行中不能启动工作流");
-      if (sessionClosed || !sessionCtx) {
-        throw new Error("bearbot-workflow 尚未就绪或会话已关闭，无法启动工作流");
-      }
-      if (ev.origin !== undefined && typeof ev.origin !== "string") {
-        throw new Error("origin 如果提供，必须是字符串");
-      }
+      if (sessionClosed || !sessionCtx) throw new Error("bearbot-workflow 尚未就绪或会话已关闭，无法启动工作流");
+      if (ev.origin !== undefined && typeof ev.origin !== "string") throw new Error("origin 如果提供，必须是字符串");
       const origin = typeof ev.origin === "string" ? ev.origin.trim() : "";
       const launched = await launchWorkflow(ev as WorkflowSubmitRequest, {
         ctx: sessionCtx,
@@ -358,9 +297,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       return {
         workflowId: launched.run.workflowId,
         done: launched.done.then(toSubmitResult),
-        cancel: (reason?: string) => {
-          launched.run.cancel(reason);
-        },
+        cancel: (reason?: string) => launched.run.cancel(reason),
       };
     })());
   });
@@ -387,14 +324,13 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const origin = resolveNotifyOrigin(undefined, lastOrigin);
+      const origin = notifyOrigin(undefined, lastOrigin);
       const { run, name, defaultModel, timeoutMs, maxSubagents, maxConcurrency } = await launchWorkflow(params, {
         ctx,
         origin,
         role: currentTurnRole,
         onComplete: notifyCompletion,
       });
-
       const modelLine = defaultModel ? `\n默认模型：${defaultModel}。` : "";
       return toolResult(
         `已异步启动工作流 ${name}（workflowId：${run.workflowId}）。${modelLine}\n配额：最多 ${maxSubagents} 次子代理，并发上限 ${maxConcurrency}，总超时 ${formatWorkflowTimeout(timeoutMs)}（${timeoutMs}ms）。\n工作流正在后台按阶段执行，完成后会自动通知主会话；当前回合不需要等待。`,
@@ -418,35 +354,27 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     parameters: Type.Object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      const storeDir = storeDirOf(ctx.cwd);
       const byId = new Map<string, WorkflowRecord>();
-      for (const rec of listWorkflowRecords(storeDir)) {
-        byId.set(rec.workflowId, rec);
-      }
-      for (const active of running.values()) {
-        byId.set(active.workflowId, active.snapshot());
-      }
+      for (const rec of listWorkflowRecords(storeDirOf(ctx.cwd))) byId.set(rec.workflowId, rec);
+      for (const active of running.values()) byId.set(active.workflowId, active.snapshot());
       const list = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 20);
-      if (list.length === 0) {
-        return toolResult("当前没有工作流运行记录。", { workflows: [] });
-      }
-      const lines = [
-        `工作流运行记录（最近 ${list.length} 条，运行中 ${running.size} 个）：`,
-        ...list.map(formatWorkflowLine),
-      ];
-      return toolResult(lines.join("\n"), {
-        workflows: list.map((rec) => ({
-          workflowId: rec.workflowId,
-          name: rec.name,
-          status: rec.status,
-          phases: rec.phases.length,
-          completedPhases: rec.phases.filter((p) => p.status === "completed").length,
-          subagentCount: rec.subagentCount,
-          resumeCount: rec.resumeCount,
-          resumable: isResumableWorkflowStatus(rec.status),
-          artifactPath: rec.artifactPath,
-        })),
-      });
+      if (list.length === 0) return toolResult("当前没有工作流运行记录。", { workflows: [] });
+      return toolResult(
+        [`工作流运行记录（最近 ${list.length} 条，运行中 ${running.size} 个）：`, ...list.map(formatWorkflowLine)].join("\n"),
+        {
+          workflows: list.map((rec) => ({
+            workflowId: rec.workflowId,
+            name: rec.name,
+            status: rec.status,
+            phases: rec.phases.length,
+            completedPhases: rec.phases.filter((p) => p.status === "completed").length,
+            subagentCount: rec.subagentCount,
+            resumeCount: rec.resumeCount,
+            resumable: isResumableWorkflowStatus(rec.status),
+            artifactPath: rec.artifactPath,
+          })),
+        },
+      );
     },
   });
 
@@ -462,11 +390,8 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const id = params.workflowId.trim();
       if (id === "") throw new Error("workflowId 不能为空");
-      const active = running.get(id);
-      const record = active ? active.snapshot() : readWorkflowRecord(storeDirOf(ctx.cwd), id);
-      if (!record) {
-        throw new Error(`找不到工作流：${id}`);
-      }
+      const record = running.get(id)?.snapshot() ?? readWorkflowRecord(storeDirOf(ctx.cwd), id);
+      if (!record) throw new Error(`找不到工作流：${id}`);
       return toolResult(formatWorkflowDetail(record), { workflow: record });
     },
   });
@@ -482,10 +407,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      if (trial) throw new Error("试运行中不能取消工作流");
-      if (isSubagentSessionId(ctx.sessionManager.getSessionId())) {
-        throw new Error("子代理会话不能取消工作流");
-      }
+      assertCanMutate(ctx, "取消工作流");
       const id = params.workflowId.trim();
       if (id === "") throw new Error("workflowId 不能为空");
       const run = running.get(id);
@@ -513,67 +435,36 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      if (trial) throw new Error("试运行中不能恢复工作流");
-      if (isSubagentSessionId(ctx.sessionManager.getSessionId())) {
-        throw new Error("子代理会话不能恢复工作流");
-      }
+      assertCanMutate(ctx, "恢复工作流");
       if (running.size + pendingSubmits >= maxWorkflows) {
         throw new Error(`同时运行的工作流已达上限 ${maxWorkflows}，请等待已有工作流结束后再恢复`);
       }
       const id = params.workflowId.trim();
       if (id === "") throw new Error("workflowId 不能为空");
-      if (running.has(id)) {
-        throw new Error(`工作流 ${id} 正在运行中，不需要恢复`);
-      }
+      if (running.has(id)) throw new Error(`工作流 ${id} 正在运行中，不需要恢复`);
       const storeDir = storeDirOf(ctx.cwd);
       let record = readWorkflowRecord(storeDir, id);
-      if (!record) {
-        throw new Error(`找不到可恢复的工作流：${id}`);
-      }
-      if (record.status === "completed") {
-        throw new Error(`工作流 ${id} 已完成，无需恢复`);
-      }
+      if (!record) throw new Error(`找不到可恢复的工作流：${id}`);
+      if (record.status === "completed") throw new Error(`工作流 ${id} 已完成，无需恢复`);
       if (record.status === "running") {
         record = staleCancelledWorkflow(record);
-        try {
-          writeWorkflowRecord(storeDir, record);
-        } catch {
-          // 元数据写入失败不阻断恢复。
-        }
+        try { writeWorkflowRecord(storeDir, record); } catch { /* 元数据写入失败不阻断恢复 */ }
       }
-      const script = params.script !== undefined ? params.script : record.script;
-      pendingSubmits += 1;
-      let run: WorkflowRun;
-      let defaultModel: string | undefined;
-      let timeoutMs: number;
-      try {
-        await validateWorkflowScript(script);
-        if (sessionClosed) {
-          throw new Error("bearbot-workflow 会话已关闭，无法恢复工作流");
-        }
-        if (running.has(id)) {
-          throw new Error(`工作流 ${id} 正在运行中，不需要恢复`);
-        }
-
-        const cwd = record.cwd || ctx.cwd;
-        if (!existsSync(cwd)) {
-          throw new Error(`工作流原工作目录不存在，无法恢复：${cwd}`);
-        }
-
-        timeoutMs = params.timeoutMs !== undefined ? resolveWorkflowTimeoutMs(params.timeoutMs) : record.timeoutMs;
+      const baseRecord = record;
+      const script = params.script !== undefined ? params.script : baseRecord.script;
+      const { run, defaultModel, timeoutMs } = await withValidatedSubmit(script, "恢复工作流", () => {
+        if (running.has(id)) throw new Error(`工作流 ${id} 正在运行中，不需要恢复`);
+        const cwd = baseRecord.cwd || ctx.cwd;
+        if (!existsSync(cwd)) throw new Error(`工作流原工作目录不存在，无法恢复：${cwd}`);
+        const resolvedTimeout = params.timeoutMs !== undefined ? resolveWorkflowTimeoutMs(params.timeoutMs) : baseRecord.timeoutMs;
         const runtime = subagentBridge.getRuntime();
-        defaultModel = params.model !== undefined
-          ? runtime.resolveModel(params.model, ctx.modelRegistry)
-          : record.model;
-        const maxConcurrency = Math.min(record.maxConcurrency, runtime.maxConcurrent);
-        const origin = resolveNotifyOrigin(record.origin, lastOrigin);
-
-        run = new WorkflowRun({
-          name: record.name,
+        const resolvedModel = params.model !== undefined ? runtime.resolveModel(params.model, ctx.modelRegistry) : baseRecord.model;
+        const nextRun = new WorkflowRun({
+          name: baseRecord.name,
           script,
-          input: record.input,
-          ...(defaultModel === undefined ? {} : { model: defaultModel }),
-          origin,
+          input: baseRecord.input,
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          origin: notifyOrigin(baseRecord.origin, lastOrigin),
           role: currentTurnRole,
           cwd,
           workspaceDir: workspaceDirOf(ctx),
@@ -583,25 +474,23 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
           reporter,
           onComplete: notifyCompletion,
           onSettled: (settledId) => { running.delete(settledId); },
-          timeoutMs,
-          maxSubagents: record.maxSubagents,
-          maxConcurrency,
-          resumeRecord: record,
+          timeoutMs: resolvedTimeout,
+          maxSubagents: baseRecord.maxSubagents,
+          maxConcurrency: Math.min(baseRecord.maxConcurrency, runtime.maxConcurrent),
+          resumeRecord: baseRecord,
           ...(params.fromPhase === undefined ? {} : { fromPhase: params.fromPhase }),
         });
-        running.set(run.workflowId, run);
-        void run.start();
-      } finally {
-        pendingSubmits -= 1;
-      }
-
-      const resumeCount = record.resumeCount + 1;
+        running.set(nextRun.workflowId, nextRun);
+        void nextRun.start();
+        return { run: nextRun, defaultModel: resolvedModel, timeoutMs: resolvedTimeout };
+      });
+      const resumeCount = baseRecord.resumeCount + 1;
       const modelLine = defaultModel ? `\n默认模型：${defaultModel}。` : "";
       return toolResult(
-        `已恢复工作流 ${record.name}（workflowId：${run.workflowId}，第 ${resumeCount} 次恢复）。${modelLine}\n已完成阶段将直接复用检查点产出；后台执行完成后会自动通知主会话。`,
+        `已恢复工作流 ${baseRecord.name}（workflowId：${run.workflowId}，第 ${resumeCount} 次恢复）。${modelLine}\n已完成阶段将直接复用检查点产出；后台执行完成后会自动通知主会话。`,
         {
           workflowId: run.workflowId,
-          name: record.name,
+          name: baseRecord.name,
           ...(defaultModel === undefined ? {} : { model: defaultModel }),
           resumeCount,
           timeoutMs,
@@ -615,8 +504,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     sessionClosed = false;
     if (trial) return;
     const cwd = process.env.BEARBOT_WORKSPACE_DIR ?? process.cwd();
-    const stale = reconcileStaleWorkflows(storeDirOf(cwd), new Set(running.keys()));
-    for (const rec of stale) {
+    for (const rec of reconcileStaleWorkflows(storeDirOf(cwd), new Set(running.keys()))) {
       reporter.publish({
         workflowId: rec.workflowId,
         ts: Date.now(),
@@ -638,9 +526,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     sessionClosed = true;
     sessionCtx = null;
-    for (const run of [...running.values()]) {
-      run.shutdown();
-    }
+    for (const run of [...running.values()]) run.shutdown();
     running.clear();
   });
 }

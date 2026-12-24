@@ -5,12 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
 )
 
 func auditHostTimestamp(t *testing.T, audit *AuditLog, host string) (int64, bool) {
@@ -51,33 +52,68 @@ func waitQueueDrained(t *testing.T, r *AuditReporter, timeout time.Duration) {
 	})
 }
 
-func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bvr")
+func newTestAuditControl(t *testing.T, clock *testClock, fastCleanup bool) (*AuditLog, string, *controlEndpoint, *jsonrpc2.Conn) {
+	t.Helper()
+	auditPath := filepath.Join(t.TempDir(), "vault-audit.db")
+	opts := AuditLogOptions{SkipOwnerCheck: true, Now: clock.Now, CleanupInterval: time.Hour}
+	if fastCleanup {
+		opts.CleanupInterval = 20 * time.Millisecond
+		opts.RetryInitial = 20 * time.Millisecond
+		opts.RetryMax = 100 * time.Millisecond
+	}
+	audit, err := OpenAuditLog(auditPath, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
-	auditPath := filepath.Join(dir, "vault-audit.db")
+	t.Cleanup(func() { _ = audit.Close() })
+	endpoint := newControlEndpoint(audit, discardSlog())
+	client, cleanup := startControlServer(t, endpoint)
+	t.Cleanup(cleanup)
+	return audit, auditPath, endpoint, client
+}
+
+func pauseAuditLog(t *testing.T, audit *AuditLog, auditPath string) func() {
+	t.Helper()
+	if err := audit.Report([]AuditEvent{{Credential: "api", Host: "warm.example.com"}}); err != nil {
+		t.Fatalf("warmup audit report: %v", err)
+	}
+	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.SetMaxOpenConns(1)
+	readTx, err := reader.Begin()
+	if err != nil {
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	var count int
+	if err := readTx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&count); err != nil {
+		_ = readTx.Rollback()
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = readTx.Rollback()
+			_ = reader.Close()
+		})
+	}
+	t.Cleanup(release)
+	waitFor(t, 10*time.Second, "audit paused", func() bool { return !audit.Accepting() })
+	return release
+}
+
+func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	clock := &testClock{}
 	t0 := time.Unix(1700000000, 0)
 	clock.Set(t0)
-	audit, err := OpenAuditLog(auditPath, AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             clock.Now,
-		CleanupInterval: time.Hour,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer audit.Close()
-
-	endpoint := newControlEndpoint(audit, discardSlog(), nil)
-	client, cleanupClient := startControlServer(t, endpoint)
-	defer cleanupClient()
+	audit, _, _, client := newTestAuditControl(t, clock, false)
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now: clock.Now,
-		Report: func(ctx context.Context, events []AuditEvent) error {
-			return SendAuditReport(ctx, client, events)
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			return SendAuditReportWithGeneration(ctx, client, events, gen)
 		},
 	})
 	if err != nil {
@@ -113,65 +149,19 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 }
 
 func TestAuditReporterLRUQueueAndClear(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bvl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	auditPath := filepath.Join(dir, "vault-audit.db")
 	clock := &testClock{}
 	clock.Set(time.Unix(1700000000, 0))
-	audit, err := OpenAuditLog(auditPath, AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             clock.Now,
-		CleanupInterval: 20 * time.Millisecond,
-		RetryInitial:    20 * time.Millisecond,
-		RetryMax:        100 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer audit.Close()
-	if err := audit.Report([]AuditEvent{{Credential: "api", Host: "warm.example.com"}}); err != nil {
-		t.Fatalf("warmup audit report: %v", err)
-	}
-	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader.SetMaxOpenConns(1)
-	readTx, err := reader.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := readTx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	closeReader := func() {
-		if readTx != nil {
-			_ = readTx.Rollback()
-			readTx = nil
-		}
-		if reader != nil {
-			_ = reader.Close()
-			reader = nil
-		}
-	}
-	defer closeReader()
-	waitFor(t, 10*time.Second, "audit paused", func() bool { return !audit.Accepting() })
+	audit, auditPath, _, client := newTestAuditControl(t, clock, true)
+	pauseAuditLog(t, audit, auditPath)
 
-	endpoint := newControlEndpoint(audit, discardSlog(), nil)
-	client, cleanupClient := startControlServer(t, endpoint)
-	defer cleanupClient()
 	var reportCalls atomic.Int64
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now:          clock.Now,
 		RetryInitial: time.Hour,
 		RetryMax:     time.Hour,
-		Report: func(ctx context.Context, events []AuditEvent) error {
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
 			reportCalls.Add(1)
-			return SendAuditReport(ctx, client, events)
+			return SendAuditReportWithGeneration(ctx, client, events, gen)
 		},
 	})
 	if err != nil {
@@ -191,13 +181,9 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		reporter.Observe("api", fmt.Sprintf("h%04d.example.com", i))
 	}
 	reporter.mu.Lock()
-	if reporter.lru.Len() != auditLRUCapacity {
+	if reporter.lru.Len() != auditLRUCapacity || reporter.lru.Contains(AuditEvent{Credential: "api", Host: "seed.example.com"}) {
 		reporter.mu.Unlock()
-		t.Fatalf("LRU length = %d, want %d", reporter.lru.Len(), auditLRUCapacity)
-	}
-	if reporter.lru.Contains(AuditEvent{Credential: "api", Host: "seed.example.com"}) {
-		reporter.mu.Unlock()
-		t.Fatal("seed still in LRU after capacity eviction")
+		t.Fatalf("unexpected LRU state after capacity fill")
 	}
 	reporter.mu.Unlock()
 	queue := reporterQueueSlice(reporter)
@@ -220,19 +206,13 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 		reporter.Observe("api", fmt.Sprintf("q%04d.example.com", i))
 	}
 	queue = reporterQueueSlice(reporter)
-	if len(queue) != auditQueueCapacity {
-		t.Fatalf("queue length = %d, want %d", len(queue), auditQueueCapacity)
-	}
-	if queue[0] != "h0054.example.com" || queue[len(queue)-1] != fmt.Sprintf("q%04d.example.com", extra) {
-		t.Fatalf("bounded queue ends: first=%q last=%q", queue[0], queue[len(queue)-1])
+	if len(queue) != auditQueueCapacity || queue[0] != "h0054.example.com" || queue[len(queue)-1] != fmt.Sprintf("q%04d.example.com", extra) {
+		t.Fatalf("bounded queue: len=%d first=%q last=%q", len(queue), queue[0], queue[len(queue)-1])
 	}
 
+	reporter.ClearToGeneration(1)
 	reporter.mu.Lock()
-	genBefore := reporter.generation
-	reporter.mu.Unlock()
-	reporter.Clear()
-	reporter.mu.Lock()
-	if reporter.generation != genBefore+1 || reporter.lru.Len() != 0 || len(reporter.queue) != 0 || reporter.inflight != nil {
+	if reporter.generation != 1 || reporter.lru.Len() != 0 || len(reporter.queue) != 0 || reporter.inflight != nil {
 		gen, lruLen, qLen, inflight := reporter.generation, reporter.lru.Len(), len(reporter.queue), reporter.inflight != nil
 		reporter.mu.Unlock()
 		t.Fatalf("state after Clear: gen=%d lru=%d queue=%d inflight=%v", gen, lruLen, qLen, inflight)
@@ -253,48 +233,30 @@ func TestAuditReporterLRUQueueAndClear(t *testing.T) {
 }
 
 func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bvi")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	auditPath := filepath.Join(dir, "vault-audit.db")
 	clock := &testClock{}
 	clock.Set(time.Unix(1700000000, 0))
-	audit, err := OpenAuditLog(auditPath, AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             clock.Now,
-		CleanupInterval: time.Hour,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer audit.Close()
-	endpoint := newControlEndpoint(audit, discardSlog(), nil)
-	client, cleanupClient := startControlServer(t, endpoint)
-	defer cleanupClient()
+	audit, _, _, client := newTestAuditControl(t, clock, false)
 
 	started := make(chan []AuditEvent, 4)
 	release := make(chan struct{})
 	finished := make(chan struct{}, 4)
-	report := func(ctx context.Context, events []AuditEvent) error {
-		select {
-		case started <- append([]AuditEvent(nil), events...):
-		default:
-		}
-		defer func() { finished <- struct{}{} }()
-		select {
-		case <-release:
-			return SendAuditReport(ctx, client, events)
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now:          clock.Now,
 		RetryInitial: time.Hour,
 		RetryMax:     time.Hour,
-		Report:       report,
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			select {
+			case started <- append([]AuditEvent(nil), events...):
+			default:
+			}
+			defer func() { finished <- struct{}{} }()
+			select {
+			case <-release:
+				return SendAuditReportWithGeneration(ctx, client, events, gen)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -310,10 +272,7 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("report did not start")
 	}
-	reporter.mu.Lock()
-	genBefore := reporter.generation
-	reporter.mu.Unlock()
-	reporter.Clear()
+	reporter.ClearToGeneration(1)
 	select {
 	case <-finished:
 	case <-time.After(5 * time.Second):
@@ -322,14 +281,8 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 	waitFor(t, 5*time.Second, "inflight state cleared", func() bool {
 		reporter.mu.Lock()
 		defer reporter.mu.Unlock()
-		return reporter.inflight == nil && len(reporter.queue) == 0 && reporter.lru.Len() == 0
+		return reporter.inflight == nil && len(reporter.queue) == 0 && reporter.lru.Len() == 0 && reporter.generation == 1
 	})
-	reporter.mu.Lock()
-	genAfter := reporter.generation
-	reporter.mu.Unlock()
-	if genAfter != genBefore+1 {
-		t.Fatalf("generation = %d, want %d", genAfter, genBefore+1)
-	}
 	time.Sleep(50 * time.Millisecond)
 	if q := reporterQueueSlice(reporter); len(q) != 0 {
 		t.Fatalf("old inflight batch requeued after Clear: %v", q)
@@ -356,64 +309,18 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 }
 
 func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bvp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	auditPath := filepath.Join(dir, "vault-audit.db")
 	clock := &testClock{}
 	clock.Set(time.Unix(1700000000, 0))
-	audit, err := OpenAuditLog(auditPath, AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             clock.Now,
-		CleanupInterval: 20 * time.Millisecond,
-		RetryInitial:    20 * time.Millisecond,
-		RetryMax:        100 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer audit.Close()
-	if err := audit.Report([]AuditEvent{{Credential: "api", Host: "warm.example.com"}}); err != nil {
-		t.Fatalf("warmup audit report: %v", err)
-	}
-	reader, err := sql.Open("sqlite", sqliteDSN(auditPath, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader.SetMaxOpenConns(1)
-	readTx, err := reader.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := readTx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	closeReader := func() {
-		if readTx != nil {
-			_ = readTx.Rollback()
-			readTx = nil
-		}
-		if reader != nil {
-			_ = reader.Close()
-			reader = nil
-		}
-	}
-	defer closeReader()
-	waitFor(t, 10*time.Second, "audit paused", func() bool { return !audit.Accepting() })
+	audit, auditPath, _, client := newTestAuditControl(t, clock, true)
+	closeReader := pauseAuditLog(t, audit, auditPath)
 
-	endpoint := newControlEndpoint(audit, discardSlog(), nil)
-	client, cleanupClient := startControlServer(t, endpoint)
-	defer cleanupClient()
 	var pausedSeen atomic.Bool
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now:          clock.Now,
 		RetryInitial: 20 * time.Millisecond,
 		RetryMax:     100 * time.Millisecond,
-		Report: func(ctx context.Context, events []AuditEvent) error {
-			err := SendAuditReport(ctx, client, events)
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			err := SendAuditReportWithGeneration(ctx, client, events, gen)
 			if errors.Is(err, ErrAuditReportPaused) {
 				pausedSeen.Store(true)
 			}
@@ -441,42 +348,21 @@ func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
 	waitFor(t, 10*time.Second, "audit resumed", func() bool { return audit.Accepting() })
 	waitFor(t, 10*time.Second, "retried host written", func() bool {
 		hosts, err := audit.Hosts()
-		if err != nil {
-			return false
-		}
-		if len(hosts) != 2 || hosts[0] != "retry.example.com" || hosts[1] != "warm.example.com" {
-			return false
-		}
-		return true
+		return err == nil && len(hosts) == 2 && hosts[0] == "retry.example.com" && hosts[1] == "warm.example.com"
 	})
 	waitQueueDrained(t, reporter, 5*time.Second)
 }
 
 func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
-	dir, err := os.MkdirTemp("", "bvc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	auditPath := filepath.Join(dir, "vault-audit.db")
-	audit, err := OpenAuditLog(auditPath, AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             func() time.Time { return time.Unix(1700000000, 0) },
-		CleanupInterval: time.Hour,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer audit.Close()
-	endpoint := newControlEndpoint(audit, discardSlog(), nil)
-	client, cleanupClient := startControlServer(t, endpoint)
-	defer cleanupClient()
+	clock := &testClock{}
+	clock.Set(time.Unix(1700000000, 0))
+	audit, auditPath, _, client := newTestAuditControl(t, clock, false)
 	reporter, err := NewAuditReporter(AuditReporterOptions{
-		Now:          func() time.Time { return time.Unix(1700000000, 0) },
+		Now:          clock.Now,
 		RetryInitial: 20 * time.Millisecond,
 		RetryMax:     100 * time.Millisecond,
-		Report: func(ctx context.Context, events []AuditEvent) error {
-			return SendAuditReport(ctx, client, events)
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			return SendAuditReportWithGeneration(ctx, client, events, gen)
 		},
 	})
 	if err != nil {

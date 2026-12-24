@@ -18,3 +18,26 @@ export function openNoFollow(path: string, flags: number, mode?: number): Opened
     throw e;
   }
 }
+
+export function readNoFollow<T>(path: string, read: (opened: OpenedFile) => T): T {
+  const opened = openNoFollow(path, constants.O_RDONLY);
+  try {
+    return read(opened);
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+export async function withOpenedNoFollow<T>(
+  path: string,
+  flags: number,
+  mode: number | undefined,
+  fn: (opened: OpenedFile) => Promise<T>,
+): Promise<T> {
+  const opened = openNoFollow(path, flags, mode);
+  try {
+    return await fn(opened);
+  } finally {
+    closeSync(opened.fd);
+  }
+}

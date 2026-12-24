@@ -108,16 +108,16 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/register/challenge", s.handleCreateChallenge("passkey_register"))
 	apiMux.HandleFunc("POST /ui/api/v1/auth/token/challenge", s.handleCreateChallenge("token_login"))
 	apiMux.HandleFunc("GET /ui/api/v1/auth/challenges/{id}/wait", s.handleChallengeWait)
-	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/register/begin", s.handlePasskeyRegisterBegin)
-	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/register/finish", s.handlePasskeyRegisterFinish)
-	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
-	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
+	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/register/begin", s.handlePasskeyBegin(true))
+	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/register/finish", s.handlePasskeyFinish(true))
+	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/login/begin", s.handlePasskeyBegin(false))
+	apiMux.HandleFunc("POST /ui/api/v1/auth/passkey/login/finish", s.handlePasskeyFinish(false))
 	apiMux.HandleFunc("POST /ui/api/v1/auth/logout", s.handleLogout)
 
 	// WebSocket (performs its own Origin + session verification)
 	apiMux.HandleFunc("GET /ui/api/v1/ws", s.handleWS)
 
-	// Protected routes
+	// Protected proxy allowlist (excludes internal /ctl/v1/events, /ctl/v1/logs/stream, and internal auth routes)
 	protected := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if s.currentSession(r) == nil {
@@ -128,55 +128,33 @@ func (s *Server) buildHandler() http.Handler {
 		}
 	}
 
-	apiMux.HandleFunc("GET /ui/api/v1/auth/passkeys", protected(s.proxySimple("/ctl/v1/auth/passkeys", false)))
-	apiMux.HandleFunc("DELETE /ui/api/v1/auth/passkeys/{id}", protected(s.proxyWithParam("id", "/ctl/v1/auth/passkeys/", "", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/overview", protected(s.proxySimple("/ctl/v1/overview", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/telemetry/summary", protected(s.proxySimple("/ctl/v1/telemetry/summary", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/sysmon", protected(s.proxySimple("/ctl/v1/sysmon", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/session", protected(s.proxySimple("/ctl/v1/session", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/session/action", protected(s.proxySimple("/ctl/v1/session/action", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/agent/restart", protected(s.proxySimple("/ctl/v1/agent/restart", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/subagents", protected(s.proxySimple("/ctl/v1/subagents", true)))
-	apiMux.HandleFunc("GET /ui/api/v1/subagents/{id}", protected(s.proxyWithParam("id", "/ctl/v1/subagents/", "", true)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/workflows", protected(s.proxySimple("/ctl/v1/workflows", true)))
-	apiMux.HandleFunc("GET /ui/api/v1/workflows/{id}", protected(s.proxyWithParam("id", "/ctl/v1/workflows/", "", true)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/threads", protected(s.proxySimple("/ctl/v1/threads", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/threads/{id}/messages", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/messages", false)))
-	apiMux.HandleFunc("PUT /ui/api/v1/threads/{id}/name", protected(s.proxyWithParam("id", "/ctl/v1/threads/", "/name", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/vault/status", protected(s.proxySimple("/ctl/v1/vault/status", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/vault/credentials", protected(s.proxySimple("/ctl/v1/vault/credentials", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/vault/credentials", protected(s.proxySimple("/ctl/v1/vault/credentials", false)))
-	apiMux.HandleFunc("PUT /ui/api/v1/vault/credentials/{name}", protected(s.proxyWithParam("name", "/ctl/v1/vault/credentials/", "", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/vault/credentials/{name}/rotate", protected(s.proxyWithParam("name", "/ctl/v1/vault/credentials/", "/rotate", false)))
-	apiMux.HandleFunc("DELETE /ui/api/v1/vault/credentials/{name}", protected(s.proxyWithParam("name", "/ctl/v1/vault/credentials/", "", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/vault/credentials/{name}/reveal", protected(s.proxyWithParam("name", "/ctl/v1/vault/credentials/", "/reveal", true)))
-	apiMux.HandleFunc("GET /ui/api/v1/vault/hosts", protected(s.proxySimple("/ctl/v1/vault/hosts", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/vault/hosts/clear", protected(s.proxySimple("/ctl/v1/vault/hosts/clear", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/logs", protected(s.proxySimple("/ctl/v1/logs", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/incidents", protected(s.proxySimple("/ctl/v1/incidents", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/incidents/{id}", protected(s.proxyWithParam("id", "/ctl/v1/incidents/", "", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/repair", protected(s.proxySimple("/ctl/v1/repair", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/resume", protected(s.proxySimple("/ctl/v1/resume", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/rollback", protected(s.proxySimple("/ctl/v1/rollback", false)))
-
-	apiMux.HandleFunc("GET /ui/api/v1/snapshots", protected(s.proxySimple("/ctl/v1/snapshots", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/snapshots/diff", protected(s.proxySimple("/ctl/v1/snapshots/diff", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/diagnostics/classifier", protected(s.proxySimple("/ctl/v1/diagnostics/classifier", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/diagnostics/exits", protected(s.proxySimple("/ctl/v1/diagnostics/exits", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/diagnostics/checks", protected(s.proxySimple("/ctl/v1/diagnostics/checks", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/diagnostics/checks/{id}", protected(s.proxyWithParam("id", "/ctl/v1/diagnostics/checks/", "", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/diagnostics/check", protected(s.proxySimple("/ctl/v1/diagnostics/check", false)))
-	apiMux.HandleFunc("GET /ui/api/v1/admins", protected(s.proxySimple("/ctl/v1/admins", false)))
-	apiMux.HandleFunc("POST /ui/api/v1/admins/token", protected(s.proxySimple("/ctl/v1/admins/token", false)))
-	apiMux.HandleFunc("DELETE /ui/api/v1/admins/{identity}", protected(s.proxyWithParam("identity", "/ctl/v1/admins/", "", false)))
+	standardProxy := protected(s.proxyPassThrough(false))
+	noStoreProxy := protected(s.proxyPassThrough(true))
+	for _, pat := range []string{
+		"GET /ui/api/v1/auth/passkeys", "DELETE /ui/api/v1/auth/passkeys/{id}",
+		"GET /ui/api/v1/overview", "GET /ui/api/v1/telemetry/summary", "GET /ui/api/v1/sysmon",
+		"GET /ui/api/v1/session", "POST /ui/api/v1/session/action", "POST /ui/api/v1/agent/restart",
+		"GET /ui/api/v1/threads", "GET /ui/api/v1/threads/{id}/messages", "PUT /ui/api/v1/threads/{id}/name",
+		"GET /ui/api/v1/vault/status", "GET /ui/api/v1/vault/credentials", "POST /ui/api/v1/vault/credentials",
+		"PUT /ui/api/v1/vault/credentials/{name}", "POST /ui/api/v1/vault/credentials/{name}/rotate",
+		"DELETE /ui/api/v1/vault/credentials/{name}", "GET /ui/api/v1/vault/hosts", "POST /ui/api/v1/vault/hosts/clear",
+		"GET /ui/api/v1/logs",
+		"GET /ui/api/v1/incidents", "GET /ui/api/v1/incidents/{id}",
+		"POST /ui/api/v1/repair", "POST /ui/api/v1/resume", "POST /ui/api/v1/rollback",
+		"GET /ui/api/v1/snapshots", "GET /ui/api/v1/snapshots/diff",
+		"GET /ui/api/v1/diagnostics/classifier", "GET /ui/api/v1/diagnostics/exits",
+		"GET /ui/api/v1/diagnostics/checks", "GET /ui/api/v1/diagnostics/checks/{id}", "POST /ui/api/v1/diagnostics/check",
+		"GET /ui/api/v1/admins", "POST /ui/api/v1/admins/token", "DELETE /ui/api/v1/admins/{identity}",
+	} {
+		apiMux.HandleFunc(pat, standardProxy)
+	}
+	for _, pat := range []string{
+		"GET /ui/api/v1/subagents", "GET /ui/api/v1/subagents/{id}",
+		"GET /ui/api/v1/workflows", "GET /ui/api/v1/workflows/{id}",
+		"POST /ui/api/v1/vault/credentials/{name}/reveal",
+	} {
+		apiMux.HandleFunc(pat, noStoreProxy)
+	}
 
 	apiMux.HandleFunc("/ui/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "接口不存在："+r.URL.Path)

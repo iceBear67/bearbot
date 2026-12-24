@@ -106,39 +106,35 @@ func LookupUsers(rootless bool) (*Users, error) {
 	if !inGroup(gw, bearbotGroup) {
 		return nil, errors.New("用户 bearbot-gw 不在用户组 bearbot 中（需要附加组 bearbot）")
 	}
-	vault, err := lookupUser("bearbot-vault")
-	vaultExists := err == nil
+	vault, vaultGroup, vaultExists, err := lookupOptionalUserGroup("bearbot-vault")
 	if err != nil {
-		var unknown user.UnknownUserError
-		if !errors.As(err, &unknown) {
-			return nil, err
-		}
+		return nil, err
 	}
-	var vaultGroup uint32
-	if vaultExists {
-		if vaultGroup, err = lookupGroupID("bearbot-vault"); err != nil {
-			return nil, err
-		}
-	}
-	uiUser, err := lookupUser("bearbot-ui")
-	uiExists := err == nil
+	uiUser, uiGroup, uiExists, err := lookupOptionalUserGroup("bearbot-ui")
 	if err != nil {
-		var unknown user.UnknownUserError
-		if !errors.As(err, &unknown) {
-			return nil, err
-		}
-	}
-	var uiGroup uint32
-	if uiExists {
-		if uiGroup, err = lookupGroupID("bearbot-ui"); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	return &Users{
 		Root: User{Name: "root"}, Bearbot: bearbot, Gateway: gw, Vault: vault,
 		VaultExists: vaultExists, UI: uiUser, UIExists: uiExists,
 		BearbotGroup: bearbotGroup, VaultGroup: vaultGroup, UIGroup: uiGroup,
 	}, nil
+}
+
+func lookupOptionalUserGroup(name string) (User, uint32, bool, error) {
+	u, err := lookupUser(name)
+	if err != nil {
+		var unknown user.UnknownUserError
+		if errors.As(err, &unknown) {
+			return User{}, 0, false, nil
+		}
+		return User{}, 0, false, err
+	}
+	gid, err := lookupGroupID(name)
+	if err != nil {
+		return User{}, 0, false, err
+	}
+	return u, gid, true, nil
 }
 
 func (u *Users) ValidateVault() error {

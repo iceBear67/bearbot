@@ -61,9 +61,15 @@ const NAV_ITEMS: NavItem[] = [
 
 const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "workflows", "logs"]);
 
-function isPageId(value: string | null | undefined): value is PageId {
+export function isPageId(value: string | null | undefined): value is PageId {
   return NAV_ITEMS.some((item) => item.id === value);
 }
+
+const WS_BADGE: Record<WSStatus, { cls: string; label: string; icon: LucideIcon; iconCls?: string }> = {
+  connected: { cls: "bg-md-success-container text-md-on-success-container", label: "实时已连接", icon: Wifi },
+  connecting: { cls: "bg-md-warning-container text-md-on-warning-container", label: "正在连接", icon: Wifi, iconCls: "animate-pulse" },
+  disconnected: { cls: "bg-md-error-container text-md-on-error-container", label: "连接断开", icon: WifiOff },
+};
 
 interface LayoutProps {
   page: PageId;
@@ -100,6 +106,8 @@ export const Layout: React.FC<LayoutProps> = ({
 
   const currentNav = NAV_ITEMS.find((i) => i.id === page);
   const isFullHeightPage = FULL_HEIGHT_PAGES.has(page);
+  const wsMeta = WS_BADGE[wsStatus];
+  const WsIcon = wsMeta.icon;
 
   const statusTrailing = (
     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
@@ -109,31 +117,11 @@ export const Layout: React.FC<LayoutProps> = ({
       </div>
 
       <div
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium ${
-          wsStatus === "connected"
-            ? "bg-md-success-container text-md-on-success-container"
-            : wsStatus === "connecting"
-              ? "bg-md-warning-container text-md-on-warning-container"
-              : "bg-md-error-container text-md-on-error-container"
-        }`}
-        title={wsStatus === "connected" ? "实时已连接" : wsStatus === "connecting" ? "正在连接" : "连接断开"}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium ${wsMeta.cls}`}
+        title={wsMeta.label}
       >
-        {wsStatus === "connected" ? (
-          <>
-            <Wifi className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden sm:inline">实时已连接</span>
-          </>
-        ) : wsStatus === "connecting" ? (
-          <>
-            <Wifi className="h-3.5 w-3.5 shrink-0 animate-pulse" />
-            <span className="hidden sm:inline">正在连接</span>
-          </>
-        ) : (
-          <>
-            <WifiOff className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden sm:inline">连接断开</span>
-          </>
-        )}
+        <WsIcon className={`h-3.5 w-3.5 shrink-0 ${wsMeta.iconCls ?? ""}`} />
+        <span className="hidden sm:inline">{wsMeta.label}</span>
       </div>
 
       <ThemeCycleButton />

@@ -14,3 +14,18 @@ export function endOfLocalDay(name: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(name);
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1).getTime() : null;
 }
+
+export function raceTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => T, unref = true): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      try {
+        resolve(onTimeout());
+      } catch (e) {
+        reject(e);
+      }
+    }, ms);
+    if (unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}

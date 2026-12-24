@@ -395,7 +395,6 @@ export class ConsoleAdapter implements Adapter<Record<string, never>, ConsoleRaw
   }
 
   private body(message: AdapterPostableMessage): string[] {
-    const lines: string[] = [];
     const card = extractCard(message);
     const text =
       typeof message === "string"
@@ -406,23 +405,27 @@ export class ConsoleAdapter implements Adapter<Record<string, never>, ConsoleRaw
             ? message.markdown
             : "ast" in message
               ? stringifyMarkdown(message.ast)
-              : "card" in message && message.fallbackText
-                ? message.fallbackText
+              : "card" in message
+                ? (message.fallbackText ?? null)
                 : null;
-    if (text) lines.push(convertEmojiPlaceholders(text, "gchat"));
-    if (card) lines.push(JSON.stringify(card as CardElement, null, 2).replace(/^/gm, "  "));
-    return lines;
+    return [
+      ...(text ? [convertEmojiPlaceholders(text, "gchat")] : []),
+      ...(card ? [JSON.stringify(card as CardElement, null, 2).replace(/^/gm, "  ")] : []),
+    ];
   }
 
   private async saveFiles(id: string, message: AdapterPostableMessage): Promise<string[]> {
-    const items: { name: string; data: Buffer | null; mimeType?: string; url?: string }[] = [];
-    for (const f of extractFiles(message)) {
-      items.push({ name: f.filename, data: await toBuffer(f.data, SHARED), mimeType: f.mimeType });
-    }
-    for (const a of extractPostableAttachments(message)) {
-      const data = a.data ? await toBuffer(a.data, SHARED) : a.fetchData ? await toBuffer(await a.fetchData(), SHARED) : null;
-      items.push({ name: a.name ?? a.type, data, mimeType: a.mimeType, url: a.url });
-    }
+    const items: { name: string; data: Buffer | null; mimeType?: string; url?: string }[] = [
+      ...(await Promise.all(extractFiles(message).map(async (f) => ({ name: f.filename, data: await toBuffer(f.data, SHARED), mimeType: f.mimeType })))),
+      ...(await Promise.all(
+        extractPostableAttachments(message).map(async (a) => ({
+          name: a.name ?? a.type,
+          data: a.data ? await toBuffer(a.data, SHARED) : a.fetchData ? await toBuffer(await a.fetchData(), SHARED) : null,
+          mimeType: a.mimeType,
+          url: a.url,
+        })),
+      )),
+    ];
     if (items.length === 0) return [];
     const dir = join(this.options.filesDir, localDate(new Date()));
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -436,11 +439,7 @@ export class ConsoleAdapter implements Adapter<Record<string, never>, ConsoleRaw
       }
       const base = safeFileName(item.name);
       let fileName = `${id}-${base}`;
-      if (usedNames.has(fileName)) {
-        let seq = i + 1;
-        while (usedNames.has(`${id}-${seq}-${base}`)) seq += 1;
-        fileName = `${id}-${seq}-${base}`;
-      }
+      for (let seq = i + 1; usedNames.has(fileName); seq += 1) fileName = `${id}-${seq}-${base}`;
       usedNames.add(fileName);
       const path = join(dir, fileName);
       await writeFile(path, item.data, { mode: 0o600 });

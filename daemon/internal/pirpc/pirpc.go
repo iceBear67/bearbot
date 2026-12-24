@@ -456,24 +456,28 @@ func (c *Client) GetState(ctx context.Context, id string) (*State, error) {
 	return callDecode[State](c, ctx, optCmd("get_state", "id", id))
 }
 
-func (c *Client) Prompt(ctx context.Context, message string) (string, error) {
+func (c *Client) Boot(ctx context.Context, timeout time.Duration) (*State, error) {
+	bootCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return c.GetState(bootCtx, "boot")
+}
+
+func (c *Client) sendMessage(ctx context.Context, typ, message string) (string, error) {
 	d, err := callDecode[struct {
 		Disposition string `json:"disposition"`
-	}](c, ctx, Command{"type": "prompt", "message": message})
+	}](c, ctx, Command{"type": typ, "message": message})
 	if err != nil {
 		return "", err
 	}
 	return d.Disposition, nil
 }
 
+func (c *Client) Prompt(ctx context.Context, message string) (string, error) {
+	return c.sendMessage(ctx, "prompt", message)
+}
+
 func (c *Client) Steer(ctx context.Context, message string) (string, error) {
-	d, err := callDecode[struct {
-		Disposition string `json:"disposition"`
-	}](c, ctx, Command{"type": "steer", "message": message})
-	if err != nil {
-		return "", err
-	}
-	return d.Disposition, nil
+	return c.sendMessage(ctx, "steer", message)
 }
 
 func (c *Client) Abort(ctx context.Context) error {
