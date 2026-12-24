@@ -16,6 +16,12 @@ import (
 	"bearbot/ui/internal/ctlclient"
 )
 
+const maxLogStreamsPerClient = 8
+
+type logStreamHandle struct {
+	cancel context.CancelFunc
+}
+
 type wsClientMsg struct {
 	Type   string   `json:"type"`
 	Topics []string `json:"topics"`
@@ -39,7 +45,7 @@ type wsClient struct {
 
 	mu         sync.Mutex
 	topics     map[string]bool
-	logCancels map[string]context.CancelFunc
+	logCancels map[string]*logStreamHandle
 }
 
 func (c *wsClient) enqueue(raw []byte) {
@@ -61,8 +67,8 @@ func (c *wsClient) close(code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
 		close(c.closed)
 		c.mu.Lock()
-		for _, cancel := range c.logCancels {
-			cancel()
+		for _, handle := range c.logCancels {
+			handle.cancel()
 		}
 		c.logCancels = nil
 		c.mu.Unlock()
@@ -129,7 +135,7 @@ func (h *WSHub) DisconnectSessions(sessionHashes []string) {
 	}
 	h.mu.Unlock()
 	for _, c := range targets {
-		c.close(websocket.StatusPolicyViolation, "session revoked")
+		go c.close(websocket.StatusPolicyViolation, "session revoked")
 	}
 }
 
@@ -140,9 +146,15 @@ func (h *WSHub) CloseAll() {
 		targets = append(targets, c)
 	}
 	h.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, c := range targets {
-		c.close(websocket.StatusGoingAway, "server shutting down")
+		wg.Add(1)
+		go func(client *wsClient) {
+			defer wg.Done()
+			client.close(websocket.StatusGoingAway, "server shutting down")
+		}(c)
 	}
+	wg.Wait()
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -170,28 +182,30 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		send:        make(chan []byte, 256),
 		closed:      make(chan struct{}),
 		topics:      make(map[string]bool),
-		logCancels:  make(map[string]context.CancelFunc),
+		logCancels:  make(map[string]*logStreamHandle),
 	}
 	s.hub.mu.Lock()
 	s.hub.clients[client] = struct{}{}
 	s.hub.mu.Unlock()
+	expiryTimer := time.AfterFunc(time.Until(sess.ExpiresAt), func() {
+		client.close(websocket.StatusPolicyViolation, "session expired")
+	})
+
+	ctx, cancel := context.WithCancel(r.Context())
+	writerDone := make(chan struct{})
 	defer func() {
+		cancel()
+		expiryTimer.Stop()
 		s.hub.mu.Lock()
 		delete(s.hub.clients, client)
 		s.hub.mu.Unlock()
 		client.close(websocket.StatusNormalClosure, "")
+		<-writerDone
 	}()
-	expiryTimer := time.AfterFunc(time.Until(sess.ExpiresAt), func() {
-		client.close(websocket.StatusPolicyViolation, "session expired")
-	})
-	defer expiryTimer.Stop()
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 
 	// Writer goroutine
 	go func() {
-		defer cancel()
+		defer close(writerDone)
 		for {
 			select {
 			case raw := <-client.send:
@@ -199,6 +213,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				err := conn.Write(wctx, websocket.MessageText, raw)
 				wcancel()
 				if err != nil {
+					cancel()
 					return
 				}
 			case <-client.closed:
@@ -246,29 +261,43 @@ func (h *WSHub) subscribeTopic(ctx context.Context, client *wsClient, topic stri
 		client.mu.Unlock()
 		return
 	}
-	client.topics[topic] = true
-	if strings.HasPrefix(topic, "logs:") && client.logCancels != nil {
+	if strings.HasPrefix(topic, "logs:") {
+		if client.logCancels == nil || len(client.logCancels) >= maxLogStreamsPerClient {
+			client.mu.Unlock()
+			return
+		}
+		client.topics[topic] = true
 		target := strings.TrimPrefix(topic, "logs:")
 		lctx, cancel := context.WithCancel(ctx)
-		client.logCancels[topic] = cancel
+		handle := &logStreamHandle{cancel: cancel}
+		client.logCancels[topic] = handle
 		client.mu.Unlock()
-		go h.pumpLogStream(lctx, client, topic, target)
+		go h.pumpLogStream(lctx, client, topic, target, handle)
 		return
 	}
+	client.topics[topic] = true
 	client.mu.Unlock()
 }
 
 func (h *WSHub) unsubscribeTopic(client *wsClient, topic string) {
 	client.mu.Lock()
 	delete(client.topics, topic)
-	if cancel, ok := client.logCancels[topic]; ok {
-		cancel()
+	if handle, ok := client.logCancels[topic]; ok {
+		handle.cancel()
 		delete(client.logCancels, topic)
 	}
 	client.mu.Unlock()
 }
 
-func (h *WSHub) pumpLogStream(ctx context.Context, client *wsClient, topic, target string) {
+func (h *WSHub) pumpLogStream(ctx context.Context, client *wsClient, topic, target string, handle *logStreamHandle) {
+	defer func() {
+		client.mu.Lock()
+		if client.logCancels[topic] == handle {
+			delete(client.logCancels, topic)
+			delete(client.topics, topic)
+		}
+		client.mu.Unlock()
+	}()
 	ctlclient.ReconnectLoop(ctx, 10*time.Second, func() error {
 		return h.ctl.StreamLog(ctx, target, 0, func(line string) {
 			if raw, err := json.Marshal(wsServerMsg{

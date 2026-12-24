@@ -658,8 +658,13 @@ func TestUIUsers(t *testing.T) {
 		mod  func(*layout.Users)
 	}{
 		{"missing ui user", func(x *layout.Users) { x.UIExists = false }},
-		{"ui in bearbot group", func(x *layout.Users) { x.UI.Groups = []uint32{1000} }},
-		{"ui in vault group", func(x *layout.Users) { x.UI.Groups = []uint32{1002} }},
+		{"missing ui group", func(x *layout.Users) { x.UIGroup = 0 }},
+		{"ui primary bearbot group", func(x *layout.Users) { x.UI.GID = 1000 }},
+		{"ui supplementary bearbot group", func(x *layout.Users) { x.UI.Groups = []uint32{1000} }},
+		{"ui primary vault group", func(x *layout.Users) { x.UI.GID = 1002 }},
+		{"ui supplementary vault group", func(x *layout.Users) { x.UI.Groups = []uint32{1002} }},
+		{"bearbot primary ui group", func(x *layout.Users) { x.Bearbot.GID = 1003 }},
+		{"bearbot supplementary ui group", func(x *layout.Users) { x.Bearbot.Groups = []uint32{1003} }},
 	} {
 		clone := *u
 		tc.mod(&clone)
@@ -667,6 +672,136 @@ func TestUIUsers(t *testing.T) {
 			t.Errorf("%s: ValidateUI succeeded", tc.name)
 		}
 	}
+}
+
+func TestAgentEnvUIEnabledAndLookupUsersNonRoot(t *testing.T) {
+	e := testenv.New(t)
+	cfg, err := config.Load(e.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.UI.Enabled = false
+	envDisabled := e.Paths.AgentEnv(cfg)
+	if !slices.Contains(envDisabled, "BEARBOT_TELEMETRY_DISABLED=1") {
+		t.Fatalf("UI disabled env missing BEARBOT_TELEMETRY_DISABLED=1: %v", envDisabled)
+	}
+	cfg.UI.Enabled = true
+	envEnabled := e.Paths.AgentEnv(cfg)
+	if slices.Contains(envEnabled, "BEARBOT_TELEMETRY_DISABLED=1") {
+		t.Fatalf("UI enabled env unexpectedly set BEARBOT_TELEMETRY_DISABLED=1: %v", envEnabled)
+	}
+
+	if os.Geteuid() != 0 {
+		if _, err := layout.LookupUsers(false); err == nil || !strings.Contains(err.Error(), "root") {
+			t.Fatalf("LookupUsers(false) as non-root = %v, want root error", err)
+		}
+	}
+}
+
+func TestPythonRebuildSecurityGuards(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("symlink PythonVenv rejected", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		if err := os.MkdirAll(e.Paths.ProfileDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := t.TempDir()
+		if err := os.Symlink(target, e.Paths.PythonVenv); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil || !strings.Contains(err.Error(), "应当是目录") {
+			t.Fatalf("symlink PythonVenv = %v", err)
+		}
+	})
+
+	t.Run("zero site-packages rejected", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		if err := os.MkdirAll(e.Paths.PythonVenv, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg"), []byte("version_info = 3.14.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil || !strings.Contains(err.Error(), "0 个 site-packages") {
+			t.Fatalf("zero site-packages = %v", err)
+		}
+	})
+
+	t.Run("multiple site-packages rejected", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		for _, ver := range []string{"python3.13", "python3.14"} {
+			if err := os.MkdirAll(filepath.Join(e.Paths.PythonVenv, "lib", ver, "site-packages"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg"), []byte("version_info = 3.14.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil || !strings.Contains(err.Error(), "2 个 site-packages") {
+			t.Fatalf("multiple site-packages = %v", err)
+		}
+	})
+
+	t.Run("site-packages symlink escaping venvReal rejected", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		outside := t.TempDir()
+		libDir := filepath.Join(e.Paths.PythonVenv, "lib", "python3.14")
+		if err := os.MkdirAll(libDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg"), []byte("version_info = 3.14.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(libDir, "site-packages")); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil || !strings.Contains(err.Error(), "超出虚拟环境") {
+			t.Fatalf("escaping site-packages = %v", err)
+		}
+	})
+
+	t.Run("malicious dist-info metadata package name and version rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			meta string
+		}{
+			{"bad name", "Metadata-Version: 2.1\nName: -evil;rm\nVersion: 1.0.0\n"},
+			{"bad version", "Metadata-Version: 2.1\nName: goodpkg\nVersion: 1.0.0;evil\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				e := testenv.New(t)
+				u := e.Users(t)
+				if err := os.MkdirAll(e.Paths.BearbotHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				site := filepath.Join(e.Paths.PythonVenv, "lib", "python3.14", "site-packages")
+				distInfo := filepath.Join(site, "badpkg-1.0.0.dist-info")
+				if err := os.MkdirAll(distInfo, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(e.Paths.PythonVenv, "pyvenv.cfg"), []byte("version_info = 3.14.0\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(distInfo, "METADATA"), []byte(tc.meta), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				if err := layout.PythonRebuild(ctx, e.Paths, u, &out); err == nil || !strings.Contains(err.Error(), "不合法的包标识") {
+					t.Fatalf("%s: PythonRebuild = %v", tc.name, err)
+				}
+			})
+		}
+	})
 }
 
 func TestPythonRebuildRejectsUnsafePyvenvCfg(t *testing.T) {

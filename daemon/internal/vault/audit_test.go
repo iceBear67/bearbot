@@ -50,7 +50,7 @@ func auditPragmaString(t *testing.T, store *AuditStore, pragma string) string {
 
 func checkAuditFileModes(t *testing.T, path string) {
 	t.Helper()
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+	for _, p := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
 		info, err := os.Stat(p)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -215,6 +215,92 @@ func TestAuditStoreOpenWALAndPermissions(t *testing.T) {
 		}
 		if _, err := OpenAuditStore(link, AuditOptions{SkipOwnerCheck: true}); err == nil {
 			t.Fatal("OpenAuditStore followed symlink")
+		}
+	})
+	t.Run("adversarial companions directory fifo and post-close", func(t *testing.T) {
+		basePath := testDBPath(t, "adv-audit.db")
+		st, err := OpenAuditStore(basePath, AuditOptions{SkipOwnerCheck: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Post-close errors on AuditStore.
+		if _, err := st.UpsertEvents([]AuditEvent{{Credential: "api", Host: "a.example.com"}}, time.Unix(1700000000, 0)); err == nil {
+			t.Fatal("UpsertEvents after Close succeeded")
+		}
+		if _, err := st.Hosts(); err == nil {
+			t.Fatal("Hosts after Close succeeded")
+		}
+		if _, err := st.HostEntries(); err == nil {
+			t.Fatal("HostEntries after Close succeeded")
+		}
+		if _, err := st.Count(); err == nil {
+			t.Fatal("Count after Close succeeded")
+		}
+		if err := st.ClearHosts(); err == nil {
+			t.Fatal("ClearHosts after Close succeeded")
+		}
+		if err := st.RollingCleanup(time.Unix(1700000000, 0)); err == nil {
+			t.Fatal("RollingCleanup after Close succeeded")
+		}
+		if err := st.ForceCleanup(); err == nil {
+			t.Fatal("ForceCleanup after Close succeeded")
+		}
+
+		for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+			comp := basePath + suffix
+			if err := os.WriteFile(comp, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(comp, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenAuditStore(basePath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+				t.Fatalf("OpenAuditStore accepted %s with mode 0644", suffix)
+			}
+			if err := os.Remove(comp); err != nil {
+				t.Fatal(err)
+			}
+
+			symTarget := filepath.Join(filepath.Dir(basePath), "sym"+suffix)
+			if err := os.WriteFile(symTarget, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(symTarget, comp); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenAuditStore(basePath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+				t.Fatalf("OpenAuditStore accepted symlinked %s", suffix)
+			}
+			if err := os.Remove(comp); err != nil {
+				t.Fatal(err)
+			}
+
+			orphan := testDBPath(t, "orphan-audit"+suffix+".db")
+			if err := os.WriteFile(orphan+suffix, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenAuditStore(orphan, AuditOptions{SkipOwnerCheck: true}); err == nil {
+				t.Fatalf("OpenAuditStore accepted orphan %s", suffix)
+			}
+		}
+
+		dirPath := testDBPath(t, "audit-dir.db")
+		if err := os.Mkdir(dirPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenAuditStore(dirPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatal("OpenAuditStore accepted directory")
+		}
+
+		fifoPath := testDBPath(t, "audit-fifo.db")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenAuditStore(fifoPath, AuditOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatal("OpenAuditStore accepted FIFO")
 		}
 	})
 }
@@ -784,5 +870,50 @@ func TestAuditLogClearHostsSucceedsWhenTruncateFails(t *testing.T) {
 	}
 	if err := log.Report(testAuditEvents([]string{"after.example.com"})); err != nil {
 		t.Fatalf("Report after ClearHosts: %v", err)
+	}
+}
+
+func TestAuditLogHostEntriesAndPostCloseErrors(t *testing.T) {
+	path := testDBPath(t, "vault-audit-entries.db")
+	clock := &testClock{}
+	clock.Set(time.Unix(1700000000, 0))
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             clock.Now,
+		CleanupInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Report([]AuditEvent{{Credential: "github", Host: "api.github.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Set(time.Unix(1700000060, 0))
+	if err := log.Report([]AuditEvent{{Credential: "openai", Host: "api.openai.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := log.HostEntries()
+	if err != nil {
+		t.Fatalf("AuditLog.HostEntries: %v", err)
+	}
+	if len(entries) != 2 ||
+		entries[0] != (HostEntry{Credential: "openai", Host: "api.openai.com", LastSeenAt: 1700000060}) ||
+		entries[1] != (HostEntry{Credential: "github", Host: "api.github.com", LastSeenAt: 1700000000}) {
+		t.Fatalf("HostEntries = %+v", entries)
+	}
+	if err := log.ClearHosts(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := log.HostEntries(); err != nil || len(entries) != 0 {
+		t.Fatalf("HostEntries after clear = %+v, %v", entries, err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Report([]AuditEvent{{Credential: "a", Host: "a.example.com"}}); !errors.Is(err, ErrAuditClosed) {
+		t.Fatalf("Report after Close = %v, want ErrAuditClosed", err)
+	}
+	if err := log.ClearHosts(); !errors.Is(err, ErrAuditClosed) {
+		t.Fatalf("ClearHosts after Close = %v, want ErrAuditClosed", err)
 	}
 }

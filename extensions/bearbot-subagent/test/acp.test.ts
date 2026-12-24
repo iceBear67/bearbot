@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { connect } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import { type AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +20,7 @@ import { buildAcpFreshResumePrompt, buildResumePrompt, findRunRecord, isSubagent
 import { SubagentRun, type SubagentCompletion, type SubagentRunDeps } from "../src/runner.ts";
 
 const MOCK_AGENT = fileURLToPath(new URL("./mock-acp-agent.mjs", import.meta.url));
+const BRIDGE_SCRIPT = fileURLToPath(new URL("../src/acp-mcp-bridge.mjs", import.meta.url));
 const dirs: string[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -678,7 +681,7 @@ describe("ACP subagent runs with mock agent", () => {
     const artifact = readFileSync(join(harness.workspace, completion!.artifactPath), "utf8");
     expect(artifact).toContain("- 后端：ACP");
     expect(artifact).toContain(`- ACP 会话：${record?.acpSessionId}`);
-  });
+  }, 30_000);
 
   test("uses native stdio MCP bridge for local agents without mcpCapabilities.http", async () => {
     const harness = makeHarness();
@@ -706,7 +709,7 @@ describe("ACP subagent runs with mock agent", () => {
       envNames: ["BEARBOT_ACP_MCP_URL", "BEARBOT_ACP_MCP_TOKEN"],
     });
     expect(newSession?.mcpServers?.[0]?.url).toBeUndefined();
-  });
+  }, 30_000);
 
   test("passes attachedFiles to ACP env (not the prompt) joined by comma and persists them for resume", async () => {
     const harness = makeHarness();
@@ -740,7 +743,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(trace.at(-1)?.text).toContain("上一次任务已经完成");
     expect(trace.at(-1)?.text).toContain("后续要求：继续");
     expect(trace.at(-1)?.text).not.toContain("src/a.ts");
-  });
+  }, 30_000);
 
   test("does not leak parent or definition env secrets and redacts stderr on failure", async () => {
     const harness = makeHarness();
@@ -766,7 +769,7 @@ describe("ACP subagent runs with mock agent", () => {
     const artifact = readFileSync(join(harness.workspace, completion!.artifactPath), "utf8");
     expect(artifact).not.toContain("defined-secret-value");
     expect(artifact).not.toContain("parent-secret-value");
-  });
+  }, 30_000);
 
   test("redacts JSON-RPC errors, unknown stopReason and bridge tokens", async () => {
     const harness = makeHarness();
@@ -792,7 +795,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(tokenEcho.completion()?.status).toBe("failed");
     expect(tokenEcho.completion()?.error).toContain("bridge token=***");
     expect(tokenEcho.completion()?.error).not.toMatch(/bridge token=[0-9a-f]{48}/);
-  });
+  }, 30_000);
 
   test("redactSecrets replaces longer values first and skips overly short values", () => {
     expect(redactSecrets("a-secret-long a-secret", { SHORT: "a-secret", LONG: "a-secret-long" })).toBe("*** ***");
@@ -827,7 +830,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(harness.supervisorMessages[0]).toContain("token=***");
     expect(harness.supervisorMessages[0]).not.toContain("defined-secret-value");
     expect(harness.supervisorMessages[0]).not.toMatch(/[0-9a-f]{48}/);
-  });
+  }, 30_000);
 
   test("redacts non-JSON stdout warnings before truncating the display text", async () => {
     const harness = makeHarness();
@@ -840,7 +843,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(completion?.error).toContain("非 JSON 输出");
     expect(completion?.error).not.toContain("defined-secret-value");
     expect(completion?.error).not.toContain("defined-s");
-  });
+  }, 30_000);
 
   test("runs the developer -> reviewer -> fix feedback loop with persistent records and artifacts", async () => {
     const harness = makeHarness();
@@ -880,7 +883,7 @@ describe("ACP subagent runs with mock agent", () => {
       expect(existsSync(join(harness.workspace, run.artifactPath))).toBe(true);
     }
     expect(new Set(completed.map((run) => run.runId)).size).toBe(3);
-  });
+  }, 30_000);
 
   test("times out, stops, and supports resume via session/resume without repeating tasks", async () => {
     const harness = makeHarness();
@@ -937,7 +940,7 @@ describe("ACP subagent runs with mock agent", () => {
     const stoppedRecord = readRunRecord(harness.sessionDir, stopping.run.runId);
     expect(stoppedRecord?.status).toBe("stopped");
     expect(stoppedRecord?.acpSessionId).toMatch(/^mock-/);
-  });
+  }, 30_000);
 
   test("resumes via session/load with replay suppressed, and falls back to a fresh ACP session when unsupported", async () => {
     const harness = makeHarness();
@@ -982,7 +985,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(lastPrompt).toContain("补充修复要求");
     expect(lastPrompt).toContain("原任务：HANG 等待超时的任务");
     expect(finalTrace.filter((entry) => entry.event === "session/new").length).toBe(3);
-  });
+  }, 30_000);
 
   test("falls back to a fresh ACP session when session/resume fails with an RPC error", async () => {
     const harness = makeHarness();
@@ -1027,7 +1030,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(lastPrompt).toContain('fallback="fresh-session"');
     expect(lastPrompt).toContain("上次恢复失败原因：unknown session");
     expect(lastPrompt).not.toContain("defined-secret-value");
-  });
+  }, 30_000);
 
   test("falls back from session/resume to session/load before a fresh ACP session", async () => {
     const harness = makeHarness();
@@ -1051,7 +1054,7 @@ describe("ACP subagent runs with mock agent", () => {
     expect(trace.filter((entry) => entry.event === "session/new")).toHaveLength(1);
     const lastPrompt = trace.filter((entry) => entry.event === "session/prompt").at(-1)?.text ?? "";
     expect(lastPrompt).not.toContain('fallback="fresh-session"');
-  });
+  }, 30_000);
 
   test("caps oversized ACP stdout lines and fails the pending request", async () => {
     const harness = makeHarness();
@@ -1061,7 +1064,7 @@ describe("ACP subagent runs with mock agent", () => {
     await handle.settled;
     expect(handle.completion()?.status).toBe("failed");
     expect(handle.completion()?.error).toContain("stdout");
-  });
+  }, 30_000);
 
   test("fails the pending request for an oversized ACP stdout line that ends with a newline", async () => {
     const harness = makeHarness();
@@ -1072,27 +1075,35 @@ describe("ACP subagent runs with mock agent", () => {
     expect(handle.completion()?.status).toBe("failed");
     expect(handle.completion()?.error).toContain("stdout");
     expect(handle.completion()?.error).toContain("字符上限");
-  });
+  }, 30_000);
 
-  test("force-kills an ACP child that ignores SIGTERM during cleanup", async () => {
+  test("force-kills an ACP child and its grandchild process group when ignoring SIGTERM during cleanup", async () => {
     const harness = makeHarness();
-    const env = baseEnv(harness, { MOCK_ACP_IGNORE_SIGTERM: "1" });
+    const grandchildPidFile = join(harness.workspace, "grandchild.pid");
+    const env = baseEnv(harness, {
+      MOCK_ACP_IGNORE_SIGTERM: "1",
+      MOCK_ACP_GRANDCHILD_PID_FILE: grandchildPidFile,
+    });
     const def = acpDefinition("remote-stubborn", env);
-    const handle = beginRun(harness, def, "忽略 SIGTERM 的清理测试");
+    const handle = beginRun(harness, def, "忽略 SIGTERM 的进程组清理测试");
     await handle.settled;
     expect(handle.completion()?.status).toBe("completed");
-    const pid = readTrace(harness.tracePath).find((entry) => entry.event === "session/new")?.pid;
-    expect(typeof pid).toBe("number");
-    await waitFor(() => !isProcessAlive(pid!), 2000);
-    expect(isProcessAlive(pid!)).toBe(false);
-  });
+    const childPid = readTrace(harness.tracePath).find((entry) => entry.event === "session/new")?.pid;
+    const grandPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+    expect(typeof childPid).toBe("number");
+    expect(grandPid).toBeGreaterThan(0);
+    await waitFor(() => !isProcessAlive(childPid!) && !isProcessAlive(grandPid), 5000);
+    expect(isProcessAlive(childPid!)).toBe(false);
+    expect(isProcessAlive(grandPid)).toBe(false);
+  }, 30_000);
 
-  test("steers a running ACP subagent live on the same session", async () => {
+  test("steers a running ACP subagent live on the same session, queues steer at end_turn, and rejects empty steer", async () => {
     const harness = makeHarness();
     const env = baseEnv(harness);
     const def = acpDefinition("remote-steer", env);
     const handle = beginRun(harness, def, "HANG 等待 steer 指令");
-    await waitFor(() => readTrace(harness.tracePath).some((entry) => entry.event === "session/prompt"), 2000);
+    await waitFor(() => readTrace(harness.tracePath).some((entry) => entry.event === "session/prompt"), 3000);
+    await expect(handle.run.steer("   ")).rejects.toThrow("steer message 不能为空");
     await handle.run.steer("请直接完成任务并输出最终结果");
     await handle.settled;
     const completion = handle.completion();
@@ -1105,11 +1116,239 @@ describe("ACP subagent runs with mock agent", () => {
     expect(prompts[1]?.text).toContain("<subagent-steer");
     expect(prompts[1]?.text).toContain("请直接完成任务并输出最终结果");
     expect(trace.some((entry) => entry.event === "cancelled")).toBe(true);
-  });
 
-  test("stdio bridge uses node http without the default global fetch timeout", () => {
-    const source = readFileSync(new URL("../src/acp-mcp-bridge.mjs", import.meta.url), "utf8");
-    expect(source).toContain("node:http");
-    expect(source).not.toMatch(/\bfetch\s*\(/);
-  });
+    // Queued steer delivered after end_turn when agent ignores session/cancel
+    const harness2 = makeHarness();
+    const def2 = acpDefinition("remote-steer-endturn", baseEnv(harness2, { MOCK_ACP_HOLD_MS: "200", MOCK_ACP_IGNORE_CANCEL: "1" }));
+    const handle2 = beginRun(harness2, def2, "第一轮自然结束");
+    await waitFor(() => readTrace(harness2.tracePath).some((entry) => entry.event === "session/prompt"), 3000);
+    await handle2.run.steer("第二轮追加任务");
+    await handle2.settled;
+    expect(handle2.completion()?.status).toBe("completed");
+    const trace2 = readTrace(harness2.tracePath);
+    const prompts2 = trace2.filter((entry) => entry.event === "session/prompt");
+    expect(prompts2).toHaveLength(2);
+    expect(prompts2[1]?.text).toContain("第二轮追加任务");
+    expect(trace2.some((entry) => entry.event === "cancel-ignored")).toBe(true);
+  }, 30_000);
+
+  test("rejects protocolVersion mismatch, surfaces max_tokens/refusal stopReasons, and sends override for systemPromptMode replace", async () => {
+    // protocolVersion mismatch
+    const h1 = makeHarness();
+    const badProto = beginRun(h1, acpDefinition("bad-proto", baseEnv(h1, { MOCK_ACP_PROTOCOL_VERSION: "99" })), "检查协议版本");
+    await badProto.settled;
+    expect(badProto.completion()?.status).toBe("failed");
+    expect(badProto.completion()?.error).toContain("协议版本");
+
+    // stopReason max_tokens
+    const h2 = makeHarness();
+    const maxTok = beginRun(h2, acpDefinition("max-tok", baseEnv(h2, { MOCK_ACP_STOP_REASON: "max_tokens" })), "超长测试");
+    await maxTok.settled;
+    expect(maxTok.completion()?.status).toBe("failed");
+    expect(maxTok.completion()?.error).toContain("token 上限");
+
+    // stopReason refusal
+    const h3 = makeHarness();
+    const refusal = beginRun(h3, acpDefinition("refusal", baseEnv(h3, { MOCK_ACP_STOP_REASON: "refusal" })), "拒绝测试");
+    await refusal.settled;
+    expect(refusal.completion()?.status).toBe("failed");
+    expect(refusal.completion()?.error).toContain("拒绝继续");
+
+    // systemPromptMode: "replace" -> mode: "override"
+    const h4 = makeHarness();
+    const replaceDef = acpDefinition(
+      "replace-prompt",
+      baseEnv(h4, { MOCK_ACP_SYSTEM_PROMPT: "1" }),
+      { systemPromptMode: "replace", systemPrompt: "完全替换系统提示" },
+    );
+    const repRun = beginRun(h4, replaceDef, "测试替换系统提示");
+    await repRun.settled;
+    expect(repRun.completion()?.status).toBe("completed");
+    const newSess = readTrace(h4.tracePath).find((e) => e.event === "session/new");
+    expect(newSess?.systemPrompt).toEqual({
+      mode: "override",
+      content: [{ type: "text", text: "完全替换系统提示" }],
+    });
+  }, 30_000);
+
+  test("AcpHostToolset HTTP server handles method/error branches, ping, server/discover, and contact_supervisor edge cases", async () => {
+    const def = acpDefinition("mcp-edges", {});
+    let shouldThrowSupervisor = false;
+    const hostTools = createAcpHostTools(def, [], [CONTACT_SUPERVISOR_TOOL], {
+      contactSupervisor: async () => {
+        if (shouldThrowSupervisor) throw new Error("supervisor offline");
+      },
+    });
+    const toolset = new AcpHostToolset(hostTools, "sa-mcp-edges");
+    const { port } = await toolset.start();
+    const url = `http://127.0.0.1:${port}/mcp/sa-mcp-edges`;
+    const auth = { authorization: `Bearer ${toolset.authToken}`, "content-type": "application/json" };
+
+    try {
+      // DELETE -> 204
+      expect((await fetch(url, { method: "DELETE", headers: { authorization: auth.authorization } })).status).toBe(204);
+
+      // GET -> 405 with allow header
+      const getRes = await fetch(url, { method: "GET", headers: { authorization: auth.authorization } });
+      expect(getRes.status).toBe(405);
+      expect(getRes.headers.get("allow")).toContain("POST");
+
+      // Invalid JSON -> 400 -32700
+      const badJson = await fetch(url, { method: "POST", headers: auth, body: "{broken" });
+      expect(badJson.status).toBe(400);
+      expect((await badJson.json() as { error: { code: number } }).error.code).toBe(-32700);
+
+      // Non-object (array) -> 400 -32600
+      const arrRes = await fetch(url, { method: "POST", headers: auth, body: "[]" });
+      expect(arrRes.status).toBe(400);
+      expect((await arrRes.json() as { error: { code: number } }).error.code).toBe(-32600);
+
+      // Missing method -> 400 -32600
+      const noMethod = await fetch(url, { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 1 }) });
+      expect(noMethod.status).toBe(400);
+      expect((await noMethod.json() as { error: { code: number } }).error.code).toBe(-32600);
+
+      // Unknown method -> 200 -32601
+      const unkMethod = await fetch(url, { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "no/such" }) });
+      expect(unkMethod.status).toBe(200);
+      expect((await unkMethod.json() as { error: { code: number } }).error.code).toBe(-32601);
+
+      // tools/call missing name -> 200 -32602
+      const missingName = await fetch(url, { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: {} }) });
+      expect((await missingName.json() as { error: { code: number } }).error.code).toBe(-32602);
+
+      // ping & server/discover
+      const pingRes = await fetch(url, { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }) });
+      expect((await pingRes.json() as { result: unknown }).result).toEqual({});
+
+      const discoverRes = await fetch(url, { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "server/discover" }) });
+      expect((await discoverRes.json() as { result: { supportedVersions: string[] } }).result.supportedVersions).toContain("2025-06-18");
+
+      // contact_supervisor empty message -> isError: true
+      const emptySup = await fetch(url, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "contact_supervisor", arguments: { message: "   " } } }),
+      });
+      const emptyPayload = (await emptySup.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(emptyPayload.result.isError).toBe(true);
+      expect(emptyPayload.result.content[0].text).toContain("非空 message");
+
+      // contact_supervisor throwing callback -> isError: true
+      shouldThrowSupervisor = true;
+      const throwSup = await fetch(url, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "contact_supervisor", arguments: { message: "help" } } }),
+      });
+      const throwPayload = (await throwSup.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(throwPayload.result.isError).toBe(true);
+      expect(throwPayload.result.content[0].text).toContain("supervisor offline");
+    } finally {
+      await toolset.stop();
+    }
+  }, 15_000);
+
+  test("acp-mcp-bridge.mjs handles slow calls, 202/204 empty replies, non-2xx errors, connection refused, and missing env vars", async () => {
+    let mode: "slow" | "202" | "204" | "500" = "slow";
+    const srv = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number };
+        if (mode === "slow") {
+          setTimeout(() => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { ok: "slow-done" } }));
+          }, 150);
+          return;
+        }
+        if (mode === "202") { res.writeHead(202); res.end(); return; }
+        if (mode === "204") { res.writeHead(204); res.end(); return; }
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("boom");
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as AddressInfo).port;
+    const targetUrl = `http://127.0.0.1:${port}/mcp/test`;
+
+    const runBridge = (env: Record<string, string>, lines: string[]): Promise<{ stdoutLines: string[]; stderr: string }> =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [BRIDGE_SCRIPT], { env: { PATH: process.env.PATH ?? "", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (c: string) => { stdout += c; });
+        child.stderr.on("data", (c: string) => { stderr += c; });
+        child.on("error", reject);
+        child.on("exit", () => resolve({ stdoutLines: stdout.split("\n").filter(Boolean), stderr }));
+        for (const line of lines) child.stdin.write(`${line}\n`);
+        setTimeout(() => child.stdin.end(), 300);
+      });
+
+    try {
+      // 1. Slow tool call returns full JSON-RPC result
+      mode = "slow";
+      const slowRes = await runBridge(
+        { BEARBOT_ACP_MCP_URL: targetUrl, BEARBOT_ACP_MCP_TOKEN: "tok" },
+        [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call" })],
+      );
+      expect(slowRes.stdoutLines.map((l) => JSON.parse(l))).toEqual([
+        { jsonrpc: "2.0", id: 1, result: { ok: "slow-done" } },
+      ]);
+
+      // 2. 202 and 204 produce no stdout line
+      mode = "202";
+      const res202 = await runBridge(
+        { BEARBOT_ACP_MCP_URL: targetUrl, BEARBOT_ACP_MCP_TOKEN: "tok" },
+        [JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })],
+      );
+      expect(res202.stdoutLines).toEqual([]);
+      expect(res202.stderr).toBe("");
+
+      mode = "204";
+      const res204 = await runBridge(
+        { BEARBOT_ACP_MCP_URL: targetUrl, BEARBOT_ACP_MCP_TOKEN: "tok" },
+        [JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })],
+      );
+      expect(res204.stdoutLines).toEqual([]);
+
+      // 3. Non-2xx returns -32603 for request with id and writes stderr for notification without id
+      mode = "500";
+      const res500 = await runBridge(
+        { BEARBOT_ACP_MCP_URL: targetUrl, BEARBOT_ACP_MCP_TOKEN: "tok" },
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/ping" }),
+        ],
+      );
+      expect(res500.stdoutLines.map((l) => JSON.parse(l))).toEqual([
+        { jsonrpc: "2.0", id: 3, error: { code: -32603, message: "host bridge HTTP 500" } },
+      ]);
+      expect(res500.stderr).toContain("host bridge HTTP 500");
+
+      // 4. Missing env vars -> -32603 missing bridge env
+      const missingEnv = await runBridge(
+        {},
+        [JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" })],
+      );
+      expect(missingEnv.stdoutLines.map((l) => JSON.parse(l))).toEqual([
+        { jsonrpc: "2.0", id: 4, error: { code: -32603, message: "missing bridge env" } },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => { srv.close(() => resolve()); srv.closeAllConnections(); });
+    }
+
+    // 5. Connection refused against closed port -> -32603 error
+    const refused = await runBridge(
+      { BEARBOT_ACP_MCP_URL: targetUrl, BEARBOT_ACP_MCP_TOKEN: "tok" },
+      [JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" })],
+    );
+    const parsedRefused = refused.stdoutLines.map((l) => JSON.parse(l) as { id: number; error: { code: number; message: string } });
+    expect(parsedRefused).toHaveLength(1);
+    expect(parsedRefused[0].id).toBe(5);
+    expect(parsedRefused[0].error.code).toBe(-32603);
+  }, 30_000);
 });

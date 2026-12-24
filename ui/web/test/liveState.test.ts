@@ -273,4 +273,84 @@ describe("liveState", () => {
     expect(res.streamingUserItem).toBeNull();
     expect(res.streamingAssistantItem!.steps.map((s) => s.kind)).toEqual(["thinking", "tool"]);
   });
+
+  it("treats compacting phase as live active and clears all transient turn state on idle", () => {
+    const compacting = runEvents([
+      { ts: 100, kind: "message", role: "user", text: "summarize" },
+      { ts: 150, kind: "thinking", text: "checking context" },
+      { ts: 200, kind: "tool_start", toolCallId: "tc-1", toolName: "bash", argsSummary: "ls" },
+      { ts: 300, kind: "state", phase: "compacting", threadId: "qq:1" },
+    ]);
+    expect(compacting.phase).toBe("compacting");
+    const whileCompacting = buildStreamingItems(compacting, [], "live");
+    expect(whileCompacting.isLiveActive).toBe(true);
+    expect(whileCompacting.streamingAssistantItem).not.toBeNull();
+
+    const idle = applyLiveEvent(compacting, { ts: 400, kind: "state", phase: "idle" });
+    expect(idle.phase).toBe("idle");
+    expect(idle.activeTool).toBeUndefined();
+    expect(idle.turnTools).toEqual([]);
+    expect(idle.thinkingPreview).toBe("");
+    expect(idle.responsePreview).toBe("");
+    expect(idle.activeUserText).toBe("");
+    expect(idle.activeThreadId).toBe("");
+
+    const persisted = parseSessionEvents([{ id: "u1", type: "message", message: { role: "user", content: "hi" } }]).items;
+    const whenIdle = buildStreamingItems(idle, persisted, "live");
+    expect(whenIdle).toEqual({
+      isLiveActive: false,
+      items: persisted,
+      streamingUserItem: null,
+      streamingAssistantItem: null,
+    });
+  });
+
+  it("caps turnTools at 50 entries and events ring buffer at 100 entries while handling unmatched tool_end", () => {
+    let snap: LiveSnapshot | null = null;
+    for (let i = 1; i <= 55; i++) {
+      snap = applyLiveEvent(snap, {
+        ts: 1000 + i,
+        kind: "tool_start",
+        toolCallId: `tc-${i}`,
+        toolName: "bash",
+        argsSummary: `cmd-${i}`,
+      });
+    }
+    expect(snap!.turnTools).toHaveLength(50);
+    expect(snap!.turnTools![0].toolCallId).toBe("tc-6");
+    expect(snap!.turnTools![49].toolCallId).toBe("tc-55");
+
+    // Push >100 total distinct events to verify 100-item ring buffer cap
+    for (let i = 1; i <= 70; i++) {
+      snap = applyLiveEvent(snap, {
+        ts: 2000 + i,
+        kind: "state",
+        phase: "thinking",
+        agentState: `step-${i}`,
+      });
+    }
+    expect(snap!.events).toHaveLength(100);
+    expect(snap!.events[snap!.events.length - 1].agentState).toBe("step-70");
+
+    // Unmatched tool_end creates a completed tool entry and transitions phase to thinking
+    const afterOrphanEnd = applyLiveEvent(snap, {
+      ts: 3000,
+      kind: "tool_end",
+      toolCallId: "orphan-99",
+      toolName: "read",
+      durationMs: 25,
+      isError: true,
+      resultPreview: "ENOENT",
+    });
+    expect(afterOrphanEnd.phase).toBe("thinking");
+    const lastTool = afterOrphanEnd.turnTools![afterOrphanEnd.turnTools!.length - 1];
+    expect(lastTool).toMatchObject({
+      toolCallId: "orphan-99",
+      toolName: "read",
+      durationMs: 25,
+      isError: true,
+      resultPreview: "ENOENT",
+      done: true,
+    });
+  });
 });

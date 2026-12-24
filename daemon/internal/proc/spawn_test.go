@@ -54,6 +54,10 @@ func TestRunHelperRejectsBadArgs(t *testing.T) {
 		{"bad gid", []string{"1000", "y", "--", "/bin/true"}, []string{"gid", "y"}},
 		{"bad group", []string{"1000", "1000", "z", "--", "/bin/true"}, []string{"附加组", "z"}},
 		{"negative group", []string{"1000", "1000", "-1", "--", "/bin/true"}, []string{"附加组", "-1"}},
+		{"overflow uid", []string{"4294967296", "1000", "--", "/bin/true"}, []string{"uid"}},
+		{"overflow gid", []string{"1000", "4294967296", "--", "/bin/true"}, []string{"gid"}},
+		{"overflow group", []string{"1000", "1000", "4294967296", "--", "/bin/true"}, []string{"附加组"}},
+		{"empty args", []string{}, []string{"--"}},
 		{"missing command", []string{"1000", "1000", "--"}, []string{"要执行的命令"}},
 	}
 	for _, c := range cases {
@@ -87,6 +91,44 @@ func TestHelperSubprocessFailsWithoutPrivileges(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("helper executed the target before failing: %v", statErr)
+	}
+}
+
+func TestHelperSubprocessPrivilegedCapDropAndIdentity(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root privileges to test capability drop and UID/GID switch")
+	}
+	const wantUID, wantGID = "65534", "65534"
+	cmd := exec.Command(os.Args[0], HelperCommand, wantUID, wantGID, "--", "/bin/cat", "/proc/self/status")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("privileged helper failed: %v\n%s", err, out)
+	}
+	fields := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	if fields["Uid"] != wantUID+"\t"+wantUID+"\t"+wantUID+"\t"+wantUID {
+		t.Fatalf("Uid = %q", fields["Uid"])
+	}
+	if fields["Gid"] != wantGID+"\t"+wantGID+"\t"+wantGID+"\t"+wantGID {
+		t.Fatalf("Gid = %q", fields["Gid"])
+	}
+	for _, capField := range []string{"CapPrm", "CapEff", "CapAmb"} {
+		if v, err := strconv.ParseUint(fields[capField], 16, 64); err != nil || v != 0 {
+			t.Fatalf("%s = %q (err=%v), want 0", capField, fields[capField], err)
+		}
+	}
+	bnd, err := strconv.ParseUint(fields["CapBnd"], 16, 64)
+	if err != nil {
+		t.Fatalf("parse CapBnd %q: %v", fields["CapBnd"], err)
+	}
+	for _, c := range dropCaps {
+		if bnd&(uint64(1)<<uint(c)) != 0 {
+			t.Errorf("capability %d still set in CapBnd %016x", c, bnd)
+		}
 	}
 }
 

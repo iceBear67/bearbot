@@ -648,3 +648,64 @@ func TestConcurrentRestoreAndCommit(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffUnifiedSameTreeAndRunHelperInvalidArgs(t *testing.T) {
+	f := newFixture(t)
+	f.write(t, "workspace/.pi/extensions/a.ts", "v1\n")
+	f.init(t)
+	f.write(t, "workspace/.pi/extensions/a.ts", "v2\n")
+	commit(t, f, ApplyTag(1), "change to v2")
+	// Commit a second snapshot with identical tree content to test SameTree == true.
+	commit(t, f, ApplyTag(2), "same tree")
+
+	// DiffUnified single ref (against parent) and two refs.
+	u1, err := f.repo.DiffUnified(ctx, ApplyTag(1), "")
+	if err != nil {
+		t.Fatalf("DiffUnified(apply/1): %v", err)
+	}
+	for _, want := range []string{"--- ", "+++ ", "@@ ", "-v1", "+v2"} {
+		if !strings.Contains(u1, want) {
+			t.Fatalf("DiffUnified missing %q:\n%s", want, u1)
+		}
+	}
+	u2, err := f.repo.DiffUnified(ctx, InitTag, ApplyTag(1))
+	if err != nil || !strings.Contains(u2, "+v2") {
+		t.Fatalf("DiffUnified(init, apply/1) = %q, %v", u2, err)
+	}
+
+	// SameTree true vs false.
+	same, err := f.repo.SameTree(ctx, ApplyTag(1), ApplyTag(2))
+	if err != nil || !same {
+		t.Fatalf("SameTree(apply/1, apply/2) = %v, %v; want true", same, err)
+	}
+	diff, err := f.repo.SameTree(ctx, InitTag, ApplyTag(1))
+	if err != nil || diff {
+		t.Fatalf("SameTree(init, apply/1) = %v, %v; want false", diff, err)
+	}
+
+	// RunHelper invalid args.
+	sha := strings.Repeat("a", 40)
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{"empty", []string{}},
+		{"bad flag", []string{"scan", "--no-such-flag"}},
+		{"relative git", []string{"scan", "--git=git", "--repo=/tmp/r", "--work-tree=/tmp/w"}},
+		{"relative repo", []string{"scan", "--git=/usr/bin/git", "--repo=rel", "--work-tree=/tmp/w"}},
+		{"relative work-tree", []string{"scan", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=rel"}},
+		{"unknown op", []string{"bogus", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w"}},
+		{"scan with commit", []string{"scan", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w", "--commit=" + sha}},
+		{"scan with extra path", []string{"scan", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w", "workspace/.pi/a.ts"}},
+		{"restore bad commit", []string{"restore", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w", "--commit=short", "workspace/.pi/a.ts"}},
+		{"restore missing paths", []string{"restore", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w", "--commit=" + sha}},
+		{"restore invalid target path", []string{"restore", "--git=/usr/bin/git", "--repo=/tmp/r", "--work-tree=/tmp/w", "--commit=" + sha, "../outside"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := RunHelper(tc.args); err == nil {
+				t.Fatalf("RunHelper(%v) succeeded, want error", tc.args)
+			}
+		})
+	}
+}

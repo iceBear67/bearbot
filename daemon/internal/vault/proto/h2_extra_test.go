@@ -2,15 +2,22 @@ package proto
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"bearbot/daemon/internal/vault"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestLocalH2LargeStreamingRequestAndResponse(t *testing.T) {
@@ -114,17 +121,270 @@ func TestLocalH2OversizedHeaderRejected(t *testing.T) {
 	client := newProxyHTTPClient(t, env.proxyAddr, "h2huge.example.test", env.roots, true)
 	req, _ := http.NewRequest("GET", "https://h2huge.example.test/", nil)
 	req.Header.Set("X-Big", strings.Repeat("a", 70*1024))
-	if resp, err := client.Do(req); err == nil {
-		body, _ := io.ReadAll(resp.Body)
+	resp, err := client.Do(req)
+	if err == nil {
+		body, rerr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge && resp.StatusCode != http.StatusBadRequest {
+		if rerr != nil {
+			t.Fatalf("读取超大 HTTP/2 响应失败：%v", rerr)
+		}
+		if (resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge && resp.StatusCode != http.StatusBadRequest) ||
+			len(body) != 0 || bytes.Contains(body, []byte("h2-huge-header-secret")) {
 			t.Fatalf("超大 HTTP/2 请求头状态码 = %d body=%q", resp.StatusCode, body)
+		}
+	} else {
+		var streamErr http2.StreamError
+		var goAwayErr http2.GoAwayError
+		msg := err.Error()
+		isExpectedH2Err := errors.As(err, &streamErr) || errors.As(err, &goAwayErr) ||
+			strings.Contains(msg, "ErrCode=COMPRESSION_ERROR") ||
+			strings.Contains(msg, "ErrCode=ENHANCE_YOUR_CALM") ||
+			strings.Contains(msg, "ErrCode=FRAME_SIZE_ERROR") ||
+			strings.Contains(msg, "ErrCode=PROTOCOL_ERROR") ||
+			strings.Contains(msg, "header list") ||
+			strings.Contains(msg, "MAX_HEADER_LIST_SIZE")
+		if !isExpectedH2Err {
+			t.Fatalf("超大 HTTP/2 请求头触发了非预期的传输错误：%v", err)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if hits != 0 {
 		t.Fatalf("超大 HTTP/2 请求头不应发往上游，命中 %d", hits)
+	}
+}
+
+func sendRawH2Headers(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, headers [][2]string) (status string, resetCode *http2.ErrCode) {
+	t.Helper()
+	conn := dialProxyTLS(t, proxyAddr, sni, roots, []string{"h2"})
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	writeAllTest(t, conn, []byte(http2.ClientPreface))
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var hbuf bytes.Buffer
+	enc := hpack.NewEncoder(&hbuf)
+	for _, kv := range headers {
+		if err := enc.WriteField(hpack.HeaderField{Name: kv[0], Value: kv[1]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{
+		StreamID:      1,
+		BlockFragment: hbuf.Bytes(),
+		EndStream:     true,
+		EndHeaders:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dec := hpack.NewDecoder(4096, nil)
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("读取 HTTP/2 帧失败：%v", err)
+		}
+		switch frame := f.(type) {
+		case *http2.SettingsFrame:
+			if !frame.IsAck() {
+				if err := fr.WriteSettingsAck(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		case *http2.RSTStreamFrame:
+			if frame.StreamID == 1 {
+				code := frame.ErrCode
+				return "", &code
+			}
+		case *http2.GoAwayFrame:
+			code := frame.ErrCode
+			return "", &code
+		case *http2.HeadersFrame:
+			if frame.StreamID != 1 {
+				continue
+			}
+			fields, err := dec.DecodeFull(frame.HeaderBlockFragment())
+			if err != nil {
+				t.Fatalf("解码响应 HEADERS 失败：%v", err)
+			}
+			for _, hf := range fields {
+				if hf.Name == ":status" {
+					return hf.Value, nil
+				}
+			}
+			t.Fatalf("响应 HEADERS 缺少 :status：%v", fields)
+		}
+	}
+}
+
+func TestLocalH2RequestValidationRules(t *testing.T) {
+	var hits atomic.Int32
+	env := newTLSProxyEnv(t, []string{"h2val.example.test"}, []string{"h2"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}), vault.Credential{Name: "h2val", Secret: "h2val-secret", Dummy: mustDummy(t), Hosts: []string{"h2val.example.test"}, CleanResponse: true})
+
+	statusCases := []struct {
+		name       string
+		headers    [][2]string
+		wantStatus string
+	}{
+		{
+			name: "CONNECT rejected 400",
+			headers: [][2]string{
+				{":method", "CONNECT"},
+				{":authority", "h2val.example.test:443"},
+			},
+			wantStatus: "400",
+		},
+		{
+			name: "duplicate Host rejected 400",
+			headers: [][2]string{
+				{":method", "GET"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"host", "h2val.example.test"},
+				{"host", "h2val.example.test"},
+			},
+			wantStatus: "400",
+		},
+		{
+			name: "Host != :authority rejected 400",
+			headers: [][2]string{
+				{":method", "GET"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"host", "other.example.test"},
+			},
+			wantStatus: "400",
+		},
+		{
+			name: "Expect non-100-continue rejected 417",
+			headers: [][2]string{
+				{":method", "POST"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"expect", "something-else"},
+			},
+			wantStatus: "417",
+		},
+		{
+			name: "forbidden header connection rejected 400",
+			headers: [][2]string{
+				{":method", "GET"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"connection", "keep-alive"},
+			},
+			wantStatus: "400",
+		},
+		{
+			name: "forbidden header upgrade rejected 400",
+			headers: [][2]string{
+				{":method", "GET"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"upgrade", "websocket"},
+			},
+			wantStatus: "400",
+		},
+		{
+			name: "forbidden header transfer-encoding rejected 400",
+			headers: [][2]string{
+				{":method", "GET"},
+				{":scheme", "https"},
+				{":authority", "h2val.example.test"},
+				{":path", "/"},
+				{"transfer-encoding", "chunked"},
+			},
+			wantStatus: "400",
+		},
+	}
+	for _, tc := range statusCases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resetCode := sendRawH2Headers(t, env.proxyAddr, "h2val.example.test", env.roots, tc.headers)
+			if resetCode != nil || status != tc.wantStatus {
+				t.Fatalf("%s: status=%q reset=%v, want status=%q", tc.name, status, resetCode, tc.wantStatus)
+			}
+		})
+	}
+
+	// Invalid :path without leading '/' is rejected at HTTP/2 frame layer with RST_STREAM(PROTOCOL_ERROR).
+	t.Run("invalid :path rejected PROTOCOL_ERROR", func(t *testing.T) {
+		status, resetCode := sendRawH2Headers(t, env.proxyAddr, "h2val.example.test", env.roots, [][2]string{
+			{":method", "GET"},
+			{":scheme", "https"},
+			{":authority", "h2val.example.test"},
+			{":path", "relative-no-slash"},
+		})
+		if resetCode == nil || *resetCode != http2.ErrCodeProtocol {
+			t.Fatalf("invalid :path: status=%q reset=%v, want RST_STREAM(PROTOCOL_ERROR)", status, resetCode)
+		}
+		// Also verify validateH2Request directly rejects non-slash RequestURI with 400.
+		badReq := &http.Request{
+			ProtoMajor: 2,
+			Method:     "GET",
+			Host:       "h2val.example.test",
+			RequestURI: "relative-no-slash",
+			Header:     http.Header{},
+		}
+		if _, _, _, st := validateH2Request(badReq, "h2val.example.test"); st != http.StatusBadRequest {
+			t.Fatalf("validateH2Request(relative :path) = %d, want 400", st)
+		}
+	})
+
+	if hits.Load() != 0 {
+		t.Fatalf("非法 HTTP/2 请求不应到达上游，命中数 = %d", hits.Load())
+	}
+}
+
+func TestLocalH2MidStreamCleaningAbortResetsStream(t *testing.T) {
+	secret, dummy := "h2-abort-secret", mustDummy(t)
+	env := newTLSProxyEnv(t, []string{"h2abort.example.test"}, []string{"h2"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		// Write a valid gzip header + first sync-flushed block, then corrupt the remainder so decompression fails mid-stream.
+		var validPrefix bytes.Buffer
+		gw := gzip.NewWriter(&validPrefix)
+		_, _ = gw.Write([]byte("chunk1 " + secret))
+		_ = gw.Flush()
+		_, _ = w.Write(validPrefix.Bytes())
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x02, 0x03})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+	}), vault.Credential{Name: "h2abort", Secret: secret, Dummy: dummy, Hosts: []string{"h2abort.example.test"}, CleanResponse: true})
+
+	client := newProxyHTTPClient(t, env.proxyAddr, "h2abort.example.test", env.roots, true)
+	req, err := http.NewRequest("GET", "https://h2abort.example.test/corrupt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Token", dummy)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("headers failed unexpectedly: %v", err)
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(resp.Body)
+	if rerr == nil {
+		t.Fatalf("清洗流中途出错应中断 HTTP/2 流，但读取成功：len=%d", len(body))
+	}
+	if bytes.Contains(body, []byte(secret)) {
+		t.Fatalf("中断流中泄露了真实凭据：%q", body)
 	}
 }
 

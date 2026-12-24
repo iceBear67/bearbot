@@ -2,6 +2,8 @@ package proto
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,20 +231,83 @@ func TestLocalUpstreamProxyFailureDoesNotFallBack(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("HTTPS MITM CONNECT failure returns 502 without fallback", func(t *testing.T) {
+		pki := newTestPKI(t)
+		secret, dummy := "mitm-proxy-fail-secret", mustDummy(t)
+		proxy := startTestConnectProxy(t, "", http.StatusProxyAuthRequired)
+		var hits atomic.Int32
+		upstream := startTLSHTTPUpstream(t, pki, []string{"mitmfail.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = io.WriteString(w, secret)
+		}))
+		srv, roots, _ := newProxyForTestWithOptions(t, pki, mustSnapshot(t, 1, vault.Credential{
+			Name: "mf", Secret: secret, Dummy: dummy, Hosts: []string{"mitmfail.example.test"}, CleanResponse: true,
+		}), nil, Options{UpstreamProxy: proxy.url("", "")})
+		resp, body := sendTLSReq(t, startProxyFront(t, srv, upstream.addr), "mitmfail.example.test", roots, "GET",
+			"GET / HTTP/1.1\r\nHost: mitmfail.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadGateway || len(body) != 0 || bytes.Contains(body, []byte(secret)) ||
+			hits.Load() != 0 || len(proxy.recorded()) == 0 {
+			t.Fatalf("HTTPS MITM CONNECT failure: status=%d body=%q hits=%d recs=%+v", resp.StatusCode, body, hits.Load(), proxy.recorded())
+		}
+	})
+
+	t.Run("raw TLS passthrough CONNECT failure does not fall back", func(t *testing.T) {
+		pki := newTestPKI(t)
+		proxy := startTestConnectProxy(t, "", http.StatusForbidden)
+		var hits atomic.Int32
+		upstream := startTLSHTTPUpstream(t, pki, []string{"rawfail.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = io.WriteString(w, "should-not-reach")
+		}))
+		srv, _, _ := newProxyForTestWithOptions(t, pki, mustSnapshot(t, 1, vault.Credential{
+			Name: "other", Secret: "unused", Dummy: mustDummy(t), Hosts: []string{"other.example.test"},
+		}), nil, Options{UpstreamProxy: proxy.url("", "")})
+		rawConn, err := net.DialTimeout("tcp4", startProxyFront(t, srv, upstream.addr), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawConn.Close()
+		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: "rawfail.example.test", RootCAs: pki.roots})
+		_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := tlsConn.Handshake(); err == nil {
+			t.Fatal("raw TLS passthrough succeeded despite proxy CONNECT failure")
+		}
+		if hits.Load() != 0 || len(proxy.recorded()) == 0 {
+			t.Fatalf("raw TLS passthrough fell back or bypassed proxy: hits=%d recs=%+v", hits.Load(), proxy.recorded())
+		}
+	})
 }
 
 func TestUpstreamProxyParseValidation(t *testing.T) {
 	for _, raw := range []string{
 		"socks5://127.0.0.1:1080", "https://127.0.0.1:8443", "http://",
-		"http://host:70000", "http://user:supersecret@host:bad",
-		"http://host:3128/path", "http://host:3128?x=1", " http://host:3128",
+		"http://host:0", "http://host:70000", "http://user:supersecret@host:bad",
+		"http://host:3128/path", "http://host:3128?x=1", "http://host:3128#frag", " http://host:3128",
 	} {
 		srv, err := NewServer(Options{Snapshot: func() *vault.Snapshot { return nil }, CA: &CA{}, UpstreamProxy: raw})
 		if err == nil || strings.Contains(err.Error(), "supersecret") {
 			t.Fatalf("invalid upstream_proxy %q: srv=%+v err=%v", raw, srv, err)
 		}
+		if err := ValidateUpstreamProxy(raw); err == nil {
+			t.Fatalf("ValidateUpstreamProxy accepted %q", raw)
+		}
 	}
-	if _, err := NewServer(Options{Snapshot: func() *vault.Snapshot { return nil }, CA: &CA{}, UpstreamProxy: "http://127.0.0.1:3128"}); err != nil {
-		t.Fatalf("valid upstream_proxy rejected: %v", err)
+	if p, err := parseUpstreamProxy(""); err != nil || p != nil {
+		t.Fatalf("empty upstream_proxy = %+v, %v", p, err)
+	}
+	for _, tc := range []struct {
+		raw, wantAddr string
+	}{
+		{"http://127.0.0.1:3128", "127.0.0.1:3128"},
+		{"http://127.0.0.1:3128/", "127.0.0.1:3128"},
+		{"http://proxy.example.test", "proxy.example.test:80"},
+		{"http://[::1]:3128", "[::1]:3128"},
+		{"http://[2001:db8::1]", "[2001:db8::1]:80"},
+	} {
+		p, err := parseUpstreamProxy(tc.raw)
+		if err != nil || p == nil || p.addr != tc.wantAddr {
+			t.Fatalf("parseUpstreamProxy(%q) = %+v err=%v, want addr %q", tc.raw, p, err, tc.wantAddr)
+		}
 	}
 }

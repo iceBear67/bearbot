@@ -123,7 +123,7 @@ export class SqliteStateAdapter implements StateAdapter {
       const now = Date.now();
       const row = this.q.lockGet.get(lock.threadId);
       if (!row || row.token !== lock.token) return false;
-      if (row.expires_at < now) {
+      if (row.expires_at <= now) {
         this.q.lockDelete.run(lock.threadId);
         return false;
       }

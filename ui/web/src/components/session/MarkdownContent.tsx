@@ -50,16 +50,19 @@ export const MarkdownContent: React.FC<{ text: string; className?: string }> = (
             </blockquote>
           ),
           hr: () => <hr className="my-4 border-md-outline-variant" />,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-md-primary underline decoration-md-primary/40 underline-offset-2 hover:opacity-80"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) =>
+            href ? (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-md-primary underline decoration-md-primary/40 underline-offset-2 hover:opacity-80"
+              >
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            ),
           table: ({ children }) => (
             <div className="my-3 overflow-x-auto rounded-2xl bg-md-surface-container-low">
               <table className="w-full border-collapse text-left text-xs">{children}</table>

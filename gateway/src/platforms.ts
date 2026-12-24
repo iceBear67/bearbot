@@ -210,7 +210,13 @@ export class GatewayQQAdapter extends QQAdapter {
   private stopping = false;
 
   constructor(config: QQSocketModeAdapterConfig, markdown: boolean, status: StatusRecorder, logger: PinoLogger) {
-    super(config);
+    const apiBaseUrl = config.apiBaseUrl ?? (process.env.QQ_API_BASE_URL || undefined);
+    const tokenEndpoint = config.tokenEndpoint ?? (process.env.QQ_TOKEN_URL || undefined);
+    super({
+      ...config,
+      ...(apiBaseUrl !== undefined ? { apiBaseUrl } : {}),
+      ...(tokenEndpoint !== undefined ? { tokenEndpoint } : {}),
+    });
     this.markdown = markdown;
     this.status = status;
     this.gwLogger = logger;

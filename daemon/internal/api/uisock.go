@@ -76,7 +76,15 @@ func readPeerCred(nc *net.UnixConn) (*unix.Ucred, error) {
 	return cred, credErr
 }
 
+type serviceUnavailableError struct{ msg string }
+
+func (e *serviceUnavailableError) Error() string { return e.msg }
+
 func uiStatusOf(err error) int {
+	var su *serviceUnavailableError
+	if errors.As(err, &su) {
+		return http.StatusServiceUnavailable
+	}
 	var ae *ui.AuthError
 	if errors.As(err, &ae) {
 		switch {
@@ -95,10 +103,37 @@ func uiStatusOf(err error) int {
 
 func (s *Server) uiError(w http.ResponseWriter, r *http.Request, err error) {
 	status := uiStatusOf(err)
-	if status >= 500 {
+	if status >= 500 && s.Log != nil {
 		s.Log.Error("ui-ctl.sock request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) requireUIAuth() (*ui.AuthManager, error) {
+	if s.UIAuth == nil {
+		return nil, &serviceUnavailableError{msg: "Web UI 认证未初始化"}
+	}
+	return s.UIAuth, nil
+}
+
+func (s *Server) uiAuthJSON(fn func(*http.Request, *ui.AuthManager) (any, error)) http.HandlerFunc {
+	return s.uiJSON(func(r *http.Request) (any, error) {
+		auth, err := s.requireUIAuth()
+		if err != nil {
+			return nil, err
+		}
+		return fn(r, auth)
+	})
+}
+
+func uiAuthDecode[T any](s *Server, fn func(*http.Request, *ui.AuthManager, T) (any, error)) http.HandlerFunc {
+	return s.uiAuthJSON(func(r *http.Request, auth *ui.AuthManager) (any, error) {
+		var body T
+		if err := decode(r.Body, &body); err != nil {
+			return nil, err
+		}
+		return fn(r, auth, body)
+	})
 }
 
 func (s *Server) uiJSON(fn func(*http.Request) (any, error)) http.HandlerFunc {
@@ -196,65 +231,62 @@ func (s *Server) UIHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	// --- Auth endpoints ---
-	mux.HandleFunc("GET /ctl/v1/auth/config", s.uiJSON(func(*http.Request) (any, error) {
-		if s.UIAuth == nil {
-			return nil, errors.New("Web UI 认证未初始化")
-		}
-		return s.UIAuth.Config()
+	mux.HandleFunc("GET /ctl/v1/auth/config", s.uiAuthJSON(func(_ *http.Request, auth *ui.AuthManager) (any, error) {
+		return auth.Config()
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/challenge", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/challenge", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		Purpose       string `json:"purpose"`
 		DeviceName    string `json:"deviceName"`
 		BrowserSecret string `json:"browserSecret"`
 	}) (any, error) {
-		return s.UIAuth.CreateChallenge(b.Purpose, b.DeviceName, b.BrowserSecret)
+		return auth.CreateChallenge(b.Purpose, b.DeviceName, b.BrowserSecret)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/challenge/{id}/wait", uiDecode(s, func(r *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/challenge/{id}/wait", uiAuthDecode(s, func(r *http.Request, auth *ui.AuthManager, b struct {
 		BrowserSecret string `json:"browserSecret"`
 	}) (any, error) {
-		return s.UIAuth.WaitChallenge(r.Context(), r.PathValue("id"), b.BrowserSecret)
+		return auth.WaitChallenge(r.Context(), r.PathValue("id"), b.BrowserSecret)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/token/consume", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/token/consume", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		ID            string `json:"id"`
 		BrowserSecret string `json:"browserSecret"`
 	}) (any, error) {
-		return s.UIAuth.ConsumeTokenLogin(b.ID, b.BrowserSecret)
+		return auth.ConsumeTokenLogin(b.ID, b.BrowserSecret)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/passkey/register/begin", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/passkey/register/begin", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		ChallengeID    string `json:"challengeId"`
 		BrowserSecret  string `json:"browserSecret"`
 		CeremonySecret string `json:"ceremonySecret"`
 	}) (any, error) {
-		return s.UIAuth.BeginPasskeyRegister(b.ChallengeID, b.BrowserSecret, b.CeremonySecret)
+		return auth.BeginPasskeyRegister(b.ChallengeID, b.BrowserSecret, b.CeremonySecret)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/passkey/register/finish", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/passkey/register/finish", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		CeremonyID     string          `json:"ceremonyId"`
 		CeremonySecret string          `json:"ceremonySecret"`
 		Response       json.RawMessage `json:"response"`
 	}) (any, error) {
-		return s.UIAuth.FinishPasskeyRegister(b.CeremonyID, b.CeremonySecret, b.Response)
+		return auth.FinishPasskeyRegister(b.CeremonyID, b.CeremonySecret, b.Response)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/passkey/login/begin", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/passkey/login/begin", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		CeremonySecret string `json:"ceremonySecret"`
 	}) (any, error) {
-		return s.UIAuth.BeginPasskeyLogin(b.CeremonySecret)
+		return auth.BeginPasskeyLogin(b.CeremonySecret)
 	}))
-	mux.HandleFunc("POST /ctl/v1/auth/passkey/login/finish", uiDecode(s, func(_ *http.Request, b struct {
+	mux.HandleFunc("POST /ctl/v1/auth/passkey/login/finish", uiAuthDecode(s, func(_ *http.Request, auth *ui.AuthManager, b struct {
 		CeremonyID     string          `json:"ceremonyId"`
 		CeremonySecret string          `json:"ceremonySecret"`
 		Response       json.RawMessage `json:"response"`
 	}) (any, error) {
-		return s.UIAuth.FinishPasskeyLogin(b.CeremonyID, b.CeremonySecret, b.Response)
+		return auth.FinishPasskeyLogin(b.CeremonyID, b.CeremonySecret, b.Response)
 	}))
-	mux.HandleFunc("GET /ctl/v1/auth/passkeys", s.uiJSON(func(*http.Request) (any, error) {
-		list, err := s.UIAuth.ListPasskeys()
+	mux.HandleFunc("GET /ctl/v1/auth/passkeys", s.uiAuthJSON(func(_ *http.Request, auth *ui.AuthManager) (any, error) {
+		list, err := auth.ListPasskeys()
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"passkeys": list}, nil
 	}))
-	mux.HandleFunc("DELETE /ctl/v1/auth/passkeys/{id}", s.uiJSON(func(r *http.Request) (any, error) {
-		name, err := s.UIAuth.RevokePasskey(r.PathValue("id"))
+	mux.HandleFunc("DELETE /ctl/v1/auth/passkeys/{id}", s.uiAuthJSON(func(r *http.Request, auth *ui.AuthManager) (any, error) {
+		name, err := auth.RevokePasskey(r.PathValue("id"))
 		if err != nil {
 			return nil, err
 		}

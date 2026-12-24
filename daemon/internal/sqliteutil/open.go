@@ -64,12 +64,22 @@ func EnsurePrivateFile(path string, rootless bool) error {
 func HardenCompanions(path string, rootless bool) error {
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
 		info, err := os.Lstat(p)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("检查 %s 失败：%w", p, err)
 		}
-		_ = os.Chmod(p, 0o600)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s 不是普通文件", p)
+		}
+		if err := os.Chmod(p, 0o600); err != nil {
+			return fmt.Errorf("修改 %s 权限失败：%w", p, err)
+		}
 		if !rootless && os.Geteuid() == 0 {
-			_ = os.Chown(p, 0, 0)
+			if err := os.Chown(p, 0, 0); err != nil {
+				return fmt.Errorf("修改 %s 属主失败：%w", p, err)
+			}
 		}
 	}
 	return nil
@@ -86,6 +96,9 @@ func Open(path string, opts Options, initFn func(*sql.DB) error) (*sql.DB, error
 		return nil, fmt.Errorf("%s路径为空", label)
 	}
 	if err := EnsurePrivateFile(path, opts.Rootless); err != nil {
+		return nil, err
+	}
+	if err := HardenCompanions(path, opts.Rootless); err != nil {
 		return nil, err
 	}
 	syncMode := opts.Synchronous
@@ -120,7 +133,10 @@ func Open(path string, opts Options, initFn func(*sql.DB) error) (*sql.DB, error
 			return nil, fmt.Errorf("初始化%s表结构失败：%w", label, err)
 		}
 	}
-	_ = HardenCompanions(path, opts.Rootless)
+	if err := HardenCompanions(path, opts.Rootless); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 

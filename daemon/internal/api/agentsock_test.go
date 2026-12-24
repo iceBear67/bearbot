@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -10,8 +11,11 @@ import (
 	"time"
 
 	"bearbot/daemon/internal/agent"
+	"bearbot/daemon/internal/config"
+	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/subagent"
+	"bearbot/daemon/internal/testenv"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/wire"
 	"bearbot/daemon/internal/workflow"
@@ -19,19 +23,71 @@ import (
 
 func newAgentEventTestServer(t *testing.T, st wire.AgentState) (*Server, *agent.Supervisor) {
 	t.Helper()
+	e := testenv.New(t)
+	cfg, err := config.Load(e.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	log := slog.New(slog.DiscardHandler)
-	sup := agent.New(agent.Options{Logger: log, State: state.New()})
-	if st != "" {
-		sup.SetStateForTest(st, "")
+	gw, err := gateway.New(gateway.Options{
+		Paths:  e.Paths,
+		Users:  e.Users(t),
+		Config: cfg,
+		Logger: log,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initState := state.New()
+	if st == wire.Maintenance {
+		initState.Maintenance = &state.Maintenance{Reason: "测试维护", Since: time.Now()}
+	}
+	sup := agent.New(agent.Options{
+		Paths:   e.Paths,
+		Users:   e.Users(t),
+		Config:  cfg,
+		Gateway: gw,
+		Logger:  log,
+		State:   initState,
+	})
+	t.Cleanup(func() {
+		_ = gw.Stop(time.Second)
+		_ = sup.Close()
+	})
+	if st != "" && st != wire.Stopped {
+		stateCh := make(chan wire.AgentState, 8)
+		sup.SetOnStateChange(func(next wire.AgentState, _ string) {
+			select {
+			case stateCh <- next:
+			default:
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- sup.Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		deadline := time.After(5 * time.Second)
+		for sup.CurrentState() != st {
+			select {
+			case <-stateCh:
+			case err := <-done:
+				t.Fatalf("supervisor exited before reaching %s: %v", st, err)
+			case <-deadline:
+				t.Fatalf("timed out waiting for state %s (current=%s)", st, sup.CurrentState())
+			}
+		}
 	}
 	s := &Server{
 		Sup:       sup,
+		Gateway:   gw,
 		Subagents: subagent.NewStore(),
 		Workflows: workflow.NewStore(),
 		UIHub:     ui.NewHub(),
 		Log:       log,
 	}
-	t.Cleanup(func() { _ = sup.Close() })
 	return s, sup
 }
 
@@ -55,7 +111,7 @@ func nextUIEvent(t *testing.T, sub *ui.Subscriber) ui.Event {
 }
 
 func TestAgentSubagentEventEndpointValidatesAndBroadcasts(t *testing.T) {
-	s, _ := newAgentEventTestServer(t, wire.Running)
+	s, _ := newAgentEventTestServer(t, wire.Starting)
 	h := s.AgentHandler()
 	sub := s.UIHub.Subscribe()
 	defer s.UIHub.Unsubscribe(sub)
@@ -154,16 +210,16 @@ func TestAgentSubagentEventEndpointValidatesAndBroadcasts(t *testing.T) {
 }
 
 func TestAgentSubagentEventEndpointRequiresAgentState(t *testing.T) {
-	for _, state := range []wire.AgentState{wire.Stopped, wire.Incident, wire.Maintenance, wire.Repairing, wire.Resuming} {
-		t.Run(string(state), func(t *testing.T) {
-			s, _ := newAgentEventTestServer(t, state)
+	for _, st := range []wire.AgentState{wire.Stopped, wire.Maintenance} {
+		t.Run(string(st), func(t *testing.T) {
+			s, _ := newAgentEventTestServer(t, st)
 			h := s.AgentHandler()
 			sub := s.UIHub.Subscribe()
 			defer s.UIHub.Unsubscribe(sub)
 
 			rec := postAgentEvent(h, `{"runId":"sa-1","kind":"started","agent":"worker"}`)
-			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), string(state)) {
-				t.Fatalf("%s gate: status=%d body=%s", state, rec.Code, rec.Body.String())
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), string(st)) {
+				t.Fatalf("%s gate: status=%d body=%s", st, rec.Code, rec.Body.String())
 			}
 			if len(s.Subagents.List()) != 0 {
 				t.Fatalf("gated request changed store: %+v", s.Subagents.List())

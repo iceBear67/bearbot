@@ -259,11 +259,22 @@ export async function startJsonHttpServer(
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      void handler(req, res, Buffer.concat(chunks).toString("utf8"));
+      Promise.resolve(handler(req, res, Buffer.concat(chunks).toString("utf8"))).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
   });
   await listenServer(server, 0);
-  const close = () => new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  const close = () =>
+    new Promise<void>((resolveClose) => {
+      server.close(() => resolveClose());
+      server.closeAllConnections();
+    });
   scope?.addCleanup(close);
   const port = (server.address() as AddressInfo).port;
   return {
@@ -292,7 +303,11 @@ export async function startDecisionSocket<T = Record<string, unknown>>(
     });
   });
   await listenServer(server, sockPath);
-  const close = () => new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  const close = () =>
+    new Promise<void>((resolveClose) => {
+      server.close(() => resolveClose());
+      server.closeAllConnections();
+    });
   scope?.addCleanup(close);
   return { recorded, close };
 }
@@ -488,7 +503,7 @@ export function createIsolatedInstallDir(
   for (const ext of options.extensions) {
     cpSync(join(REPO_ROOT, "extensions", ext), join(installDir, "extensions", ext), { recursive: true, filter: skipTests });
   }
-  cpSync(join(REPO_ROOT, "extensions", "shared"), join(installDir, "extensions", "shared"), { recursive: true });
+  cpSync(join(REPO_ROOT, "extensions", "shared"), join(installDir, "extensions", "shared"), { recursive: true, filter: skipTests });
   cpSync(join(REPO_ROOT, "packages"), join(installDir, "packages"), { recursive: true });
   cpSync(join(REPO_ROOT, "sdk"), join(installDir, "sdk"), { recursive: true });
   for (const skill of options.skills) {

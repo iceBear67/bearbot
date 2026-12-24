@@ -201,13 +201,14 @@ export class MessageLog {
 
   threadMessages(threadId: string, limit: number, before?: number, search?: string): { rows: MessageRow[]; hasMore: boolean } {
     const q = search?.trim().toLowerCase();
+    const pattern = q ? `%${q.replace(/[\\%_]/g, "\\$&")}%` : undefined;
     const where = and(
       eq(messageLog.threadId, threadId),
       before !== undefined ? lt(messageLog.seq, before) : undefined,
-      q
-        ? sql`(lower(coalesce(json_extract(${messageLog.payload}, '$.text'), '')) like ${`%${q}%`}
-            or lower(coalesce(json_extract(${messageLog.payload}, '$.sender.name'), '')) like ${`%${q}%`}
-            or lower(coalesce(json_extract(${messageLog.payload}, '$.sender.id'), '')) like ${`%${q}%`})`
+      pattern !== undefined
+        ? sql`(lower(coalesce(json_extract(${messageLog.payload}, '$.text'), '')) like ${pattern} escape '\\'
+            or lower(coalesce(json_extract(${messageLog.payload}, '$.sender.name'), '')) like ${pattern} escape '\\'
+            or lower(coalesce(json_extract(${messageLog.payload}, '$.sender.id'), '')) like ${pattern} escape '\\')`
         : undefined,
     );
     const fetched = this.db

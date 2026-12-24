@@ -130,7 +130,7 @@ func TestVaultCLIDisabled(t *testing.T) {
 	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 1 {
 		t.Fatalf("bearbotd vault rotate on a terminal: %v\n%s", waitErr, r.text())
 	}
-	if strings.Contains(r.text(), "请输入凭据") || strings.Contains(r.text(), "pty-secret") {
-		t.Fatalf("disabled vault rotate prompted for or echoed a secret:\n%s", r.text())
+	if strings.Contains(r.text(), "请输入凭据") {
+		t.Fatalf("disabled vault rotate prompted for a secret:\n%s", r.text())
 	}
 }

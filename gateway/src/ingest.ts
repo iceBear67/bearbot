@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants, realpathSync, writeFile, type Stats } from "node:fs";
-import { lstat, mkdir, rename } from "node:fs/promises";
+import { lstat, mkdir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { downloadAttachment, toBuffer, type PlatformName } from "@chat-adapter/shared";
@@ -152,13 +152,20 @@ export async function saveInboxFile(workspaceDir: string, date: string, fileName
   await realDirectory(inbox);
   await realDirectory(dir);
   const tmp = join(dir, `.${fileName}.${randomBytes(8).toString("hex")}.tmp`);
-  await withOpenedNoFollow(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o664, async (opened) => {
-    if (opened.path !== tmp || !opened.stats.isFile()) {
-      throw new Error(`临时文件 ${tmp} 不在 inbox 目录中（实际为 ${opened.path}），附件没有保存`);
-    }
-    await writeFd(opened.fd, data);
-  });
-  await rename(tmp, join(dir, fileName));
+  let created = false;
+  try {
+    await withOpenedNoFollow(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o664, async (opened) => {
+      created = true;
+      if (opened.path !== tmp || !opened.stats.isFile()) {
+        throw new Error(`临时文件 ${tmp} 不在 inbox 目录中（实际为 ${opened.path}），附件没有保存`);
+      }
+      await writeFd(opened.fd, data);
+    });
+    await rename(tmp, join(dir, fileName));
+  } catch (e) {
+    if (created) await unlink(tmp).catch(() => {});
+    throw e;
+  }
 }
 
 /** Handlers only write message_log and return. */

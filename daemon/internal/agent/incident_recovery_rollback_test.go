@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -14,19 +16,15 @@ import (
 
 	"bearbot/daemon/internal/check"
 	"bearbot/daemon/internal/config"
+	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/layout"
+	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/testenv"
 	"bearbot/daemon/internal/wire"
 )
-
-type noopGateway struct{}
-
-func (noopGateway) Notify(string)                       {}
-func (noopGateway) AgentStateChanged()                  {}
-func (noopGateway) WaitConnected(context.Context) error { return nil }
 
 func prepareIncidentEnv(t *testing.T, includeRunDir bool) *testenv.Env {
 	t.Helper()
@@ -54,11 +52,20 @@ func newIncidentTestSup(t *testing.T, e *testenv.Env, repo *snapshot.Repo, st *s
 	if err != nil {
 		t.Fatal(err)
 	}
+	u := e.Users(t)
+	log := slog.New(slog.DiscardHandler)
+	gw, err := gateway.New(gateway.Options{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := New(Options{
-		Paths: e.Paths, Users: e.Users(t), Config: cfg, Repo: repo,
-		Gateway: noopGateway{}, Logger: slog.New(slog.DiscardHandler), State: st, Node: "node",
+		Paths: e.Paths, Users: u, Config: cfg, Repo: repo,
+		Gateway: gw, Logger: log, State: st, Node: "node",
 	})
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() {
+		_ = gw.Stop(time.Second)
+		_ = s.Close()
+	})
 	return s
 }
 
@@ -507,4 +514,176 @@ func TestMergeRollbackAndTarget(t *testing.T) {
 	if got, err := rollbackTarget(ctx, repo, "init"); err != nil || got != "init" {
 		t.Fatalf("init = %q %v", got, err)
 	}
+}
+
+func startScriptedRecoveryProcess(t *testing.T, e *testenv.Env, cfg *config.Config, id, jsScript string) *recoveryProcess {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logw := proc.NewLogWriter(e.Paths.RecoveryLog(id), 100)
+	t.Cleanup(func() { _ = logw.Close() })
+	rp := &recoveryProcess{
+		incidentID: id,
+		cfg:        cfg,
+		logw:       logw,
+		logger:     slog.New(slog.DiscardHandler),
+		stderr:     proc.NewRing(recoveryStderrTailLines),
+		turns:      make(chan recoveryTurnEnd, 16),
+	}
+	p, err := proc.Start(proc.Spec{
+		Path:      node,
+		Args:      []string{"-e", jsScript},
+		Dir:       e.Paths.WorkspaceDir,
+		StdinPipe: true,
+		Stderr:    io.MultiWriter(logw, rp.stderr),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.p = p
+	rp.rpc = pirpc.New(p.Stdin, p.Stdout, pirpc.Options{OnEvent: rp.onEvent, IDPrefix: "rec-test-"})
+	go func() { <-p.Done(); rp.rpc.Close() }()
+	t.Cleanup(func() { _ = rp.close() })
+	return rp
+}
+
+func TestWaitReportReminderLoopExitMidWaitAndSteerFallback(t *testing.T) {
+	t.Run("reminder loop then maintenance on second clean end", func(t *testing.T) {
+		e := prepareIncidentEnv(t, false)
+		cfg, err := config.Load(e.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Recovery.Timeout = 10 * time.Second
+		s := newIncidentTestSup(t, e, nil, state.New())
+		s.cfg = cfg
+
+		promptLog := filepath.Join(e.Root, "prompts.jsonl")
+		script := `
+const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    fs.appendFileSync(` + jsonString(promptLog) + `, JSON.stringify(cmd.message) + "\n");
+    process.stdout.write(JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\n");
+  }
+});
+`
+		rp := startScriptedRecoveryProcess(t, e, cfg, "inc-20261224010001", script)
+		sess := &repairSession{ctx: context.Background(), incidentID: rp.incidentID, interruptible: true}
+
+		rep, maintReason, resumed, err := s.waitReport(context.Background(), sess, rp, "initial prompt")
+		if err != nil || resumed || rep != nil {
+			t.Fatalf("waitReport = rep:%+v maint:%q resumed:%v err:%v", rep, maintReason, resumed, err)
+		}
+		if maintReason != "提醒之后 recovery 仍然没有提交修复报告，按无法修复处理" {
+			t.Fatalf("maintReason = %q", maintReason)
+		}
+		data, err := os.ReadFile(promptLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("received %d prompts, want 2:\n%s", len(lines), data)
+		}
+		var secondPrompt string
+		if err := json.Unmarshal([]byte(lines[1]), &secondPrompt); err != nil || secondPrompt != reportReminder {
+			t.Fatalf("second prompt = %q, want reportReminder", secondPrompt)
+		}
+	})
+
+	t.Run("recovery exits mid-waitReport", func(t *testing.T) {
+		e := prepareIncidentEnv(t, false)
+		cfg, err := config.Load(e.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Recovery.Timeout = 10 * time.Second
+		s := newIncidentTestSup(t, e, nil, state.New())
+		s.cfg = cfg
+
+		script := `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    process.stdout.write(JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } }) + "\n");
+    process.stderr.write("fatal recovery crash\n");
+    process.exit(2);
+  }
+});
+`
+		rp := startScriptedRecoveryProcess(t, e, cfg, "inc-20261224010002", script)
+		sess := &repairSession{ctx: context.Background(), incidentID: rp.incidentID, interruptible: true}
+
+		rep, maintReason, resumed, err := s.waitReport(context.Background(), sess, rp, "initial prompt")
+		if err != nil || resumed || rep != nil {
+			t.Fatalf("waitReport = rep:%+v maint:%q resumed:%v err:%v", rep, maintReason, resumed, err)
+		}
+		for _, want := range []string{"recovery 进程退出", "退出码 2", "fatal recovery crash"} {
+			if !strings.Contains(maintReason, want) {
+				t.Fatalf("maintReason %q missing %q", maintReason, want)
+			}
+		}
+	})
+
+	t.Run("steerForResume falls back to abort then close", func(t *testing.T) {
+		e := prepareIncidentEnv(t, false)
+		cfg, err := config.Load(e.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newIncidentTestSup(t, e, nil, state.New())
+		s.cfg = cfg
+
+		// Case 1: steer fails, abort succeeds -> process stays alive and abort marker written.
+		abortMarker := filepath.Join(e.Root, "aborted.txt")
+		scriptAbortOK := `
+const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "steer") {
+    process.stdout.write(JSON.stringify({ type: "response", id: cmd.id, command: "steer", success: false, error: "steer failed" }) + "\n");
+  } else if (cmd.type === "abort") {
+    fs.writeFileSync(` + jsonString(abortMarker) + `, "aborted");
+    process.stdout.write(JSON.stringify({ type: "response", id: cmd.id, command: "abort", success: true, data: {} }) + "\n");
+  }
+});
+`
+		rp1 := startScriptedRecoveryProcess(t, e, cfg, "inc-20261224010003", scriptAbortOK)
+		s.steerForResume(context.Background(), rp1.incidentID, rp1)
+		if data, err := os.ReadFile(abortMarker); err != nil || string(data) != "aborted" {
+			t.Fatalf("abort fallback did not run: data=%q err=%v", data, err)
+		}
+		if rp1.p.Exited() {
+			t.Fatal("process should remain alive when abort succeeds")
+		}
+
+		// Case 2: both steer and abort fail -> steerForResume closes the recovery process.
+		scriptBothFail := `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: false, error: cmd.type + " failed" }) + "\n");
+});
+`
+		rp2 := startScriptedRecoveryProcess(t, e, cfg, "inc-20261224010004", scriptBothFail)
+		s.steerForResume(context.Background(), rp2.incidentID, rp2)
+		if !rp2.p.Exited() {
+			t.Fatal("process was not closed after both steer and abort failed")
+		}
+	})
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

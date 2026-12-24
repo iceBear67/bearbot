@@ -103,8 +103,8 @@ func TestManagerCRUDAndSync(t *testing.T) {
 	if !ok || oldAlpha.Secret != "secret-1" || len(oldAlpha.Hosts) != 1 {
 		t.Fatalf("old snapshot mutated: %+v", oldAlpha)
 	}
-	if oldSnap.Lookup("beta"); false {
-		t.Fatal("unreachable")
+	if _, ok := oldSnap.Lookup("beta"); ok {
+		t.Fatal("old snapshot unexpectedly contains beta")
 	}
 
 	status := m.Status()
@@ -408,8 +408,19 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if hosts, err := m.Hosts(); err != nil || len(hosts) != 0 {
 		t.Fatalf("initial Hosts = %v, %v", hosts, err)
 	}
-	if err := audit.Report(testAuditEvents([]string{"b.example.com", "a.example.com"})); err != nil {
+	if err := audit.Report([]AuditEvent{
+		{Credential: "cred-b", Host: "b.example.com"},
+		{Credential: "cred-a", Host: "a.example.com"},
+	}); err != nil {
 		t.Fatal(err)
+	}
+	entries, err := m.HostEntries()
+	if err != nil {
+		t.Fatalf("Manager.HostEntries: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Host != "a.example.com" || entries[0].Credential != "cred-a" ||
+		entries[1].Host != "b.example.com" || entries[1].Credential != "cred-b" {
+		t.Fatalf("HostEntries = %+v", entries)
 	}
 	hosts, err := m.Hosts()
 	if err != nil {
@@ -442,6 +453,9 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if hosts, err := m.Hosts(); err != nil || len(hosts) != 0 {
 		t.Fatalf("Hosts after second clear = %v, %v", hosts, err)
 	}
+	if entries, err := m.HostEntries(); err != nil || len(entries) != 0 {
+		t.Fatalf("HostEntries after clear = %+v, %v", entries, err)
+	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -461,8 +475,56 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	if _, err := noAudit.Hosts(); !errors.Is(err, ErrAuditNotConfigured) {
 		t.Fatalf("Hosts without audit = %v", err)
 	}
+	if _, err := noAudit.HostEntries(); !errors.Is(err, ErrAuditNotConfigured) {
+		t.Fatalf("HostEntries without audit = %v", err)
+	}
 	if err := noAudit.ClearHosts(); !errors.Is(err, ErrAuditNotConfigured) {
 		t.Fatalf("ClearHosts without audit = %v", err)
+	}
+}
+
+func TestManagerCleanResponsePersistence(t *testing.T) {
+	path := testDBPath(t, "vault-clean.db")
+	store, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(store, ManagerOptions{Now: func() time.Time { return time.Unix(1700000000, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := m.AddWithOptions("clean", "sec-clean", []string{"api.example.com"}, nil, nil, false, true); err != nil || res.Version != 1 {
+		t.Fatalf("Add clean = %+v, %v", res, err)
+	}
+	cred, err := m.Get("clean", false)
+	if err != nil || !cred.CleanResponse {
+		t.Fatalf("Get clean = %+v, %v", cred, err)
+	}
+	if _, err := m.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(false)); err != nil {
+		t.Fatalf("Update clean=false: %v", err)
+	}
+	cred, err = m.Get("clean", false)
+	if err != nil || cred.CleanResponse {
+		t.Fatalf("Get after false = %+v, %v", cred, err)
+	}
+	if _, err := m.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(true)); err != nil {
+		t.Fatalf("Update clean=true: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err = NewManager(store, ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cred, err = m.Get("clean", false)
+	if err != nil || !cred.CleanResponse {
+		t.Fatalf("reopened clean = %+v, %v", cred, err)
 	}
 }
 

@@ -31,7 +31,8 @@ type SupervisedConfig struct {
 	BackoffInitial time.Duration
 	BackoffMax     time.Duration
 	StableAfter    time.Duration
-	// WaitForRun causes Stop() to wait for Run() to finish even if Stop() was called before Run() began.
+	// WaitForRun is kept for caller compatibility; Stop() waits for Run()/StartInitial() whenever started
+	// and returns without blocking if Run() was never entered, while any later Run() exits immediately.
 	WaitForRun bool
 
 	// Start launches one instance of the child process. Called while holding no internal lock
@@ -57,14 +58,18 @@ type SupervisedChild struct {
 	backoffMax     time.Duration
 	stableAfter    time.Duration
 
-	mu       sync.Mutex
-	started  bool
-	stopped  bool
-	process  *Process
-	starts   int
-	restarts int
-	crashes  int
-	lastExit string
+	startMu sync.Mutex
+
+	mu          sync.Mutex
+	started     bool
+	stopped     bool
+	stopGrace   time.Duration
+	stopTermErr error
+	process     *Process
+	starts      int
+	restarts    int
+	crashes     int
+	lastExit    string
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -88,9 +93,6 @@ func NewSupervisedChild(cfg SupervisedConfig) *SupervisedChild {
 	}
 	if s.stableAfter <= 0 {
 		s.stableAfter = DefaultStableAfter
-	}
-	if cfg.WaitForRun {
-		s.doneCh = make(chan struct{})
 	}
 	return s
 }
@@ -144,52 +146,79 @@ func (s *SupervisedChild) StartInitial() (*Process, error) {
 		return nil, ErrStopping
 	}
 	s.started = true
-	s.doneCh = make(chan struct{})
+	done := make(chan struct{})
+	s.doneCh = done
 	s.mu.Unlock()
 
 	p, err := s.startChild()
 	if err != nil {
 		s.mu.Lock()
-		close(s.doneCh)
-		s.doneCh = nil
+		close(done)
+		if s.doneCh == done {
+			s.doneCh = nil
+		}
+		s.started = false
 		s.mu.Unlock()
 		return nil, err
 	}
-	go s.runLoop(p)
+	go s.runLoop(p, done)
 	return p, nil
 }
 
 // Run runs the supervision loop synchronously until Stop is called.
 func (s *SupervisedChild) Run() {
 	s.mu.Lock()
-	if s.doneCh == nil {
-		s.doneCh = make(chan struct{})
+	if s.stopped || s.started {
+		s.mu.Unlock()
+		return
 	}
 	s.started = true
+	done := make(chan struct{})
+	s.doneCh = done
 	s.mu.Unlock()
-	s.runLoop(nil)
+	s.runLoop(nil, done)
 }
 
 func (s *SupervisedChild) startChild() (*Process, error) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped || s.Stopping() {
+		s.mu.Unlock()
 		return nil, ErrStopping
 	}
+	s.mu.Unlock()
+
 	p, err := s.cfg.Start()
 	if err != nil {
 		return nil, err
+	}
+
+	s.mu.Lock()
+	if s.stopped || s.Stopping() {
+		grace := s.stopGrace
+		s.mu.Unlock()
+		if p != nil && !p.Exited() {
+			if terr := p.Terminate(grace); terr != nil {
+				s.mu.Lock()
+				s.stopTermErr = errors.Join(s.stopTermErr, terr)
+				s.mu.Unlock()
+			}
+		}
+		return nil, ErrStopping
 	}
 	s.process = p
 	s.starts++
 	if s.starts > 1 {
 		s.restarts++
 	}
+	s.mu.Unlock()
 	return p, nil
 }
 
-func (s *SupervisedChild) runLoop(initial *Process) {
-	defer close(s.doneCh)
+func (s *SupervisedChild) runLoop(initial *Process, done chan struct{}) {
+	defer close(done)
 	backoff := s.backoffInitial
 	for {
 		var (
@@ -262,6 +291,9 @@ func (s *SupervisedChild) runLoop(initial *Process) {
 func (s *SupervisedChild) Stop(grace time.Duration) error {
 	s.mu.Lock()
 	s.stopped = true
+	if s.stopGrace == 0 {
+		s.stopGrace = grace
+	}
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	p := s.process
 	done := s.doneCh
@@ -274,5 +306,8 @@ func (s *SupervisedChild) Stop(grace time.Duration) error {
 	if done != nil {
 		<-done
 	}
-	return err
+	s.mu.Lock()
+	termErr := s.stopTermErr
+	s.mu.Unlock()
+	return errors.Join(err, termErr)
 }

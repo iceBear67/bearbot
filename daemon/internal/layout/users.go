@@ -164,6 +164,8 @@ func (u *Users) ValidateUI() error {
 		return errors.New("Web UI（[ui] enabled = true）需要用户组 bearbot-ui")
 	case inGroup(u.UI, u.BearbotGroup):
 		return fmt.Errorf("用户 bearbot-ui 不能属于用户组 bearbot（gid %d）", u.BearbotGroup)
+	case inGroup(u.Bearbot, u.UIGroup):
+		return fmt.Errorf("用户 bearbot 不能属于用户组 bearbot-ui（gid %d）", u.UIGroup)
 	case u.VaultExists && u.VaultGroup != 0 && inGroup(u.UI, u.VaultGroup):
 		return fmt.Errorf("用户 bearbot-ui 不能属于用户组 bearbot-vault（gid %d）", u.VaultGroup)
 	}

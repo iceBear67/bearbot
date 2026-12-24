@@ -6,14 +6,15 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
-  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { connect } from "node:net";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import Database from "better-sqlite3";
@@ -32,6 +33,7 @@ import {
   gatewayDate,
   gatewayHarness,
   makeEnv,
+  putBinding,
   removeEnv,
   requireBuild,
   sleep,
@@ -198,27 +200,104 @@ describe("hello, agent.state and console messages", () => {
     gw.type(":file missing.txt");
     await gw.waitConsole(new RegExp(`\\[${CLOCK} 错误\\] 无法读取文件 .*missing\\.txt`));
 
-    writeFileSync(join(env.workspace, "big.bin"), Buffer.alloc(32 * 1024 * 1024, 1));
+    writeFileSync(join(env.workspace, "big.bin"), Buffer.alloc(1024 * 1024, 1));
     gw.type(":file big.bin 大文件");
     gw.type("在大文件之后");
     await peer.waitMessage((x) => x.text === "在大文件之后");
     const texts = peer.messages().map((x) => x.text);
     expect(texts.slice(-2)).toEqual(["大文件", "在大文件之后"]);
     const big = peer.messages().find((x) => x.text === "大文件");
-    expect(big.attachments[0]).toMatchObject({ type: "file", name: "big.bin", size: 32 * 1024 * 1024 });
+    expect(big.attachments[0]).toMatchObject({ type: "file", name: "big.bin", size: 1024 * 1024 });
     expect(big.seq[0]).toBeLessThan(peer.messages().at(-1).seq[0]);
   });
 
   test("a download slower than attachmentTimeoutMs is sent with an error", async () => {
-    const { env, gw } = await start({ attachmentTimeoutMs: 1 });
+    const heldResponses = new Set<ServerResponse>();
+    let delivered = false;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const url = req.url ?? "";
+      const json = (body: unknown) => {
+        const data = JSON.stringify(body);
+        res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+        res.end(data);
+      };
+      if (url.endsWith("/getMe")) {
+        json({ ok: true, result: { id: 900, is_bot: true, first_name: "Bearbot", username: "bearbot" } });
+        return;
+      }
+      if (url.endsWith("/getUpdates")) {
+        if (!delivered) {
+          delivered = true;
+          json({
+            ok: true,
+            result: [
+              {
+                update_id: 1,
+                message: {
+                  message_id: 10,
+                  date: Math.floor(Date.now() / 1000),
+                  chat: { id: 111, type: "private", first_name: "Alice" },
+                  from: { id: 111, is_bot: false, first_name: "Alice" },
+                  caption: "超时",
+                  document: {
+                    file_id: "slow_doc",
+                    file_unique_id: "u_slow",
+                    file_name: "slow.bin",
+                    mime_type: "application/octet-stream",
+                    file_size: 4096,
+                  },
+                },
+              },
+            ],
+          });
+          return;
+        }
+        heldResponses.add(res);
+        res.on("close", () => {
+          heldResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      if (url.endsWith("/getFile")) {
+        json({ ok: true, result: { file_id: "slow_doc", file_unique_id: "u_slow", file_path: "docs/slow.bin" } });
+        return;
+      }
+      if (url.includes("/file/bot")) {
+        // Hold download response open past attachmentTimeoutMs
+        heldResponses.add(res);
+        res.on("close", () => {
+          heldResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      json({ ok: true, result: true });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      for (const r of heldResponses) if (!r.writableEnded) r.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const { port } = server.address() as AddressInfo;
+
+    const env = makeEnv({
+      attachmentTimeoutMs: 80,
+      platforms: { telegram: { botToken: "123456:timeout-test-token" } },
+    });
+    cleanups.push(() => removeEnv(env));
+    const db = openDb(env.database);
+    putBinding(new Repo(db, { consoleEnabled: true, classifierEnabledDefault: true, platforms: new Set(["console", "telegram"]) }), "telegram:111");
+    db.$client.close();
+
+    await start({}, env, { env: { TELEGRAM_API_BASE_URL: `http://127.0.0.1:${port}` } });
     track(await connectDaemon(env));
     const { peer } = await connectBridge(env);
     track(peer);
-    writeFileSync(join(env.workspace, "huge.bin"), Buffer.alloc(64 * 1024 * 1024, 2));
-    gw.type(":file huge.bin 超时");
     const m = await peer.waitMessage((x) => x.text === "超时");
     expect(m.attachments).toEqual([
-      { type: "file", name: "huge.bin", size: 64 * 1024 * 1024, mimeType: "application/octet-stream", error: "下载超时（1 毫秒）" },
+      { type: "file", name: "slow.bin", size: 4096, mimeType: "application/octet-stream", error: "下载超时（80 毫秒）" },
     ]);
   });
 
@@ -242,7 +321,8 @@ describe("delivery rule", () => {
     gw.type("m2");
     const { peer } = await connectBridge(env);
     track(peer);
-    await sleep(300);
+    await waitFor("both messages ingested", () => (gw.logOut.split('"Direct message received').length - 1 >= 2 ? true : undefined));
+    await peer.request("targets", {});
     expect(peer.messages()).toHaveLength(0);
     await ctl.request("agent.state", { state: "running", reason: null });
     await peer.waitMessage((x) => x.text === "m2");
@@ -292,11 +372,11 @@ describe("delivery rule", () => {
   });
 
   test("rows older than replayWindowMs are sent with trigger false and stale true", async () => {
-    const { env, gw } = await start({ replayWindowMs: 500 });
+    const { env, gw } = await start({ replayWindowMs: 150 });
     track(await connectDaemon(env));
     gw.type("old message");
     await gw.waitLog(/"Direct message received/);
-    await sleep(800);
+    await sleep(220);
     const { peer } = await connectBridge(env);
     track(peer);
     const old = await peer.waitMessage((x) => x.text === "old message");
@@ -309,10 +389,12 @@ describe("delivery rule", () => {
     const env = makeEnv();
     cleanups.push(() => removeEnv(env));
     const first = await start({}, env);
-    track(await connectDaemon(env, "repairing"));
+    const ctl1 = track(await connectDaemon(env, "repairing"));
     first.gw.type("before restart");
-    await waitFor("row", () => (/"Direct message received/.test(first.gw.logOut) ? true : undefined));
-    await sleep(200);
+    await waitFor("inbound persisted", async () => {
+      const stats = await ctl1.request("threads.stats", {});
+      return stats.totalInbound >= 1 ? true : undefined;
+    });
     await first.gw.stop();
     expect(first.gw.exitCode).toBe(0);
 
@@ -344,31 +426,101 @@ describe("delivery rule", () => {
   });
 
   test("an attachment download cut off by SIGKILL is delivered with an error after the restart", async () => {
-    const env = makeEnv({ attachmentTimeoutMs: 600_000 });
-    cleanups.push(() => removeEnv(env));
-    const first = await start({}, env);
-    track(await connectDaemon(env, "repairing"));
-    const big = join(env.workspace, "big.bin");
-    writeFileSync(big, "");
-    truncateSync(big, 256 * 1024 * 1024);
-    const consoleOut = first.gw.child.stdio[4] as Readable;
-    consoleOut.on("data", (d: string) => {
-      if (d.includes("bearbot 正在修复，暂时无法回复。")) {
-        first.gw.child.kill("SIGKILL");
+    const heldResponses = new Set<ServerResponse>();
+    let delivered = false;
+    let downloadInFlight = false;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      const url = req.url ?? "";
+      const json = (body: unknown) => {
+        const data = JSON.stringify(body);
+        res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+        res.end(data);
+      };
+      if (url.endsWith("/getMe")) {
+        json({ ok: true, result: { id: 900, is_bot: true, first_name: "Bearbot", username: "bearbot" } });
+        return;
       }
+      if (url.endsWith("/getUpdates")) {
+        if (!delivered) {
+          delivered = true;
+          json({
+            ok: true,
+            result: [
+              {
+                update_id: 1,
+                message: {
+                  message_id: 20,
+                  date: Math.floor(Date.now() / 1000),
+                  chat: { id: 111, type: "private", first_name: "Alice" },
+                  from: { id: 111, is_bot: false, first_name: "Alice" },
+                  caption: "大文件",
+                  document: {
+                    file_id: "cut_doc",
+                    file_unique_id: "u_cut",
+                    file_name: "cut.bin",
+                    mime_type: "application/octet-stream",
+                    file_size: 8192,
+                  },
+                },
+              },
+            ],
+          });
+          return;
+        }
+        heldResponses.add(res);
+        res.on("close", () => {
+          heldResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      if (url.endsWith("/getFile")) {
+        json({ ok: true, result: { file_id: "cut_doc", file_unique_id: "u_cut", file_path: "docs/cut.bin" } });
+        return;
+      }
+      if (url.includes("/file/bot")) {
+        downloadInFlight = true;
+        heldResponses.add(res);
+        res.on("close", () => {
+          heldResponses.delete(res);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      json({ ok: true, result: true });
     });
-    first.gw.type(":file big.bin 大文件");
-    await first.gw.exited;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const closeServer = async () => {
+      for (const r of heldResponses) if (!r.writableEnded) r.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    };
+    cleanups.push(closeServer);
+    const { port } = server.address() as AddressInfo;
+
+    const env = makeEnv({
+      attachmentTimeoutMs: 600_000,
+      platforms: { telegram: { botToken: "123456:sigkill-test-token" } },
+    });
+    cleanups.push(() => removeEnv(env));
+    const db = openDb(env.database);
+    putBinding(new Repo(db, { consoleEnabled: true, classifierEnabledDefault: true, platforms: new Set(["console", "telegram"]) }), "telegram:111");
+    db.$client.close();
+
+    const first = await start({}, env, { env: { TELEGRAM_API_BASE_URL: `http://127.0.0.1:${port}` } });
+    track(await connectDaemon(env, "repairing"));
+    await waitFor("attachment download in-flight", () => (downloadInFlight ? true : undefined));
+    await first.gw.kill();
     expect(first.gw.exitSignal).toBe("SIGKILL");
 
-    const second = await start({}, env);
+    const second = await start({}, env, { env: { TELEGRAM_API_BASE_URL: "http://127.0.0.1:9" } });
     await second.gw.waitLog(/"msg":"attachment download interrupted by a restart"/);
     track(await connectDaemon(env));
     const { peer } = await connectBridge(env);
     track(peer);
     const m = await peer.waitMessage((x) => x.text === "大文件");
     expect(m.attachments).toEqual([
-      { type: "file", name: "big.bin", size: 256 * 1024 * 1024, mimeType: "application/octet-stream", error: "gateway 重启，附件没有下载完成" },
+      { type: "file", name: "cut.bin", size: 8192, mimeType: "application/octet-stream", error: "gateway 重启，附件没有下载完成" },
     ]);
   });
 });
@@ -387,7 +539,8 @@ describe("maintenance notice", () => {
     await ctl.request("agent.state", { state: "maintenance", reason: "recovery 无法修复" });
     await gw.waitConsole(new RegExp(`agent：resuming → maintenance（recovery 无法修复）`));
     gw.type("three");
-    await sleep(500);
+    await waitFor("three ingested", () => (gw.logOut.split('"Direct message received').length - 1 >= 3 ? true : undefined));
+    await ctl.request("threads.stats", {});
     expect(notices(gw)).toBe(1);
 
     await gw.kill();
@@ -395,7 +548,7 @@ describe("maintenance notice", () => {
     const ctl2 = track(await connectDaemon(env, "maintenance"));
     again.type("after kill");
     await again.waitLog(/"Direct message received/);
-    await sleep(500);
+    await ctl2.request("threads.stats", {});
     expect(notices(again)).toBe(0);
 
     await ctl2.request("agent.state", { state: "running", reason: null });
@@ -409,21 +562,21 @@ describe("maintenance notice", () => {
     await waitFor("notice in the new period", () => (notices(again) === 1 ? true : undefined));
     again.type("five");
     await waitFor("five received", () => (again.logOut.split('"Direct message received').length - 1 === 3 ? true : undefined));
-    await sleep(500);
+    await ctl2.request("threads.stats", {});
     expect(notices(again)).toBe(1);
   });
 });
 
 describe("gateway.sock rules", () => {
   test("a second hello is rejected while one connection is active; accepted after it closed", async () => {
-    const { env } = await start();
+    const { env, gw } = await start();
     const first = await connectBridge(env);
     const other = track(await RpcPeer.connect(env.gatewaySocket));
     const err = await other.requestError("hello", {});
     expect(err.code).toBe(-32000);
     expect(err.message).toMatch(/已有 bearbot-im 连接/);
     await first.peer.close();
-    await sleep(100);
+    await gw.waitLog(/"msg":"bearbot-im disconnected"/);
     const ok = await other.request("hello", {});
     expect(ok.admins).toEqual(["console:operator"]);
   });
@@ -664,14 +817,27 @@ describe("gateway.sock rules", () => {
     writeFileSync(join(outside, "f.txt"), "SECRET-SECRET-SECRET");
     mkdirSync(join(env.workspace, "a"));
     writeFileSync(join(env.workspace, "a", "f.txt"), "inside");
+
+    // Deterministic check: directory symlink pointing outside workspace is explicitly rejected.
+    renameSync(join(env.workspace, "a"), join(env.workspace, "a.real"));
+    symlinkSync(outside, join(env.workspace, "a"));
+    const directErr = await peer.requestError("post", { target: "console:main", markdown: "直接符号链接", files: [{ path: "a/f.txt" }] });
+    expect(directErr.message).toMatch(/文件不在工作区目录内：a\/f\.txt/);
+    unlinkSync(join(env.workspace, "a"));
+    renameSync(join(env.workspace, "a.real"), join(env.workspace, "a"));
+
+    // Concurrent TOCTOU stress loop: wait until swapper is actively swapping and observe both successes and rejections.
+    const readyFlag = join(env.root, "swapper.ready");
     const swapper = spawn(
       process.execPath,
       [
         "-e",
-        `const fs = require("node:fs"); const [ws, outside] = process.argv.slice(1);
+        `const fs = require("node:fs"); const [ws, outside, flag] = process.argv.slice(1);
+         fs.writeFileSync(flag, "ready");
          for (;;) { fs.renameSync(ws + "/a", ws + "/a.real"); fs.symlinkSync(outside, ws + "/a"); fs.unlinkSync(ws + "/a"); fs.renameSync(ws + "/a.real", ws + "/a"); }`,
         env.workspace,
         outside,
+        readyFlag,
       ],
       { stdio: "ignore" },
     );
@@ -680,17 +846,21 @@ describe("gateway.sock rules", () => {
       swapper.kill("SIGKILL");
       await swapperExited;
     });
+    await waitFor("swapper ready", () => (existsSync(readyFlag) ? true : undefined));
 
     let sent = 0;
-    for (let i = 0; i < 1000; i++) {
+    let rejected = 0;
+    for (let i = 0; i < 600 && (sent < 5 || rejected < 5); i++) {
       try {
         await peer.request("post", { target: "console:main", markdown: `第 ${i} 次`, files: [{ path: "a/f.txt" }] });
         sent += 1;
       } catch (e) {
+        rejected += 1;
         expect((e as Error).message).toMatch(/文件不在工作区目录内：a\/f\.txt|无法读取文件 a\/f\.txt/);
       }
     }
     expect(sent).toBeGreaterThan(0);
+    expect(rejected).toBeGreaterThan(0);
     await peer.request("post", { target: "console:main", markdown: "结束" });
     await gw.waitConsole(/\n结束\n/);
     const sizes = [...gw.consoleOut.matchAll(/\[文件\] f\.txt，(\d+) 字节/g)].map((m) => Number(m[1]));
@@ -778,14 +948,17 @@ describe("gateway-ctl.sock", () => {
     await peer.waitMessage((x) => x.text === "before drain");
     expect(await ctl.request("drain", {})).toEqual({});
     gw.type("after drain");
-    await sleep(500);
+    await sleep(100);
     expect(peer.messages().map((x) => x.text)).toEqual(["before drain"]);
     const from = nthOf(gw);
     await peer.request("post", { target: "console:main", markdown: "最终回复" });
     await gw.waitConsole(/最终回复\n/, from);
+    // Signal re-entrancy: sending SIGTERM twice runs shutdown once and exits 0 cleanly.
+    gw.child.kill("SIGTERM");
     gw.child.kill("SIGTERM");
     await gw.exited;
     expect(gw.exitCode).toBe(0);
+    expect(gw.logOut.match(/"msg":"shutting down"/g)).toHaveLength(1);
     expect(gw.logOut).toMatch(/"msg":"gateway stopped"/);
     expect(existsSync(env.database)).toBe(true);
   });
@@ -1060,18 +1233,21 @@ describe("files, sockets, retention", () => {
     const env = makeEnv();
     cleanups.push(() => removeEnv(env));
     const first = await start({}, env);
+    const ctl1 = track(await connectDaemon(env));
     first.gw.type("will be purged");
-    await waitFor("row", () => (/"Direct message received/.test(first.gw.logOut) ? true : undefined));
-    await sleep(200);
+    await waitFor("row persisted", async () => {
+      const stats = await ctl1.request("threads.stats", {});
+      return stats.totalInbound >= 1 ? true : undefined;
+    });
     await first.gw.stop();
 
     mkdirSync(join(env.consoleFilesDir, "2020-01-01"), { recursive: true });
     writeFileSync(join(env.consoleFilesDir, "2020-01-01", "1-old.txt"), "old");
     const todayDir = gatewayDate();
     mkdirSync(join(env.consoleFilesDir, todayDir), { recursive: true });
-    env.config.messageRetentionMs = 1000;
+    env.config.messageRetentionMs = 150;
     writeConfig(env);
-    await sleep(1100);
+    await sleep(220);
 
     const second = await start({}, env);
     await second.gw.waitLog(/"msg":"retention purge"/);

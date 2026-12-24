@@ -11,11 +11,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,7 +210,11 @@ func startRawCaptureUpstream(t *testing.T) (*testUpstream, func() []string) {
 				break
 			}
 			if lower := strings.ToLower(trimmed); strings.HasPrefix(lower, "content-length:") {
-				fmt.Sscanf(strings.TrimSpace(trimmed[len("content-length:"):]), "%d", &cl)
+				v, perr := strconv.Atoi(strings.TrimSpace(trimmed[len("content-length:"):]))
+				if perr != nil {
+					return
+				}
+				cl = v
 			}
 		}
 		if cl > 0 {
@@ -307,12 +311,18 @@ func dialProxyTLS(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, alp
 		t.Fatal(err)
 	}
 	conn := tls.Client(raw, &tls.Config{ServerName: sni, RootCAs: roots, NextProtos: alpn})
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
 	if err := conn.Handshake(); err != nil {
 		_ = conn.Close()
 		t.Fatalf("TLS 握手失败：%v", err)
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
 	return conn
 }
 
@@ -341,9 +351,12 @@ func readHTTPResponseRaw(t *testing.T, br *bufio.Reader, method string) (*http.R
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		_ = resp.Body.Close()
 		t.Fatalf("读取响应正文失败：%v", err)
 	}
-	_ = resp.Body.Close()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("关闭响应正文失败：%v", err)
+	}
 	return resp, body
 }
 
@@ -394,8 +407,11 @@ func doHTTPReq(t *testing.T, client *http.Client, method, rawURL string, headers
 		t.Fatal(err)
 	}
 	data, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
 	if err != nil {
+		_ = resp.Body.Close()
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return resp, data

@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { type ClientRequest, type IncomingMessage, request as httpRequest } from "node:http";
 import { type AgentWireState, createLineReader, type StatusInfo } from "../../../packages/protocol/index.mjs";
 import { readResponseBody, unixHttpRequest } from "../../shared/daemon-socket.ts";
 import { errorMessage } from "../../shared/runtime-utils.ts";
@@ -55,6 +55,11 @@ export class AgentApiError extends Error {
   }
 }
 
+export interface EventsHandle {
+  readonly opened: Promise<boolean>;
+  stop(): void;
+}
+
 const EVENTS_RETRY_MS = 1000;
 
 export class AgentClient {
@@ -101,29 +106,72 @@ export class AgentClient {
     await this.request<unknown>("POST", "/v1/rollback/ack", { id });
   };
 
-  openEvents(onEvent: (event: BridgeEvent) => void, onProblem: (detail: string) => void): Promise<void> {
-    let firstOpen: (() => void) | null = null;
-    const opened = new Promise<void>((resolve) => { firstOpen = resolve; });
+  openEvents(onEvent: (event: BridgeEvent) => void, onProblem: (detail: string) => void): EventsHandle {
+    let closed = false;
+    let retryTimer: NodeJS.Timeout | null = null;
+    let activeReq: ClientRequest | null = null;
+    let activeRes: IncomingMessage | null = null;
+    let firstOpen: ((opened: boolean) => void) | null = null;
+    const opened = new Promise<boolean>((resolve) => { firstOpen = resolve; });
+    const finishOpened = (value: boolean) => {
+      firstOpen?.(value);
+      firstOpen = null;
+    };
     const open = () => {
+      if (closed) return;
+      let reconnecting = false;
       const req = httpRequest({ socketPath: this.socketPath, method: "GET", path: "/v1/bridge/events" }, (res) => {
+        if (closed) {
+          res.destroy();
+          return;
+        }
+        activeRes = res;
+        res.on("close", () => {
+          if (activeRes === res) activeRes = null;
+          scheduleReconnect();
+        });
         const status = res.statusCode ?? 0;
         if (status !== 200) {
           readResponseBody(res).then(
-            (text) => onProblem(`GET /v1/bridge/events 返回 ${status}：${text}`),
-            (error: Error) => onProblem(`GET /v1/bridge/events 返回 ${status}：${error.message}`),
+            (text) => { if (!closed) onProblem(`GET /v1/bridge/events 返回 ${status}：${text}`); },
+            (error: Error) => { if (!closed) onProblem(`GET /v1/bridge/events 返回 ${status}：${error.message}`); },
           );
           return;
         }
-        firstOpen?.();
-        firstOpen = null;
+        finishOpened(true);
         res.setEncoding("utf8");
-        res.on("data", createLineReader((line) => onEvent(JSON.parse(line) as BridgeEvent)));
+        res.on("data", createLineReader((line) => { if (!closed) onEvent(JSON.parse(line) as BridgeEvent); }));
       });
-      req.on("error", (error) => onProblem(`GET /v1/bridge/events 失败：${error.message}`));
-      req.on("close", () => { setTimeout(open, EVENTS_RETRY_MS); });
+      const scheduleReconnect = () => {
+        if (closed || reconnecting) return;
+        reconnecting = true;
+        if (activeReq === req) activeReq = null;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          open();
+        }, EVENTS_RETRY_MS);
+      };
+      activeReq = req;
+      req.on("error", (error) => { if (!closed) onProblem(`GET /v1/bridge/events 失败：${error.message}`); });
+      req.on("close", scheduleReconnect);
       req.end();
     };
     open();
-    return opened;
+    return {
+      opened,
+      stop: () => {
+        if (closed) return;
+        closed = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        activeRes?.destroy();
+        activeRes = null;
+        activeReq?.destroy();
+        activeReq = null;
+        finishOpened(false);
+      },
+    };
   }
 }

@@ -19,6 +19,7 @@ import type { AgentStatus, LiveSnapshot } from "../api/types";
 import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { safeImageDataUrl } from "../components/ImageThumbnailList";
 import { iconHtml } from "../components/iconHtml";
 import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
 import { SessionTimeline } from "../components/session/SessionTimeline";
@@ -359,29 +360,33 @@ export const SessionPage: React.FC = () => {
       </div>
 
       {/* Image preview modal */}
-      {previewImage && (
-        <div
-          onClick={() => setPreviewImage(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-md-scrim/80 p-4 backdrop-blur-xs sm:p-6"
-        >
-          <div className="fixed right-4 top-4">
-            <IconButton
-              variant="filled"
-              icon={iconHtml(X, 20)}
-              ariaLabel="关闭预览"
-              title="关闭预览"
-              onClick={() => setPreviewImage(null)}
-            />
+      {(() => {
+        const previewSrc = previewImage ? safeImageDataUrl(previewImage.mimeType, previewImage.data) : null;
+        if (!previewSrc) return null;
+        return (
+          <div
+            onClick={() => setPreviewImage(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-md-scrim/80 p-4 backdrop-blur-xs sm:p-6"
+          >
+            <div className="fixed right-4 top-4">
+              <IconButton
+                variant="filled"
+                icon={iconHtml(X, 20)}
+                ariaLabel="关闭预览"
+                title="关闭预览"
+                onClick={() => setPreviewImage(null)}
+              />
+            </div>
+            <div className="relative max-h-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+              <img
+                src={previewSrc}
+                alt="图片预览"
+                className="max-h-[85dvh] max-w-full rounded-2xl object-contain shadow-2xl"
+              />
+            </div>
           </div>
-          <div className="relative max-h-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
-            <img
-              src={`data:${previewImage.mimeType};base64,${previewImage.data}`}
-              alt="图片预览"
-              className="max-h-[85dvh] max-w-full rounded-2xl object-contain shadow-2xl"
-            />
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Session control confirm modal */}
       <ConfirmModal

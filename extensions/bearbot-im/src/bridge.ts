@@ -13,7 +13,7 @@ import {
   type ClassifierRuntimeApi,
   type SubagentClassifierContext,
 } from "../../shared/classifier-bridge.ts";
-import { AgentClient, type AgentWireState, type BridgeEvent, type IncidentNotice, type ReadyResult, type ToolChanges } from "./agent-client.ts";
+import { AgentClient, type AgentWireState, type BridgeEvent, type EventsHandle, type IncidentNotice, type ReadyResult, type ToolChanges } from "./agent-client.ts";
 import { Btw, parseBtwRequest } from "./btw.ts";
 import { Classifier } from "./classifier.ts";
 import { Diagnostics, diagnosticsFile, errorDetail, errorMessage, formatAdminNotice, formatDiagnosticsForTurn, type DiagnosticRecord } from "./diagnostics.ts";
@@ -133,6 +133,8 @@ export class Bridge {
   private activePi: ExtensionAPI | null = null;
   private activeCtx: ExtensionContext | null = null;
   private connectionsStarted = false;
+  private closed = false;
+  private eventsHandle: EventsHandle | null = null;
   private ready = false;
   private restartPending = false;
   private daemonState: AgentWireState | null = null;
@@ -221,7 +223,16 @@ export class Bridge {
     try { this.memory.reload(); } finally { this.dispatcher.kick(); }
   }
 
-  onSessionShutdown(generation: number, _event: SessionShutdownEvent): void {
+  close(): void {
+    this.closed = true;
+    this.eventsHandle?.stop();
+    this.eventsHandle = null;
+    this.gateway.close();
+    this.pipeline.close();
+    this.btw.abortAll();
+  }
+
+  onSessionShutdown(generation: number, event: SessionShutdownEvent): void {
     if (generation !== this.generation) return;
     this.activePi = null;
     this.activeCtx = null;
@@ -229,6 +240,7 @@ export class Bridge {
     for (const r of [this.subscribers, this.actionListeners, this.middleware, this.outboundMiddleware, this.turnStartListeners, this.turnEndListeners, this.bindingListeners]) {
       (r as Registry<unknown>).removeGeneration(generation);
     }
+    if (event?.reason === undefined || event.reason === "quit") this.close();
   }
 
   onBeforeAgentStart(event: BeforeAgentStartEvent, ctx: ExtensionContext): BeforeAgentStartEventResult | undefined {
@@ -321,11 +333,16 @@ export class Bridge {
   }
 
   private async runReady(): Promise<void> {
+    if (this.closed) return;
     let lastEventsProblem: string | null = null;
-    await this.agent.openEvents(
+    this.eventsHandle?.stop();
+    const handle = this.agent.openEvents(
       (event) => { lastEventsProblem = null; this.onBridgeEvent(event); },
       (detail) => { if (detail !== lastEventsProblem) { lastEventsProblem = detail; process.stderr.write(`bearbot-im：${detail}\n`); } },
     );
+    this.eventsHandle = handle;
+    const opened = await handle.opened;
+    if (!opened || this.closed || this.eventsHandle !== handle) return;
     const pi = this.activePi;
     if (!pi) throw new Error("bridge/ready 时没有可用的 pi 运行时");
     await this.handleReady(await this.agent.ready(pi.getAllTools().map((t) => t.name), pi.getCommands().map((c) => c.name)));

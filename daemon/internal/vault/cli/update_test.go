@@ -52,6 +52,16 @@ func TestVaultUpdateBodyFromFlags(t *testing.T) {
 			want:  map[string]any{"name": "github", "applyToHttp": true},
 		},
 		{
+			name:  "clean response bare flag",
+			flags: []string{"--clean-response"},
+			want:  map[string]any{"name": "github", "cleanResponse": true},
+		},
+		{
+			name:  "clean response explicit false",
+			flags: []string{"--clean-response=false"},
+			want:  map[string]any{"name": "github", "cleanResponse": false},
+		},
+		{
 			name:    "host and clear conflict",
 			flags:   []string{"--host", "a.example.com", "--clear-hosts"},
 			wantErr: "不能同时指定 --host 和 --clear-hosts",

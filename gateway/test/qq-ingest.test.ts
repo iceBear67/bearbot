@@ -1,8 +1,8 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { QQMessageMention } from "@amatsuka/chat-adapter-qq";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "vitest";
 import { createLogger, toChatLogger } from "../src/log.ts";
 import type { InboundRow } from "../src/message-log.ts";
 import { Outbound } from "../src/outbound.ts";
@@ -12,20 +12,101 @@ import { createInProcessGateway, makeTestConfig, putBinding, sleep, type InProce
 const GROUP = "qq:group/G_BEARBOT_TEST";
 const QQ_TEST_PLATFORM = { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } };
 
+type QQServerOptions = {
+  withRefIdx?: boolean;
+  onRequest?: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    body: Record<string, unknown>,
+  ) => boolean | void;
+};
+
+type QQTestServer = {
+  baseUrl: string;
+  tokenEndpoint: string;
+  sentRequests: { url: string; body: Record<string, unknown> }[];
+  close(): Promise<void>;
+};
+
+async function startQQServer(options: QQServerOptions = {}): Promise<QQTestServer> {
+  const sentRequests: { url: string; body: Record<string, unknown> }[] = [];
+  let seq = 1;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      if (req.url === "/app/getAppAccessToken") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
+        return;
+      }
+      if (options.onRequest?.(req, res, parsed) === true) return;
+      if ((req.url ?? "").endsWith("/files")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ file_info: `FILE_INFO_${seq++}` }));
+        return;
+      }
+      const id = `SENT_${seq}`;
+      const refIdx = `REF_OUT_${seq}`;
+      seq += 1;
+      sentRequests.push({ url: req.url ?? "", body: parsed });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id,
+          timestamp: new Date().toISOString(),
+          ...(options.withRefIdx ? { ext_info: { ref_idx: refIdx } } : {}),
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  return {
+    baseUrl,
+    tokenEndpoint: `${baseUrl}/app/getAppAccessToken`,
+    sentRequests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 let gw: InProcessGateway;
 let frame = 1;
+let prevApiBaseUrl: string | undefined;
+let prevTokenUrl: string | undefined;
 
-function makeQQOutbound(baseUrl: string, markdown: boolean, name: string): Outbound {
+function makeQQOutbound(baseUrl: string, markdown: boolean, name: string): { outbound: Outbound; platforms: Platforms } {
   const logger = createLogger("silent");
   const outCfg = makeTestConfig(gw.root, name, { platforms: { qq: { ...QQ_TEST_PLATFORM.qq, markdown } } });
   const outPlatforms = new Platforms(outCfg, logger, toChatLogger(logger));
   const qqEndpoints = outPlatforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
   qqEndpoints.apiBaseUrl = baseUrl;
   qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
-  return new Outbound(outPlatforms, gw.log, gw.repo, logger, join(gw.root, "ws"));
+  return {
+    outbound: new Outbound(outPlatforms, gw.log, gw.repo, logger, join(gw.root, "ws")),
+    platforms: outPlatforms,
+  };
 }
 
-beforeAll(async () => {
+beforeAll(() => {
+  prevApiBaseUrl = process.env.QQ_API_BASE_URL;
+  prevTokenUrl = process.env.QQ_TOKEN_URL;
+  process.env.QQ_API_BASE_URL = "http://127.0.0.1:9";
+  process.env.QQ_TOKEN_URL = "http://127.0.0.1:9/app/getAppAccessToken";
+});
+
+afterAll(() => {
+  if (prevApiBaseUrl === undefined) delete process.env.QQ_API_BASE_URL;
+  else process.env.QQ_API_BASE_URL = prevApiBaseUrl;
+  if (prevTokenUrl === undefined) delete process.env.QQ_TOKEN_URL;
+  else process.env.QQ_TOKEN_URL = prevTokenUrl;
+});
+
+beforeEach(async () => {
+  frame = 1;
   gw = await createInProcessGateway({
     prefix: "/tmp/bbqq",
     name: "qq-ingest",
@@ -35,7 +116,9 @@ beforeAll(async () => {
   putBinding(gw.repo, GROUP);
 });
 
-afterAll(() => gw.close());
+afterEach(async () => {
+  await gw.close();
+});
 
 type GroupMessage = {
   id: string;
@@ -46,22 +129,27 @@ type GroupMessage = {
   ext: string[];
   mentions?: QQMessageMention[];
   quoted?: { msgIdx: string; content: string };
+  eventType?: "GROUP_MESSAGE_CREATE" | "GROUP_AT_MESSAGE_CREATE" | "C2C_MESSAGE_CREATE";
+  groupOpenId?: string;
 };
 
 async function feed(m: GroupMessage): Promise<InboundRow> {
+  const eventType = m.eventType ?? "GROUP_MESSAGE_CREATE";
   const author: Record<string, unknown> =
     m.member === null
       ? {}
-      : {
-          member_openid: m.member,
-          ...(m.memberNickname !== undefined ? { member_nickname: m.memberNickname } : {}),
-          ...(m.username !== undefined ? { username: m.username } : {}),
-        };
+      : eventType === "C2C_MESSAGE_CREATE"
+        ? { user_openid: m.member, ...(m.username !== undefined ? { username: m.username } : {}) }
+        : {
+            member_openid: m.member,
+            ...(m.memberNickname !== undefined ? { member_nickname: m.memberNickname } : {}),
+            ...(m.username !== undefined ? { username: m.username } : {}),
+          };
   const d: Record<string, unknown> = {
     id: m.id,
     content: m.content,
     timestamp: new Date().toISOString(),
-    group_openid: GROUP.slice("qq:group/".length),
+    ...(eventType === "C2C_MESSAGE_CREATE" ? {} : { group_openid: m.groupOpenId ?? GROUP.slice("qq:group/".length) }),
     author,
     message_scene: { source: "default", ext: m.ext },
     message_type: m.quoted ? 103 : 0,
@@ -70,7 +158,7 @@ async function feed(m: GroupMessage): Promise<InboundRow> {
   if (m.quoted) d.msg_elements = [{ msg_idx: m.quoted.msgIdx, content: m.quoted.content, message_type: 0 }];
   const tasks: Promise<unknown>[] = [];
   const s = frame++;
-  await gw.platforms.qq!.handleSocketModePayload({ op: 0, s, t: "GROUP_MESSAGE_CREATE", id: `GROUP_MESSAGE_CREATE:${s}`, d }, {
+  await gw.platforms.qq!.handleSocketModePayload({ op: 0, s, t: eventType, id: `${eventType}:${s}`, d }, {
     waitUntil: (task) => tasks.push(task),
   });
   await Promise.all(tasks);
@@ -144,15 +232,84 @@ test("a QQ message without an openid is not processed, so no sender gets the sha
   expect(gw.repo.isAdmin("qq:M_FRANK")).toBe(true);
 });
 
-test("a QQ slash command keeps its quote index", async () => {
+test("a QQ slash command keeps its quote index and strips leading mention in GROUP_AT_MESSAGE_CREATE", async () => {
   const row = await feed({ id: "ROBOT1.0_cmd", member: "M_ALICE", content: "/weather 上海", ext: ["msg_idx=REFIDX_cmd"] });
   expect(row.kind).toBe("command");
   expect(row.quoteId).toBe("REFIDX_cmd");
+
+  const BOT_ID = "00000000000000000000000000000001";
+  const atCmd = await feed({
+    id: "ROBOT1.0_at_cmd",
+    member: "M_ALICE",
+    content: `<@${BOT_ID}> /ask 杭州天气`,
+    ext: ["msg_idx=REFIDX_at_cmd"],
+    eventType: "GROUP_AT_MESSAGE_CREATE",
+    mentions: [{ member_openid: BOT_ID, is_you: true }],
+  });
+  expect(atCmd.kind).toBe("command");
+  expect(atCmd.payload.command).toEqual({ name: "/ask", args: "杭州天气" });
+  expect(atCmd.quoteId).toBe("REFIDX_at_cmd");
+
+  gw.repo.putAdmin({ identity: "qq:M_ALICE", displayName: "Alice", notifyThread: GROUP, addedBy: "test" });
+  await feed({
+    id: "ROBOT1.0_at_bb",
+    member: "M_ALICE",
+    content: `<@${BOT_ID}> /bb classifier off`,
+    ext: [],
+    eventType: "GROUP_AT_MESSAGE_CREATE",
+    mentions: [{ member_openid: BOT_ID, is_you: true }],
+  });
+  expect(gw.repo.classifier().enabled).toBe(false);
+});
+
+test("QQ trigger modes: mention and prefix across group and DM", async () => {
+  putBinding(gw.repo, GROUP, { trigger: "mention" });
+  const noMention = await feed({ id: "ROBOT1.0_nom", member: "M_ALICE", content: "普通群聊", ext: [] });
+  expect(noMention.payload.trigger).toBe(false);
+
+  const atMention = await feed({
+    id: "ROBOT1.0_atm",
+    member: "M_ALICE",
+    content: "艾特机器人",
+    ext: [],
+    eventType: "GROUP_AT_MESSAGE_CREATE",
+  });
+  expect(atMention.payload.trigger).toBe(true);
+
+  const dmChannel = "qq:c2c/M_DM_USER";
+  putBinding(gw.repo, dmChannel, { trigger: "mention" });
+  const dmMsg = await feed({
+    id: "ROBOT1.0_dm",
+    member: "M_DM_USER",
+    content: "私聊不用艾特",
+    ext: [],
+    eventType: "C2C_MESSAGE_CREATE",
+  });
+  expect(dmMsg.payload.channel.isDM).toBe(true);
+  expect(dmMsg.payload.trigger).toBe(true);
+
+  putBinding(gw.repo, GROUP, { trigger: "prefix", prefix: "!ask" });
+  const matched = await feed({ id: "ROBOT1.0_pref_ok", member: "M_ALICE", content: "  !ask 问题内容", ext: [] });
+  expect(matched.payload.trigger).toBe(true);
+  expect(matched.payload.text).toBe("问题内容");
+
+  const unmatched = await feed({ id: "ROBOT1.0_pref_no", member: "M_ALICE", content: "没有前缀", ext: [] });
+  expect(unmatched.payload.trigger).toBe(false);
+  expect(unmatched.payload.text).toBe("没有前缀");
 });
 
 test("replyTo to a QQ message that is not in message_log fails before anything is sent", async () => {
+  gw.log.insertOutbound({
+    threadId: GROUP,
+    channelId: GROUP,
+    messageId: "ROBOT1.0_existing_out",
+    payload: { platform: "qq", channel: { id: GROUP, isDM: false }, text: "已存在", attachments: [] },
+    quoteId: "REFIDX_existing",
+  });
   await expect(gw.outbound.post(GROUP, { text: "回答", replyTo: "ROBOT1.0_missing" })).rejects.toThrow("找不到要回复的消息：ROBOT1.0_missing");
-  expect(gw.log.history({ threadId: GROUP }, 100).filter((row) => row.direction === "out").map((row) => row.messageId)).toEqual(["ROBOT1.0_bot"]);
+  expect(gw.log.history({ threadId: GROUP }, 100).filter((row) => row.direction === "out").map((row) => row.messageId)).toEqual([
+    "ROBOT1.0_existing_out",
+  ]);
 });
 
 test("QQ INTERACTION_CREATE emits a standalone action notification without touching message_log or rejecting valid senders", async () => {
@@ -257,35 +414,14 @@ test("QQ inbound mentions expand to @name<id> using mentions payload, cache and 
 test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and readable @name in plain/quote/DM", async () => {
   const LI_SI = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D";
   const SPACE_USER = "1234567890ABCDEF1234567890ABCDEF";
-  const sentRequests: { url: string; body: Record<string, unknown> }[] = [];
-  let seq = 1;
+  await feed({ id: "ROBOT1.0_alice", member: "M_ALICE", content: "原消息", ext: ["msg_idx=REFIDX_alice"] });
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      if (req.url === "/app/getAppAccessToken") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
-        return;
-      }
-      sentRequests.push({ url: req.url ?? "", body: parsed });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id: `SENT_${seq++}`, timestamp: new Date().toISOString() }));
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const server = await startQQServer();
   const makeOutbound = (markdown: boolean) => {
-    const out = makeQQOutbound(baseUrl, markdown, "qq-outbound");
-    const qq = (out as unknown as { platforms: Platforms }).platforms.qq!;
-    qq.rememberUser(LI_SI, "李四");
-    qq.rememberUser(SPACE_USER, "Alice Smith");
-    return out;
+    const { outbound, platforms } = makeQQOutbound(server.baseUrl, markdown, "qq-outbound");
+    platforms.qq!.rememberUser(LI_SI, "李四");
+    platforms.qq!.rememberUser(SPACE_USER, "Alice Smith");
+    return outbound;
   };
 
   try {
@@ -300,7 +436,7 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
     ].join("\n");
 
     await mdOutbound.post(GROUP, { markdown: original });
-    const mdReq = sentRequests.at(-1)!;
+    const mdReq = server.sentRequests.at(-1)!;
     expect(mdReq.url).toBe(`/v2/groups/${GROUP.slice("qq:group/".length)}/messages`);
     expect(mdReq.body.msg_type).toBe(2);
     const sentMd = (mdReq.body.markdown as { content: string }).content;
@@ -325,7 +461,7 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
       markdown: `回复 @李四<${LI_SI}> 和 <qqbot-at-user id="${SPACE_USER}" />`,
       replyTo: "ROBOT1.0_alice",
     });
-    const quoteReq = sentRequests.at(-1)!;
+    const quoteReq = server.sentRequests.at(-1)!;
     expect(quoteReq.body.msg_type).toBe(0);
     expect(quoteReq.body.content).toBe("回复 @李四 和 @Alice Smith");
     expect(quoteReq.body.message_reference).toEqual({ message_id: "REFIDX_alice", ignore_get_message_error: true });
@@ -334,19 +470,19 @@ test("QQ outbound rewrites mentions to <qqbot-at-user> in group markdown and rea
     await plainOutbound.post(GROUP, {
       markdown: `通知 @李四<${LI_SI}> 与 @${LI_SI} 与 <qqbot-at-user id="${LI_SI}" />`,
     });
-    const plainReq = sentRequests.at(-1)!;
+    const plainReq = server.sentRequests.at(-1)!;
     expect(plainReq.body.msg_type).toBe(0);
     expect(plainReq.body.content).toBe("通知 @李四 与 @李四 与 @李四");
 
     await mdOutbound.post(`qq:c2c/${LI_SI}`, {
       markdown: `私聊提到 @李四<${LI_SI}>`,
     });
-    const dmReq = sentRequests.at(-1)!;
+    const dmReq = server.sentRequests.at(-1)!;
     expect(dmReq.url).toBe(`/v2/users/${LI_SI}/messages`);
     expect(dmReq.body.msg_type).toBe(2);
     expect((dmReq.body.markdown as { content: string }).content).toBe("私聊提到 @李四");
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.close();
   }
 });
 
@@ -354,41 +490,13 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
   const UNKNOWN_HEX = "ABCDEF0123456789ABCDEF0123456789";
   const RENAMED_HEX = "11112222333344445555666677778888";
   const LONG_NAME = "A".repeat(80);
-  const sentRequests: { url: string; body: Record<string, unknown> }[] = [];
-  let seq = 1;
+  await feed({ id: "ROBOT1.0_alice", member: "M_ALICE", content: "原消息", ext: ["msg_idx=REFIDX_alice"] });
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      if (req.url === "/app/getAppAccessToken") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
-        return;
-      }
-      if ((req.url ?? "").endsWith("/files")) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ file_info: `FILE_INFO_${seq++}` }));
-        return;
-      }
-      const id = `SENT_${seq}`;
-      const refIdx = `REF_OUT_${seq}`;
-      seq += 1;
-      sentRequests.push({ url: req.url ?? "", body: parsed });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id, timestamp: new Date().toISOString(), ext_info: { ref_idx: refIdx } }));
-    });
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const server = await startQQServer({ withRefIdx: true });
   const makeOutbound = (markdown: boolean) => {
-    const out = makeQQOutbound(baseUrl, markdown, "qq-outbound-39-43");
-    (out as unknown as { platforms: Platforms }).platforms.qq!.rememberUser(RENAMED_HEX, "New Name");
-    return out;
+    const { outbound, platforms } = makeQQOutbound(server.baseUrl, markdown, "qq-outbound-39-43");
+    platforms.qq!.rememberUser(RENAMED_HEX, "New Name");
+    return outbound;
   };
 
   try {
@@ -405,7 +513,7 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
     const UNSEEN_HEX = "FEDCBA9876543210FEDCBA9876543210";
     const text = `hi @Old Name<${RENAMED_HEX}> @Space Unmatched<${UNSEEN_HEX}> @foo@bar<${UNSEEN_HEX}> @${LONG_NAME}<${UNSEEN_HEX}>`;
     await mdOutbound.post(GROUP, { markdown: text });
-    const mdReq = sentRequests.at(-1)!;
+    const mdReq = server.sentRequests.at(-1)!;
     const tagRenamed = `<qqbot-at-user id="${RENAMED_HEX}" />`;
     const tagUnseen = `<qqbot-at-user id="${UNSEEN_HEX}" />`;
     expect((mdReq.body.markdown as { content: string }).content).toBe(
@@ -414,20 +522,20 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
 
     const plainOutbound = makeOutbound(false);
     await plainOutbound.post(GROUP, { markdown: text });
-    const plainReq = sentRequests.at(-1)!;
+    const plainReq = server.sentRequests.at(-1)!;
     expect(plainReq.body.content).toBe(`hi @New Name @Space Unmatched @foo@bar @${LONG_NAME}`);
 
     await mdOutbound.post(`qq:c2c/${UNSEEN_HEX}`, { markdown: `dm @Space Unmatched<${UNSEEN_HEX}>` });
-    expect((sentRequests.at(-1)!.body.markdown as { content: string }).content).toBe("dm @Space Unmatched");
+    expect((server.sentRequests.at(-1)!.body.markdown as { content: string }).content).toBe("dm @Space Unmatched");
 
     await mdOutbound.post(GROUP, {
       markdown: `quote @Old Name<${RENAMED_HEX}> @Space Unmatched<${UNSEEN_HEX}>`,
       replyTo: "ROBOT1.0_alice",
     });
-    expect(sentRequests.at(-1)!.body.content).toBe("quote @New Name @Space Unmatched");
+    expect(server.sentRequests.at(-1)!.body.content).toBe("quote @New Name @Space Unmatched");
 
     // #43: QQ text + 2 files splits into 3 outbound sends and 3 message_log rows; ref points to the first.
-    const beforeCount = sentRequests.length;
+    const beforeCount = server.sentRequests.length;
     const ref = await mdOutbound.post(GROUP, {
       markdown: "附带两个文件",
       files: [
@@ -436,7 +544,7 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
       ],
       replyTo: "ROBOT1.0_alice",
     });
-    const newReqs = sentRequests.slice(beforeCount);
+    const newReqs = server.sentRequests.slice(beforeCount);
     expect(newReqs).toHaveLength(3);
     expect(newReqs[0]!.body.message_reference).toEqual({ message_id: "REFIDX_alice", ignore_get_message_error: true });
     expect(newReqs[1]!.body.message_reference).toBeUndefined();
@@ -451,47 +559,46 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
     expect((outRows[1]!.payload as { attachments: { name: string }[] }).attachments[0]!.name).toBe("a.txt");
     expect((outRows[2]!.payload as { attachments: { name: string }[] }).attachments[0]!.name).toBe("b.txt");
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.close();
   }
 });
 
-test("QQ channel names resolve via group/user info APIs, persist to binding, and support threads.rename", async () => {
+test("QQ channel names resolve via group/user info APIs, persist to binding, and threads.rename clears failure cooldown", async () => {
   const GROUP_OK = "0DF780A20E77E1852D35CD7414C16105";
   const GROUP_DENIED = "11111111111111111111111111111111";
   const USER_OK = "22222222222222222222222222222222";
   let groupInfoCalls = 0;
   let deniedCalls = 0;
+  let allowDeniedGroup = false;
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    if (req.url === "/app/getAppAccessToken") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ access_token: "test-access-token", expires_in: 7200 }));
-      return;
-    }
-    if (req.url === `/v2/groups/${GROUP_OK}/info`) {
-      groupInfoCalls += 1;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ group_openid: GROUP_OK, group_name: "核心开发群" }));
-      return;
-    }
-    if (req.url === `/v2/groups/${GROUP_DENIED}/info`) {
-      deniedCalls += 1;
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ code: 40184001, message: "permission denied" }));
-      return;
-    }
-    if (req.url === `/v2/users/${USER_OK}/info`) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ username: "张三", avatar: "", allow_proactive_msg: true }));
-      return;
-    }
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ message: "not found" }));
+  const server = await startQQServer({
+    onRequest: (req, res) => {
+      if (req.url === `/v2/groups/${GROUP_OK}/info`) {
+        groupInfoCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ group_openid: GROUP_OK, group_name: "核心开发群" }));
+        return true;
+      }
+      if (req.url === `/v2/groups/${GROUP_DENIED}/info`) {
+        deniedCalls += 1;
+        if (!allowDeniedGroup) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: 40184001, message: "permission denied" }));
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ group_openid: GROUP_DENIED, group_name: "恢复权限后的群" }));
+        }
+        return true;
+      }
+      if (req.url === `/v2/users/${USER_OK}/info`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ username: "张三", avatar: "", allow_proactive_msg: true }));
+        return true;
+      }
+      return false;
+    },
   });
 
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
   const sub = await createInProcessGateway({
     prefix: "/tmp/bbqqname",
     name: "qq-names",
@@ -501,8 +608,8 @@ test("QQ channel names resolve via group/user info APIs, persist to binding, and
     listenCtl: true,
     beforeInit: ({ platforms }) => {
       const qqEndpoints = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-      qqEndpoints.apiBaseUrl = baseUrl;
-      qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
+      qqEndpoints.apiBaseUrl = server.baseUrl;
+      qqEndpoints.tokenEndpoint = server.tokenEndpoint;
     },
   });
   try {
@@ -549,6 +656,7 @@ test("QQ channel names resolve via group/user info APIs, persist to binding, and
     expect(deniedCalls).toBe(1);
 
     // Second threads.list hits cache & negative cooldown without redundant API requests.
+    allowDeniedGroup = true;
     await ctlPeer.request("threads.list", { limit: 20 });
     expect(groupInfoCalls).toBe(1);
     expect(deniedCalls).toBe(1);
@@ -560,14 +668,24 @@ test("QQ channel names resolve via group/user info APIs, persist to binding, and
     expect(renamed.thread).toMatchObject({ threadId: groupDeniedId, channelName: "运维告警群" });
     expect(sub.repo.binding(groupDeniedId)?.channelName).toBe("运维告警群");
 
-    // Clearing the custom name resets binding.channelName and allows re-resolution.
-    const cleared = (await ctlPeer.request("threads.rename", { threadId: groupOkId, channelName: null })) as {
+    // Clearing the custom name on the previously 403-denied group calls clearChannelNameFailure
+    // and immediately re-fetches the group name despite the 5-minute negative cooldown.
+    const clearedDenied = (await ctlPeer.request("threads.rename", { threadId: groupDeniedId, channelName: null })) as {
       thread: { threadId: string; channelName: string | null };
     };
-    expect(cleared.thread.channelName).toBe("核心开发群");
+    expect(deniedCalls).toBe(2);
+    expect(clearedDenied.thread.channelName).toBe("恢复权限后的群");
+    expect(sub.repo.binding(groupDeniedId)?.channelName).toBe("恢复权限后的群");
+
+    // Clearing a cached group keeps resolving from cache without extra API calls.
+    const clearedOk = (await ctlPeer.request("threads.rename", { threadId: groupOkId, channelName: null })) as {
+      thread: { threadId: string; channelName: string | null };
+    };
+    expect(groupInfoCalls).toBe(1);
+    expect(clearedOk.thread.channelName).toBe("核心开发群");
     expect(sub.repo.binding(groupOkId)?.channelName).toBe("核心开发群");
   } finally {
     await sub.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await server.close();
   }
 });

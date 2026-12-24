@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 
 	"bearbot/ui/internal/auth"
 )
+
+const maxPasskeyRespBytes = 1 << 20
 
 func (s *Server) setCookie(w http.ResponseWriter, name, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
@@ -175,9 +178,18 @@ func (s *Server) handlePasskeyFinish(register bool) http.HandlerFunc {
 			writeJSONError(w, http.StatusForbidden, "缺少 Passkey "+action+"会话 Cookie")
 			return
 		}
-		rawResp, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		rawResp, err := io.ReadAll(io.LimitReader(r.Body, maxPasskeyRespBytes+1))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "读取"+action+"响应失败")
+			return
+		}
+		if len(rawResp) > maxPasskeyRespBytes {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, action+"响应体过大")
+			return
+		}
+		rawResp = bytes.TrimSpace(rawResp)
+		if len(rawResp) == 0 || !json.Valid(rawResp) {
+			writeJSONError(w, http.StatusBadRequest, action+"响应不是有效的 JSON")
 			return
 		}
 		var rec struct {

@@ -380,7 +380,7 @@ func (s *Supervisor) resumeIncident(ctx context.Context) (string, error) {
 	}); err != nil {
 		return "", err
 	}
-	if err := s.startAgent(ctx, true); err != nil {
+	if err := s.startAgent(ctx, true, nil); err != nil {
 		var f *Failure
 		if errors.As(err, &f) {
 			return fmt.Sprintf("已提交快照 %s，但 agent 启动失败：%s\n将建立新的故障，由 recovery 修复。", tag, f.Brief()), err

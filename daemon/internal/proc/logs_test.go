@@ -174,6 +174,8 @@ func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
 	}
 
 	const total = 500
+	wroteBatch := make(chan struct{})
+	subscribed := make(chan struct{})
 	doneWrite := make(chan struct{})
 	go func() {
 		defer close(doneWrite)
@@ -181,14 +183,20 @@ func TestSubscribeTailPartialAndConcurrent(t *testing.T) {
 			if _, err := fmt.Fprintf(w, "seq-%04d\n", i); err != nil {
 				return
 			}
+			if i == 49 {
+				close(wroteBatch)
+				<-subscribed
+			}
 		}
 	}()
 
-	time.Sleep(time.Millisecond)
+	<-wroteBatch
 	tail2, sub2, err := w.SubscribeTail(10)
 	if err != nil {
+		close(subscribed)
 		t.Fatal(err)
 	}
+	close(subscribed)
 	<-doneWrite
 	if err := w.Close(); err != nil {
 		t.Fatal(err)

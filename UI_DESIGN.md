@@ -131,7 +131,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 
 #### 3.5 持续安全校验
 - 所有非只读 HTTP 请求校验 `X-Bearbot-UI: 1` 请求头与 `Origin == base_url`；WebSocket 握手校验 `bbui_session` Cookie 与 `Origin == base_url`。
-- 查看真实凭据使用 `POST /ui/api/v1/vault/credentials/{name}/reveal`，设置 `Cache-Control: no-store`；Passkey 注册、Passkey 登录、Passkey 撤销、CLI 令牌审批与凭据明文查看均写入 `daemon.log` 审计记录。
+- 查看真实凭据（`POST /ui/api/v1/vault/credentials/{name}/reveal`）与签发管理员绑定令牌（`POST /ui/api/v1/admins/token`）均设置 `Cache-Control: no-store` 且跳过 gzip 压缩；Passkey 注册、Passkey 登录、Passkey 撤销、CLI 令牌审批与凭据明文查看均写入 `daemon.log` 审计记录。Passkey `finish` 接口校验请求体大小不超过 1 MiB（超出返回 `413`）且为合法 JSON（否则返回 `400`）。
 
 ### 4. 预装 Pi 遥测插件（`extensions/bearbot-telemetry/`）
 
@@ -204,7 +204,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - `{ "type": "event", "topic": "session", "ts": ..., "data": { "kind": "state"|"tool_start"|"tool_end"|"thinking"|"message"|"context", ... } }`
   - `{ "type": "event", "topic": "threads", "ts": ..., "data": { "kind": "thread_updated", "thread": { ... } } }`
   - `{ "type": "event", "topic": "thread:<threadId>", "ts": ..., "data": { "kind": "message", "message": { ... } } }`
-  - `{ "type": "event", "topic": "logs:<target>", "ts": ..., "data": { "line": "..." } }`
+  - `{ "type": "event", "topic": "logs:<target>", "ts": ..., "data": { "line": "..." } }`（单个客户端同时订阅的 `logs:*` 流上限为 8 条）
   - `{ "type": "event", "topic": "vault", "ts": ..., "data": { "kind": "sync"|"audit_hosts", ... } }`
   - `{ "type": "event", "topic": "subagents", "ts": ..., "data": { "kind": "update", "run": { ...SubagentSummary } } }`
   - `{ "type": "event", "topic": "subagent:<runId>", "ts": ..., "data": { "kind": "event", "event": { ...SubagentEvent } } }`

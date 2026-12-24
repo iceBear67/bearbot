@@ -38,6 +38,7 @@ export default function (pi: any) {
   pi.registerCommand("slow", {
     description: "waits",
     handler: async (args: string, ctx: any) => {
+      ctx.ui.notify("slow started " + args, "info");
       await new Promise((r) => setTimeout(r, Number(args) || 1500));
       ctx.ui.notify("slow done " + args, "info");
     },
@@ -248,7 +249,10 @@ func TestOutOfOrderResponses(t *testing.T) {
 		d, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 1500")
 		slow <- outcome{d, err, time.Now()}
 	}()
-	time.Sleep(100 * time.Millisecond)
+	pi.events.wait(t, 10*time.Second, func(ev Event) bool {
+		r, ok := ev.UIRequest()
+		return ok && r.Method == "notify" && r.Message == "slow started 1500"
+	})
 	if _, err := pi.client.GetState(ctxTimeout(t, 10*time.Second), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +472,10 @@ func TestEndOfStreamAndClose(t *testing.T) {
 			_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 20000")
 			pending <- err
 		}()
-		time.Sleep(200 * time.Millisecond)
+		pi.events.wait(t, 10*time.Second, func(ev Event) bool {
+			r, ok := ev.UIRequest()
+			return ok && r.Method == "notify" && r.Message == "slow started 20000"
+		})
 		if err := pi.proc.CloseStdin(); err != nil {
 			t.Fatal(err)
 		}
@@ -498,7 +505,10 @@ func TestEndOfStreamAndClose(t *testing.T) {
 			_, err := pi.client.Prompt(ctxTimeout(t, 30*time.Second), "/slow 5000")
 			pending <- err
 		}()
-		time.Sleep(200 * time.Millisecond)
+		pi.events.wait(t, 10*time.Second, func(ev Event) bool {
+			r, ok := ev.UIRequest()
+			return ok && r.Method == "notify" && r.Message == "slow started 5000"
+		})
 		pi.client.Close()
 		if err := <-pending; !errors.Is(err, ErrClosed) {
 			t.Fatalf("pending = %v", err)
@@ -530,4 +540,105 @@ func TestRecordSizeLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamErrorsDuplicateIDAndRPCLogged(t *testing.T) {
+	t.Run("malformed non-JSON stdout", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		c := New(io.Discard, pr, Options{})
+		_, _ = io.WriteString(pw, "not-json\n")
+		_ = pw.Close()
+		select {
+		case <-c.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client did not finish on malformed JSON")
+		}
+		if err := c.Err(); err == nil || !strings.Contains(err.Error(), "not a JSON record") {
+			t.Fatalf("Err() = %v", err)
+		}
+	})
+
+	t.Run("missing type field", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		c := New(io.Discard, pr, Options{})
+		_, _ = io.WriteString(pw, `{"id":"1"}`+"\n")
+		_ = pw.Close()
+		select {
+		case <-c.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client did not finish on record without type")
+		}
+		if err := c.Err(); err == nil || !strings.Contains(err.Error(), "without type") {
+			t.Fatalf("Err() = %v", err)
+		}
+	})
+
+	t.Run("EOF mid-record", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		c := New(io.Discard, pr, Options{})
+		_, _ = io.WriteString(pw, `{"type":"agent_start"`)
+		_ = pw.Close()
+		select {
+		case <-c.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client did not finish on truncated record")
+		}
+		if err := c.Err(); err == nil || !strings.Contains(err.Error(), "ended inside a record") {
+			t.Fatalf("Err() = %v", err)
+		}
+	})
+
+	t.Run("duplicate pending id", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		inR, inW := io.Pipe()
+		defer inW.Close()
+		gotFirst := make(chan struct{})
+		go func() {
+			buf := make([]byte, 4096)
+			if n, err := inR.Read(buf); err == nil && n > 0 {
+				close(gotFirst)
+			}
+			_, _ = io.Copy(io.Discard, inR)
+		}()
+		c := New(inW, pr, Options{})
+		defer c.Close()
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := c.Call(ctxTimeout(t, 5*time.Second), Command{"id": "dup-id", "type": "get_state"})
+			firstDone <- err
+		}()
+		<-gotFirst
+
+		if _, err := c.Call(ctxTimeout(t, time.Second), Command{"id": "dup-id", "type": "get_state"}); err == nil || !strings.Contains(err.Error(), "already pending") {
+			t.Fatalf("duplicate id err = %v, want already pending", err)
+		}
+		if _, err := c.Call(ctxTimeout(t, time.Second), Command{}); err == nil || !strings.Contains(err.Error(), "without type") {
+			t.Fatalf("empty type err = %v", err)
+		}
+		c.Close()
+		<-firstDone
+	})
+
+	t.Run("RPCLogged filtering", func(t *testing.T) {
+		cases := []struct {
+			ev   Event
+			want bool
+		}{
+			{Event{Type: "extension_error", Raw: json.RawMessage(`{"type":"extension_error"}`)}, true},
+			{Event{Type: "agent_start", Raw: json.RawMessage(`{"type":"agent_start"}`)}, true},
+			{Event{Type: "agent_settled", Raw: json.RawMessage(`{"type":"agent_settled","aborted":false}`)}, true},
+			{Event{Type: "message_end", Raw: json.RawMessage(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"boom"}}`)}, true},
+			{Event{Type: "message_end", Raw: json.RawMessage(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}`)}, false},
+			{Event{Type: "message_end", Raw: json.RawMessage(`{"type":"message_end","message":{"role":"user","stopReason":"error"}}`)}, false},
+			{Event{Type: "extension_ui_request", Raw: json.RawMessage(`{"type":"extension_ui_request"}`)}, false},
+			{Event{Type: "response", Raw: json.RawMessage(`{"type":"response"}`)}, false},
+		}
+		for _, tc := range cases {
+			if got := tc.ev.RPCLogged(); got != tc.want {
+				t.Errorf("RPCLogged(%s %s) = %v, want %v", tc.ev.Type, tc.ev.Raw, got, tc.want)
+			}
+		}
+	})
 }

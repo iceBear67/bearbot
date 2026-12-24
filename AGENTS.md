@@ -36,7 +36,7 @@ Run these from the repository root unless noted. Install dependencies with `npm 
 | Typecheck gateway and its tests | `npm run typecheck -w gateway` |
 | Typecheck bearbot-im, SDK, recovery | `node_modules/.bin/tsc -p extensions/tsconfig.json` and `node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` |
 | Gateway tests | `npm test -w gateway` (a single file: `npm test -w gateway -- test/<name>.test.ts`) |
-| Web UI typecheck and build | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` |
+| Web UI typecheck, build and tests | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run typecheck:test && npm --prefix ui/web run build && npm --prefix ui/web test` (or `node_modules/.bin/vitest run ui/web/test`) |
 | Web UI Go vet and tests | `cd ui && go vet ./... && go test -count=1 ./...` |
 | Extension tests | `node_modules/.bin/vitest run extensions` (a single file or test: `node_modules/.bin/vitest run extensions/bearbot-im/test/e2e.test.ts -t "<name>"`) |
 | Go vet and all Go tests | `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` |

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
+	"golang.org/x/sys/unix"
 
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/vault"
@@ -69,14 +71,19 @@ type quietLogger struct{}
 
 func (quietLogger) Printf(string, ...any) {}
 
+type auditReport struct {
+	events     []vault.AuditEvent
+	generation uint64
+}
+
 type daemonPeer struct {
 	mu      sync.Mutex
-	audits  [][]vault.AuditEvent
-	auditCh chan []vault.AuditEvent
+	audits  []auditReport
+	auditCh chan auditReport
 }
 
 func newDaemonPeer() *daemonPeer {
-	return &daemonPeer{auditCh: make(chan []vault.AuditEvent, 32)}
+	return &daemonPeer{auditCh: make(chan auditReport, 32)}
 }
 
 func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
@@ -90,12 +97,15 @@ func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 			_ = conn.ReplyWithError(ctx, req.ID, &jsonrpc2.Error{Code: vault.CodeInvalidParams, Message: err.Error()})
 			return
 		}
-		copied := append([]vault.AuditEvent(nil), params.Events...)
+		rep := auditReport{
+			events:     append([]vault.AuditEvent(nil), params.Events...),
+			generation: params.AuditGeneration,
+		}
 		p.mu.Lock()
-		p.audits = append(p.audits, copied)
+		p.audits = append(p.audits, rep)
 		p.mu.Unlock()
 		select {
-		case p.auditCh <- copied:
+		case p.auditCh <- rep:
 		default:
 		}
 		_ = conn.Reply(ctx, req.ID, struct{}{})
@@ -107,7 +117,20 @@ func (p *daemonPeer) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonr
 	}
 }
 
-func testInitParams(t *testing.T, version int64, secret string, ipv6 bool) vault.InitParams {
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func testInitParams(t *testing.T, version int64, secret string, listenPort int, ipv6 bool) vault.InitParams {
 	t.Helper()
 	certPEM, keyPEM, err := proto.GenerateCA()
 	if err != nil {
@@ -132,7 +155,7 @@ func testInitParams(t *testing.T, version int64, secret string, ipv6 bool) vault
 		CAKeyPEM:          string(keyPEM),
 		Snapshot:          vault.SnapshotData{Version: version, Credentials: creds},
 		InterceptTCPPorts: []int{80, 443},
-		ListenPort:        config.VaultListenPort,
+		ListenPort:        listenPort,
 		IPv6Available:     ipv6,
 	}
 }
@@ -258,7 +281,7 @@ func testVaultBinarySession(t *testing.T, useSignal bool) {
 		t.Fatal(err)
 	}
 	secret := "vault-test-secret-value"
-	params := testInitParams(t, 1, secret, ipv6)
+	params := testInitParams(t, 1, secret, config.VaultListenPort, ipv6)
 	dummy := params.Snapshot.Credentials[0].Dummy
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -271,7 +294,8 @@ func testVaultBinarySession(t *testing.T, useSignal bool) {
 		t.Fatalf("init result = %+v", initRes)
 	}
 
-	limits, err := os.ReadFile(fmt.Sprintf("/proc/%d/limits", vp.cmd.Process.Pid))
+	pid := vp.cmd.Process.Pid
+	limits, err := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +312,29 @@ func testVaultBinarySession(t *testing.T, useSignal bool) {
 	}
 	if !foundCoreLimit {
 		t.Fatalf("Max core file size missing from limits:\n%s", limits)
+	}
+
+	// Verify PR_SET_DUMPABLE=0 took effect on Linux.
+	if statusBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		for _, line := range strings.Split(string(statusBytes), "\n") {
+			if strings.HasPrefix(line, "Dumpable:") {
+				if val := strings.TrimSpace(strings.TrimPrefix(line, "Dumpable:")); val != "0" {
+					t.Fatalf("process Dumpable = %q, want 0", val)
+				}
+			}
+		}
+	}
+	if os.Geteuid() != 0 {
+		if _, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid)); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("PR_SET_DUMPABLE=0 should deny same-UID read of /proc/%d/environ, got err=%v", pid, err)
+		}
+		memInfo, err := os.Stat(fmt.Sprintf("/proc/%d/mem", pid))
+		if err != nil {
+			t.Fatalf("stat /proc/%d/mem: %v", pid, err)
+		}
+		if st, ok := memInfo.Sys().(*syscall.Stat_t); ok && st.Uid == uint32(os.Geteuid()) {
+			t.Fatalf("PR_SET_DUMPABLE=0 should change /proc/%d/mem owner away from euid %d", pid, os.Geteuid())
+		}
 	}
 
 	checkRejected := func(network, addr string) {
@@ -327,13 +374,14 @@ func testVaultBinarySession(t *testing.T, useSignal bool) {
 }
 
 type inProcessVault struct {
-	app     *vaultApp
-	peer    *daemonPeer
-	conn    *jsonrpc2.Conn
-	ln      *net.UnixListener
-	dir     string
-	cancel  context.CancelFunc
-	cleanup func()
+	app        *vaultApp
+	peer       *daemonPeer
+	conn       *jsonrpc2.Conn
+	ln         *net.UnixListener
+	dir        string
+	listenPort int
+	cancel     context.CancelFunc
+	cleanup    func()
 }
 
 func startInProcessVault(t *testing.T) *inProcessVault {
@@ -358,7 +406,9 @@ func startInProcessVault(t *testing.T) *inProcessVault {
 		acceptCh <- acceptResult{conn: conn, err: err}
 	}()
 	logger := log.New(io.Discard, "", 0)
+	port := freeLoopbackPort(t)
 	app := newVaultApp(context.Background(), logger)
+	app.listenPort = port
 	nc, err := net.Dial("unix", sock)
 	if err != nil {
 		_ = ln.Close()
@@ -380,7 +430,7 @@ func startInProcessVault(t *testing.T) *inProcessVault {
 	conn := jsonrpc2.NewConn(ctx, jsonrpc2.NewPlainObjectStream(accept.conn),
 		jsonrpc2.AsyncHandler(peer), jsonrpc2.SetLogger(quietLogger{}))
 	iv := &inProcessVault{
-		app: app, peer: peer, conn: conn, ln: ln, dir: dir, cancel: cancel,
+		app: app, peer: peer, conn: conn, ln: ln, dir: dir, listenPort: port, cancel: cancel,
 	}
 	iv.cleanup = func() {
 		_ = conn.Close()
@@ -398,7 +448,7 @@ func TestVaultInitRejectsInvalidUpstreamProxy(t *testing.T) {
 	iv := startInProcessVault(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	params := testInitParams(t, 1, "secret", false)
+	params := testInitParams(t, 1, "secret", iv.listenPort, false)
 	params.UpstreamProxy = "http://user:proxy-secret-password@host:bad"
 	var res vault.InitResult
 	err := iv.conn.Call(ctx, vault.MethodInit, params, &res)
@@ -425,12 +475,13 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	params := testInitParams(t, 1, "old-secret", false)
+	params := testInitParams(t, 1, "old-secret", iv.listenPort, false)
+	params.AuditGeneration = 5
 	var initRes vault.InitResult
 	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	if initRes.Version != 1 || initRes.ListenPort != config.VaultListenPort || initRes.IPv6Available {
+	if initRes.Version != 1 || initRes.ListenPort != iv.listenPort || initRes.IPv6Available {
 		t.Fatalf("init result = %+v", initRes)
 	}
 	oldSnap := iv.app.snapshot.Load()
@@ -495,31 +546,38 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	}
 	iv.app.reporter.Observe("api-key", "observed.example.com")
 	select {
-	case events := <-iv.peer.auditCh:
-		if len(events) != 1 || events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
-			t.Fatalf("audit.report events = %v", events)
+	case rep := <-iv.peer.auditCh:
+		if rep.generation != 5 || len(rep.events) != 1 || rep.events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
+			t.Fatalf("audit.report = %+v, want generation 5", rep)
 		}
 	case <-ctx.Done():
 		t.Fatal("audit.report not received")
 	}
-	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}, nil); err != nil {
+	if err := iv.conn.Call(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 6}, nil); err != nil {
 		t.Fatalf("hosts.clear = %v", err)
 	}
 	iv.app.reporter.Observe("api-key", "observed.example.com")
 	select {
-	case events := <-iv.peer.auditCh:
-		if len(events) != 1 || events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
-			t.Fatalf("audit.report after hosts.clear = %v", events)
+	case rep := <-iv.peer.auditCh:
+		if rep.generation != 6 || len(rep.events) != 1 || rep.events[0] != (vault.AuditEvent{Credential: "api-key", Host: "observed.example.com"}) {
+			t.Fatalf("audit.report after hosts.clear = %+v, want generation 6", rep)
 		}
 	case <-ctx.Done():
 		t.Fatal("audit.report after hosts.clear not received")
 	}
 
-	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
-		vault.CloseIdleConnectionsParams{Hosts: []string{"bad host"}}, nil); err == nil {
-		t.Fatal("connections.close accepted an invalid host")
+	for _, badHost := range []string{"bad host", "Example.COM", "example.com.", "example.com:443", ""} {
+		if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
+			vault.CloseIdleConnectionsParams{Hosts: []string{badHost}}, nil); err == nil {
+			t.Fatalf("connections.close accepted non-normalized/invalid host %q", badHost)
+		} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+			t.Fatalf("invalid connections.close(%q) error = %v", badHost, err)
+		}
+	}
+	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections, json.RawMessage(`{}`), nil); err == nil {
+		t.Fatal("connections.close accepted missing hosts")
 	} else if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
-		t.Fatalf("invalid connections.close error = %v", err)
+		t.Fatalf("missing hosts error = %v", err)
 	}
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
 		vault.CloseIdleConnectionsParams{Hosts: []string{"example.com"}}, nil); err != nil {
@@ -528,6 +586,18 @@ func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections,
 		vault.CloseIdleConnectionsParams{Hosts: []string{}}, nil); err != nil {
 		t.Fatalf("connections.close all = %v", err)
+	}
+
+	// Direct unredirected connection to the in-process listener must be closed immediately.
+	directConn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(iv.listenPort)), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial in-process listener: %v", err)
+	}
+	defer directConn.Close()
+	_ = directConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if n, err := directConn.Read(one[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("direct connection should close immediately: n=%d err=%v", n, err)
 	}
 
 	if err := iv.conn.Call(ctx, "nope", struct{}{}, nil); err == nil {
@@ -542,7 +612,7 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	params := testInitParams(t, 1, "sec-1", false)
+	params := testInitParams(t, 1, "sec-1", iv.listenPort, false)
 	var initRes vault.InitResult
 	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
 		t.Fatalf("init: %v", err)
@@ -605,4 +675,212 @@ func TestVaultSnapshotUpdateRejectsStaleAndConflictingVersions(t *testing.T) {
 	if iv.app.snapshot.Load().Version() != 3 {
 		t.Fatalf("snapshot reverted to %d, want 3", iv.app.snapshot.Load().Version())
 	}
+}
+
+func TestVaultBinaryFlagErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{"missing ctl-sock", nil, 2, "缺少 --ctl-sock"},
+		{"positional arg", []string{"--ctl-sock", "/tmp/x", "extra"}, 2, "不接受位置参数"},
+		{"unknown flag", []string{"--bogus-flag"}, 2, "flag provided but not defined"},
+		{"missing socket file", []string{"--ctl-sock", filepath.Join(t.TempDir(), "does-not-exist.sock")}, 1, "连接控制 socket"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(vaultBinary, tc.args...)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.wantCode {
+				t.Fatalf("args %v: err=%v want exit %d\noutput:\n%s", tc.args, err, tc.wantCode, out)
+			}
+			if !strings.Contains(string(out), tc.wantErr) {
+				t.Fatalf("args %v: output %q lacks %q", tc.args, out, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVaultAppPreInitInvalidInitAndUnknownFields(t *testing.T) {
+	iv := startInProcessVault(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Pre-init RPC rejection.
+	var rpcErr *jsonrpc2.Error
+	for _, tc := range []struct {
+		method string
+		params any
+	}{
+		{vault.MethodSnapshotUpdate, vault.SnapshotUpdateParams{Snapshot: vault.SnapshotData{Version: 1, Credentials: []vault.Credential{}}}},
+		{vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 1}},
+		{vault.MethodCloseIdleConnections, vault.CloseIdleConnectionsParams{Hosts: []string{}}},
+	} {
+		err := iv.conn.Call(ctx, tc.method, tc.params, nil)
+		if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInternal {
+			t.Fatalf("pre-init %s error = %v, want CodeInternal", tc.method, err)
+		}
+	}
+
+	// handleInit bad PEM, bad port, bad snapshot.
+	base := testInitParams(t, 1, "secret", iv.listenPort, false)
+	badInits := []struct {
+		name   string
+		mutate func(*vault.InitParams)
+	}{
+		{"bad cert PEM", func(p *vault.InitParams) { p.CACertPEM = "not-a-cert" }},
+		{"bad key PEM", func(p *vault.InitParams) { p.CAKeyPEM = "not-a-key" }},
+		{"wrong listen port", func(p *vault.InitParams) { p.ListenPort = iv.listenPort + 1 }},
+		{"zero listen port", func(p *vault.InitParams) { p.ListenPort = 0 }},
+		{"port collides with intercept", func(p *vault.InitParams) { p.InterceptTCPPorts = []int{80, iv.listenPort} }},
+		{"bad snapshot dummy", func(p *vault.InitParams) { p.Snapshot.Credentials[0].Dummy = "bbv1_bad" }},
+		{"negative snapshot version", func(p *vault.InitParams) { p.Snapshot.Version = -1 }},
+		{"nil snapshot credentials", func(p *vault.InitParams) { p.Snapshot.Credentials = nil }},
+	}
+	for _, tc := range badInits {
+		p := base
+		p.Snapshot.Credentials = append([]vault.Credential(nil), base.Snapshot.Credentials...)
+		p.InterceptTCPPorts = append([]int(nil), base.InterceptTCPPorts...)
+		tc.mutate(&p)
+		err := iv.conn.Call(ctx, vault.MethodInit, p, nil)
+		if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+			t.Fatalf("bad init (%s) error = %v, want CodeInvalidParams", tc.name, err)
+		}
+	}
+	// Also verify default newVaultApp rejects port != config.VaultListenPort.
+	defaultApp := newVaultApp(context.Background(), log.New(io.Discard, "", 0))
+	defer defaultApp.cancel()
+	wrongDefault := testInitParams(t, 1, "secret", config.VaultListenPort+1, false)
+	if _, err := defaultApp.handleInit(nil, wrongDefault); err == nil {
+		t.Fatal("default vaultApp accepted ListenPort != config.VaultListenPort")
+	}
+
+	// Unknown fields rejected on init before initialization.
+	rawInit, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withExtra := append(rawInit[:len(rawInit)-1], []byte(`,"unknownField":123}`)...)
+	err = iv.conn.Call(ctx, vault.MethodInit, json.RawMessage(withExtra), nil)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+		t.Fatalf("init with unknown field error = %v, want CodeInvalidParams", err)
+	}
+
+	// Valid init still succeeds after all rejected attempts.
+	var initRes vault.InitResult
+	if err := iv.conn.Call(ctx, vault.MethodInit, base, &initRes); err != nil {
+		t.Fatalf("valid init after failures: %v", err)
+	}
+
+	// Unknown fields rejected on post-init RPCs.
+	for _, tc := range []struct {
+		method string
+		raw    string
+	}{
+		{vault.MethodSnapshotUpdate, `{"snapshot":{"version":2,"credentials":[]},"extra":1}`},
+		{vault.MethodHostsClear, `{"auditGeneration":1,"extra":true}`},
+		{vault.MethodCloseIdleConnections, `{"hosts":[],"extra":"nope"}`},
+	} {
+		err := iv.conn.Call(ctx, tc.method, json.RawMessage(tc.raw), nil)
+		if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
+			t.Fatalf("%s unknown field error = %v, want CodeInvalidParams", tc.method, err)
+		}
+	}
+
+	// Notification ignored without breaking subsequent calls.
+	if err := iv.conn.Notify(ctx, vault.MethodHostsClear, vault.HostsClearParams{AuditGeneration: 99}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if err := iv.conn.Call(ctx, vault.MethodCloseIdleConnections, vault.CloseIdleConnectionsParams{Hosts: []string{}}, nil); err != nil {
+		t.Fatalf("call after Notify: %v", err)
+	}
+}
+
+func hasNetAdminCap() bool {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return false
+	}
+	eff := uint64(data[0].Effective) | uint64(data[1].Effective)<<32
+	return eff&(uint64(1)<<unix.CAP_NET_ADMIN) != 0
+}
+
+func TestVaultHandleConnectionRejectsNonInterceptedPortAndLocalAddr(t *testing.T) {
+	if !hasNetAdminCap() {
+		t.Skip("需要 CAP_NET_ADMIN，跳过真实 nftables 重定向连接测试")
+	}
+	_ = netfilter.Remove()
+	t.Cleanup(func() { _ = netfilter.Remove() })
+
+	iv := startInProcessVault(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Find a non-loopback local IPv4 interface address so nftables output_nat redirects it (non-127/8).
+	var localNonLoop net.IP
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				if v4 := ipn.IP.To4(); v4 != nil && !v4.IsLoopback() {
+					localNonLoop = v4
+					break
+				}
+			}
+		}
+		if localNonLoop != nil {
+			break
+		}
+	}
+	if localNonLoop == nil {
+		t.Skip("找不到非回环 IPv4 接口地址")
+	}
+
+	interceptedPort := freeLoopbackPort(t)
+	uninterceptedPort := freeLoopbackPort(t)
+	for uninterceptedPort == interceptedPort || uninterceptedPort == iv.listenPort {
+		uninterceptedPort = freeLoopbackPort(t)
+	}
+	params := testInitParams(t, 1, "secret", iv.listenPort, false)
+	params.InterceptTCPPorts = []int{interceptedPort}
+	var initRes vault.InitResult
+	if err := iv.conn.Call(ctx, vault.MethodInit, params, &initRes); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+
+	// Redirect both ports to vault's listenPort; vault only allows interceptedPort and rejects local interface IPs.
+	if err := netfilter.Install(netfilter.Config{
+		SkUID:             uint32(os.Getuid()),
+		InterceptTCPPorts: []int{interceptedPort, uninterceptedPort},
+		ListenPort:        uint16(iv.listenPort),
+	}); err != nil {
+		t.Fatalf("netfilter.Install: %v", err)
+	}
+
+	checkClosed := func(label string, port int) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp4", net.JoinHostPort(localNonLoop.String(), strconv.Itoa(port)), 2*time.Second)
+		if err != nil {
+			t.Fatalf("%s dial: %v", label, err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var b [1]byte
+		if n, err := conn.Read(b[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("%s expected immediate close, got n=%d err=%v", label, n, err)
+		}
+	}
+	checkClosed("non-intercepted port", uninterceptedPort)
+	checkClosed("local interface address", interceptedPort)
 }

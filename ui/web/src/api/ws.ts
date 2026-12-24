@@ -42,6 +42,8 @@ class WSManager {
 
   stop(): void {
     this.active = false;
+    this.hasConnectedOnce = false;
+    this.backoffMs = 1000;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -130,6 +132,7 @@ class WSManager {
     };
 
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(String(e.data)) as { type?: string; topic?: string; ts?: number; data?: unknown };
         if (msg.type === "event" && msg.topic) {
@@ -145,7 +148,8 @@ class WSManager {
     };
 
     ws.onclose = (ev) => {
-      if (this.ws === ws) this.ws = null;
+      if (this.ws !== ws) return;
+      this.ws = null;
       if (this.pingTimer !== null) {
         window.clearInterval(this.pingTimer);
         this.pingTimer = null;
@@ -153,6 +157,8 @@ class WSManager {
       this.setStatus("disconnected");
       if (ev.code === 1008) {
         this.active = false;
+        this.hasConnectedOnce = false;
+        this.backoffMs = 1000;
         this.onRevoked?.();
         return;
       }
@@ -166,6 +172,7 @@ class WSManager {
     };
 
     ws.onerror = () => {
+      if (this.ws !== ws) return;
       ws.close();
     };
   }

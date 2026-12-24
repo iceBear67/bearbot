@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
@@ -389,9 +389,13 @@ export class WorkflowRun {
       throw new Error(`wf.readArtifact 只能读取本工作流已产生子代理的产物文件：${artifactPath}`);
     }
     if (this.workspaceDir === "") throw new Error("当前未配置工作区目录，无法读取产物文件");
-    const workspaceRoot = resolve(this.workspaceDir);
+    const workspaceRoot = realpathSync(this.workspaceDir);
     const target = resolve(workspaceRoot, normalized);
     if (target !== workspaceRoot && !target.startsWith(`${workspaceRoot}${sep}`)) {
+      throw new Error(`非法产物路径：${artifactPath}`);
+    }
+    const realTarget = realpathSync(target);
+    if (realTarget !== workspaceRoot && !realTarget.startsWith(`${workspaceRoot}${sep}`)) {
       throw new Error(`非法产物路径：${artifactPath}`);
     }
     const offset = options?.offset === undefined ? 0 : Math.floor(options.offset);
@@ -399,10 +403,10 @@ export class WorkflowRun {
     const requested = options?.maxBytes === undefined ? DEFAULT_ARTIFACT_READ_BYTES : Math.floor(options.maxBytes);
     if (!Number.isSafeInteger(requested) || requested <= 0) throw new Error("readArtifact 的 maxBytes 必须是正整数");
     const maxBytes = Math.min(requested, MAX_ARTIFACT_READ_BYTES);
-    const size = statSync(target).size;
+    const size = statSync(realTarget).size;
     if (offset >= size) return { content: "", truncated: false };
     const toRead = Math.min(maxBytes, size - offset);
-    const fd = openSync(target, "r");
+    const fd = openSync(realTarget, "r");
     try {
       const buf = Buffer.alloc(toRead);
       const read = readSync(fd, buf, 0, toRead, offset);

@@ -1,6 +1,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { toolProbeSource } from "../../shared/test-helpers.ts";
 import { commandNames, noModelsWarning, PiRpc, repoRoot } from "./pi-rpc.ts";
 
 const recoveryExt = join(repoRoot, "extensions", "bearbot-recovery");
@@ -166,6 +167,39 @@ describe("recovery 进程（contracts 2.3 的启动参数）", () => {
 		const exit = await pi.close();
 		expect(exit).toEqual({ code: 0, signal: null });
 		expect(pi.stderr.trim()).toBe(`Warning: No project session found with id '${incidentId}'; creating a new session with that id.\n${noModelsWarning}`);
+	}, 30_000);
+
+	test("只注册 4 个 recovery_* 工具，不加载全局、当前目录与工作区扩展中的工具", async () => {
+		const layout = makeLayout();
+		const incidentId = "inc-20261027083002";
+		const probePath = join(layout.root, "probe.ts");
+		write(probePath, toolProbeSource("recoveryprobe"));
+
+		const pi = new PiRpc([...recoveryArgs(layout, incidentId), "-e", probePath], {
+			cwd: layout.cwd,
+			env: recoveryEnvironment(layout, incidentId),
+		});
+		processes.push(pi);
+
+		const state = await pi.request({ id: "boot", type: "get_state" }, 20_000);
+		expect(state.success).toBe(true);
+		const probeResp = await pi.request({ id: "probe", type: "prompt", message: "/recoveryprobe" }, 10_000);
+		expect(probeResp.success).toBe(true);
+		const notifyRecord = await pi.waitFor(
+			(r) => r.type === "extension_ui_request" && r.method === "notify",
+			10_000,
+		);
+		const reported = JSON.parse(String(notifyRecord.message)) as { tools: string[]; active: string[] };
+		for (const toolName of ["recovery_logs", "recovery_check", "recovery_snapshot", "recovery_report"]) {
+			expect(reported.tools).toContain(toolName);
+			expect(reported.active).toContain(toolName);
+		}
+		for (const forbidden of ["global_tool", "distract_tool", "workspace_tool"]) {
+			expect(reported.tools).not.toContain(forbidden);
+			expect(reported.active).not.toContain(forbidden);
+		}
+		expect(pi.records.filter((record) => record.type === "extension_error")).toEqual([]);
+		expect((await pi.close()).code).toBe(0);
 	}, 30_000);
 
 	test.each(["BEARBOT_AGENT_SOCKET", "BEARBOT_INCIDENT_ID"])("缺少 %s 时 recovery 扩展加载失败，进程以 1 退出", async (name) => {

@@ -1,11 +1,12 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, InputEvent, MessageStartEvent } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage, InboundMiddleware, Next, OutboundMiddleware, OutboundReply } from "../../../sdk/index.ts";
+import { waitFor } from "../../shared/test-helpers.ts";
 import { AgentClient } from "../src/agent-client.ts";
-import { Bridge } from "../src/bridge.ts";
+import { Bridge, readConfig } from "../src/bridge.ts";
 import { Diagnostics, diagnosticsFile } from "../src/diagnostics.ts";
 import { type ActiveTurn, canSteer, Dispatcher, type TurnEndListener, type TurnStartListener, TurnQueue } from "../src/dispatch.ts";
 import { GatewayClient, type WireBinding } from "../src/gateway-client.ts";
@@ -89,6 +90,7 @@ function debounce(pending: DebounceState, diagnostics: Diagnostics): InboundMidd
 }
 
 function fileRecords(file: string): { source: string; level: string; message: string }[] {
+  if (!existsSync(file)) return [];
   return readFileSync(file, "utf8").trim().split("\n").filter((line) => line !== "").map((line) => JSON.parse(line));
 }
 
@@ -126,7 +128,7 @@ describe("inbound pipeline", () => {
       next(msg);
     }, 0, owner("mw"));
     s.pipeline.receive(wire({ text: "hello" }));
-    await sleep(10);
+    await waitFor(() => s.queue.size === 1, "message routed to queue");
     expect(events).toEqual(["subscriber:hello", "middleware:hello"]);
     expect(queuedTexts(s.queue)).toEqual(["hello"]);
     expect(s.diagnostics.pending().map((record) => record.source)).toEqual(["subscriber:watcher"]);
@@ -145,7 +147,7 @@ describe("inbound pipeline", () => {
     s.middleware.add(mark("c10"), 10, owner("c"));
     s.middleware.add(mark("d-5"), -5, owner("d"));
     s.pipeline.receive(wire({ text: "x" }));
-    await sleep(10);
+    await waitFor(() => s.queue.size === 1, "middleware chain finished");
     expect(calls).toEqual(["d-5", "b10", "c10", "a20"]);
     expect(queuedTexts(s.queue)).toEqual(["x>d-5>b10>c10>a20"]);
   });
@@ -164,11 +166,10 @@ describe("inbound pipeline", () => {
     const third = wire({ text: "三", trigger: false, time: "2026-10-26T14:00:03+08:00" });
     s.pipeline.receive(first);
     s.pipeline.receive(second);
-    await sleep(10);
+    await waitFor(() => held.length === 2, "two messages held");
     expect(s.ack.acked).toBeNull();
     s.pipeline.receive(third);
-    await sleep(10);
-    expect(s.ack.acked).toBe(third.seq[0]);
+    await waitFor(() => s.ack.acked === third.seq[0], "merged messages acked");
     const observed = s.queue.takeObserved("telegram:-100123");
     expect(observed).toHaveLength(1);
     expect(observed[0].seq).toEqual([first.seq[0], second.seq[0], third.seq[0]]);
@@ -213,7 +214,7 @@ describe("inbound pipeline", () => {
     }, 10, owner("mixer"));
     s.pipeline.receive(wire({ text: "alice" }));
     s.pipeline.receive(wire({ text: "bob", sender: { id: "telegram:456", name: "Bob", role: "member", isBot: false } }));
-    await sleep(10);
+    await waitFor(() => s.queue.size === 1, "bob skipped failing mixer");
     expect(s.pipeline.held().map((item) => item.stage)).toEqual(["middleware:mixer"]);
     expect(queuedTexts(s.queue)).toEqual(["bob"]);
     expect(fileRecords(s.file).filter((record) => record.level === "error").map((record) => record.source)).toEqual(["middleware:mixer"]);
@@ -227,8 +228,7 @@ describe("inbound pipeline", () => {
     }, 10, owner("filter"));
     const spam = wire({ text: "spam" });
     s.pipeline.receive(spam);
-    await sleep(10);
-    expect(s.ack.acked).toBe(spam.seq[0]);
+    await waitFor(() => s.ack.acked === spam.seq[0], "dropped message acked");
     expect(s.queue.size).toBe(0);
     expect(s.pipeline.drops.at(-1)).toMatchObject({ seq: spam.seq, by: "filter", reason: "垃圾消息" });
   });
@@ -242,8 +242,7 @@ describe("inbound pipeline", () => {
     const b = wire({ text: "hold", trigger: false });
     const c = wire({ text: "c", trigger: false });
     for (const message of [a, b, c]) s.pipeline.receive(message);
-    await sleep(10);
-    expect(s.ack.acked).toBe(a.seq[0]);
+    await waitFor(() => s.ack.acked === a.seq[0] && s.pipeline.held().length === 1 && s.queue.observedCount("telegram:-100123") === 2, "a and c observed while b held");
     expect(s.pipeline.held().map((item) => item.seq)).toEqual(b.seq);
     unsubscribe();
     expect(s.ack.acked).toBe(c.seq[0]);
@@ -258,12 +257,11 @@ describe("inbound pipeline", () => {
     const b = wire({ text: "b", time: "2026-10-26T14:00:02+08:00" });
     s.pipeline.receive(a);
     s.pipeline.receive(b);
-    await sleep(50);
+    await waitFor(() => s.pipeline.held().length === 2, "both messages held in debounce");
     expect(s.pipeline.held().map((item) => item.seq)).toEqual([...a.seq, ...b.seq]);
     s.middleware.removeGeneration(1);
     expect(s.ack.acked).toBeNull();
-    await sleep(400);
-    expect(pending.size).toBe(0);
+    await waitFor(() => pending.size === 0, "debounce timer fired");
     expect(queuedTexts(s.queue)).toEqual(["a", "b"]);
     expect(s.pipeline.held()).toEqual([]);
   });
@@ -276,8 +274,7 @@ describe("inbound pipeline", () => {
     const asAdmin = wire({ text: "b", time: "2026-10-26T14:00:02+08:00", sender: { id: "telegram:123", name: "Alice", role: "admin", isBot: false } });
     const again = wire({ text: "c", time: "2026-10-26T14:00:03+08:00", sender: { id: "telegram:123", name: "Alice", role: "admin", isBot: false } });
     for (const message of [asMember, asAdmin, again]) s.pipeline.receive(message);
-    await sleep(400);
-    expect(pending.size).toBe(0);
+    await waitFor(() => s.queue.size === 2 && pending.size === 0, "debounced groups flushed");
     expect(queuedTexts(s.queue)).toEqual(["a", "b\nc"]);
     expect(s.diagnostics.pending()).toEqual([]);
   });
@@ -291,10 +288,9 @@ describe("inbound pipeline", () => {
     s.middleware.add(() => {}, 20, owner("second"));
     const message = wire({ text: "held" });
     s.pipeline.receive(message);
-    await sleep(10);
+    await waitFor(() => late.length === 1, "first middleware captured message");
     unsubscribe();
     expect(s.pipeline.held()).toMatchObject([{ seq: message.seq[0], stage: "middleware:second" }]);
-    expect(late).toHaveLength(1);
     late[0]();
     expect(s.pipeline.held()).toMatchObject([{ seq: message.seq[0], stage: "middleware:second" }]);
     expect(s.pipeline.drops).toEqual([]);
@@ -306,8 +302,10 @@ describe("inbound pipeline", () => {
     s.middleware.add(() => {}, 10, owner("sleepy"));
     const message = wire({ text: "held" });
     s.pipeline.receive(message);
-    await sleep(300);
-    const warnings = fileRecords(s.file).filter((record) => record.source === "hold:sleepy");
+    const warnings = await waitFor(() => {
+      const list = fileRecords(s.file).filter((record) => record.source === "hold:sleepy");
+      return list.length > 0 ? list : null;
+    }, "hold warning written");
     expect(warnings).toHaveLength(1);
     expect(warnings[0].level).toBe("warning");
     expect(warnings[0].message).toContain(`seq ${message.seq[0]}`);
@@ -336,7 +334,7 @@ describe("inbound pipeline", () => {
       next(msg);
     }, 30, owner("ok"));
     s.pipeline.receive(wire({ text: "original" }));
-    await sleep(50);
+    await waitFor(() => s.queue.size === 1, "message passed ok middleware");
     expect(observedNested).toBe(1);
     expect(queuedTexts(s.queue)).toEqual(["original!"]);
     const errors = fileRecords(s.file).filter((record) => record.level === "error").map((record) => record.source);
@@ -350,7 +348,7 @@ describe("inbound pipeline", () => {
       throw new Error("after next");
     }, 10, owner("late-thrower"));
     s.pipeline.receive(wire({ text: "once" }));
-    await sleep(10);
+    await waitFor(() => s.queue.size === 1, "message routed once");
     expect(queuedTexts(s.queue)).toEqual(["once"]);
     expect(s.diagnostics.pending().map((record) => record.source)).toEqual(["middleware:late-thrower"]);
   });
@@ -360,7 +358,7 @@ describe("inbound pipeline", () => {
     const message = wire({ text: "dup" });
     s.pipeline.receive(message);
     s.pipeline.receive({ ...message });
-    await sleep(10);
+    await waitFor(() => s.queue.size === 1, "single message queued");
     expect(queuedTexts(s.queue)).toEqual(["dup"]);
   });
 
@@ -368,7 +366,7 @@ describe("inbound pipeline", () => {
     const s = setup({ observeLimit: 2 });
     for (const text of ["1", "2", "3"]) s.pipeline.receive(wire({ text, trigger: false }));
     s.pipeline.receive(wire({ text: "other", trigger: false, thread: "telegram:-100999" }));
-    await sleep(10);
+    await waitFor(() => s.queue.observedCount("telegram:-100999") === 1, "all observed messages routed");
     expect(s.queue.takeObserved("telegram:-100123").map((message) => message.text)).toEqual(["2", "3"]);
     expect(s.queue.takeObserved("telegram:-100999").map((message) => message.text)).toEqual(["other"]);
   });
@@ -548,7 +546,7 @@ describe("outbound pipeline", () => {
     const run = o.pipeline.run(reply("wait"), o.send);
     await run.progressed;
     expect(o.pipeline.held()).toEqual([{ target: "telegram:1", middleware: "holder" }]);
-    await sleep(200);
+    await waitFor(() => o.diagnostics.pending().some((record) => record.source === "hold:holder"), "outbound hold warning");
     expect(o.diagnostics.pending().map((record) => record.source)).toEqual(["hold:holder"]);
     unsubscribe();
     expect(await run.result).toEqual({ kind: "dropped", by: "dropper", reason: "released" });
@@ -710,8 +708,7 @@ describe("audit fixes #48-#56", () => {
     expect(await run.held).toEqual({ middleware: "async-holder", thread: "telegram:1" });
     expect(pipeline.held()).toEqual([{ target: "telegram:1", middleware: "async-holder" }]);
 
-    await sleep(150);
-    expect(diagnostics.pending().some((d) => d.source === "hold:async-holder")).toBe(true);
+    await waitFor(() => diagnostics.pending().some((d) => d.source === "hold:async-holder"), "async outbound hold warning");
 
     releaseAsync();
     await expect(run.result).rejects.toThrow("late post failure");
@@ -783,8 +780,7 @@ describe("audit fixes #48-#56", () => {
     const mainMsg = messageFromWire(wire({ seq: [2], id: "m2", text: "主消息", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
     ack.receive(2);
     dispatcher.route(mainMsg);
-    await sleep(20);
-    expect(dispatcher.turn?.phase).toBe("dispatched");
+    await waitFor(() => dispatcher.turn?.phase === "dispatched", "main turn dispatched");
     expect(sentPayloads.length).toBe(1);
 
     const steerMsg = messageFromWire(wire({ seq: [3], id: "m3", text: "补充", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
@@ -807,7 +803,13 @@ describe("audit fixes #48-#56", () => {
     expect(ack.isComplete(3)).toBe(false);
     expect(queue.size).toBe(1);
 
-    dispatcher.route(queue.takeNext()!.kind === "message" ? steerMsg : steerMsg);
+    // Confirm requeued steer message was restored at queue head, then route it again without confirming on message_start.
+    const requeuedBatch = queue.takeNext();
+    expect(requeuedBatch?.kind).toBe("message");
+    if (requeuedBatch?.kind !== "message") throw new Error("expected requeued message batch");
+    expect(requeuedBatch.messages.map((m) => m.seq)).toEqual([[3]]);
+    dispatcher.route(requeuedBatch.messages[0]);
+
     const steerMsg2 = messageFromWire(wire({ seq: [4], id: "m4", text: "补充2", sender: { id: "telegram:1", name: "Admin", role: "admin", isBot: false }, trigger: true }));
     ack.receive(4);
     dispatcher.route(steerMsg2);
@@ -817,12 +819,30 @@ describe("audit fixes #48-#56", () => {
     expect(ack.isComplete(4)).toBe(true);
 
     await dispatcher.onAgentSettled({ type: "agent_settled", aborted: false } as never);
-    // seq 3 now dispatches as next turn; test #50: simulate abandoned record + current dispatched rejection.
-    await sleep(20);
-    expect(dispatcher.turn?.phase).toBe("dispatched");
+    // Unconfirmed seq 3 is requeued on settle and dispatched as the next turn.
+    await waitFor(() => dispatcher.turn?.phase === "dispatched", "requeued turn dispatched");
+
+    // #50: prepend an abandoned (turnEnded: true) entry ahead of the current turn's pending main entry.
+    // The current turn's rejection must still terminate the current turn rather than being swallowed by the abandoned entry.
+    const abandonedEntry = {
+      turnId: "abandoned-turn-id",
+      kind: "main" as const,
+      text: "abandoned-prompt",
+      inputSeen: false,
+      turnEnded: true,
+      expiresAt: Date.now() + 60_000,
+    };
+    (dispatcher as unknown as { pendingSends: Array<typeof abandonedEntry> }).pendingSends.unshift(abandonedEntry);
+
     expect(dispatcher.onDispatchRejected("no auth")).toBe(true);
-    await sleep(20);
+    await waitFor(() => endResults.some((r) => r.error?.includes("pi 拒绝了这一轮：no auth")), "current turn rejected");
     expect(endResults.at(-1)?.error).toContain("pi 拒绝了这一轮：no auth");
+    expect(dispatcher.turn).toBeNull();
+
+    // Subsequent rejection now consumes the abandoned entry and logs the warning without failing any current turn.
+    expect(dispatcher.onDispatchRejected("late abandoned error")).toBe(true);
+    expect(diagnostics.pending().some((d) => d.message.includes("已经超时结束的回合"))).toBe(true);
+    expect(dispatcher.onDispatchRejected("unmatched")).toBe(false);
   });
 
   test("#53: restoreObserved restores observed buffer on summary failure and clears when observeLimit is 0", () => {
@@ -852,8 +872,11 @@ describe("audit fixes #48-#56", () => {
     const sockPath = join(root, "gateway.sock");
     const posted: Record<string, unknown>[] = [];
     const seenMethods: string[] = [];
+    const sockets = new Set<Socket>();
 
     const server = createServer((conn) => {
+      sockets.add(conn);
+      conn.on("close", () => sockets.delete(conn));
       let buf = "";
       conn.setEncoding("utf8");
       conn.on("data", (chunk: string) => {
@@ -905,11 +928,13 @@ describe("audit fixes #48-#56", () => {
     });
 
     await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    let bridge: Bridge | null = null;
+    let client: GatewayClient | null = null;
     try {
       // #54: GatewayClient replays notifications after hello.
       const events: string[] = [];
       let classifierEnabled = false;
-      const client = new GatewayClient(sockPath, () => ({ acked: null, done: [] }));
+      client = new GatewayClient(sockPath, () => ({ acked: null, done: [] }));
       client.on("hello", (res) => {
         classifierEnabled = res.classifier.enabled;
         events.push(`hello:${res.classifier.enabled}`);
@@ -919,7 +944,7 @@ describe("audit fixes #48-#56", () => {
         events.push(`classifier:${s.enabled}`);
       });
       client.start();
-      await sleep(100);
+      await waitFor(() => events.length === 2, "hello and buffered classifier notification");
       expect(events).toEqual(["hello:false", "classifier:true"]);
       expect(classifierEnabled).toBe(true);
 
@@ -945,50 +970,47 @@ describe("audit fixes #48-#56", () => {
       pipe.receive(wire({ seq: [1], platform: "qq", channel: { id: "qq:G1", isDM: false }, thread: "qq:G1", id: "qq-id-1" }));
       pipe.receive(wire({ seq: [2], platform: "slack", channel: { id: "slack:C1", isDM: false }, thread: "slack:C1:ts1", id: "sl-id-1" }));
       pipe.receive(wire({ seq: [3], platform: "telegram", channel: { id: "telegram:-1", isDM: false }, thread: "telegram:-1", id: "tg-id-1" }));
-      await sleep(100);
+      await waitFor(() => posted.length === 3, "three platform replies posted");
       expect(replyCalls).toBe(3);
       expect(posted[0]).toEqual({ target: "qq:G1", markdown: "pong" });
       expect(posted[1]).toEqual({ target: "slack:C1:ts1", markdown: "pong" });
       expect(posted[2]).toEqual({ target: "telegram:-1", markdown: "pong", replyTo: "tg-id-1" });
       client.close();
+      client = null;
 
       // #51: Bridge queues admin notice before hello, isolates per-admin failure.
       posted.length = 0;
       const ws = join(root, "ws");
       mkdirSync(ws, { recursive: true });
       writeFileSync(join(ws, "AGENTS.md"), "# test\n");
-      const bridge = new Bridge({
-        ...(() => {
-          const env = agentEnv(root, ws, { BEARBOT_GATEWAY_SOCKET: sockPath });
-          return {
-            workspaceDir: ws,
-            workspaceReal: ws,
-            gatewaySocket: sockPath,
-            agentSocket: join(root, "missing-agent.sock"),
-            classifierModel: { provider: "anthropic", modelId: "claude-haiku-4-5-20251001" },
-            classifierTimeoutMs: 1000,
-            rulesMaxBytes: 8192,
-            observeLimit: 30,
-            queuedSummaryAfter: 10,
-            holdWarnAfterMs: 1000,
-            errorNotice: "err",
-            trial: false,
-            extensionDir: EXTENSION_DIR,
-          };
-          void env;
-        })(),
-      });
+      const config = readConfig(
+        agentEnv(root, ws, {
+          BEARBOT_GATEWAY_SOCKET: sockPath,
+          BEARBOT_AGENT_SOCKET: join(root, "missing-agent.sock"),
+          BEARBOT_CLASSIFIER_TIMEOUT: "1000",
+          BEARBOT_CLASSIFIER_RULES_MAX_BYTES: "8192",
+          BEARBOT_HOLD_WARN_AFTER: "1000",
+          BEARBOT_ERROR_NOTICE: "err",
+        }),
+        EXTENSION_DIR,
+      );
+      bridge = new Bridge(config);
       bridge["startConnections"]();
       // Add error diagnostic BEFORE hello arrives.
       bridge.diagnostics.add({ source: "early-ext", level: "error", message: "启动错误" });
-      await sleep(150);
-      // Admin 2 still received the notice even though Admin 1's origin failed.
-      expect(posted.some((p) => p.target === "telegram:2" && String(p.markdown).includes("启动错误"))).toBe(true);
-      expect(bridge.diagnostics.pending().some((d) => d.source === "admin-notify" && d.level === "warning")).toBe(true);
-      bridge.gateway.close();
-      bridge.pipeline.close();
+      await waitFor(
+        () =>
+          posted.some((p) => p.target === "telegram:2" && String(p.markdown).includes("启动错误"))
+          && bridge!.diagnostics.pending().some((d) => d.source === "admin-notify" && d.level === "warning"),
+        "admin notice delivered and per-admin failure recorded",
+      );
+      expect(seenMethods).toContain("hello");
+      expect(seenMethods).toContain("origin");
     } finally {
-      server.close();
+      client?.close();
+      bridge?.close();
+      for (const conn of sockets) conn.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

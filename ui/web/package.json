@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
+    "test": "node ../../node_modules/.bin/vitest run test",
     "build": "vite build"
   },
   "dependencies": {

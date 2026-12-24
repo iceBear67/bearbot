@@ -132,7 +132,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     for (const tool of BEARBOT_TOOLS) expect(results.tools).toContain(tool);
     for (const tool of ["read", "write", "edit", "bash", "grep", "find", "ls", ...BEARBOT_TOOLS]) expect(results.active).toContain(tool);
     expect(results.trusted).toBe(true);
-  });
+  }, 60_000);
 
   test("the SDK works in trial mode: flag set, registrations work, gateway methods throw", async () => {
     const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" }));
@@ -153,7 +153,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     }
     expect(pi.stderr).toContain("[bearbot 诊断 warning] extension:probe：probe diagnostic");
     expect(pi.records.some((record) => record.type === "extension_error")).toBe(false);
-  });
+  }, 60_000);
 
   test("trial mode connects to neither the gateway nor agent.sock", async () => {
     const env = agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" });
@@ -164,7 +164,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     for (const text of ["gateway 连接", "gateway 拒绝了 hello", "agent.sock", "/v1/bridge"]) expect(pi.stderr).not.toContain(text);
     expect(pi.records.some((record) => record.type === "extension_error")).toBe(false);
-  });
+  }, 60_000);
 
   test("input that bearbot-im did not start is handled and reported", async () => {
     const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" }));
@@ -173,7 +173,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     expect(response).toMatchObject({ success: true, data: { disposition: "handled" } });
     await pi.waitFor(() => (pi.stderr.includes("拒绝了不是由 bearbot-im 发起的输入（来源 rpc）") ? true : undefined), "拒绝非 bearbot-im 输入的诊断");
     expect(pi.records.some((record) => record.type === "agent_start")).toBe(false);
-  });
+  }, 60_000);
 
   test("project trust is granted only to the workspace directory", async () => {
     const other = join(trusted.root, "elsewhere");
@@ -183,7 +183,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     await pi.request("boot", { type: "get_state" });
     const commands = commandNames(await pi.request("cmds", { type: "get_commands" }));
     expect(commands).not.toContain("bbprobe");
-  });
+  }, 60_000);
 
   test("the workspace given through a symlink is still trusted (realpath comparison)", async () => {
     const link = join(trusted.root, "workspace-link");
@@ -191,7 +191,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     const pi = startPi(trusted.workspace, agentEnv(trusted.root, link, { BEARBOT_TRIAL: "1" }));
     await pi.request("boot", { type: "get_state" });
     expect(commandNames(await pi.request("cmds", { type: "get_commands" }))).toContain("bbprobe");
-  });
+  }, 60_000);
 
   test("a missing environment variable makes the load fail", async () => {
     const env = agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" });
@@ -201,7 +201,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     const exit = await pi.exited;
     expect(exit.code).toBe(1);
     expect(pi.stderr).toContain("bearbot-im 缺少环境变量 BEARBOT_ERROR_NOTICE");
-  });
+  }, 60_000);
 
   test("normal mode keeps starting without a gateway and writes diagnostics into the workspace", async () => {
     const own = layout("bbim-rpc-normal-", {});
@@ -213,7 +213,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     const record = JSON.parse(lines[0]) as { source: string; level: string; delivered: boolean };
     expect(record).toMatchObject({ source: "input", level: "warning", delivered: false });
     expect((await pi.stop()).code).toBe(0);
-  });
+  }, 60_000);
 });
 
 describe("classifier model call in the real pi", () => {
@@ -226,5 +226,5 @@ describe("classifier model call in the real pi", () => {
     const verdict = JSON.parse(await pi.waitFor(() => pi.notifications()[0], "classifier 结果")) as { kind: string; error?: string };
     expect(verdict.kind).toBe("failed");
     expect(verdict.error).toContain("anthropic");
-  });
+  }, 60_000);
 });

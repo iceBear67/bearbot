@@ -357,13 +357,14 @@ func (m *AuthManager) WaitChallenge(ctx context.Context, id, browserSecret strin
 		m.mu.Unlock()
 		return nil, authErr(ErrForbidden, "浏览器挑战绑定校验失败")
 	}
-	info, pending := m.challengeStatusLocked(id, m.now())
+	now := m.now()
+	info, pending := m.challengeStatusLocked(id, now)
 	if pending == nil {
 		m.mu.Unlock()
 		return info, nil
 	}
 	notify := pending.notify
-	remaining := min(time.Until(pending.expiresAt), 25*time.Second)
+	remaining := min(pending.expiresAt.Sub(now), 25*time.Second)
 	m.mu.Unlock()
 
 	timer := time.NewTimer(max(remaining, 10*time.Millisecond))
@@ -565,6 +566,11 @@ func (m *AuthManager) FinishPasskeyRegister(ceremonyID, ceremonySecret string, r
 
 	rec, err := m.store.AddPasskey(cer.deviceName, *cred, now)
 	if err != nil {
+		m.mu.Lock()
+		if cur, exists := m.challenges[cer.challengeID]; exists && cur == c {
+			cur.consumed = false
+		}
+		m.mu.Unlock()
 		return nil, err
 	}
 	m.log.Info("ui passkey registered", "keyId", rec.KeyID, "device", rec.Name)
@@ -626,6 +632,9 @@ func (m *AuthManager) FinishPasskeyLogin(ceremonyID, ceremonySecret string, rawR
 	cred, err := m.wa.ValidateLogin(user, cer.session, parsed)
 	if err != nil {
 		return nil, authErr(ErrForbidden, "Passkey 签名校验失败：%v", err)
+	}
+	if cred.Authenticator.CloneWarning {
+		return nil, authErr(ErrForbidden, "检测到 Passkey 签名计数器异常（疑似凭证克隆），已拒绝登录")
 	}
 	rec, ok := byCredID[base64.RawURLEncoding.EncodeToString(cred.ID)]
 	if !ok {

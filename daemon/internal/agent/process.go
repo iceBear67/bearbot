@@ -129,7 +129,7 @@ func (s *Supervisor) rpcCtx(ctx context.Context) (context.Context, context.Cance
 	return context.WithTimeout(ctx, s.cfg.Agent.RPCTimeout)
 }
 
-func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
+func (s *Supervisor) startAgent(ctx context.Context, probation bool, onReady func() error) error {
 	s.setWire(wire.Starting, "")
 	if err := s.gw.WaitConnected(ctx); err != nil {
 		return err
@@ -220,6 +220,11 @@ func (s *Supervisor) startAgent(ctx context.Context, probation bool) error {
 	s.mu.Lock()
 	ap.readyAt, ap.probation = readyAt, inProbation
 	s.mu.Unlock()
+	if onReady != nil {
+		if err := onReady(); err != nil {
+			return errors.Join(err, s.killAgent(ap))
+		}
+	}
 	s.setWire(wire.Running, "")
 	s.log.Info("agent ready", "pid", ap.p.PID(), "session", booted.SessionID, "probation", inProbation)
 	return nil

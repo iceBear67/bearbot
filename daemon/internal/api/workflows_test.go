@@ -11,16 +11,50 @@ import (
 	"bearbot/daemon/internal/workflow"
 )
 
-func TestAgentWorkflowEventBroadcast(t *testing.T) {
-	s, _ := newAgentEventTestServer(t, wire.Running)
+func postWorkflowEvent(h http.Handler, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/workflows/event", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAgentWorkflowEventBroadcastAndValidation(t *testing.T) {
+	s, _ := newAgentEventTestServer(t, wire.Starting)
 	sub := s.UIHub.Subscribe()
 	defer s.UIHub.Unsubscribe(sub)
 
 	h := s.AgentHandler()
-	req := httptest.NewRequest(http.MethodPost, "/v1/workflows/event", strings.NewReader(`{"workflowId":"wf-42","kind":"started","name":"build-flow","ts":1000}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+
+	// Malformed JSON and unknown fields must return 400.
+	for _, body := range []string{`{"workflowId":`, `{"workflowId":"wf-42","kind":"started","unexpected":1}`} {
+		rec := postWorkflowEvent(h, body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "请求不是有效的 JSON") {
+			t.Fatalf("decode %q: status=%d body=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Invalid workflowId must return 400.
+	rec := postWorkflowEvent(h, `{"workflowId":"../bad","kind":"started"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "workflowId 不合法") {
+		t.Fatalf("invalid workflowId: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Unknown event kind and orphan event for nonexistent workflow must return 400.
+	for _, body := range []string{
+		`{"workflowId":"wf-42","kind":"no_such_kind"}`,
+		`{"workflowId":"wf-42","kind":"completed"}`,
+	} {
+		rec = postWorkflowEvent(h, body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "无法应用工作流事件") {
+			t.Fatalf("apply reject %s: status=%d body=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+	if _, ok := s.Workflows.Get("wf-42"); ok {
+		t.Fatal("rejected events must not create a workflow run")
+	}
+
+	rec = postWorkflowEvent(h, `{"workflowId":"wf-42","kind":"started","name":"build-flow","ts":1000}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -29,6 +63,29 @@ func TestAgentWorkflowEventBroadcast(t *testing.T) {
 	ev2 := nextUIEvent(t, sub)
 	if ev1.Topic != "workflows" || ev2.Topic != "workflow:wf-42" {
 		t.Fatalf("topics = %q, %q", ev1.Topic, ev2.Topic)
+	}
+}
+
+func TestAgentWorkflowEventRequiresAgentState(t *testing.T) {
+	for _, st := range []wire.AgentState{wire.Stopped, wire.Maintenance} {
+		t.Run(string(st), func(t *testing.T) {
+			s, _ := newAgentEventTestServer(t, st)
+			sub := s.UIHub.Subscribe()
+			defer s.UIHub.Unsubscribe(sub)
+
+			rec := postWorkflowEvent(s.AgentHandler(), `{"workflowId":"wf-gate","kind":"started","name":"x","ts":1000}`)
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), string(st)) {
+				t.Fatalf("%s state gate: status=%d body=%s", st, rec.Code, rec.Body.String())
+			}
+			if len(s.Workflows.List()) != 0 {
+				t.Fatalf("state-gated request modified store: %+v", s.Workflows.List())
+			}
+			select {
+			case ev := <-sub.Events():
+				t.Fatalf("state-gated request published UI event: %+v", ev)
+			default:
+			}
+		})
 	}
 }
 
@@ -68,6 +125,32 @@ func TestUIHandlerWorkflowEndpoints(t *testing.T) {
 	}
 	if inc.Reset || len(inc.Run.Events) != 1 || inc.Run.Events[0].Seq != 2 || len(inc.Run.Phases) != 1 {
 		t.Fatalf("unexpected incremental response %+v", inc)
+	}
+
+	// afterSeq ahead of nextSeq triggers reset=true with full events.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/workflows/wf-1?afterSeq=99", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset detail status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resetResp struct {
+		Run   workflow.Run `json:"run"`
+		Reset bool         `json:"reset"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resetResp); err != nil {
+		t.Fatal(err)
+	}
+	if !resetResp.Reset || len(resetResp.Run.Events) != 2 {
+		t.Fatalf("expected reset=true with 2 events, got %+v", resetResp)
+	}
+
+	// Negative or non-numeric afterSeq returns 400.
+	for _, q := range []string{"-1", "abc"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/workflows/wf-1?afterSeq="+q, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("afterSeq=%s status = %d body=%s", q, rec.Code, rec.Body.String())
+		}
 	}
 
 	rec = httptest.NewRecorder()

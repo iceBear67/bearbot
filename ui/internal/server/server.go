@@ -144,7 +144,7 @@ func (s *Server) buildHandler() http.Handler {
 		"GET /ui/api/v1/snapshots", "GET /ui/api/v1/snapshots/diff",
 		"GET /ui/api/v1/diagnostics/classifier", "GET /ui/api/v1/diagnostics/exits",
 		"GET /ui/api/v1/diagnostics/checks", "GET /ui/api/v1/diagnostics/checks/{id}", "POST /ui/api/v1/diagnostics/check",
-		"GET /ui/api/v1/admins", "POST /ui/api/v1/admins/token", "DELETE /ui/api/v1/admins/{identity}",
+		"GET /ui/api/v1/admins", "DELETE /ui/api/v1/admins/{identity}",
 	} {
 		apiMux.HandleFunc(pat, standardProxy)
 	}
@@ -152,6 +152,7 @@ func (s *Server) buildHandler() http.Handler {
 		"GET /ui/api/v1/subagents", "GET /ui/api/v1/subagents/{id}",
 		"GET /ui/api/v1/workflows", "GET /ui/api/v1/workflows/{id}",
 		"POST /ui/api/v1/vault/credentials/{name}/reveal",
+		"POST /ui/api/v1/admins/token",
 	} {
 		apiMux.HandleFunc(pat, noStoreProxy)
 	}

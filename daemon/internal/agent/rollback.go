@@ -146,7 +146,7 @@ func (s *Supervisor) executeRollback(ctx context.Context, req RollbackRequest, t
 	}
 	var next step
 	var f *Failure
-	startErr := s.startAgent(ctx, true)
+	startErr := s.startAgent(ctx, true, nil)
 	switch {
 	case startErr == nil:
 		next = monitorStep{}

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,5 +197,129 @@ func TestLocalResponseMD5DigestHeadersRemovedWhenCleaned(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get("Content-MD5") != "" || resp.Header.Get("Content-Digest") != "" ||
 		resp.Header.Get("Content-Length") != "" || len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" {
 		t.Fatalf("清洗后的响应头不符合预期：%v te=%v", resp.Header, resp.TransferEncoding)
+	}
+}
+
+func TestLocalCleanResponseFalseDefaultEndToEnd(t *testing.T) {
+	for _, useH2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("h2=%v", useH2), func(t *testing.T) {
+			secret, dummy := "noclean-default-secret", mustDummy(t)
+			brPayload := []byte("br-payload-" + secret)
+			var mu sync.Mutex
+			var gotToken, gotAE string
+			var auditEvents []vault.AuditEvent
+
+			nextProtos := []string{"http/1.1"}
+			if useH2 {
+				nextProtos = []string{"h2"}
+			}
+			pki := newTestPKI(t)
+			upstream := startTLSHTTPUpstream(t, pki, []string{"noclean.example.test"}, nextProtos, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				gotToken = r.Header.Get("X-Token")
+				gotAE = r.Header.Get("Accept-Encoding")
+				mu.Unlock()
+				w.Header().Set("Content-Encoding", "br")
+				w.Header().Set("Content-MD5", "md5-intact")
+				w.Header().Set("Content-Digest", "sha-256=:intact:")
+				w.Header().Set("Content-Length", strconv.Itoa(len(brPayload)))
+				w.WriteHeader(200)
+				_, _ = w.Write(brPayload)
+			}))
+			srv, roots := newProxyForTest(t, pki, mustSnapshot(t, 1, vault.Credential{
+				Name: "nc", Secret: secret, Dummy: dummy,
+				Hosts: []string{"noclean.example.test"}, CleanResponse: false,
+			}), func(credName, host string) {
+				mu.Lock()
+				auditEvents = append(auditEvents, vault.AuditEvent{Credential: credName, Host: host})
+				mu.Unlock()
+			})
+			proxyAddr := startProxyFront(t, srv, upstream.addr)
+
+			var resp *http.Response
+			var body []byte
+			if useH2 {
+				client := newProxyHTTPClient(t, proxyAddr, "noclean.example.test", roots, true)
+				resp, body = doHTTPReq(t, client, "GET", "https://noclean.example.test/data",
+					map[string]string{"X-Token": dummy, "Accept-Encoding": "br, gzip"}, nil)
+			} else {
+				resp, body = sendTLSReq(t, proxyAddr, "noclean.example.test", roots, "GET",
+					"GET /data HTTP/1.1\r\nHost: noclean.example.test\r\nX-Token: "+dummy+"\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n")
+			}
+			mu.Lock()
+			tok, ae, audited := gotToken, gotAE, slices.Clone(auditEvents)
+			mu.Unlock()
+
+			if tok != secret {
+				t.Fatalf("CleanResponse=false 仍应替换请求凭据：got=%q want=%q", tok, secret)
+			}
+			if ae != "br, gzip" {
+				t.Fatalf("CleanResponse=false 不应收敛 Accept-Encoding：got=%q", ae)
+			}
+			if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "br" ||
+				resp.Header.Get("Content-Length") != strconv.Itoa(len(brPayload)) ||
+				resp.Header.Get("Content-MD5") != "md5-intact" ||
+				resp.Header.Get("Content-Digest") != "sha-256=:intact:" ||
+				!bytes.Equal(body, brPayload) {
+				t.Fatalf("CleanResponse=false 响应未原样透传：status=%d hdr=%v body=%q", resp.StatusCode, resp.Header, body)
+			}
+			if len(audited) == 0 || audited[0] != (vault.AuditEvent{Credential: "nc", Host: "noclean.example.test"}) {
+				t.Fatalf("CleanResponse=false 仍应审计替换事件：%v", audited)
+			}
+		})
+	}
+}
+
+func TestLocalRedirectsPassthroughAndLocationCleaning(t *testing.T) {
+	secret, dummy := "redir-s3cr/et", mustDummy(t)
+	var hits atomic.Int32
+	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		w.Header().Set("Location", "https://other.example.test/next?raw="+secret+"&esc="+url.QueryEscape(secret))
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, "redirect "+secret)
+	}), vault.Credential{
+		Name: "redir", Secret: secret, Dummy: dummy,
+		Hosts: []string{"redir.example.test"}, ApplyToHTTP: true, CleanResponse: true,
+	})
+
+	for i, code := range []int{301, 302, 307, 308} {
+		resp, body := sendPlainReq(t, env.proxyAddr, "GET", fmt.Sprintf(
+			"GET /%d HTTP/1.1\r\nHost: redir.example.test\r\nX-Token: %s\r\nConnection: close\r\n\r\n", code, dummy))
+		loc := resp.Header.Get("Location")
+		wantLoc := "https://other.example.test/next?raw=" + dummy + "&esc=" + dummy
+		if resp.StatusCode != code || loc != wantLoc || string(body) != "redirect "+dummy ||
+			strings.Contains(loc, secret) || bytes.Contains(body, []byte(secret)) {
+			t.Fatalf("redirect %d mismatch: status=%d loc=%q body=%q", code, resp.StatusCode, loc, body)
+		}
+		if hits.Load() != int32(i+1) {
+			t.Fatalf("proxy followed redirect %d: hits=%d want=%d", code, hits.Load(), i+1)
+		}
+	}
+}
+
+func TestLocalConnectionHopByHopCustomHeaderStripping(t *testing.T) {
+	var mu sync.Mutex
+	var sawCustomReq, sawNormalReq string
+	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sawCustomReq = r.Header.Get("X-Custom-Hop")
+		sawNormalReq = r.Header.Get("X-Normal")
+		mu.Unlock()
+		w.Header().Add("Connection", "X-Resp-Hop")
+		w.Header().Set("X-Resp-Hop", "should-strip")
+		w.Header().Set("X-Resp-Keep", "keep-me")
+		_, _ = io.WriteString(w, "ok")
+	}), vault.Credential{Name: "hop", Secret: "hop-secret", Dummy: mustDummy(t), Hosts: []string{"hop.example.test"}, ApplyToHTTP: true})
+
+	resp, body := sendPlainReq(t, env.proxyAddr, "GET",
+		"GET / HTTP/1.1\r\nHost: hop.example.test\r\nConnection: close, X-Custom-Hop\r\nX-Custom-Hop: drop-me\r\nX-Normal: pass-me\r\n\r\n")
+	mu.Lock()
+	customReq, normalReq := sawCustomReq, sawNormalReq
+	mu.Unlock()
+	if resp.StatusCode != 200 || string(body) != "ok" || customReq != "" || normalReq != "pass-me" ||
+		resp.Header.Get("X-Resp-Hop") != "" || resp.Header.Get("X-Resp-Keep") != "keep-me" {
+		t.Fatalf("hop-by-hop stripping mismatch: reqCustom=%q reqNormal=%q respHdr=%v", customReq, normalReq, resp.Header)
 	}
 }

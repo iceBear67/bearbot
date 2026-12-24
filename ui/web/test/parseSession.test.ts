@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSessionEvents } from "../src/components/session/parseSession";
+import { parseBearbotTurn, parseSessionEvents } from "../src/components/session/parseSession";
 
 describe("parseSessionEvents speed metrics", () => {
   it("matches bearbot-telemetry:timing to an assistant message and computes TTFT and decode TPS", () => {
@@ -247,5 +247,271 @@ describe("parseSessionEvents speed metrics", () => {
     expect(assistants[0].speed?.ttftMs).toBe(600);
     expect(assistants[0].speed?.tps).toBeUndefined();
     expect(assistants[1].speed).toBeUndefined();
+  });
+});
+
+describe("parseBearbotTurn XML parsing", () => {
+  it("returns null for non-turn text and parses full IM turn structure with entity unescaping", () => {
+    expect(parseBearbotTurn("hello world")).toBeNull();
+    expect(parseBearbotTurn("<bearbot-turn>incomplete")).toBeNull();
+
+    const xml = [
+      `<bearbot-turn role="admin" origin="qq:group/123" kind="mention" extension="bearbot-im">`,
+      `<channel id="qq:group/123" platform="qq" name="Dev &amp; Ops" type="group"/>`,
+      `<observed>`,
+      `  Alice: check &lt;tag&gt;`,
+      `  Bob: &quot;ok&quot;`,
+      `</observed>`,
+      `<context from="summary">prior &amp; context</context>`,
+      `<prompt>follow &gt; instructions</prompt>`,
+      `<message id="m1" from="Alice" sender-role="admin" time="10:00" mention="true" bot="false" edited="true" command="status" args="--full">`,
+      `  <reply-to from="Bob">original &lt;msg&gt;</reply-to>`,
+      `  <attachment type="image" name="a.png" path="/tmp/a.png" size="12KB" mime-type="image/png"/>`,
+      `  <attachment type="file" name="bad.bin" error="too large"/>`,
+      `  hello &amp; welcome`,
+      `</message>`,
+      `</bearbot-turn>`,
+    ].join("\n");
+
+    const parsed = parseBearbotTurn(xml);
+    expect(parsed).toEqual({
+      role: "admin",
+      origin: "qq:group/123",
+      kind: "mention",
+      extension: "bearbot-im",
+      channel: { id: "qq:group/123", platform: "qq", name: "Dev & Ops", type: "group" },
+      observedLines: ["Alice: check <tag>", 'Bob: "ok"'],
+      contexts: [{ from: "summary", text: "prior & context" }],
+      promptText: "follow > instructions",
+      messages: [
+        {
+          id: "m1",
+          from: "Alice",
+          senderRole: "admin",
+          time: "10:00",
+          mention: true,
+          isBot: false,
+          edited: true,
+          command: "status",
+          args: "--full",
+          kind: undefined,
+          emoji: undefined,
+          replyTo: { from: "Bob", text: "original <msg>" },
+          text: "hello & welcome",
+          attachments: [
+            { type: "image", name: "a.png", path: "/tmp/a.png", size: "12KB", mimeType: "image/png", error: undefined },
+            { type: "file", name: "bad.bin", path: undefined, size: undefined, mimeType: undefined, error: "too large" },
+          ],
+        },
+      ],
+      systemBody: undefined,
+    });
+  });
+
+  it("extracts systemBody for system turns and turns without messages/prompt", () => {
+    const sys = parseBearbotTurn(`<bearbot-turn role="system">subagent completed &amp; reported</bearbot-turn>`);
+    expect(sys?.role).toBe("system");
+    expect(sys?.systemBody).toBe("subagent completed & reported");
+  });
+});
+
+describe("parseSessionEvents entries, edits, bash, summaries, custom messages and tool results", () => {
+  it("handles dividers, context_edit replacement and omission, bashExecution, summaries and custom messages", () => {
+    const parsed = parseSessionEvents([
+      { type: "session", id: "sess-1", cwd: "/workspace", timestamp: 100 },
+      { type: "model_change", id: "mc-1", provider: "openai", modelId: "gpt-5", timestamp: 101 },
+      { type: "thinking_level_change", id: "tl-1", thinkingLevel: "high", timestamp: 102 },
+      { type: "session_info", id: "si-1", name: "维护会话", timestamp: 103 },
+      { type: "session_info", id: "si-empty", name: "", timestamp: 104 },
+      { id: "u-edit", type: "message", message: { role: "user", content: "old text", timestamp: 110 } },
+      { id: "u-drop", type: "message", message: { role: "user", content: "to omit", timestamp: 111 } },
+      { id: "ce-1", type: "context_edit", targetId: "u-edit", replacement: { content: "edited text" } },
+      { id: "ce-2", type: "context_edit", targetId: "u-drop", replacement: null },
+      {
+        id: "b1",
+        type: "message",
+        message: {
+          role: "bashExecution",
+          command: "ls -la",
+          output: "total 4",
+          exitCode: 0,
+          cancelled: false,
+          truncated: true,
+          excludeFromContext: true,
+          timestamp: 120,
+        },
+      },
+      { id: "c1", type: "compaction", summary: "compacted summary", tokensBefore: 50000, timestamp: 130 },
+      { id: "br1", type: "branch_summary", summary: "branch summary", timestamp: 131 },
+      {
+        id: "cm1",
+        type: "custom_message",
+        customType: "notice",
+        display: true,
+        content: [
+          { type: "text", text: "custom notice" },
+          { type: "image", mimeType: "image/png", data: "AAAA" },
+        ],
+        timestamp: 140,
+      },
+      {
+        id: "cm2",
+        type: "message",
+        message: { role: "custom", customType: "hidden", display: false, content: "secret", timestamp: 141 },
+      },
+      {
+        id: "cs2",
+        type: "message",
+        message: { role: "compactionSummary", summary: "msg compaction", tokensBefore: 1200, timestamp: 142 },
+      },
+      {
+        id: "bs2",
+        type: "message",
+        message: { role: "branchSummary", summary: "msg branch", timestamp: 143 },
+      },
+    ]);
+
+    expect(parsed.hasSessionHeader).toBe(true);
+
+    const dividers = parsed.items.filter((i) => i.kind === "divider");
+    expect(dividers.map((d) => [d.dividerKind, d.title])).toEqual([
+      ["session", "会话开始 · sess-1"],
+      ["model", "切换模型为 openai/gpt-5"],
+      ["thinking", "思考等级调整为 high"],
+      ["info", "会话名称：维护会话"],
+    ]);
+
+    const user = parsed.items.find((i) => i.kind === "user");
+    expect(user?.kind === "user" && user.rawText).toBe("edited text");
+
+    const omitted = parsed.items.find((i) => i.id === "u-drop");
+    expect(omitted).toMatchObject({ kind: "internal", entryType: "message (已从上下文移除)" });
+
+    const bash = parsed.items.find((i) => i.kind === "bash");
+    expect(bash).toMatchObject({
+      kind: "bash",
+      command: "ls -la",
+      output: "total 4",
+      exitCode: 0,
+      cancelled: false,
+      truncated: true,
+      excludeFromContext: true,
+    });
+
+    const summaries = parsed.items.filter((i) => i.kind === "summary");
+    expect(summaries).toEqual([
+      { id: "c1", kind: "summary", summaryKind: "compaction", timestamp: 130, summary: "compacted summary", tokensBefore: 50000 },
+      { id: "br1", kind: "summary", summaryKind: "branch", timestamp: 131, summary: "branch summary" },
+      { id: "cs2", kind: "summary", summaryKind: "compaction", timestamp: 142, summary: "msg compaction", tokensBefore: 1200 },
+      { id: "bs2", kind: "summary", summaryKind: "branch", timestamp: 143, summary: "msg branch" },
+    ]);
+
+    const customs = parsed.items.filter((i) => i.kind === "custom");
+    expect(customs).toEqual([
+      {
+        id: "cm1",
+        kind: "custom",
+        timestamp: 140,
+        customType: "notice",
+        text: "custom notice",
+        images: [{ mimeType: "image/png", data: "AAAA" }],
+        display: true,
+      },
+      {
+        id: "cm2",
+        kind: "custom",
+        timestamp: 141,
+        customType: "hidden",
+        text: "secret",
+        images: [],
+        display: false,
+      },
+    ]);
+  });
+
+  it("attaches nestedCalls and resultImages to tool calls and handles orphan toolResult entries", () => {
+    const parsed = parseSessionEvents([
+      { id: "u1", type: "message", message: { role: "user", content: "run tool" } },
+      {
+        id: "orphan-first",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "missing-1", toolName: "read", content: "orphan-1" },
+      },
+      {
+        id: "a1",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "", redacted: true },
+            { type: "toolCall", id: "tc-1", name: "subagent_run", arguments: { task: "x" }, argumentsError: "warn" },
+          ],
+        },
+      },
+      {
+        id: "r1",
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-1",
+          toolName: "subagent_run",
+          durationMs: 250,
+          isError: false,
+          content: [
+            { type: "text", text: "done" },
+            { type: "image", mimeType: "image/png", data: "iVBORw==" },
+          ],
+          nestedCalls: {
+            calls: [{ id: "n1", name: "bash", status: "ok", durationMs: 40 }],
+          },
+        },
+      },
+      {
+        id: "orphan-attached",
+        type: "message",
+        message: { role: "toolResult", toolCallId: "missing-2", toolName: "bash", isError: true, content: "orphan-2" },
+      },
+    ]);
+
+    const assistants = parsed.items.filter((i): i is Extract<typeof i, { kind: "assistant" }> => i.kind === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].steps).toEqual([
+      {
+        kind: "tool",
+        toolCallId: "missing-1",
+        toolName: "read",
+        resultText: "orphan-1",
+        resultImages: undefined,
+        isError: false,
+        durationMs: undefined,
+        nestedCalls: undefined,
+        done: true,
+      },
+      { kind: "thinking", text: "", redacted: true },
+      {
+        kind: "tool",
+        toolCallId: "tc-1",
+        toolName: "subagent_run",
+        args: { task: "x" },
+        argsError: "warn",
+        resultText: "done",
+        resultImages: [{ mimeType: "image/png", data: "iVBORw==" }],
+        isError: false,
+        durationMs: 250,
+        nestedCalls: [{ id: "n1", name: "bash", status: "ok", durationMs: 40 }],
+        done: true,
+      },
+      {
+        kind: "tool",
+        toolCallId: "missing-2",
+        toolName: "bash",
+        resultText: "orphan-2",
+        resultImages: undefined,
+        isError: true,
+        durationMs: undefined,
+        nestedCalls: undefined,
+        done: true,
+      },
+    ]);
   });
 });

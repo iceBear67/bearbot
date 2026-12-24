@@ -83,6 +83,7 @@ type Monitor struct {
 	prevTotalCPU uint64
 	prevIdleCPU  uint64
 	hasPrevCPU   bool
+	started      bool
 	stopped      bool
 	stopCh       chan struct{}
 	doneCh       chan struct{}
@@ -102,6 +103,13 @@ func New(opts Options) *Monitor {
 }
 
 func (m *Monitor) Start() {
+	m.mu.Lock()
+	if m.started || m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	m.mu.Unlock()
 	m.collectAndStore()
 	go m.loop()
 }
@@ -113,9 +121,12 @@ func (m *Monitor) Stop() {
 		return
 	}
 	m.stopped = true
+	started := m.started
 	close(m.stopCh)
 	m.mu.Unlock()
-	<-m.doneCh
+	if started {
+		<-m.doneCh
+	}
 }
 
 func (m *Monitor) loop() {

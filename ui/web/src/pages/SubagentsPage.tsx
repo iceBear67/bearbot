@@ -72,7 +72,7 @@ const STATUS_RANK: Record<string, number> = {
   completed: 4,
 };
 
-function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sortDir: SortDir): number {
+export function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sortDir: SortDir): number {
   if (sortBy === "status") {
     const rankA = STATUS_RANK[a.status] ?? 5;
     const rankB = STATUS_RANK[b.status] ?? 5;
@@ -109,7 +109,7 @@ const SUBAGENT_META_KEYS = [
   "workflowId", "workflowPhase", "turns", "toolCalls", "totalTokens",
 ] as const;
 
-function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
+export function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
   if (event.seq !== undefined) {
     const existing = events.findIndex((item) => item.seq === event.seq);
     if (existing >= 0) {
@@ -127,7 +127,7 @@ function mergeEventList(events: SubagentEvent[], event: SubagentEvent): Subagent
   return [...events.slice(-499), event];
 }
 
-function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
+export function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   const events = mergeEventList(run.events, event);
   const next: SubagentRun = { ...run, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
   if (event.kind === "started" || event.kind === "resumed") {
@@ -222,14 +222,14 @@ export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
   return steps;
 }
 
-const formatTimeoutLabel = (ms: number): string => {
+export const formatTimeoutLabel = (ms: number): string => {
   if (ms % 3600000 === 0) return `${ms / 3600000} 小时`;
   if (ms % 60000 === 0) return `${ms / 60000} 分钟`;
   if (ms % 1000 === 0) return `${ms / 1000} 秒`;
   return `${ms} ms`;
 };
 
-const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
+export const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
   run.resumable === true
   || run.status === "completed"
   || run.status === "failed"

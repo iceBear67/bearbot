@@ -7,6 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"bearbot/daemon/internal/layout"
+	"bearbot/daemon/internal/vault/netfilter"
 )
 
 func TestRuntimeRootPrerequisites(t *testing.T) {
@@ -27,8 +28,20 @@ func TestRuntimeRootPrerequisites(t *testing.T) {
 	if err := users.ValidateVault(); err != nil {
 		t.Fatalf("ValidateVault: %v", err)
 	}
+	if users.Vault.UID == 0 || users.Vault.UID == users.Bearbot.UID {
+		t.Fatalf("vault UID %d must be non-root and distinct from bearbot UID %d", users.Vault.UID, users.Bearbot.UID)
+	}
 	cred := users.Credential(users.Vault)
 	if cred == nil || cred.Groups == nil || len(cred.Groups) != 0 {
 		t.Fatalf("vault credential = %+v", cred)
+	}
+	if _, err := netfilter.IPv6Available(); err != nil {
+		t.Fatalf("IPv6Available: %v", err)
+	}
+	if err := netfilter.Remove(); err != nil {
+		t.Fatalf("netfilter.Remove: %v", err)
+	}
+	if exists, err := netfilter.Exists(); err != nil || exists {
+		t.Fatalf("netfilter.Exists after Remove = %v, %v", exists, err)
 	}
 }

@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -248,5 +249,102 @@ func TestLiveStateStreamingAndTurnTools(t *testing.T) {
 	snap = live.Snapshot()
 	if snap.Phase != "idle" || snap.ActiveUserText != "" || snap.ResponsePreview != "" || snap.ThinkingPreview != "" || len(snap.TurnTools) != 0 {
 		t.Fatalf("snap after idle cleanup = %+v", snap)
+	}
+}
+
+func TestStoreRangeCapTurnCleanupAndPostClose(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "telemetry-edges.db")
+	store, err := OpenStore(dbPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	// > 366 days range rejected with ErrInvalidDateRange.
+	if _, err := store.SummaryRange(now, "2024-01-01", "2026-01-01"); !errors.Is(err, ErrInvalidDateRange) {
+		t.Fatalf(">366d SummaryRange err = %v, want ErrInvalidDateRange", err)
+	}
+
+	// Cleanup deletes expired turn_metrics (> 90 days) while keeping recent ones.
+	oldTS := now.AddDate(0, 0, -100).UnixMilli()
+	if err := store.RecordTurn(TurnMetric{TS: oldTS, ThreadID: "t-clean", ChannelID: "t-clean", TotalMs: 111, Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordTurn(TurnMetric{TS: now.UnixMilli(), ThreadID: "t-clean", ChannelID: "t-clean", TotalMs: 222, Status: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Cleanup(now); err != nil {
+		t.Fatal(err)
+	}
+	turns, _, err := store.ThreadMetrics("t-clean", 10)
+	if err != nil || len(turns) != 1 || turns[0].TotalMs != 222 {
+		t.Fatalf("turns after cleanup = %+v, %v; want only recent turn (222ms)", turns, err)
+	}
+
+	// Close + double Close.
+	if err := store.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	// All post-Close operations return errors.
+	if err := store.RecordUsage(UsageEvent{Provider: "p", Model: "m"}); err == nil {
+		t.Fatal("RecordUsage after Close succeeded")
+	}
+	if err := store.RecordTurn(TurnMetric{ThreadID: "t"}); err == nil {
+		t.Fatal("RecordTurn after Close succeeded")
+	}
+	if _, err := store.Summary(now); err == nil {
+		t.Fatal("Summary after Close succeeded")
+	}
+	if _, err := store.SummaryRange(now, "", ""); err == nil {
+		t.Fatal("SummaryRange after Close succeeded")
+	}
+	if _, _, err := store.ThreadMetrics("t-clean", 10); err == nil {
+		t.Fatal("ThreadMetrics after Close succeeded")
+	}
+	// Cleanup is a safe no-op after Close.
+	if err := store.Cleanup(now); err != nil {
+		t.Fatalf("Cleanup after Close = %v, want nil", err)
+	}
+}
+
+func TestLiveStateResetUnmatchedToolEndAndToolsCap(t *testing.T) {
+	live := NewLiveState()
+	live.Apply(LiveEvent{Kind: "message", Role: "user", Text: "prompt", ThreadID: "tg:1"})
+	live.Apply(LiveEvent{Kind: "thinking", Text: "thinking"})
+	live.Apply(LiveEvent{Kind: "text_delta", Text: "answering"})
+	live.Apply(LiveEvent{Kind: "tool_start", ToolCallID: "t0", ToolName: "bash"})
+
+	// Reset clears active turn fields and sets phase to idle.
+	live.Reset()
+	snap := live.Snapshot()
+	if snap.Phase != "idle" || snap.ActiveTool != nil || len(snap.TurnTools) != 0 ||
+		snap.ThinkingPreview != "" || snap.ResponsePreview != "" || snap.ActiveUserText != "" || snap.ActiveThreadID != "" {
+		t.Fatalf("snapshot after Reset = %+v", snap)
+	}
+
+	// Unmatched tool_end appends a completed TurnTool entry and transitions phase to thinking.
+	dur := int64(55)
+	isErr := true
+	live.Apply(LiveEvent{Kind: "tool_end", ToolCallID: "orphan-1", ToolName: "read", DurationMs: &dur, IsError: &isErr, ResultPreview: "ENOENT"})
+	snap = live.Snapshot()
+	if snap.Phase != "thinking" || len(snap.TurnTools) != 1 || !snap.TurnTools[0].Done || snap.TurnTools[0].ToolCallID != "orphan-1" {
+		t.Fatalf("after unmatched tool_end = %+v", snap)
+	}
+
+	// TurnTools cap at liveTurnToolsCap (50): 60 distinct calls retain newest 50.
+	live.Reset()
+	for i := range 60 {
+		live.Apply(LiveEvent{Kind: "tool_start", ToolCallID: fmt.Sprintf("tc-%02d", i), ToolName: "bash"})
+	}
+	snap = live.Snapshot()
+	if len(snap.TurnTools) != liveTurnToolsCap {
+		t.Fatalf("TurnTools len = %d, want %d", len(snap.TurnTools), liveTurnToolsCap)
+	}
+	if snap.TurnTools[0].ToolCallID != "tc-10" || snap.TurnTools[liveTurnToolsCap-1].ToolCallID != "tc-59" {
+		t.Fatalf("TurnTools bounds = [%s .. %s], want [tc-10 .. tc-59]", snap.TurnTools[0].ToolCallID, snap.TurnTools[liveTurnToolsCap-1].ToolCallID)
 	}
 }

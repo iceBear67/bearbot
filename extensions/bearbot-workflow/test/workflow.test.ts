@@ -34,6 +34,7 @@ interface TestHarness {
   diagnostics: { level: "error" | "warning"; message: string; detail?: string }[];
   tools: Map<string, ToolDefinition>;
   callerPi: ExtensionAPI;
+  getDeferredPingCalls(): number;
   callTool(name: string, params: Record<string, unknown>, sessionIdOverride?: string): Promise<AgentToolResult<unknown>>;
   submit(request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
   triggerTurnStart(origin: string, role?: "admin" | "member"): void;
@@ -78,6 +79,7 @@ async function createWorkflowHarness(options: {
 
   const registeredTools = new Map<string, ToolDefinition>();
   let callerPi!: ExtensionAPI;
+  let deferredPingCalls = 0;
   const harness = createBearbotHarness({
     workspace,
     trial: options.trial,
@@ -89,6 +91,7 @@ async function createWorkflowHarness(options: {
         exposure: "deferred",
         parameters: Type.Object({}),
         async execute() {
+          deferredPingCalls += 1;
           return { content: [{ type: "text", text: "pong" }], details: undefined };
         },
       });
@@ -122,6 +125,7 @@ async function createWorkflowHarness(options: {
     diagnostics: harness.diagnostics,
     tools: registeredTools,
     callerPi,
+    getDeferredPingCalls: () => deferredPingCalls,
     callTool,
     submit: (request) => submitWorkflow(callerPi, request),
     triggerTurnStart: (origin, role = "admin") => harness.triggerTurnStart({ origin, role, senders: [], messages: [] }),
@@ -150,7 +154,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("executes multi-phase workflow with dynamic subagent fan-out, artifact reading and single completion notification", async () => {
     const h = await createWorkflowHarness();
@@ -224,7 +228,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("supports allowFailure with phase.resume and workflow_resume checkpoint skipping", async () => {
     const h = await createWorkflowHarness();
@@ -293,7 +297,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("cancels running workflow and stops active subagents without sending completion notification", async () => {
     const h = await createWorkflowHarness();
@@ -326,7 +330,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("guards against infinite loops, nested phases, arbitrary artifact reads and subagent recursion", async () => {
     const h = await createWorkflowHarness();
@@ -427,7 +431,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("reconciles stale running workflow records on session_start", async () => {
     const root = scope.tempDir("bb-wf-stale-");
@@ -506,7 +510,7 @@ describe("bearbot-workflow", () => {
     } finally {
       session.dispose();
     }
-  });
+  }, 30_000);
 
   test("supports phase.start handle stop, enforces maxSubagents quota, and replays from fromPhase", async () => {
     const h = await createWorkflowHarness();
@@ -569,7 +573,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("inherits workflow role from starting and resuming turns", async () => {
     const h = await createWorkflowHarness();
@@ -607,7 +611,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("falls back to member role for legacy or invalid workflow records", () => {
     const root = scope.tempDir("bb-wf-legacy-");
@@ -693,9 +697,9 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
-  test("submitWorkflow offloads execution without waking main session, does not leak lastOrigin, and sees deferred parent tools via prepareLoadout", async () => {
+  test("submitWorkflow offloads execution without waking main session, does not leak lastOrigin, and actually lists & invokes deferred parent tools over MCP", async () => {
     const h = await createWorkflowHarness();
     try {
       // 主会话此前活跃在某个聊天线程，但程序化提交未传 origin 时绝不串线继承它。
@@ -708,10 +712,10 @@ describe("bearbot-workflow", () => {
             const r = await p.spawn({
               agent: "worker",
               label: "offload-worker",
-              task: "[ECHO:" + wf.input.target + "]",
+              task: "[CALL_TOOL:host_deferred_ping]",
               extraTools: ["host_deferred_ping"],
             });
-            return { runId: r.runId, summary: r.summary.trim() };
+            return { runId: r.runId, mcp: wf.parseJson(r.summary) };
           });
           return res;
         `,
@@ -722,7 +726,12 @@ describe("bearbot-workflow", () => {
       expect(done.status).toBe("completed");
       expect(done.resumable).toBe(false);
       expect(done.subagentCount).toBe(1);
-      expect(done.result).toMatchObject({ summary: "DONE:module-x" });
+      expect(h.getDeferredPingCalls()).toBe(1);
+      const resPayload = done.result as { runId: string; mcp: { listed: string[]; tool: string; result: string; isError: boolean } };
+      expect(resPayload.mcp.listed).toContain("host_deferred_ping");
+      expect(resPayload.mcp.tool).toBe("host_deferred_ping");
+      expect(resPayload.mcp.result).toBe("pong");
+      expect(resPayload.mcp.isError).toBe(false);
       expect(done.artifactPath).toBe(`workflow-out/${handle.workflowId}.md`);
       expect(existsSync(join(h.workspace, done.artifactPath))).toBe(true);
 
@@ -734,7 +743,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("submitWorkflow preserves explicit origin, supports cancel via handle, and settles failures without main-session prompt", async () => {
     const h = await createWorkflowHarness();
@@ -779,7 +788,7 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 
   test("bearbot-workflow:submit enforces validation, apiVersion, concurrent maxWorkflows reservation, unloaded, trial, and shutdown checks", async () => {
     // 1. bearbot-workflow 未加载时立即拒绝
@@ -848,5 +857,5 @@ describe("bearbot-workflow", () => {
     } finally {
       await h.shutdown();
     }
-  });
+  }, 30_000);
 });

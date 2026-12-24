@@ -19,6 +19,7 @@ import { Outbound } from "../src/outbound.ts";
 import { Platforms } from "../src/platforms.ts";
 import { UserProfiles } from "../src/profiles.ts";
 import { platformOf, Repo } from "../src/repo.ts";
+import { createLineReader } from "../src/rpc.ts";
 import { createSqliteState } from "../src/state/sqlite-state.ts";
 import { Tokens } from "../src/tokens.ts";
 
@@ -106,10 +107,10 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export async function waitFor<T>(what: string, check: () => T | undefined, timeoutMs = 10_000): Promise<T> {
+export async function waitFor<T>(what: string, check: () => Promise<T | undefined> | T | undefined, timeoutMs = 10_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const v = check();
+    const v = await check();
     if (v !== undefined) {
       return v;
     }
@@ -216,7 +217,6 @@ export class RpcCallError extends Error {
 type Notification = { method: string; params: any };
 
 export class RpcPeer {
-  private buffer = "";
   private nextId = 1;
   private readonly pending = new Map<string | number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   readonly notifications: Notification[] = [];
@@ -229,11 +229,12 @@ export class RpcPeer {
     private readonly idPrefix: string,
   ) {
     socket.setEncoding("utf8");
-    socket.on("data", (d: string) => this.onData(d));
+    socket.on("data", createLineReader((line) => this.onLine(line)));
     this.closedPromise = new Promise((resolve) => {
       socket.on("close", () => {
         this.closed = true;
         for (const p of this.pending.values()) p.reject(new Error("closed"));
+        this.pending.clear();
         resolve();
       });
     });
@@ -252,6 +253,7 @@ export class RpcPeer {
   }
 
   request(method: string, params: unknown = {}): Promise<any> {
+    if (this.closed || this.socket.destroyed) return Promise.reject(new Error("closed"));
     const n = this.nextId++;
     const id = this.idPrefix ? `${this.idPrefix}${n}` : n;
     return new Promise((resolve, reject) => {
@@ -261,6 +263,7 @@ export class RpcPeer {
   }
 
   notify(method: string, params: unknown): void {
+    if (this.closed || this.socket.destroyed) return;
     this.socket.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   }
 
@@ -301,33 +304,28 @@ export class RpcPeer {
   }
 
   respond(id: string | number, answer: { result: unknown } | { error: string }): void {
+    if (this.closed || this.socket.destroyed) return;
     const body = "result" in answer ? { result: answer.result } : { error: { code: -32000, message: answer.error } };
     this.socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`);
   }
 
   close(): Promise<void> {
-    this.socket.end();
+    if (!this.closed && !this.socket.destroyed) this.socket.end();
     return this.closedPromise;
   }
 
-  private onData(chunk: string): void {
-    this.buffer += chunk;
-    let nl: number;
-    while ((nl = this.buffer.indexOf("\n")) >= 0) {
-      const line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
-      const msg = JSON.parse(line);
-      if (typeof msg.method === "string" && msg.id !== undefined) {
-        this.requests.push({ id: msg.id, method: msg.method, params: msg.params });
-      } else if (typeof msg.method === "string") {
-        this.notifications.push({ method: msg.method, params: msg.params });
-      } else {
-        const p = this.pending.get(msg.id);
-        if (!p) throw new Error(`response to unknown id ${msg.id}`);
-        this.pending.delete(msg.id);
-        if (msg.error) p.reject(new RpcCallError(msg.error));
-        else p.resolve(msg.result);
-      }
+  private onLine(line: string): void {
+    const msg = JSON.parse(line);
+    if (typeof msg.method === "string" && msg.id !== undefined) {
+      this.requests.push({ id: msg.id, method: msg.method, params: msg.params });
+    } else if (typeof msg.method === "string") {
+      this.notifications.push({ method: msg.method, params: msg.params });
+    } else {
+      const p = this.pending.get(msg.id);
+      if (!p) throw new Error(`response to unknown id ${msg.id}`);
+      this.pending.delete(msg.id);
+      if (msg.error) p.reject(new RpcCallError(msg.error));
+      else p.resolve(msg.result);
     }
   }
 }
@@ -350,10 +348,19 @@ export const CLOCK = "\\d{2}:\\d{2}:\\d{2}";
 export function gatewayHarness() {
   const cleanups: (() => Promise<void> | void)[] = [];
   const cleanup = async (): Promise<void> => {
-    while (cleanups.length > 0) await cleanups.pop()!();
+    const errors: unknown[] = [];
+    while (cleanups.length > 0) {
+      try {
+        await cleanups.pop()!();
+      } catch (e) {
+        errors.push(e);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "test cleanup failed");
   };
   const track = <T extends { close(): Promise<void> }>(peer: T): T => {
-    cleanups.push(() => void peer.close());
+    cleanups.push(() => peer.close());
     return peer;
   };
   const start = async (
@@ -430,6 +437,9 @@ export type InProcessGateway = {
   profiles: UserProfiles;
   bridge: BridgeServer;
   ctl: CtlServer;
+  commands: Commands;
+  btw: Btw;
+  ingest: Ingest;
   bot: Chat | null;
   peer: RpcPeer | null;
   ctlPeer: RpcPeer | null;
@@ -458,9 +468,9 @@ export async function createInProcessGateway(options: {
     classifierEnabledDefault: cfg.classifierEnabledDefault,
     platforms: platforms.names(),
   });
+  if (cfg.console) repo.ensureConsoleBinding();
   const tokens = new Tokens(db);
   const agentState = new AgentState(repo);
-  if (options.running !== false) agentState.update("running", null);
   const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
   const profiles = new UserProfiles({ cfg, platforms, log, logger });
   const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
@@ -476,9 +486,16 @@ export async function createInProcessGateway(options: {
     drain: () => platforms.stopReceiving(),
     logger,
   });
+  if (cfg.uiThreadEvents) log.onInsert((row) => ctl.notifyThreadEvent(row));
   const commands = new Commands({ cfg, repo, outbound, platforms, agentState, daemon: ctl, notifier: bridge, logger });
   const btw = new Btw({ repo, outbound, agentState, asker: bridge, logger });
   const ingest = new Ingest({ cfg, repo, log, tokens, commands, btw, outbound, agentState, delivery: bridge, logger });
+
+  agentState.onChange(({ previous, state, reason }) => {
+    platforms.console?.printStatus(`agent：${previous !== null ? `${previous} → ` : ""}${state}${reason ? `（${reason}）` : ""}`);
+    if (state === "running") bridge.pump();
+  });
+  if (options.running !== false) agentState.update("running", null);
 
   options.beforeInit?.({ platforms, repo, log, cfg });
 
@@ -492,6 +509,7 @@ export async function createInProcessGateway(options: {
     bot.onMessageUpdated(onMsg);
     bot.onSlashCommand((event) => ingest.command(event));
     bot.onAction((event) => ingest.action(event));
+    bot.onReaction((event) => ingest.reaction(event));
     await bot.initialize();
   }
 
@@ -522,18 +540,33 @@ export async function createInProcessGateway(options: {
     profiles,
     bridge,
     ctl,
+    commands,
+    btw,
+    ingest,
     bot,
     peer,
     ctlPeer,
     async close() {
-      await peer?.close();
-      await ctlPeer?.close();
-      await bridge.close();
-      await ctl.close();
-      await platforms.stopReceiving();
-      await bot?.shutdown();
-      db.$client.close();
-      rmSync(root, { recursive: true, force: true });
+      const steps: (() => Promise<void> | void)[] = [
+        () => peer?.close(),
+        () => ctlPeer?.close(),
+        () => bridge.close(),
+        () => ctl.close(),
+        () => platforms.stopReceiving(),
+        () => bot?.shutdown(),
+        () => db.$client.close(),
+        () => rmSync(root, { recursive: true, force: true }),
+      ];
+      const errors: unknown[] = [];
+      for (const step of steps) {
+        try {
+          await step();
+        } catch (e) {
+          errors.push(e);
+        }
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, "in-process gateway close failed");
     },
   };
 }

@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
 	"net"
@@ -137,30 +140,62 @@ func TestLocalBackslashPathDisablesReplacement(t *testing.T) {
 }
 
 func TestLocalInvalidRequestsRejected(t *testing.T) {
+	secret := "reject-secret"
 	var upstreamHits atomic.Int32
 	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
 		_, _ = io.WriteString(w, "ok")
-	}), vault.Credential{Name: "rej", Secret: "reject-secret", Dummy: mustDummy(t), Hosts: []string{"plain.example.test"}, ApplyToHTTP: true})
+	}), vault.Credential{Name: "rej", Secret: secret, Dummy: mustDummy(t), Hosts: []string{"plain.example.test"}, ApplyToHTTP: true})
 
 	for _, tc := range []struct {
+		name       string
 		raw        string
 		wantStatus int
 	}{
-		{"GET / HTTP/1.1\r\nHost: plain.example.test\r\nHost: other.example.test\r\nConnection: close\r\n\r\n", 400},
-		{"GET http://other.example.test/ HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n", 400},
-		{"GET / HTTP/1.1\r\nHost: plain.example.test:bad\r\nConnection: close\r\n\r\n", 400},
-		{"POST / HTTP/1.1\r\nHost: plain.example.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n", 400},
-		{"GET / HTTP/1.1\r\nHost: plain.example.test\r\nBad Name: x\r\nConnection: close\r\n\r\n", 400},
-		{"GET / HTTP/1.1\r\nHost: plain.example.test\r\n\r\n", 200},
+		{"duplicate host", "GET / HTTP/1.1\r\nHost: plain.example.test\r\nHost: other.example.test\r\nConnection: close\r\n\r\n", 400},
+		{"missing host", "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", 400},
+		{"abs-form mismatch", "GET http://other.example.test/ HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n", 400},
+		{"bad host port", "GET / HTTP/1.1\r\nHost: plain.example.test:bad\r\nConnection: close\r\n\r\n", 400},
+		{"cl and te", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n", 400},
+		{"conflicting cl", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nContent-Length: 4\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", 400},
+		{"obs-fold", "GET / HTTP/1.1\r\nHost: plain.example.test\r\nX-Fold: a\r\n continued\r\nConnection: close\r\n\r\n", 400},
+		{"non-chunked te gzip", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n0\r\n\r\n", 400},
+		{"non-chunked te gzip chunked", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n", 400},
+		{"duplicate te chunked", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n", 400},
+		{"connect authority", "CONNECT plain.example.test:443 HTTP/1.1\r\nHost: plain.example.test:443\r\nConnection: close\r\n\r\n", 400},
+		{"connect origin", "CONNECT / HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n", 400},
+		{"invalid expect", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nExpect: something-else\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 417},
+		{"mixed expect", "POST / HTTP/1.1\r\nHost: plain.example.test\r\nExpect: 100-continue, other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 417},
+		{"bad header name", "GET / HTTP/1.1\r\nHost: plain.example.test\r\nBad Name: x\r\nConnection: close\r\n\r\n", 400},
+		{"valid", "GET / HTTP/1.1\r\nHost: plain.example.test\r\n\r\n", 200},
 	} {
-		resp, _ := sendPlainReq(t, env.proxyAddr, "GET", tc.raw)
+		resp, respBody := sendPlainReq(t, env.proxyAddr, "GET", tc.raw)
 		if resp.StatusCode != tc.wantStatus {
-			t.Fatalf("状态码 = %d，期望 %d", resp.StatusCode, tc.wantStatus)
+			t.Fatalf("%s: 状态码 = %d，期望 %d", tc.name, resp.StatusCode, tc.wantStatus)
+		}
+		if tc.wantStatus != 200 {
+			if len(respBody) != 0 || bytes.Contains(respBody, []byte(secret)) || !resp.Close {
+				t.Fatalf("%s: 错误响应不合法：status=%d body=%q close=%v", tc.name, resp.StatusCode, respBody, resp.Close)
+			}
 		}
 	}
 	if upstreamHits.Load() != 1 {
 		t.Fatalf("被拒绝的请求不应发往上游，命中数 = %d", upstreamHits.Load())
+	}
+
+	// Truncated header (EOF before \r\n\r\n) returns 400 with empty body and Connection: close.
+	truncConn, err := net.DialTimeout("tcp4", env.proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer truncConn.Close()
+	writeAllTest(t, truncConn, []byte("GET / HTTP/1.1\r\nHost: plain.example.test\r\n"))
+	if err := truncConn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	truncResp, truncBody := readHTTPResponseRaw(t, bufio.NewReader(truncConn), "GET")
+	if truncResp.StatusCode != 400 || len(truncBody) != 0 || bytes.Contains(truncBody, []byte(secret)) || !truncResp.Close {
+		t.Fatalf("截断请求头应返回 400：status=%d body=%q close=%v", truncResp.StatusCode, truncBody, truncResp.Close)
 	}
 
 	huge := strings.Repeat("a", 70*1024)
@@ -172,9 +207,13 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("超大请求未返回错误响应：%v", err)
 		}
+		body, rerr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
-			t.Fatalf("超大请求状态码 = %d，期望 431", resp.StatusCode)
+		if rerr != nil {
+			t.Fatalf("读取超大请求错误响应正文失败：%v", rerr)
+		}
+		if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge || len(body) != 0 || bytes.Contains(body, []byte(secret)) || !resp.Close {
+			t.Fatalf("超大请求响应错误：status=%d body=%q close=%v", resp.StatusCode, body, resp.Close)
 		}
 	}
 	checkHuge(dialProxyPlain(t, env.proxyAddr), "GET / HTTP/1.1\r\nHost: plain.example.test\r\nX-Huge: "+huge+"\r\nConnection: close\r\n\r\n")
@@ -189,6 +228,95 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 	checkHuge(c1, "GET /"+huge+" HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n")
 	if upstreamHits.Load() != 1 {
 		t.Fatalf("超大请求不应发往上游，命中数 = %d", upstreamHits.Load())
+	}
+}
+
+func TestLocalH1EdgeCasesDuplicateCLOptionsHTTP10AndPipelining(t *testing.T) {
+	secret, dummy := "edge-h1-secret", mustDummy(t)
+	var mu sync.Mutex
+	type rec struct {
+		method, uri, token, body string
+		cl                       int64
+	}
+	var recs []rec
+	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		recs = append(recs, rec{r.Method, r.RequestURI, r.Header.Get("X-Token"), string(b), r.ContentLength})
+		mu.Unlock()
+		_, _ = io.WriteString(w, "resp:"+r.RequestURI+":"+secret)
+	}), vault.Credential{Name: "edge", Secret: secret, Dummy: dummy, Hosts: []string{"edge.example.test"}, ApplyToHTTP: true, CleanResponse: true})
+
+	// 1. Identical duplicate Content-Length is deduplicated cleanly without smuggling.
+	dupBody := "b=" + dummy
+	resp, respBody := sendPlainReq(t, env.proxyAddr, "POST", fmt.Sprintf(
+		"POST /dupcl HTTP/1.1\r\nHost: edge.example.test\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(dupBody), len(dupBody), dupBody))
+	if resp.StatusCode != 200 || string(respBody) != "resp:/dupcl:"+dummy {
+		t.Fatalf("相同重复 CL 响应错误：%d %q", resp.StatusCode, respBody)
+	}
+
+	// 2. OPTIONS * succeeds and forwards '*' request target with replaced header.
+	optCap, optReqs := startRawCaptureUpstream(t)
+	optSrv, _ := newProxyForTest(t, newTestPKI(t), mustSnapshot(t, 1, vault.Credential{
+		Name: "opt", Secret: secret, Dummy: dummy, Hosts: []string{"edge.example.test"}, ApplyToHTTP: true,
+	}), nil)
+	resp, respBody = sendPlainReq(t, startProxyFront(t, optSrv, optCap.addr), "OPTIONS",
+		"OPTIONS * HTTP/1.1\r\nHost: edge.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != 200 || string(respBody) != "ok" {
+		t.Fatalf("OPTIONS * 响应错误：%d %q", resp.StatusCode, respBody)
+	}
+	allOpt := optReqs()
+	if len(allOpt) != 1 || !strings.HasPrefix(allOpt[0], "OPTIONS * HTTP/1.1\r\n") ||
+		!strings.Contains(allOpt[0], "X-Token: "+secret+"\r\n") || strings.Contains(allOpt[0], dummy) {
+		t.Fatalf("OPTIONS * 上游报文不符：%q", allOpt)
+	}
+
+	// 3. Pipelined requests (br.Buffered() > 0) handled in order on same connection.
+	pipeConn := dialProxyPlain(t, env.proxyAddr)
+	_ = pipeConn.SetDeadline(time.Now().Add(5 * time.Second))
+	writeAllTest(t, pipeConn, []byte(
+		"GET /pipe1 HTTP/1.1\r\nHost: edge.example.test\r\nX-Token: "+dummy+"\r\n\r\n"+
+			"GET /pipe2 HTTP/1.1\r\nHost: edge.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n"))
+	br := bufio.NewReader(pipeConn)
+	r1, b1 := readHTTPResponseRaw(t, br, "GET")
+	r2, b2 := readHTTPResponseRaw(t, br, "GET")
+	if r1.StatusCode != 200 || string(b1) != "resp:/pipe1:"+dummy || r2.StatusCode != 200 || string(b2) != "resp:/pipe2:"+dummy {
+		t.Fatalf("流水线请求响应错误：r1=%d %q r2=%d %q", r1.StatusCode, b1, r2.StatusCode, b2)
+	}
+
+	mu.Lock()
+	if len(recs) != 3 ||
+		recs[0].body != "b="+secret || recs[0].cl != int64(len("b="+secret)) ||
+		recs[1].uri != "/pipe1" || recs[1].token != secret ||
+		recs[2].uri != "/pipe2" || recs[2].token != secret {
+		mu.Unlock()
+		t.Fatalf("上游记录不符：%+v", recs)
+	}
+	mu.Unlock()
+
+	// 4. HTTP/1.0 over plaintext falls through to rawForward; HTTP/1.0 over HTTPS MITM is rejected with 400.
+	echo, received := startEchoUpstream(t)
+	plainSrv, _ := newProxyForTest(t, newTestPKI(t), mustSnapshot(t, 1, vault.Credential{
+		Name: "h10", Secret: secret, Dummy: dummy, Hosts: []string{"h10.example.test"}, ApplyToHTTP: true,
+	}), nil)
+	h10Raw := "GET / HTTP/1.0\r\nHost: h10.example.test\r\nX-Token: " + dummy + "\r\n\r\n"
+	c := dialProxyPlain(t, startProxyFront(t, plainSrv, echo.addr))
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	writeAllTest(t, c, []byte(h10Raw))
+	got := make([]byte, len(h10Raw))
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != h10Raw || string(received()) != h10Raw {
+		t.Fatalf("明文 HTTP/1.0 应原样转发：got=%q err=%v", got, err)
+	}
+
+	var tlsHits atomic.Int32
+	tlsEnv := newTLSProxyEnv(t, []string{"h10.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tlsHits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}), vault.Credential{Name: "h10tls", Secret: secret, Dummy: dummy, Hosts: []string{"h10.example.test"}})
+	tlsResp, tlsBody := sendTLSReq(t, tlsEnv.proxyAddr, "h10.example.test", tlsEnv.roots, "GET", h10Raw)
+	if tlsResp.StatusCode != 400 || len(tlsBody) != 0 || !tlsResp.Close || tlsHits.Load() != 0 {
+		t.Fatalf("HTTPS 下 HTTP/1.0 应返回 400：status=%d body=%q close=%v hits=%d", tlsResp.StatusCode, tlsBody, tlsResp.Close, tlsHits.Load())
 	}
 }
 
@@ -209,13 +337,21 @@ func TestLocalHTTPSHostAndH2AuthorityMustMatchSNI(t *testing.T) {
 	}
 
 	client := newProxyHTTPClient(t, env.proxyAddr, "a.example.test", env.roots, true)
-	req, _ := http.NewRequest("GET", "https://b.example.test/", nil)
-	if resp, err := client.Do(req); err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != 400 {
-			t.Fatalf("HTTP/2 :authority 与 SNI 不一致应返回 400：%d", resp.StatusCode)
-		}
+	req, err := http.NewRequest("GET", "https://b.example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP/2 :authority 与 SNI 不一致请求意外失败（应明确返回 400）：%v", err)
+	}
+	body, rerr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if rerr != nil {
+		t.Fatalf("读取 HTTP/2 400 响应体失败：%v", rerr)
+	}
+	if resp.ProtoMajor != 2 || resp.StatusCode != 400 || len(body) != 0 || bytes.Contains(body, []byte(secret)) {
+		t.Fatalf("HTTP/2 :authority 与 SNI 不一致应返回空正文 400：proto=%d status=%d body=%q", resp.ProtoMajor, resp.StatusCode, body)
 	}
 	if upstreamHits.Load() != 0 {
 		t.Fatal("Host/:authority 与 SNI 不一致的请求不应发往上游")
@@ -272,8 +408,8 @@ func TestLocalUnsupportedUpstreamEncodingReturns502(t *testing.T) {
 				resp, body = sendTLSReq(t, env.proxyAddr, "br.example.test", env.roots, "GET",
 					"GET / HTTP/1.1\r\nHost: br.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
 			}
-			if resp.StatusCode != 502 || bytes.Contains(body, []byte(secret)) || hits.Load() != 1 {
-				t.Fatalf("不支持的上游编码应返回 502：status=%d body=%q hits=%d", resp.StatusCode, body, hits.Load())
+			if resp.StatusCode != 502 || len(body) != 0 || bytes.Contains(body, []byte(secret)) || hits.Load() != 1 || (!h2 && !resp.Close) {
+				t.Fatalf("不支持的上游编码应返回空正文 502：status=%d body=%q hits=%d close=%v", resp.StatusCode, body, hits.Load(), resp.Close)
 			}
 		})
 	}
@@ -305,20 +441,66 @@ func TestLocalCompressedResponseCleaning(t *testing.T) {
 
 func TestLocalUpstreamTLSVerificationFailure(t *testing.T) {
 	trusted, rogue := newTestPKI(t), newTestPKI(t)
-	secret, dummy := "verify-secret", mustDummy(t)
-	var hits atomic.Int32
-	upstream := startTLSHTTPUpstream(t, rogue, []string{"verify.example.test"}, []string{"http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		_, _ = io.WriteString(w, secret)
-	}))
-	srv, proxyRoots := newProxyForTest(t, trusted, mustSnapshot(t, 1, vault.Credential{
-		Name: "verify", Secret: secret, Dummy: dummy, Hosts: []string{"verify.example.test"},
-	}), nil)
-	proxyAddr := startProxyFront(t, srv, upstream.addr)
+	now := time.Now()
+	expiredDER, expiredKey, err := signECDSACert(&x509.Certificate{
+		Subject:               pkix.Name{CommonName: "verify.example.test"},
+		DNSNames:              []string{"verify.example.test"},
+		NotBefore:             now.Add(-48 * time.Hour),
+		NotAfter:              now.Add(-time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}, trusted.caCert, trusted.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredCert := tls.Certificate{Certificate: [][]byte{expiredDER}, PrivateKey: expiredKey}
 
-	resp, body := sendTLSReq(t, proxyAddr, "verify.example.test", proxyRoots, "GET",
-		"GET / HTTP/1.1\r\nHost: verify.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
-	if resp.StatusCode != 502 || bytes.Contains(body, []byte(secret)) || hits.Load() != 0 {
-		t.Fatalf("上游证书校验失败应返回 502：status=%d body=%q hits=%d", resp.StatusCode, body, hits.Load())
+	cases := []struct {
+		name   string
+		tlsCfg *tls.Config
+	}{
+		{
+			name:   "untrusted CA",
+			tlsCfg: &tls.Config{Certificates: []tls.Certificate{rogue.leaf(t, "verify.example.test")}, NextProtos: []string{"http/1.1"}},
+		},
+		{
+			name:   "hostname mismatch",
+			tlsCfg: &tls.Config{Certificates: []tls.Certificate{trusted.leaf(t, "wrong.example.test")}, NextProtos: []string{"http/1.1"}},
+		},
+		{
+			name:   "expired certificate",
+			tlsCfg: &tls.Config{Certificates: []tls.Certificate{expiredCert}, NextProtos: []string{"http/1.1"}},
+		},
+		{
+			name: "TLS 1.1 downgrade",
+			tlsCfg: &tls.Config{
+				Certificates: []tls.Certificate{trusted.leaf(t, "verify.example.test")},
+				MinVersion:   tls.VersionTLS10,
+				MaxVersion:   tls.VersionTLS11,
+				NextProtos:   []string{"http/1.1"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			secret, dummy := "verify-secret", mustDummy(t)
+			var hits atomic.Int32
+			upstream := startHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				_, _ = io.WriteString(w, secret)
+			}), tc.tlsCfg)
+			srv, proxyRoots := newProxyForTest(t, trusted, mustSnapshot(t, 1, vault.Credential{
+				Name: "verify", Secret: secret, Dummy: dummy, Hosts: []string{"verify.example.test"},
+			}), nil)
+			proxyAddr := startProxyFront(t, srv, upstream.addr)
+
+			resp, body := sendTLSReq(t, proxyAddr, "verify.example.test", proxyRoots, "GET",
+				"GET / HTTP/1.1\r\nHost: verify.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
+			if resp.StatusCode != 502 || len(body) != 0 || bytes.Contains(body, []byte(secret)) || !resp.Close || hits.Load() != 0 {
+				t.Fatalf("%s 应返回空正文 502：status=%d body=%q close=%v hits=%d", tc.name, resp.StatusCode, body, resp.Close, hits.Load())
+			}
+		})
 	}
 }

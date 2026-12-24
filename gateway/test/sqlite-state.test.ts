@@ -5,8 +5,7 @@ import { Message, type Lock, type QueueEntry, type StateAdapter } from "chat";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { openDb, type Db } from "../src/db/index.ts";
 import { SqliteStateAdapter, createSqliteState } from "../src/state/sqlite-state.ts";
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+import { sleep, waitFor } from "./helpers.ts";
 
 let dir: string;
 let db: Db;
@@ -23,6 +22,23 @@ afterEach(() => {
 
 type Op = (s: StateAdapter) => Promise<unknown>;
 
+function makeQueueEntry(n: number, expiresAt = Date.now() + 90_000): QueueEntry {
+  return {
+    enqueuedAt: 1_700_000_000_000 + n,
+    expiresAt,
+    message: new Message({
+      id: `m${n}`,
+      threadId: "console:main",
+      text: `text ${n}`,
+      formatted: { type: "root", children: [] },
+      raw: null,
+      author: { userId: "operator", userName: "operator", fullName: "控制台", isBot: false, isMe: false },
+      metadata: { dateSent: new Date(1_700_000_000_000 + n), edited: false },
+      attachments: [],
+    }),
+  };
+}
+
 async function compare(steps: (Op | { sleep: number })[]): Promise<{ memory: unknown[]; sqlite: unknown[] }> {
   const memory = createMemoryState();
   const sqlite = createSqliteState(db);
@@ -34,18 +50,30 @@ async function compare(steps: (Op | { sleep: number })[]): Promise<{ memory: unk
       await sleep(step.sleep);
       continue;
     }
-    results.memory.push(normalize(await step(memory)));
-    results.sqlite.push(normalize(await step(sqlite)));
+    const memVal = await step(memory);
+    const sqlVal = await step(sqlite);
+    if (isLock(memVal) && isLock(sqlVal)) {
+      expect(Math.abs(memVal.expiresAt - sqlVal.expiresAt)).toBeLessThan(500);
+    }
+    results.memory.push(normalize(memVal));
+    results.sqlite.push(normalize(sqlVal));
   }
   await memory.disconnect();
   await sqlite.disconnect();
   return results;
 }
 
+function isLock(v: unknown): v is Lock {
+  return Boolean(v && typeof v === "object" && "token" in v && "expiresAt" in v && "threadId" in v);
+}
+
 function normalize(v: unknown): unknown {
-  if (v && typeof v === "object" && "token" in v && "expiresAt" in v && "threadId" in v) {
-    const lock = v as Lock;
-    return { lock: lock.threadId, ttlLeft: Math.round((lock.expiresAt - Date.now()) / 1000) };
+  if (isLock(v)) {
+    return {
+      lock: v.threadId,
+      hasToken: typeof v.token === "string" && v.token.length > 0,
+      hasFutureExpiry: v.expiresAt > Date.now(),
+    };
   }
   return JSON.parse(JSON.stringify(v ?? null));
 }
@@ -86,11 +114,11 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
       (s) => s.releaseLock(get("a", s)),
       async (s) => keep("b", s, await s.acquireLock("k", 5000)),
       (s) => s.forceReleaseLock("k"),
-      async (s) => keep("c", s, await s.acquireLock("k", 40)),
-      { sleep: 80 },
+      async (s) => keep("c", s, await s.acquireLock("k", 120)),
+      { sleep: 180 },
       (s) => s.extendLock(get("c", s), 5000),
-      async (s) => keep("d", s, await s.acquireLock("k", 40)),
-      { sleep: 80 },
+      async (s) => keep("d", s, await s.acquireLock("k", 120)),
+      { sleep: 180 },
       async (s) => keep("e", s, await s.acquireLock("k", 5000)),
       (s) => s.extendLock(get("d", s), 5000),
       (s) => s.acquireLock("chat:callback:abc", 10_000),
@@ -98,22 +126,22 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
     ]);
     expect(r.sqlite).toEqual(r.memory);
     expect(r.memory).toEqual([
-      { lock: "k", ttlLeft: 5 },
+      { lock: "k", hasToken: true, hasFutureExpiry: true },
       null,
       false,
       true,
       null,
       null,
       null,
-      { lock: "k", ttlLeft: 5 },
+      { lock: "k", hasToken: true, hasFutureExpiry: true },
       null,
-      { lock: "k", ttlLeft: 0 },
+      { lock: "k", hasToken: true, hasFutureExpiry: true },
       false,
-      { lock: "k", ttlLeft: 0 },
-      { lock: "k", ttlLeft: 5 },
+      { lock: "k", hasToken: true, hasFutureExpiry: true },
+      { lock: "k", hasToken: true, hasFutureExpiry: true },
       false,
-      { lock: "chat:callback:abc", ttlLeft: 10 },
-      { lock: "other", ttlLeft: 5 },
+      { lock: "chat:callback:abc", hasToken: true, hasFutureExpiry: true },
+      { lock: "other", hasToken: true, hasFutureExpiry: true },
     ]);
   });
 
@@ -126,15 +154,15 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
       (s) => s.get("obj"),
       (s) => s.set("n", "replaced"),
       (s) => s.get("n"),
-      (s) => s.set("short", true, 40),
+      (s) => s.set("short", true, 120),
       (s) => s.get("short"),
-      { sleep: 80 },
+      { sleep: 180 },
       (s) => s.get("short"),
-      (s) => s.setIfNotExists("dedupe:console:1", true, 40),
-      (s) => s.setIfNotExists("dedupe:console:1", true, 40),
+      (s) => s.setIfNotExists("dedupe:console:1", true, 120),
+      (s) => s.setIfNotExists("dedupe:console:1", true, 120),
       (s) => s.get("dedupe:console:1"),
-      { sleep: 80 },
-      (s) => s.setIfNotExists("dedupe:console:1", "again", 40),
+      { sleep: 180 },
+      (s) => s.setIfNotExists("dedupe:console:1", "again", 120),
       (s) => s.get("dedupe:console:1"),
       (s) => s.setIfNotExists("forever", 1),
       (s) => s.set("zero", 5, 0),
@@ -161,18 +189,18 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
       (s) => s.appendToList("l", 4, { maxLength: 3 }),
       (s) => s.appendToList("l", { five: 5 }, { maxLength: 3 }),
       (s) => s.getList("l"),
-      (s) => s.appendToList("t", "a", { ttlMs: 400 }),
-      { sleep: 250 },
-      (s) => s.appendToList("t", "b", { ttlMs: 400 }),
-      { sleep: 250 },
+      (s) => s.appendToList("t", "a", { ttlMs: 320 }),
+      { sleep: 180 },
+      (s) => s.appendToList("t", "b", { ttlMs: 320 }),
+      { sleep: 180 },
       (s) => s.getList("t"),
-      { sleep: 250 },
+      { sleep: 200 },
       (s) => s.getList("t"),
-      (s) => s.appendToList("t", "c", { ttlMs: 400 }),
+      (s) => s.appendToList("t", "c", { ttlMs: 320 }),
       (s) => s.getList("t"),
-      (s) => s.appendToList("p", "x", { ttlMs: 40 }),
+      (s) => s.appendToList("p", "x", { ttlMs: 120 }),
       (s) => s.appendToList("p", "y"),
-      { sleep: 80 },
+      { sleep: 180 },
       (s) => s.getList("p"),
       (s) => s.appendToList("nolimit", 1, { maxLength: 0 }),
       (s) => s.appendToList("nolimit", 2, { maxLength: 0 }),
@@ -207,21 +235,7 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
   });
 
   test("queues: FIFO, maxSize drops the oldest, depth", async () => {
-    const entry = (n: number): QueueEntry => ({
-      enqueuedAt: 1_700_000_000_000 + n,
-      expiresAt: Date.now() + 90_000,
-      message: new Message({
-        id: `m${n}`,
-        threadId: "console:main",
-        text: `text ${n}`,
-        formatted: { type: "root", children: [] },
-        raw: null,
-        author: { userId: "operator", userName: "operator", fullName: "控制台", isBot: false, isMe: false },
-        metadata: { dateSent: new Date(1_700_000_000_000 + n), edited: false },
-        attachments: [],
-      }),
-    });
-    const entries = [1, 2, 3, 4].map(entry);
+    const entries = [1, 2, 3, 4].map((n) => makeQueueEntry(n));
     const r = await compare([
       (s) => s.dequeue("q"),
       (s) => s.queueDepth("q"),
@@ -244,9 +258,10 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
     expect(ids).toEqual([null, 0, 1, 2, 3, 3, 3, "m2", 2, "m3", "m4", null, 0, 0, 0]);
   });
 
-  test("every method fails before connect()", async () => {
-    const memory = createMemoryState();
+  test("every method fails before connect() and after disconnect()", async () => {
     const sqlite = createSqliteState(db);
+    const sampleLock: Lock = { threadId: "t", token: "tok", expiresAt: Date.now() + 1000 };
+    const sampleEntry = makeQueueEntry(1);
     const calls: Op[] = [
       (s) => s.get("k"),
       (s) => s.set("k", 1),
@@ -255,20 +270,31 @@ describe("SqliteStateAdapter matches MemoryStateAdapter", () => {
       (s) => s.appendToList("k", 1),
       (s) => s.getList("k"),
       (s) => s.subscribe("t"),
+      (s) => s.unsubscribe("t"),
       (s) => s.isSubscribed("t"),
       (s) => s.acquireLock("t", 1),
+      (s) => s.extendLock(sampleLock, 1),
+      (s) => s.releaseLock(sampleLock),
+      (s) => s.forceReleaseLock("t"),
+      (s) => s.enqueue("t", sampleEntry, 5),
+      (s) => s.dequeue("t"),
       (s) => s.queueDepth("t"),
     ];
     for (const call of calls) {
-      await expect(call(memory)).rejects.toThrow(/not connected/);
+      await expect(call(sqlite)).rejects.toThrow(/not connected/);
+    }
+    await sqlite.connect();
+    await sqlite.disconnect();
+    for (const call of calls) {
       await expect(call(sqlite)).rejects.toThrow(/not connected/);
     }
   });
 });
 
-describe("SqliteStateAdapter persistence and maintenance", () => {
-  test("data survives disconnect and a new adapter on the same database", async () => {
+describe("SqliteStateAdapter persistence, purge, and edge cases", () => {
+  test("connect() is idempotent and data survives disconnect and reopen", async () => {
     const a = createSqliteState(db);
+    await a.connect();
     await a.connect();
     await a.subscribe("telegram:1");
     await a.set("telegram:polling:x", { offset: 42 });
@@ -285,24 +311,51 @@ describe("SqliteStateAdapter persistence and maintenance", () => {
     await b.disconnect();
   });
 
-  test("purgeExpired deletes expired rows of every table and keeps the rest", async () => {
+  test("purgeExpired(now) deletes expired rows deterministically without sleeps and keeps the rest", async () => {
     const s = createSqliteState(db) as SqliteStateAdapter;
     await s.connect();
-    await s.set("old", 1, 10);
+    const base = Date.now();
+    await s.set("old", 1, 500);
     await s.set("keep", 2);
-    await s.appendToList("oldlist", 1, { ttlMs: 10 });
+    await s.appendToList("oldlist", 1, { ttlMs: 500 });
     await s.appendToList("keeplist", 1, { ttlMs: 60_000 });
-    await s.acquireLock("oldlock", 10);
-    await s.enqueue("q", { enqueuedAt: Date.now(), expiresAt: Date.now() + 10, message: {} as Message }, 5);
-    await s.enqueue("q", { enqueuedAt: Date.now(), expiresAt: Date.now() + 60_000, message: {} as Message }, 5);
-    await sleep(30);
-    expect(s.purgeExpired()).toEqual({ kv: 1, lists: 1, locks: 1, queues: 1 });
+    await s.acquireLock("oldlock", 500);
+    await s.enqueue("q", makeQueueEntry(1, base + 500), 5);
+    await s.enqueue("q", makeQueueEntry(2, base + 60_000), 5);
+
+    expect(s.purgeExpired(base + 1000)).toEqual({ kv: 1, lists: 1, locks: 1, queues: 1 });
     const count = (table: string) => db.$client.prepare(`select count(*) from ${table}`).pluck().get();
     expect(count("sdk_kv")).toBe(1);
     expect(count("sdk_lists")).toBe(1);
     expect(count("sdk_locks")).toBe(0);
     expect(count("sdk_queues")).toBe(1);
     expect(await s.get("keep")).toBe(2);
+    await s.disconnect();
+  });
+
+  test("background purgeTimer deletes expired entries and stops on disconnect", async () => {
+    const s = createSqliteState(db, 40);
+    await s.connect();
+    await s.set("ephemeral", "v", 20);
+    const countKv = () => db.$client.prepare("select count(*) from sdk_kv").pluck().get() as number;
+    await waitFor("background purgeTimer clears expired kv", () => (countKv() === 0 ? true : undefined), 2000);
+    await s.disconnect();
+
+    // Insert an already-expired row directly; since timer is cleared on disconnect, it remains untouched.
+    db.$client.prepare("INSERT INTO sdk_kv (key, value, expires_at) VALUES (?, ?, ?)").run("after_stop", "1", Date.now() - 1000);
+    await sleep(100);
+    expect(countKv()).toBe(1);
+  });
+
+  test("extendLock rejects and deletes a lock whose expires_at <= now", async () => {
+    const s = createSqliteState(db);
+    await s.connect();
+    const lock = await s.acquireLock("exact-expiry", 60_000);
+    expect(lock).not.toBeNull();
+    // Force expires_at to current timestamp (<= now when extendLock runs)
+    db.$client.prepare("UPDATE sdk_locks SET expires_at = ? WHERE thread_id = ?").run(Date.now(), "exact-expiry");
+    expect(await s.extendLock(lock!, 60_000)).toBe(false);
+    expect(db.$client.prepare("SELECT COUNT(*) FROM sdk_locks WHERE thread_id = ?").pluck().get("exact-expiry")).toBe(0);
     await s.disconnect();
   });
 
@@ -314,10 +367,17 @@ describe("SqliteStateAdapter persistence and maintenance", () => {
     await s.disconnect();
   });
 
-  test("values that are not JSON are rejected", async () => {
+  test("non-JSON values are rejected across set, setIfNotExists, and appendToList", async () => {
     const s = createSqliteState(db);
     await s.connect();
     await expect(s.set("u", undefined)).rejects.toThrow(/cannot be stored as JSON/);
+    await expect(s.set("fn", () => {})).rejects.toThrow(/cannot be stored as JSON/);
+    await expect(s.setIfNotExists("sym", Symbol("s"))).rejects.toThrow(/cannot be stored as JSON/);
+    await expect(s.appendToList("l", undefined)).rejects.toThrow(/cannot be stored as JSON/);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    await expect(s.set("circ", circular)).rejects.toThrow();
+    await expect(s.set("big", BigInt(1))).rejects.toThrow();
     await s.disconnect();
   });
 });

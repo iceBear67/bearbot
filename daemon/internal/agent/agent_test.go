@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -151,37 +152,59 @@ func TestExitedProcessNotMarkedExpectedOnStopOrRollback(t *testing.T) {
 		t.Fatalf("unexpected exit not recorded: lastExit=%v crashes=%v", st.Deliver.LastExit, st.Crashes)
 	}
 
-	ap2 := startShellAgentProc(t, s, e, 2, "exit 1", true)
-	ap2.readyAt = time.Now()
-	s.mu.Lock()
-	s.cur = ap2
-	s.wire = wire.Running
-	s.mu.Unlock()
+	exitedProc := startShellAgentProc(t, s, e, 2, "exit 1", true)
+	rollbackExercised := false
+	for attempt := range 64 {
+		ap2 := &agentProc{
+			s: s, gen: 2 + attempt, p: exitedProc.p, rpc: exitedProc.rpc,
+			stderr: proc.NewRing(10), readyCh: make(chan struct{}), activity: make(chan struct{}, 1),
+			readyAt: time.Now(),
+		}
+		s.mu.Lock()
+		s.cur = ap2
+		s.wire = wire.Running
+		s.st.Crashes = nil
+		s.mu.Unlock()
 
-	rb := &rollbackCmd{reply: make(chan opResult, 1)}
-	doneMon := make(chan struct{})
-	go func() {
-		defer close(doneMon)
+		rb := &rollbackCmd{reply: make(chan opResult, 1)}
+		doneMon := make(chan struct{})
+		senderReady := make(chan struct{})
+		sent := make(chan bool, 1)
+		go func() {
+			close(senderReady)
+			select {
+			case s.rollbackCh <- rb:
+				sent <- true
+			case <-doneMon:
+				sent <- false
+			}
+		}()
+		<-senderReady
+		runtime.Gosched()
+
 		step, err := s.monitor(context.Background())
+		close(doneMon)
 		if err != nil {
-			t.Errorf("monitor err = %v", err)
-			return
+			t.Fatalf("monitor err = %v", err)
 		}
 		if _, ok := step.(startStep); !ok {
-			t.Errorf("monitor step = %T, want startStep", step)
+			t.Fatalf("monitor step = %T, want startStep", step)
 		}
-	}()
-	select {
-	case s.rollbackCh <- rb:
-		res := <-rb.reply
-		if res.err == nil {
-			t.Fatal("rollback succeeded on exited process, want error")
+		if ap2.expected.Load() {
+			t.Fatal("ap2.expected was set to true")
 		}
-	case <-doneMon:
+		if <-sent {
+			res := <-rb.reply
+			var se *StateError
+			if !errors.As(res.err, &se) {
+				t.Fatalf("rollback reply err = %v, want *StateError", res.err)
+			}
+			rollbackExercised = true
+			break
+		}
 	}
-	<-doneMon
-	if ap2.expected.Load() {
-		t.Fatal("ap2.expected was set to true")
+	if !rollbackExercised {
+		t.Fatal("monitor did not exercise the rollback-on-exited-process branch within 64 attempts")
 	}
 }
 
@@ -305,5 +328,32 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 	}
 	if _, err := s.ClassifierTurnEnd(gen2, "turn-new"); err != nil {
 		t.Fatalf("gen2 ClassifierTurnEnd = %v", err)
+	}
+}
+
+func TestRequireGenStates(t *testing.T) {
+	_, s := newTestSupervisor(t, false, false)
+	for _, st := range []wire.AgentState{wire.Stopped, wire.Incident, wire.Maintenance, wire.Repairing, wire.Resuming} {
+		s.mu.Lock()
+		s.wire = st
+		s.cur = &agentProc{gen: 7}
+		s.mu.Unlock()
+		if _, err := s.RequireGen("test", AgentStates...); err == nil {
+			t.Fatalf("RequireGen allowed state %s", st)
+		} else {
+			var se *StateError
+			if !errors.As(err, &se) || se.State != st {
+				t.Fatalf("RequireGen(%s) err = %v, want *StateError", st, err)
+			}
+		}
+	}
+	for _, st := range AgentStates {
+		s.mu.Lock()
+		s.wire = st
+		s.cur = &agentProc{gen: 9}
+		s.mu.Unlock()
+		if gen, err := s.RequireGen("test", AgentStates...); err != nil || gen != 9 {
+			t.Fatalf("RequireGen(%s) = %d, %v; want 9, nil", st, gen, err)
+		}
 	}
 }

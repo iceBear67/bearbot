@@ -465,3 +465,39 @@ func TestHugeFileAtEnd(t *testing.T) {
 		t.Fatalf("detail = %.600s\nbefore = %s", res.Detail, res.Record.BeforeSummary)
 	}
 }
+
+func TestPendingErrorPaths(t *testing.T) {
+	t.Run("corrupted current.json", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.WriteFile(f.rec.recordPath(), []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.rec.Pending(); err == nil || !strings.Contains(err.Error(), "无法解析") {
+			t.Fatalf("corrupt current.json Pending = %v", err)
+		}
+	})
+
+	t.Run("missing current.content", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeClassifier(t, original)
+		f.start(t)
+		if err := os.Remove(f.rec.contentPath()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.rec.Pending(); err == nil || !strings.Contains(err.Error(), "缺少 CLASSIFIER.md 的内容") {
+			t.Fatalf("missing current.content Pending = %v", err)
+		}
+	})
+
+	t.Run("size mismatch between current.content and current.json", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeClassifier(t, original)
+		f.start(t)
+		if err := os.WriteFile(f.rec.contentPath(), []byte("shorter"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.rec.Pending(); err == nil || !strings.Contains(err.Error(), "内容长度为") {
+			t.Fatalf("size mismatch Pending = %v", err)
+		}
+	})
+}

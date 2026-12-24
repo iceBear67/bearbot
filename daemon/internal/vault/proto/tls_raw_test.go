@@ -124,10 +124,15 @@ func TestLocalLargeClientHelloServerDispatch(t *testing.T) {
 
 	raw := buildClientHelloRecords("large.example.test", []string{"http/1.1"}, 17000)
 	conn := dialProxyPlain(t, proxyAddr)
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	writeAllTest(t, conn, raw)
-	time.Sleep(150 * time.Millisecond)
-	if len(received()) != 0 || ca.leafCacheLen() == 0 {
-		t.Fatalf("匹配凭据的大 ClientHello 应终止 TLS：received=%d leaf=%d", len(received()), ca.leafCacheLen())
+	waitFor(t, func() bool { return ca.leafCacheLen() > 0 })
+	var serverRec [1]byte
+	if _, err := io.ReadFull(conn, serverRec[:]); err != nil || serverRec[0] != tlsRecordTypeHandshake {
+		t.Fatalf("匹配凭据的大 ClientHello 应返回 TLS ServerHello：byte=0x%02x err=%v", serverRec[0], err)
+	}
+	if len(received()) != 0 {
+		t.Fatalf("匹配凭据的大 ClientHello 不应转发到上游：received=%d", len(received()))
 	}
 	_ = conn.Close()
 
@@ -161,13 +166,16 @@ func TestLocalMalformedAndTimeoutClientHelloRawForwarding(t *testing.T) {
 	conn2 := dialProxyPlain(t, proxyAddr)
 	_ = conn2.SetDeadline(time.Now().Add(3 * time.Second))
 	writeAllTest(t, conn2, []byte{0x16})
-	time.Sleep(250 * time.Millisecond)
+	// Once ProbeTimeout elapses, rawForward forwards 0x16 to echo upstream which echoes it back.
+	firstEcho := make([]byte, 1)
+	if _, err := io.ReadFull(conn2, firstEcho); err != nil || firstEcho[0] != 0x16 {
+		t.Fatalf("超时后首字节未原样转发回显：%x err=%v", firstEcho, err)
+	}
 	rest := []byte{0x03, 0x03, 0x00, 0x02, 0xde, 0xad}
 	writeAllTest(t, conn2, rest)
-	want := append([]byte{0x16}, rest...)
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(conn2, got); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("超时后原样转发不一致：%x err=%v", got, err)
+	gotRest := make([]byte, len(rest))
+	if _, err := io.ReadFull(conn2, gotRest); err != nil || !bytes.Equal(gotRest, rest) {
+		t.Fatalf("超时后剩余字节原样转发不一致：%x err=%v", gotRest, err)
 	}
 }
 
@@ -180,13 +188,54 @@ func TestLocalUnterminatedHTTPRequestLineRawForwarding(t *testing.T) {
 		conn := dialProxyPlain(t, proxyAddr)
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 		writeAllTest(t, conn, []byte(prefix))
-		time.Sleep(250 * time.Millisecond)
-		writeAllTest(t, conn, []byte("EXTRA-RAW-DATA"))
-		want := prefix + "EXTRA-RAW-DATA"
-		got := make([]byte, len(want))
-		if _, err := io.ReadFull(conn, got); err != nil || string(got) != want {
-			t.Fatalf("未换行前缀 %q 原样转发失败：%q err=%v", prefix, got, err)
+		echoedPrefix := make([]byte, len(prefix))
+		if _, err := io.ReadFull(conn, echoedPrefix); err != nil || string(echoedPrefix) != prefix {
+			t.Fatalf("未换行前缀 %q 超时后未原样回显：%q err=%v", prefix, echoedPrefix, err)
 		}
+		writeAllTest(t, conn, []byte("EXTRA-RAW-DATA"))
+		gotExtra := make([]byte, len("EXTRA-RAW-DATA"))
+		if _, err := io.ReadFull(conn, gotExtra); err != nil || string(gotExtra) != "EXTRA-RAW-DATA" {
+			t.Fatalf("未换行前缀 %q 后续数据原样转发失败：%q err=%v", prefix, gotExtra, err)
+		}
+	}
+}
+
+func TestLocalPlaintextH2CPrefaceRawForwarding(t *testing.T) {
+	echo, received := startEchoUpstream(t)
+	srv, _ := newProxyForTest(t, newTestPKI(t), mustSnapshot(t, 1, vault.Credential{
+		Name: "h2c", Secret: "h2c-secret", Dummy: mustDummy(t), ApplyToHTTP: true,
+	}), nil)
+	proxyAddr := startProxyFront(t, srv, echo.addr)
+
+	preface := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+	conn := dialProxyPlain(t, proxyAddr)
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	writeAllTest(t, conn, preface)
+	back := make([]byte, len(preface))
+	if _, err := io.ReadFull(conn, back); err != nil || !bytes.Equal(back, preface) {
+		t.Fatalf("明文 h2c 前导未原样转发：%q err=%v", back, err)
+	}
+	_ = conn.Close()
+	waitFor(t, func() bool { return bytes.Equal(received(), preface) })
+}
+
+func TestLocalUnexpected101SwitchingProtocolsReturns502(t *testing.T) {
+	secret, dummy := "unsolicited-101-secret", mustDummy(t)
+	up := startTCPUpstream(t, func(conn net.Conn) {
+		br := bufio.NewReader(conn)
+		_, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Leak: "+secret+"\r\n\r\n")
+	})
+	srv, _ := newProxyForTest(t, newTestPKI(t), mustSnapshot(t, 1, vault.Credential{
+		Name: "u101", Secret: secret, Dummy: dummy, Hosts: []string{"u101.example.test"}, ApplyToHTTP: true, CleanResponse: true,
+	}), nil)
+	resp, body := sendPlainReq(t, startProxyFront(t, srv, up.addr), "GET",
+		"GET / HTTP/1.1\r\nHost: u101.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
+	if resp.StatusCode != http.StatusBadGateway || len(body) != 0 || bytes.Contains(body, []byte(secret)) || !resp.Close {
+		t.Fatalf("非升级请求收到 101 应返回 502：status=%d body=%q close=%v", resp.StatusCode, body, resp.Close)
 	}
 }
 

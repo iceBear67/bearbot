@@ -112,39 +112,102 @@ func TestStoreFilePermissionChecks(t *testing.T) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wal := path + "-wal"
-	if err := os.WriteFile(wal, []byte("not a wal"), 0o644); err != nil {
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		companion := path + suffix
+		if err := os.WriteFile(companion, []byte("companion"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(companion, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatalf("OpenStore accepted %s with mode 0644", suffix)
+		}
+		if err := os.Remove(companion); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(filepath.Dir(path), "target"+suffix)
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, companion); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatalf("OpenStore accepted symlinked %s", suffix)
+		}
+		if err := os.Remove(companion); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+
+		orphanPath := testDBPath(t, "orphan"+suffix+".db")
+		if err := os.WriteFile(orphanPath+suffix, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(orphanPath, StoreOptions{SkipOwnerCheck: true}); err == nil {
+			t.Fatalf("OpenStore accepted orphan %s without database", suffix)
+		}
+	}
+
+	// Verify hardenSQLiteFiles hardens -journal to 0600 and rejects symlinked -journal.
+	journal := path + "-journal"
+	if err := os.WriteFile(journal, []byte("j"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(wal, 0o644); err != nil {
+	if err := os.Chmod(journal, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true}); err == nil {
-		t.Fatal("OpenStore accepted -wal with mode 0644")
+	if err := hardenSQLiteFiles(path, true); err != nil {
+		t.Fatalf("hardenSQLiteFiles with -journal: %v", err)
 	}
-	if err := os.Remove(wal); err != nil {
+	if info, err := os.Lstat(journal); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("-journal mode after harden = %v, %v", info, err)
+	}
+	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
-	shm := path + "-shm"
-	if err := os.WriteFile(shm, nil, 0o600); err != nil {
+	jTarget := filepath.Join(filepath.Dir(path), "j-target")
+	if err := os.WriteFile(jTarget, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(shm, 0o644); err != nil {
+	if err := os.Symlink(jTarget, journal); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true}); err == nil {
-		t.Fatal("OpenStore accepted -shm with mode 0644")
+	if err := hardenSQLiteFiles(path, true); err == nil {
+		t.Fatal("hardenSQLiteFiles followed symlinked -journal")
 	}
-	if err := os.Remove(shm); err != nil {
+	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
 
-	orphanPath := testDBPath(t, "orphan.db")
-	if err := os.WriteFile(orphanPath+"-wal", nil, 0o600); err != nil {
+	dirPath := testDBPath(t, "dir.db")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenStore(orphanPath, StoreOptions{SkipOwnerCheck: true}); err == nil {
-		t.Fatal("OpenStore accepted orphan -wal without database")
+	if _, err := OpenStore(dirPath, StoreOptions{SkipOwnerCheck: true}); err == nil {
+		t.Fatal("OpenStore accepted directory as DB")
+	}
+
+	fifoPath := testDBPath(t, "fifo.db")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(fifoPath, StoreOptions{SkipOwnerCheck: true}); err == nil {
+		t.Fatal("OpenStore accepted FIFO as DB")
+	}
+	fifoJournal := path + "-journal"
+	if err := syscall.Mkfifo(fifoJournal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true}); err == nil {
+		t.Fatal("OpenStore accepted FIFO as -journal")
+	}
+	if err := os.Remove(fifoJournal); err != nil {
+		t.Fatal(err)
 	}
 
 	linkPath := testDBPath(t, "link.db")
@@ -265,9 +328,10 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 		t.Fatalf("rotated alpha = %+v", alpha)
 	}
 
-	v, err = store.Remove("beta")
+	// Give beta non-empty hosts before removal so ON DELETE CASCADE is actually exercised.
+	v, err = store.UpdateFieldsWithOptions("beta", ptr([]string{"beta.example.com", "sub.beta.example.com"}), nil, nil, nil, nil, now4)
 	if err != nil {
-		t.Fatalf("Remove beta: %v", err)
+		t.Fatalf("Update beta hosts: %v", err)
 	}
 	if v != 5 {
 		t.Fatalf("version = %d, want 5", v)
@@ -276,8 +340,22 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM credential_hosts WHERE credential = 'beta'`).Scan(&hostRows); err != nil {
 		t.Fatal(err)
 	}
+	if hostRows != 2 {
+		t.Fatalf("beta host rows before remove = %d, want 2", hostRows)
+	}
+
+	v, err = store.Remove("beta")
+	if err != nil {
+		t.Fatalf("Remove beta: %v", err)
+	}
+	if v != 6 {
+		t.Fatalf("version = %d, want 6", v)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM credential_hosts WHERE credential = 'beta'`).Scan(&hostRows); err != nil {
+		t.Fatal(err)
+	}
 	if hostRows != 0 {
-		t.Fatalf("beta host rows after remove = %d", hostRows)
+		t.Fatalf("beta host rows after remove = %d, want 0 (ON DELETE CASCADE)", hostRows)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -291,7 +369,7 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Version() != 5 || len(snap.Credentials()) != 1 {
+	if snap.Version() != 6 || len(snap.Credentials()) != 1 {
 		t.Fatalf("reopened snapshot = version %d, %d creds", snap.Version(), len(snap.Credentials()))
 	}
 	alpha, ok = snap.Lookup("alpha")
@@ -308,8 +386,8 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Remove alpha: %v", err)
 	}
-	if v != 6 {
-		t.Fatalf("version = %d, want 6", v)
+	if v != 7 {
+		t.Fatalf("version = %d, want 7", v)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -323,8 +401,88 @@ func TestStoreCRUDAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Version() != 6 || len(snap.Credentials()) != 0 {
+	if snap.Version() != 7 || len(snap.Credentials()) != 0 {
 		t.Fatalf("final snapshot = version %d, %d creds", snap.Version(), len(snap.Credentials()))
+	}
+}
+
+func TestStoreCleanResponsePersistenceAndPostCloseErrors(t *testing.T) {
+	path := testDBPath(t, "vault-clean.db")
+	store, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0).UTC()
+	if v, err := store.AddWithOptions("clean", "sec", []string{"api.example.com"}, nil, nil, false, true, now); err != nil || v != 1 {
+		t.Fatalf("Add clean=true: %d, %v", v, err)
+	}
+	snap, err := store.LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := snap.Lookup("clean"); !ok || !c.CleanResponse {
+		t.Fatalf("clean cred = %+v, ok=%v", c, ok)
+	}
+	// nil cleanResponse preserves true.
+	if _, err := store.UpdateFieldsWithOptions("clean", ptr([]string{"b.example.com"}), nil, nil, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.LoadSnapshot()
+	if c, _ := snap.Lookup("clean"); !c.CleanResponse {
+		t.Fatalf("nil cleanResponse did not preserve true: %+v", c)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Verify post-Close errors on all operations.
+	if _, err := store.LoadSnapshot(); err == nil {
+		t.Fatal("LoadSnapshot after Close succeeded")
+	}
+	if _, err := store.Version(); err == nil {
+		t.Fatal("Version after Close succeeded")
+	}
+	if _, err := store.AddWithOptions("x", "s", nil, nil, nil, false, false, now); err == nil {
+		t.Fatal("AddWithOptions after Close succeeded")
+	}
+	if _, err := store.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(false), now); err == nil {
+		t.Fatal("UpdateFieldsWithOptions after Close succeeded")
+	}
+	if _, err := store.Rotate("clean", "s2", now); err == nil {
+		t.Fatal("Rotate after Close succeeded")
+	}
+	if _, err := store.Remove("clean"); err == nil {
+		t.Fatal("Remove after Close succeeded")
+	}
+
+	store, err = OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	snap, err = store.LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := snap.Lookup("clean"); !ok || !c.CleanResponse {
+		t.Fatalf("reopened clean=true cred = %+v, ok=%v", c, ok)
+	}
+	if _, err := store.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(false), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(path, StoreOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	snap, err = store.LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := snap.Lookup("clean"); !ok || c.CleanResponse {
+		t.Fatalf("reopened clean=false cred = %+v, ok=%v", c, ok)
 	}
 }
 
@@ -352,16 +510,21 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 		hosts, paths, places []string
 		desc                 string
 	}{
-		{"base", "other", nil, nil, nil, "duplicate name"},
-		{"badhost", "s", []string{"bad host"}, nil, nil, "bad host"},
-		{"badpath", "s", nil, []string{"api"}, nil, "bad path"},
-		{"badplace", "s", nil, nil, []string{"cookie"}, "bad placement"},
+		{"base", "secret-dup", nil, nil, nil, "duplicate name"},
+		{"badhost", "secret-badhost", []string{"bad host"}, nil, nil, "bad host"},
+		{"badpath", "secret-badpath", nil, []string{"api"}, nil, "bad path"},
+		{"badplace", "secret-badplace", nil, nil, []string{"cookie"}, "bad placement"},
 		{"hdrnl", "line1\nline2", nil, nil, nil, "newline secret with empty placements"},
 		{"hdrnl2", "line1\rline2", nil, nil, []string{"header:X-Test"}, "CR secret with header placement"},
 		{"hdrnul", "a\x00b", nil, nil, []string{"header:*"}, "NUL secret with header:*"},
+		{"bearernl", "line1\nline2", nil, nil, []string{"authorization:bearer"}, "LF secret with authorization:bearer"},
+		{"bearercr", "line1\rline2", nil, nil, []string{"authorization:bearer"}, "CR secret with authorization:bearer"},
+		{"bearernul", "a\x00b", nil, nil, []string{"authorization:bearer"}, "NUL secret with authorization:bearer"},
 	} {
 		if _, err := store.AddWithOptions(tc.name, tc.secret, tc.hosts, tc.paths, tc.places, false, false, now); err == nil {
 			t.Fatalf("%s accepted", tc.desc)
+		} else if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+			t.Fatalf("%s error leaked secret: %v", tc.desc, err)
 		}
 		checkVersion(1)
 	}
@@ -372,6 +535,10 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 	}
 	if _, err := store.UpdateFieldsWithOptions("nl", nil, nil, ptr([]string{"header:X-Test"}), nil, nil, now); err == nil {
 		t.Fatal("Update allowed header placement with newline secret")
+	}
+	checkVersion(2)
+	if _, err := store.UpdateFieldsWithOptions("nl", nil, nil, ptr([]string{"authorization:bearer"}), nil, nil, now); err == nil {
+		t.Fatal("Update allowed authorization:bearer placement with newline secret")
 	}
 	checkVersion(2)
 	if _, err := store.UpdateFieldsWithOptions("nl", nil, nil, ptr([]string(nil)), nil, nil, now); err == nil {
@@ -403,6 +570,16 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 		t.Fatal("Rotate with newline secret allowed for header placement")
 	}
 	checkVersion(5)
+	v, err = store.AddWithOptions("bearer", "safe-bearer", nil, nil, []string{"authorization:bearer"}, false, false, now)
+	if err != nil || v != 6 {
+		t.Fatalf("Add bearer = %d, %v", v, err)
+	}
+	for _, bad := range []string{"bad\nsecret", "bad\rsecret", "bad\x00secret"} {
+		if _, err := store.Rotate("bearer", bad, now); err == nil {
+			t.Fatalf("Rotate with %q allowed for authorization:bearer", bad)
+		}
+		checkVersion(6)
+	}
 	snap, _ = store.LoadSnapshot()
 	hdr, _ := snap.Lookup("hdr")
 	if hdr.Secret != "safe" {
@@ -418,7 +595,7 @@ func TestStoreValidationFailuresDoNotBumpVersion(t *testing.T) {
 	if _, err := store.Remove("missing"); err == nil {
 		t.Fatal("Remove missing credential succeeded")
 	}
-	checkVersion(5)
+	checkVersion(6)
 }
 
 func TestStoreEmptyAndLongSecrets(t *testing.T) {

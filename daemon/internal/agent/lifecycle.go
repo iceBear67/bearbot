@@ -188,7 +188,7 @@ func (s *Supervisor) runResume(ctx context.Context, extra ...chan opResult) (ste
 }
 
 func (s *Supervisor) runStart(ctx context.Context, n startStep) (step, error) {
-	err := s.startAgent(ctx, n.probation)
+	err := s.startAgent(ctx, n.probation, nil)
 	s.replyStart(n.replies, err)
 	if err == nil {
 		return monitorStep{}, nil

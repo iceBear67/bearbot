@@ -104,7 +104,7 @@ vault 只对主机条件匹配至少一个凭据的连接终止 TLS。其他 HTT
 
 ### 5.1 数据库结构
 
-凭据保存在 SQLite 数据库 `/bearbot/config/vault.db`，属主 root，权限 0600，所在目录 `/bearbot/config` 保持 root 0700。只有 daemon 打开数据库。daemon 启动时对已存在的数据库及其伴随文件校验属主和权限；文件不存在时以 `O_CREATE|O_EXCL|O_NOFOLLOW` 和 `0600` 预创建并初始化表结构。由于 `runDaemon` 使用 `umask(0002)`，打开数据库与初始化之后对 `.db`、`-wal`、`-shm` 显式执行属主与 `0600` 权限修正。打开后校验表结构、每条记录的占位令牌唯一、域名后缀和路径前缀合法，校验失败时 daemon 退出。真实凭据在磁盘上只保存在这个 root 拥有的文件中。
+凭据保存在 SQLite 数据库 `/bearbot/config/vault.db`，属主 root，权限 0600，所在目录 `/bearbot/config` 保持 root 0700。只有 daemon 打开数据库。daemon 启动时对已存在的数据库及其伴随文件校验属主和权限；文件不存在时以 `O_CREATE|O_EXCL|O_NOFOLLOW` 和 `0600` 预创建并初始化表结构。由于 `runDaemon` 使用 `umask(0002)`，打开数据库与初始化之后对 `.db`、`-journal`、`-wal`、`-shm` 显式执行属主与 `0600` 权限修正。打开后校验表结构、每条记录的占位令牌唯一、域名后缀和路径前缀合法，校验失败时 daemon 退出。真实凭据在磁盘上只保存在这个 root 拥有的文件中。
 
 数据库驱动使用 `modernc.org/sqlite`，每个连接启用外键并设置 `busy_timeout`。表结构：
 
@@ -337,7 +337,7 @@ block_udp_ports = [443]
 upstream_proxy = ""            # 可选：所有上游连接的 HTTP 代理，http://[用户:密码@]主机[:端口]；为空直接连接
 ```
 
-配置校验要求端口在 1 到 65535 之间、列表内不重复、`intercept_tcp_ports` 不包含代理监听端口 `15001`；`upstream_proxy` 为空或者是 `http://[用户:密码@]主机[:端口]` 形式的 HTTP 代理地址，端口为 1 到 65535，不允许路径、查询或片段，校验错误不回显其中的密码。`enabled = false` 时不强制要求 `bearbot-vault` 用户或 `CAP_NET_ADMIN`；如果当前以 root 身份启动且存在上次异常退出残留的 `/usr/local/share/ca-certificates/bearbot-vault.crt` 或 `/run/bearbot/vault-ca/ca-bundle.pem`，自动删除并执行 `update-ca-certificates --fresh`，具有 `CAP_NET_ADMIN` 时同步删除残留的 `inet bearbot_vault` 表。`enabled = true` 时 daemon 检查 `bearbot-vault` 用户存在且与 `bearbot` 组互不包含、进程具备 `CAP_NET_ADMIN`、已存在的 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 及其 `-wal`、`-shm` 文件属主与权限为 root 0600，启动 vault 并安装 nftables 表；任一步失败时 daemon 退出，不启动 agent。
+配置校验要求端口在 1 到 65535 之间、列表内不重复、`intercept_tcp_ports` 不包含代理监听端口 `15001`；`upstream_proxy` 为空或者是 `http://[用户:密码@]主机[:端口]` 形式的 HTTP 代理地址，端口为 1 到 65535，不允许路径、查询或片段，校验错误不回显其中的密码。`enabled = false` 时不强制要求 `bearbot-vault` 用户或 `CAP_NET_ADMIN`；如果当前以 root 身份启动且存在上次异常退出残留的 `/usr/local/share/ca-certificates/bearbot-vault.crt` 或 `/run/bearbot/vault-ca/ca-bundle.pem`，自动删除并执行 `update-ca-certificates --fresh`，具有 `CAP_NET_ADMIN` 时同步删除残留的 `inet bearbot_vault` 表。`enabled = true` 时 daemon 检查 `bearbot-vault` 用户存在且与 `bearbot` 组互不包含、进程具备 `CAP_NET_ADMIN`、已存在的 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 及其 `-journal`、`-wal`、`-shm` 文件属主与权限为 root 0600，启动 vault 并安装 nftables 表；任一步失败时 daemon 退出，不启动 agent。
 
 ### 8.2 启动顺序
 

@@ -111,6 +111,9 @@ func TestNewSnapshotValidation(t *testing.T) {
 		testCredential(t, "badplacement", "s", nil, nil, []string{"cookie"}, false),
 		testCredential(t, "nlheader", "line1\nline2", nil, nil, nil, false),
 		testCredential(t, "nlheader2", "line1\rline2", nil, nil, []string{"header:X-Test"}, false),
+		testCredential(t, "nlbearer", "line1\nline2", nil, nil, []string{"authorization:bearer"}, false),
+		testCredential(t, "crbearer", "line1\rline2", nil, nil, []string{"authorization:bearer"}, false),
+		testCredential(t, "nulbearer", "line1\x00line2", nil, nil, []string{"authorization:bearer"}, false),
 		testCredential(t, "", "s", nil, nil, nil, false),
 	}
 	invalidCases[0].Dummy = "bbv1_invalid"
@@ -820,5 +823,141 @@ func TestSnapshotCopyOfScheme(t *testing.T) {
 	}
 	if got := candidateNames(mustMatcher(t, snap, "example.com", SchemeHTTPS).Candidates("/")); !reflect.DeepEqual(got, []string{"a"}) {
 		t.Fatalf("candidates = %v", got)
+	}
+}
+
+func TestCleanResponseFalseBehavior(t *testing.T) {
+	noClean := testCredential(t, "noclean", "secret-noclean", []string{"example.com"}, nil, nil, false)
+	noClean.CleanResponse = false
+	yesClean := testCredential(t, "yesclean", "secret-yesclean", []string{"clean.example.com"}, nil, nil, false)
+	yesClean.CleanResponse = true
+	snap := mustSnapshot(t, 1, noClean, yesClean)
+
+	// NewSnapshot must not build cleanForms for CleanResponse=false.
+	if cc := snap.byName["noclean"]; cc == nil || cc.info.CleanResponse || len(cc.cleanForms) != 0 {
+		t.Fatalf("noclean compiled credential unexpectedly has cleanForms: %+v", cc)
+	}
+	if cc := snap.byName["yesclean"]; cc == nil || !cc.info.CleanResponse || len(cc.cleanForms) == 0 {
+		t.Fatalf("yesclean compiled credential missing cleanForms: %+v", cc)
+	}
+
+	mNo := mustMatcher(t, snap, "example.com", SchemeHTTPS)
+	if mNo.HasCleanCandidates() {
+		t.Fatal("HasCleanCandidates true when only CleanResponse=false candidates match")
+	}
+	mMixed := mustMatcher(t, snap, "clean.example.com", SchemeHTTPS)
+	if !mMixed.HasCleanCandidates() {
+		t.Fatal("HasCleanCandidates false when a CleanResponse=true candidate matches")
+	}
+
+	// ReplaceBytes with CleanResponse=false still records credential name for audit, but HasCleanable=false and CleanBytes is a no-op.
+	candNo := candidateByName(t, mNo.Candidates("/"), "noclean")
+	replaced := mNo.NewReplacedSet()
+	out, err := mNo.ReplaceBytes([]byte("tok="+noClean.Dummy), []ReplacePair{candNo.HeaderPair()}, replaced)
+	if err != nil || string(out) != "tok="+noClean.Secret {
+		t.Fatalf("ReplaceBytes = %q, %v", out, err)
+	}
+	if replaced.Empty() || !reflect.DeepEqual(replaced.Names(), []string{"noclean"}) {
+		t.Fatalf("replaced audit names = %v empty=%v", replaced.Names(), replaced.Empty())
+	}
+	if replaced.HasCleanable() || replaced.MaxCleanLen() != 0 {
+		t.Fatalf("HasCleanable=%v MaxCleanLen=%d for CleanResponse=false", replaced.HasCleanable(), replaced.MaxCleanLen())
+	}
+	cleaned, err := CleanBytes([]byte("echo "+noClean.Secret), replaced)
+	if err != nil || string(cleaned) != "echo "+noClean.Secret {
+		t.Fatalf("CleanBytes modified response for CleanResponse=false: %q, %v", cleaned, err)
+	}
+
+	// RecordPotentialPairs ignores CleanResponse=false and records CleanResponse=true.
+	potNo := mNo.NewReplacedSet()
+	if err := potNo.RecordPotentialPairs([]ReplacePair{candNo.HeaderPair()}); err != nil {
+		t.Fatalf("RecordPotentialPairs(noclean): %v", err)
+	}
+	if !potNo.Empty() || potNo.HasCleanable() || potNo.MaxCleanLen() != 0 {
+		t.Fatalf("potential recorded CleanResponse=false: names=%v cleanable=%v", potNo.Names(), potNo.HasCleanable())
+	}
+
+	candYes := candidateByName(t, mMixed.Candidates("/"), "yesclean")
+	potMixed := mMixed.NewReplacedSet()
+	if err := potMixed.RecordPotentialPairs([]ReplacePair{candNo.HeaderPair(), candYes.HeaderPair()}); err != nil {
+		t.Fatalf("RecordPotentialPairs(mixed): %v", err)
+	}
+	if !potMixed.HasCleanable() || !reflect.DeepEqual(potMixed.Names(), []string{"yesclean"}) || potMixed.MaxCleanLen() == 0 {
+		t.Fatalf("potential mixed = names:%v cleanable:%v maxLen:%d", potMixed.Names(), potMixed.HasCleanable(), potMixed.MaxCleanLen())
+	}
+
+	// Cleaner errors and cross-snapshot absorb errors.
+	if _, err := NewCleanerWithPotential(nil, replaced, nil); err == nil {
+		t.Fatal("NewCleanerWithPotential accepted nil writer")
+	}
+	otherSnap := mustSnapshot(t, 2, yesClean)
+	if err := replaced.absorb(otherSnap.NewReplacedSet()); err == nil {
+		t.Fatal("absorb accepted ReplacedSet from another snapshot")
+	}
+}
+
+func TestReplaceBasicAuthorizationEdgeCasesAndCleanResponseFalse(t *testing.T) {
+	noClean1 := testCredential(t, "nc1", "nc-secret-1", nil, nil, []string{"authorization:basic"}, false)
+	noClean1.CleanResponse = false
+	noClean2 := testCredential(t, "nc2", "nc-secret-2", nil, nil, []string{"authorization:basic"}, false)
+	noClean2.CleanResponse = false
+	clean1 := testCredential(t, "cl1", "cl-secret-1", nil, nil, []string{"authorization:basic"}, false)
+	clean1.CleanResponse = true
+	snap := mustSnapshot(t, 1, noClean1, noClean2, clean1)
+	matcher := mustMatcher(t, snap, "example.com", SchemeHTTPS)
+
+	// Unpadded base64 and ':' in password.
+	rawUnpadded := base64.RawStdEncoding.EncodeToString([]byte("alice:" + clean1.Dummy + ":part2:part3"))
+	set := matcher.NewReplacedSet()
+	out, changed, err := matcher.ReplaceBasicAuthorization("Basic "+rawUnpadded, "/", set)
+	if err != nil || !changed {
+		t.Fatalf("unpadded basic with colon in password: %q %v %v", out, changed, err)
+	}
+	dec, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(out, "Basic "))
+	if err != nil || string(dec) != "alice:cl-secret-1:part2:part3" {
+		t.Fatalf("decoded = %q, err=%v", dec, err)
+	}
+	if !set.HasCleanable() {
+		t.Fatal("clean1 basic should be cleanable")
+	}
+
+	// Single CleanResponse=false credential.
+	set = matcher.NewReplacedSet()
+	ncPayload := base64.StdEncoding.EncodeToString([]byte("bob:" + noClean1.Dummy))
+	out, changed, err = matcher.ReplaceBasicAuthorization("Basic "+ncPayload, "/", set)
+	if err != nil || !changed {
+		t.Fatalf("single CleanResponse=false basic: %q %v %v", out, changed, err)
+	}
+	sentNC := strings.TrimPrefix(out, "Basic ")
+	if !reflect.DeepEqual(set.Names(), []string{"nc1"}) || set.HasCleanable() {
+		t.Fatalf("single CleanResponse=false set: names=%v cleanable=%v", set.Names(), set.HasCleanable())
+	}
+	if cleaned, err := CleanBytes([]byte(sentNC+" "+noClean1.Secret), set); err != nil || string(cleaned) != sentNC+" "+noClean1.Secret {
+		t.Fatalf("CleanResponse=false basic was unexpectedly cleaned: %q, %v", cleaned, err)
+	}
+
+	// Two CleanResponse=false credentials.
+	set = matcher.NewReplacedSet()
+	twoNC := base64.StdEncoding.EncodeToString([]byte(noClean1.Dummy + ":" + noClean2.Dummy))
+	out, changed, err = matcher.ReplaceBasicAuthorization("Basic "+twoNC, "/", set)
+	if err != nil || !changed || set.HasCleanable() {
+		t.Fatalf("two CleanResponse=false basic: out=%q changed=%v cleanable=%v err=%v", out, changed, set.HasCleanable(), err)
+	}
+
+	// Mixed CleanResponse=true + CleanResponse=false credentials.
+	set = matcher.NewReplacedSet()
+	mixedPayload := base64.StdEncoding.EncodeToString([]byte(clean1.Dummy + ":" + noClean1.Dummy))
+	out, changed, err = matcher.ReplaceBasicAuthorization("Basic "+mixedPayload, "/", set)
+	if err != nil || !changed || !set.HasCleanable() {
+		t.Fatalf("mixed basic: out=%q changed=%v cleanable=%v err=%v", out, changed, set.HasCleanable(), err)
+	}
+	sentMixed := strings.TrimPrefix(out, "Basic ")
+	cleaned, err := CleanBytes([]byte("full="+sentMixed+" c1="+clean1.Secret+" nc1="+noClean1.Secret), set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "full=" + mixedPayload + " c1=" + clean1.Dummy + " nc1=" + noClean1.Secret
+	if string(cleaned) != want {
+		t.Fatalf("mixed basic clean = %q, want %q", cleaned, want)
 	}
 }

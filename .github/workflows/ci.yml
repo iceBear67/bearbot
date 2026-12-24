@@ -47,7 +47,9 @@ jobs:
       - run: node_modules/.bin/vitest run extensions
       - run: npm --prefix ui/web ci
       - run: npm --prefix ui/web run typecheck
+      - run: npm --prefix ui/web run typecheck:test
       - run: npm --prefix ui/web run build
+      - run: node_modules/.bin/vitest run ui/web/test
       - run: cd ui && go vet ./... && go test -count=1 ./...
       - run: cd daemon && go vet ./...
       - run: cd daemon && go test -count=1 -timeout 40m ./...

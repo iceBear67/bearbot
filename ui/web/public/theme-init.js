@@ -14,6 +14,6 @@
   root.style.colorScheme = dark ? "dark" : "light";
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute("content", dark ? "#111318" : "#F9F9FF");
+    meta.setAttribute("content", dark ? "#111318" : "#f9f9ff");
   }
 })();

@@ -3,6 +3,7 @@ package check
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/layout"
@@ -478,4 +480,61 @@ func TestLocationSymlinkLoopAndENOTDIR(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartTimeoutTypecheckTimeoutAndOutputLimit(t *testing.T) {
+	t.Run("Trial StartTimeout", func(t *testing.T) {
+		f := newFixture(t)
+		f.requireBearbotIM(t)
+		f.checker.Config.Agent.StartTimeout = time.Millisecond
+		tr, err := f.checker.Trial(context.Background(), t.TempDir())
+		if err != nil {
+			t.Fatalf("Trial err = %v", err)
+		}
+		if !tr.TimedOut || tr.Passed {
+			t.Fatalf("Trial with 1ms StartTimeout = %+v, want TimedOut=true Passed=false", tr)
+		}
+	})
+
+	t.Run("Typecheck timeout", func(t *testing.T) {
+		f := newFixture(t)
+		f.requireSDK(t)
+		f.writeGood(t)
+		f.checker.TypecheckTimeout = time.Millisecond
+		tc, err := f.checker.Typecheck(context.Background(), t.TempDir())
+		if err != nil {
+			t.Fatalf("Typecheck err = %v", err)
+		}
+		if tc.Passed || !strings.Contains(tc.Output, "没有结束，已终止") {
+			t.Fatalf("Typecheck timeout = %+v", tc)
+		}
+	})
+
+	t.Run("Typecheck OutputLimit truncation", func(t *testing.T) {
+		f := newFixture(t)
+		f.requireSDK(t)
+		var b strings.Builder
+		b.WriteString("export default function () {\n")
+		for i := range 350 {
+			fmt.Fprintf(&b, "  const v_%03d_%s: number = %q;\n", i, strings.Repeat("x", 40), "not-a-number")
+		}
+		b.WriteString("}\n")
+		f.ext(t, "many_errors.ts", b.String())
+
+		dir := t.TempDir()
+		tc, err := f.checker.Typecheck(context.Background(), dir)
+		if err != nil {
+			t.Fatalf("Typecheck err = %v", err)
+		}
+		if tc.Passed || !strings.Contains(tc.Output, "输出过长，完整内容见") {
+			t.Fatalf("expected truncated output, got passed=%v len=%d", tc.Passed, utf8.RuneCountInString(tc.Output))
+		}
+		rawOut, err := os.ReadFile(filepath.Join(dir, "tsc.out"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if utf8.RuneCount(rawOut) <= OutputLimit {
+			t.Fatalf("tsc.out len = %d runes, expected > %d", utf8.RuneCount(rawOut), OutputLimit)
+		}
+	})
 }

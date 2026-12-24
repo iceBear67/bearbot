@@ -201,9 +201,10 @@ func TestConnectRespectsDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	accepted := make(chan net.Conn, 4)
+	accepted := make(chan net.Conn, 16)
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -212,6 +213,18 @@ func TestConnectRespectsDeadline(t *testing.T) {
 			accepted <- c
 		}
 	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-acceptDone
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
 
 	cfg, err := config.Load(e.ConfigPath)
 	if err != nil {
@@ -243,5 +256,42 @@ func TestConnectRespectsDeadline(t *testing.T) {
 	case c := <-accepted:
 		c.Close()
 	default:
+	}
+}
+
+func TestBuildFilePlatformsQQTelegramSlack(t *testing.T) {
+	e := testenv.New(t)
+	u := e.Users(t)
+	cfg, err := config.Load(e.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Platforms.Telegram = config.Telegram{Enabled: true, BotToken: "tg-token"}
+	cfg.Platforms.QQ = config.QQ{Enabled: true, AppID: "qq-app", ClientSecret: "qq-secret", Sandbox: true, Markdown: true}
+	cfg.Platforms.Slack = config.Slack{Enabled: true, BotToken: "xoxb-1", AppToken: "xapp-1"}
+	cfg.UI.Enabled = true
+
+	got := BuildFile(e.Paths, u, cfg, false)
+	if got["uiThreadEvents"] != true {
+		t.Fatalf("uiThreadEvents = %v, want true", got["uiThreadEvents"])
+	}
+	if _, hasConsole := got["console"]; hasConsole {
+		t.Fatalf("unexpected console key: %v", got["console"])
+	}
+	platforms, ok := got["platforms"].(map[string]any)
+	if !ok || len(platforms) != 3 {
+		t.Fatalf("platforms = %#v", got["platforms"])
+	}
+	tg, _ := platforms["telegram"].(map[string]any)
+	if tg["botToken"] != "tg-token" {
+		t.Fatalf("telegram = %#v", tg)
+	}
+	qq, _ := platforms["qq"].(map[string]any)
+	if qq["appId"] != "qq-app" || qq["clientSecret"] != "qq-secret" || qq["sandbox"] != true || qq["markdown"] != true {
+		t.Fatalf("qq = %#v", qq)
+	}
+	slack, _ := platforms["slack"].(map[string]any)
+	if slack["botToken"] != "xoxb-1" || slack["appToken"] != "xapp-1" {
+		t.Fatalf("slack = %#v", slack)
 	}
 }

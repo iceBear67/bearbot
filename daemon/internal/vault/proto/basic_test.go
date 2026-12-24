@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -36,6 +41,101 @@ func TestLocalGenericCAAndLeafCertificates(t *testing.T) {
 	for _, pair := range [][2][]byte{{[]byte("bad"), keyPEM}, {certPEM, otherKey}, {otherCert, keyPEM}} {
 		if _, err := ParseCA(pair[0], pair[1]); err == nil {
 			t.Fatal("非法或不匹配的 CA PEM 应返回错误")
+		}
+	}
+
+	// Additional ParseCA negative cases: multi-cert chain, non-P256 (RSA & P-384), IsCA=false, missing KeyUsageCertSign.
+	if _, err := ParseCA(append(append([]byte{}, certPEM...), otherCert...), keyPEM); err == nil {
+		t.Fatal("包含多个证书的 CA 链应返回错误")
+	}
+	now := time.Now().UTC()
+	// RSA key CA rejected.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "rsa-ca"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	rsaDER, err := x509.CreateCertificate(rand.Reader, rsaTmpl, rsaTmpl, &rsaKey.PublicKey, rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCA(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rsaDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}),
+	); err == nil {
+		t.Fatal("RSA 私钥 CA 应返回错误")
+	}
+	// ECDSA P-384 CA rejected.
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384DER, err := x509.CreateCertificate(rand.Reader, rsaTmpl, rsaTmpl, &p384Key.PublicKey, p384Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384KeyDER, err := x509.MarshalECPrivateKey(p384Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCA(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p384DER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: p384KeyDER}),
+	); err == nil {
+		t.Fatal("P-384 私钥 CA 应返回错误")
+	}
+	// IsCA=false rejected.
+	nonCADER, nonCAKey, err := signECDSACert(&x509.Certificate{
+		Subject: pkix.Name{CommonName: "leaf-only"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: false,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonCAKeyDER, err := x509.MarshalECPrivateKey(nonCAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCA(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: nonCADER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: nonCAKeyDER}),
+	); err == nil {
+		t.Fatal("IsCA=false 证书应返回错误")
+	}
+	// IsCA=true without KeyUsageCertSign rejected.
+	noSignDER, noSignKey, err := signECDSACert(&x509.Certificate{
+		Subject: pkix.Name{CommonName: "no-certsign"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noSignKeyDER, err := x509.MarshalECPrivateKey(noSignKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseCA(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: noSignDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: noSignKeyDER}),
+	); err == nil {
+		t.Fatal("缺少 KeyUsageCertSign 的 CA 证书应返回错误")
+	}
+
+	// Nil CA and invalid SNI rejected by LeafCertificate.
+	var nilCA *CA
+	if nilCA.Certificate() != nil {
+		t.Fatal("nil CA Certificate() should be nil")
+	}
+	if _, err := nilCA.LeafCertificate("example.com"); err == nil {
+		t.Fatal("nil CA LeafCertificate should error")
+	}
+	for _, badSNI := range []string{"", "example.com:443", "bad host", "[::1]"} {
+		if _, err := ca.LeafCertificate(badSNI); err == nil {
+			t.Fatalf("LeafCertificate accepted invalid SNI %q", badSNI)
 		}
 	}
 

@@ -46,11 +46,11 @@ async function runProbe(prefix: string, extensionDirs: string[]) {
 describe("bearbot-subagent in the real pi (trial mode)", () => {
   test("loads with bearbot-im, registers tools and stays silent in trial mode", async () => {
     const result = await runProbe("bb-subagent-rpc-", [IM_EXTENSION_DIR, SUBAGENT_EXTENSION_DIR]);
-    for (const tool of ["subagent", "subagent_list", "subagent_resume", "subagent_stop"]) {
+    for (const tool of ["subagent", "subagent_list", "subagent_resume", "subagent_steer", "subagent_stop"]) {
       expect(result.tools).toContain(tool);
       expect(result.active).toContain(tool);
     }
-  });
+  }, 60_000);
 
   test("loads from an isolated /opt/bearbot container layout using /opt/bearbot/node_modules", async () => {
     const installDir = createIsolatedInstallDir(tempDir("bb-subagent-install-"), {
@@ -62,7 +62,9 @@ describe("bearbot-subagent in the real pi (trial mode)", () => {
       join(installDir, "extensions", "bearbot-im"),
       join(installDir, "extensions", "bearbot-subagent"),
     ]);
-    expect(result.tools).toContain("subagent");
-    expect(result.active).toContain("subagent");
-  });
+    for (const tool of ["subagent", "subagent_list", "subagent_resume", "subagent_steer", "subagent_stop"]) {
+      expect(result.tools).toContain(tool);
+      expect(result.active).toContain(tool);
+    }
+  }, 60_000);
 });

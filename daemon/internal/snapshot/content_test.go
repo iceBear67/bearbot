@@ -328,7 +328,7 @@ func TestSymlinksAndExecutableBit(t *testing.T) {
 
 func TestSpecialFilesAreErrors(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Fatal("这个测试需要以普通用户运行：root 可以读取权限为 0000 的文件")
+		t.Skip("这个测试需要以普通用户运行：root 可以读取权限为 0000 的文件")
 	}
 	f := newFixture(t)
 	f.init(t)

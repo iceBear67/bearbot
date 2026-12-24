@@ -12,6 +12,11 @@ let gw: InProcessGateway;
 let server: Server;
 const calls: string[] = [];
 const chats: Record<string, unknown> = {};
+const chatErrors: Record<string, { status: number; error_code: number; description: string }> = {};
+const filePayloads: Record<string, Buffer> = {
+  "photos/file_1.png": PNG,
+};
+let nextFilePath = "photos/file_1.png";
 
 beforeAll(async () => {
   server = createServer((req, res) => void handle(req, res));
@@ -59,6 +64,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   };
   if (method === "getChat") {
     const chatId = String((await body(req)).chat_id);
+    const err = chatErrors[chatId];
+    if (err !== undefined) {
+      const data = JSON.stringify({ ok: false, error_code: err.error_code, description: err.description });
+      res.writeHead(err.status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+      res.end(data);
+      return;
+    }
     const chat = chats[chatId];
     if (chat === undefined) {
       reply({ ok: false, error_code: 400, description: "Bad Request: chat not found" });
@@ -68,22 +80,35 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
   if (method === "getUserProfilePhotos") {
-    if ((await body(req)).user_id !== "123") {
+    const uid = String((await body(req)).user_id);
+    const err = chatErrors[`photo:${uid}`];
+    if (err !== undefined) {
+      const data = JSON.stringify({ ok: false, error_code: err.error_code, description: err.description });
+      res.writeHead(err.status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
+      res.end(data);
+      return;
+    }
+    if (uid !== "123" && !uid.startsWith("70")) {
       reply({ ok: true, result: { total_count: 0, photos: [] } });
       return;
     }
-    reply({ ok: true, result: { total_count: 1, photos: [[{ file_id: "small", width: 160, height: 160 }, { file_id: "big", width: 640, height: 640 }]] } });
+    reply({ ok: true, result: { total_count: 1, photos: [[{ file_id: "small", width: 160, height: 160 }, { file_id: `big-${uid}`, width: 640, height: 640 }]] } });
     return;
   }
   if (method === "getFile") {
-    reply({ ok: true, result: { file_id: "big", file_unique_id: "u", file_path: "photos/file_1.png" } });
+    reply({ ok: true, result: { file_id: "big", file_unique_id: "u", file_path: nextFilePath } });
     return;
   }
-  if (url.endsWith("/file/bot123456:offline-test-token/photos/file_1.png")) {
-    calls.push("file body");
-    res.writeHead(200, { "content-type": "image/png", "content-length": PNG.length });
-    res.end(PNG);
-    return;
+  const filePrefix = "/file/bot123456:offline-test-token/";
+  if (url.startsWith(filePrefix)) {
+    const rel = url.slice(filePrefix.length);
+    const payload = filePayloads[rel];
+    if (payload !== undefined) {
+      calls.push("file body");
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": payload.length });
+      res.end(payload);
+      return;
+    }
   }
   res.writeHead(404, { "content-type": "application/json" });
   res.end(JSON.stringify({ ok: false, error_code: 404, description: "Not Found" }));
@@ -190,4 +215,53 @@ test("console: the builtin admin has no platform lookup and no avatar", async ()
   expect(await consoleProfiles.avatar("console:operator")).toBeNull();
   await consolePlatforms.stopReceiving();
   await expect(consoleProfiles.info("telegram:1")).rejects.toThrow(/平台 telegram 没有启用/);
+});
+
+test("image format detection supports JPEG, GIF, WebP, and rejects unrecognized bytes", async () => {
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const GIF = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+  const WEBP = Buffer.concat([Buffer.from("RIFF", "latin1"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WEBP", "latin1"), Buffer.from("VP8 ", "latin1")]);
+  const GARBAGE = Buffer.from("not an image at all");
+
+  filePayloads["photos/img.jpg"] = JPEG;
+  filePayloads["photos/img.gif"] = GIF;
+  filePayloads["photos/img.webp"] = WEBP;
+  filePayloads["photos/bad.bin"] = GARBAGE;
+
+  try {
+    nextFilePath = "photos/img.jpg";
+    const jpg = await gw.profiles.avatar("telegram:701");
+    expect(jpg).toMatchObject({ identity: "telegram:701", mimeType: "image/jpeg", size: JPEG.length });
+    expect(jpg!.path).toMatch(/\.jpg$/);
+
+    nextFilePath = "photos/img.gif";
+    const gif = await gw.profiles.avatar("telegram:702");
+    expect(gif).toMatchObject({ identity: "telegram:702", mimeType: "image/gif", size: GIF.length });
+    expect(gif!.path).toMatch(/\.gif$/);
+
+    nextFilePath = "photos/img.webp";
+    const webp = await gw.profiles.avatar("telegram:703");
+    expect(webp).toMatchObject({ identity: "telegram:703", mimeType: "image/webp", size: WEBP.length });
+    expect(webp!.path).toMatch(/\.webp$/);
+
+    nextFilePath = "photos/bad.bin";
+    await expect(gw.profiles.avatar("telegram:704")).rejects.toThrow(/不是可识别的图片/);
+  } finally {
+    nextFilePath = "photos/file_1.png";
+  }
+});
+
+test("ignoreTelegramNotFound suppresses 400/403/404 and rethrows 500; qqAvatarUrl encodes components", async () => {
+  chatErrors["801"] = { status: 404, error_code: 404, description: "Not Found" };
+  chatErrors["802"] = { status: 403, error_code: 403, description: "Forbidden: bot was blocked" };
+  chatErrors["803"] = { status: 500, error_code: 500, description: "Internal Server Error" };
+  chatErrors["photo:804"] = { status: 400, error_code: 400, description: "Bad Request: user not found" };
+
+  expect(await gw.profiles.info("telegram:801")).toBeNull();
+  expect(await gw.profiles.info("telegram:802")).toBeNull();
+  await expect(gw.profiles.info("telegram:803")).rejects.toThrow();
+  expect(await gw.profiles.avatar("telegram:804")).toBeNull();
+  // Non-numeric Telegram userId skips getUserProfilePhotos and returns null
+  expect(await gw.profiles.avatar("telegram:not-a-number")).toBeNull();
+  expect(qqAvatarUrl("102/app", "id with space")).toBe("https://q.qlogo.cn/qqapp/102%2Fapp/id%20with%20space/640");
 });

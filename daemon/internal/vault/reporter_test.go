@@ -110,9 +110,11 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	clock.Set(t0)
 	audit, _, _, client := newTestAuditControl(t, clock, false)
+	var reportCalls atomic.Int32
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now: clock.Now,
 		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			reportCalls.Add(1)
 			return SendAuditReportWithGeneration(ctx, client, events, gen)
 		},
 	})
@@ -131,9 +133,14 @@ func TestAuditReporterRefreshAndTimestamp(t *testing.T) {
 
 	clock.Set(t0.Add(30 * time.Second))
 	reporter.Observe("api", host)
-	time.Sleep(30 * time.Millisecond)
 	if q := reporterQueueSlice(reporter); len(q) != 0 {
 		t.Fatalf("reporter observed too early: queue = %v", q)
+	}
+	// Observe a second host to prove the reporter loop completes another cycle without re-reporting host.
+	reporter.Observe("api", "other.example.com")
+	waitQueueDrained(t, reporter, 5*time.Second)
+	if reportCalls.Load() != 2 {
+		t.Fatalf("reportCalls = %d, want 2", reportCalls.Load())
 	}
 	if ts, _ := auditHostTimestamp(t, audit, host); ts != t0.Unix() {
 		t.Fatalf("timestamp refreshed before 60s: %d", ts)
@@ -283,10 +290,6 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 		defer reporter.mu.Unlock()
 		return reporter.inflight == nil && len(reporter.queue) == 0 && reporter.lru.Len() == 0 && reporter.generation == 1
 	})
-	time.Sleep(50 * time.Millisecond)
-	if q := reporterQueueSlice(reporter); len(q) != 0 {
-		t.Fatalf("old inflight batch requeued after Clear: %v", q)
-	}
 
 	close(release)
 	reporter.Observe("api", "new.example.com")
@@ -306,6 +309,10 @@ func TestAuditReporterClearDiscardsInflightBatch(t *testing.T) {
 		}
 		return found
 	})
+	waitQueueDrained(t, reporter, 5*time.Second)
+	if q := reporterQueueSlice(reporter); len(q) != 0 {
+		t.Fatalf("old inflight batch requeued after Clear: %v", q)
+	}
 }
 
 func TestAuditReporterRetriesWhileAuditPaused(t *testing.T) {
@@ -357,12 +364,24 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	clock := &testClock{}
 	clock.Set(time.Unix(1700000000, 0))
 	audit, auditPath, _, client := newTestAuditControl(t, clock, false)
+	reportStarted := make(chan struct{})
+	firstReturned := make(chan struct{})
+	var firstOnce sync.Once
 	reporter, err := NewAuditReporter(AuditReporterOptions{
 		Now:          clock.Now,
 		RetryInitial: 20 * time.Millisecond,
 		RetryMax:     100 * time.Millisecond,
 		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
-			return SendAuditReportWithGeneration(ctx, client, events, gen)
+			isFirst := false
+			firstOnce.Do(func() {
+				isFirst = true
+				close(reportStarted)
+			})
+			err := SendAuditReportWithGeneration(ctx, client, events, gen)
+			if isFirst {
+				close(firstReturned)
+			}
+			return err
 		},
 	})
 	if err != nil {
@@ -396,10 +415,15 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	defer release()
 
 	reporter.Observe("api", "slow.example.com")
-	waitFor(t, 5*time.Second, "report in flight", func() bool { return reporterInflight(reporter) })
-	time.Sleep(50 * time.Millisecond)
-	if !reporterInflight(reporter) {
+	select {
+	case <-reportStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("report did not start")
+	}
+	select {
+	case <-firstReturned:
 		t.Fatal("report was not blocked by the SQLite write lock")
+	default:
 	}
 
 	const concurrentObservers = 100
@@ -425,8 +449,10 @@ func TestAuditReporterObserveDoesNotBlock(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("Observe took %s while a report was blocked", elapsed)
 	}
-	if !reporterInflight(reporter) {
+	select {
+	case <-firstReturned:
 		t.Fatal("report should still be blocked before releasing the SQLite write lock")
+	default:
 	}
 
 	release()
@@ -499,4 +525,153 @@ func TestAuditReporterClearToGenerationWaitsForInflight(t *testing.T) {
 	if reported[0].gen != 3 || len(reported[0].events) != 1 || reported[0].events[0].Host != "inflight.example.com" {
 		t.Fatalf("reported after ClearToGeneration = %+v", reported)
 	}
+}
+
+func TestAuditReporterMultiBatchRequeueCapAndCloseCancel(t *testing.T) {
+	if _, err := NewAuditReporter(AuditReporterOptions{}); err == nil {
+		t.Fatal("NewAuditReporter accepted nil ReportWithGeneration")
+	}
+
+	t.Run("multi-batch respects 256 limit and ignores invalid observations", func(t *testing.T) {
+		var mu sync.Mutex
+		var batchSizes []int
+		var received []AuditEvent
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstOnce sync.Once
+		reporter, err := NewAuditReporter(AuditReporterOptions{
+			RetryInitial: 10 * time.Millisecond,
+			RetryMax:     50 * time.Millisecond,
+			ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+				firstOnce.Do(func() {
+					close(firstStarted)
+					<-releaseFirst
+				})
+				mu.Lock()
+				batchSizes = append(batchSizes, len(events))
+				received = append(received, events...)
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reporter.Close()
+
+		// Invalid credential or host must be ignored.
+		reporter.Observe("", "a.example.com")
+		reporter.Observe("bad\ncred", "a.example.com")
+		reporter.Observe("api", "bad host")
+
+		reporter.Observe("api", "batch-000.example.com")
+		<-firstStarted
+		// Enqueue 599 more events while first batch is blocked so subsequent batches hit the 256 cap.
+		for i := 1; i < 600; i++ {
+			reporter.Observe("api", fmt.Sprintf("batch-%03d.example.com", i))
+		}
+		close(releaseFirst)
+		waitQueueDrained(t, reporter, 5*time.Second)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(received) != 600 {
+			t.Fatalf("received %d events, want 600", len(received))
+		}
+		sawFullBatch := false
+		for _, sz := range batchSizes {
+			if sz > auditBatchSize {
+				t.Fatalf("batch size %d exceeded auditBatchSize %d", sz, auditBatchSize)
+			}
+			if sz == auditBatchSize {
+				sawFullBatch = true
+			}
+		}
+		if !sawFullBatch {
+			t.Fatalf("expected at least one full batch of %d, got sizes %v", auditBatchSize, batchSizes)
+		}
+	})
+
+	t.Run("requeueFailed truncates at auditQueueCapacity keeping newest", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+		reporter, err := NewAuditReporter(AuditReporterOptions{
+			RetryInitial: time.Hour,
+			RetryMax:     time.Hour,
+			ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+				if calls.Add(1) == 1 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				return errors.New("temporary failure")
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reporter.Close()
+
+		reporter.Observe("api", "oldest.example.com")
+		<-firstStarted
+		// Fill the queue to full capacity while "oldest" is in flight.
+		for i := 0; i < auditQueueCapacity; i++ {
+			reporter.Observe("api", fmt.Sprintf("fill-%04d.example.com", i))
+		}
+		close(releaseFirst)
+		waitFor(t, 5*time.Second, "failed batch requeued", func() bool {
+			return !reporterInflight(reporter)
+		})
+		q := reporterQueueSlice(reporter)
+		if len(q) != auditQueueCapacity {
+			t.Fatalf("queue len = %d, want %d", len(q), auditQueueCapacity)
+		}
+		if q[0] != "fill-0000.example.com" || q[len(q)-1] != fmt.Sprintf("fill-%04d.example.com", auditQueueCapacity-1) {
+			t.Fatalf("requeueFailed did not retain newest events: first=%q last=%q", q[0], q[len(q)-1])
+		}
+	})
+
+	t.Run("Close cancels in-flight report and is idempotent", func(t *testing.T) {
+		inFlight := make(chan struct{})
+		ctxCanceled := make(chan struct{})
+		reporter, err := NewAuditReporter(AuditReporterOptions{
+			RetryInitial: time.Hour,
+			RetryMax:     time.Hour,
+			ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+				close(inFlight)
+				<-ctx.Done()
+				close(ctxCanceled)
+				return ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reporter.Observe("api", "inflight-close.example.com")
+		<-inFlight
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- reporter.Close() }()
+		select {
+		case <-ctxCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not cancel in-flight report context")
+		}
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close hung waiting for loop")
+		}
+		// Second Close and Observe after Close are safe no-ops.
+		if err := reporter.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		reporter.Observe("api", "after-close.example.com")
+		if q := reporterQueueSlice(reporter); len(q) != 0 {
+			t.Fatalf("Observe after Close enqueued %v", q)
+		}
+	})
 }

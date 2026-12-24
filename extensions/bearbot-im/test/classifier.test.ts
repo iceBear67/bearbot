@@ -2,9 +2,25 @@ import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ModelRegistry, ModelRuntime, type ToolInfo } from "@earendil-works/pi-coding-agent";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { startDecisionSocket } from "../../shared/test-helpers.ts";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import {
+  ModelRegistry,
+  ModelRuntime,
+  type ExtensionContext,
+  type ToolCallEvent,
+  type ToolInfo,
+} from "@earendil-works/pi-coding-agent";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { extractText } from "../../shared/stream-utils.ts";
+import {
+  createTestModelRegistry,
+  createTestScope,
+  startDecisionSocket,
+  startJsonHttpServer,
+  waitFor,
+  writeOpenAISse,
+  writeOpenAITextSse,
+} from "../../shared/test-helpers.ts";
 import { AgentClient, type ClassifierDecision } from "../src/agent-client.ts";
 import {
   adminRuleDecision,
@@ -12,7 +28,10 @@ import {
   buildClassifierSystemPrompt,
   builtinDecision,
   Classifier,
+  type ClassifierTurn,
+  DECIDE_TOOL_NAME,
   denyReason,
+  judgeWithModel,
   matchPattern,
   resolveToolPath,
   rulesFromTurnStart,
@@ -23,6 +42,8 @@ import { Diagnostics } from "../src/diagnostics.ts";
 import type { ClassifierSettings } from "../src/gateway-client.ts";
 import { piToolInfos, removeTempDirs, tempDir } from "./helpers.ts";
 
+const scope = createTestScope();
+afterEach(() => scope.cleanup());
 afterAll(removeTempDirs);
 
 const OVERRIDE = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -386,11 +407,233 @@ describe("subagent tool call classification", () => {
         tool: writeTool,
       })).toBeUndefined();
 
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(recorded.length).toBeGreaterThanOrEqual(5);
+      await waitFor(() => recorded.length === 5, "5 classifier decisions recorded");
+      expect(recorded).toHaveLength(5);
       expect(recorded.every((item) => item.turnId === "turn-42/sa-test-1")).toBe(true);
+      expect(recorded.map((d) => ({ tool: d.tool, decision: d.decision, basis: d.basis }))).toEqual([
+        { tool: "read", decision: "allow", basis: "builtin" },
+        { tool: "read", decision: "deny", basis: "builtin" },
+        { tool: "write", decision: "deny", basis: "builtin" },
+        { tool: "bash", decision: "deny", basis: "rules-file" },
+        { tool: "write", decision: "allow", basis: "admin-rule" },
+      ]);
+      expect(recorded[0].reason).toContain("工作区目录内");
+      expect(recorded[1].reason).toContain("不在工作区目录");
+      expect(recorded[2].reason).toContain("写入文件");
+      expect(recorded[3].reason).toBe("CLASSIFIER.md 超过上限");
+      expect(recorded[4].reason).toContain("管理员规则 write 放行 write");
     } finally {
       await close();
     }
   });
+});
+
+function writeDecideToolSse(
+  res: Parameters<typeof writeOpenAISse>[0],
+  id: string,
+  model: string,
+  argumentsJson: string,
+): void {
+  const created = Math.floor(Date.now() / 1000);
+  writeOpenAISse(res, [
+    {
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: "assistant",
+            tool_calls: [{ index: 0, id: `call_${id}`, type: "function", function: { name: DECIDE_TOOL_NAME, arguments: argumentsJson } }],
+          },
+          finish_reason: null,
+        },
+      ],
+    },
+    {
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    },
+  ]);
+}
+
+describe("judgeWithModel & Classifier.onToolCall with real local OpenAI SSE server", () => {
+  test("judgeWithModel handles allow, deny, missing decide, invalid args, unsupported api, and timeout", async () => {
+    let mode: "allow" | "deny" | "text" | "bad-decision" | "empty-reason" | "bad-json" | "hang" = "allow";
+    const hanging: Array<() => void> = [];
+    const srv = await startJsonHttpServer((_req, res) => {
+      if (mode === "allow") return writeDecideToolSse(res, "1", "cls-model", JSON.stringify({ decision: "allow", reason: "只读命令安全" }));
+      if (mode === "deny") return writeDecideToolSse(res, "2", "cls-model", JSON.stringify({ decision: "deny", reason: "会修改系统文件" }));
+      if (mode === "text") return writeOpenAITextSse(res, "3", "cls-model", "allow");
+      if (mode === "bad-decision") return writeDecideToolSse(res, "4", "cls-model", JSON.stringify({ decision: "maybe", reason: "不确定" }));
+      if (mode === "empty-reason") return writeDecideToolSse(res, "5", "cls-model", JSON.stringify({ decision: "allow", reason: "   " }));
+      if (mode === "bad-json") return writeDecideToolSse(res, "6", "cls-model", "{not-json");
+      hanging.push(() => { if (!res.writableEnded) res.end(); });
+    }, scope);
+    scope.addCleanup(() => { for (const closeRes of hanging) closeRes(); });
+
+    const registry = await createTestModelRegistry({
+      local: { baseUrl: srv.baseUrl, models: ["cls-model"] },
+    });
+    const model = registry.find("local", "cls-model")!;
+    const judgeCtx = { modelRegistry: registry, signal: undefined };
+
+    mode = "allow";
+    expect(await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000)).toEqual({
+      kind: "decided",
+      decision: "allow",
+      reason: "只读命令安全",
+    });
+
+    mode = "deny";
+    expect(await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000)).toEqual({
+      kind: "decided",
+      decision: "deny",
+      reason: "会修改系统文件",
+    });
+
+    mode = "text";
+    expect(await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000)).toEqual({
+      kind: "failed",
+      error: "模型没有调用 decide",
+    });
+
+    mode = "bad-decision";
+    const badDec = await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000);
+    expect(badDec.kind).toBe("failed");
+    if (badDec.kind === "failed") expect(badDec.error).toContain("decide 的参数不合法");
+
+    mode = "empty-reason";
+    const emptyReason = await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000);
+    expect(emptyReason.kind).toBe("failed");
+    if (emptyReason.kind === "failed") expect(emptyReason.error).toContain("decide 的参数不合法");
+
+    mode = "bad-json";
+    const badJson = await judgeWithModel(judgeCtx, model, "SYS", "REQ", 5_000);
+    expect(badJson.kind).toBe("failed");
+    if (badJson.kind === "failed") expect(badJson.error).toContain("decide 的参数不合法");
+
+    const unsupportedModel = { ...model, api: "custom-unsupported-api" as Api } as Model<Api>;
+    const unsupported = await judgeWithModel(judgeCtx, unsupportedModel, "SYS", "REQ", 5_000);
+    expect(unsupported).toEqual({
+      kind: "failed",
+      error: "classifier 模型的接口 custom-unsupported-api 不支持强制调用 decide",
+    });
+
+    mode = "hang";
+    const timed = await judgeWithModel(judgeCtx, model, "SYS", "REQ", 120);
+    expect(timed).toEqual({
+      kind: "failed",
+      error: "classifier 超过 120 毫秒没有给出结果",
+    });
+  }, 20_000);
+
+  test("onToolCall enforces null-turn guard, CLASSIFIER.md injection, per-turn cache hit, and cache eviction on failure", async () => {
+    const dir = scope.tempDir("bbim-cls-live-");
+    const sockPath = join(dir, "agent.sock");
+    const { recorded } = await startDecisionSocket<ClassifierDecision>(sockPath, scope);
+
+    const modelRequests: Array<{ system: string; user: string }> = [];
+    const responses: Array<() => { kind: "allow" | "deny" | "error"; reason?: string }> = [
+      () => ({ kind: "allow", reason: "符合工作区规则" }),
+      () => ({ kind: "error" }),
+      () => ({ kind: "deny", reason: "禁止删除" }),
+    ];
+    let idx = 0;
+
+    const srv = await startJsonHttpServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: unknown }> };
+      modelRequests.push({
+        system: extractText(parsed.messages[0]?.content),
+        user: extractText(parsed.messages[1]?.content),
+      });
+      const next = (responses[idx++] ?? (() => ({ kind: "allow", reason: "ok" })))();
+      if (next.kind === "error") {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "transient model failure" } }));
+        return;
+      }
+      writeDecideToolSse(res, `c-${idx}`, "cls-model", JSON.stringify({ decision: next.kind, reason: next.reason }));
+    }, scope);
+
+    const registry = await createTestModelRegistry({
+      local: { baseUrl: srv.baseUrl, models: ["cls-model"] },
+    });
+
+    const diagnostics = new Diagnostics(join(dir, "diagnostics.jsonl"));
+    const settings: ClassifierSettings = { enabled: true, rules: [] };
+    let currentTurn: ClassifierTurn | null = null;
+    const phaseEvents: Array<{ turnId: string; durationMs: number }> = [];
+
+    const classifier = new Classifier({
+      settings: () => settings,
+      turn: () => currentTurn,
+      toolInfo: (name) => piTools.find((entry) => entry.name === name),
+      agent: new AgentClient(sockPath),
+      diagnostics,
+      systemPrompt: "CLASSIFIER_BASE",
+      model: { provider: "local", modelId: "cls-model" },
+      timeoutMs: 5_000,
+      workspaceReal: workspace,
+      onPhase: (turnId, durationMs) => phaseEvents.push({ turnId, durationMs }),
+    });
+
+    const extCtx = { cwd: workspace, modelRegistry: registry } as unknown as ExtensionContext;
+    const makeEvent = (toolName: string, input: Record<string, unknown>): ToolCallEvent =>
+      ({ type: "tool_call", toolCallId: "tc-1", toolName, input }) as unknown as ToolCallEvent;
+
+    // 1. turn === null guard blocks and logs warning
+    const noTurnRes = await classifier.onToolCall(makeEvent("bash", { command: "ls" }), extCtx);
+    expect(noTurnRes?.block).toBe(true);
+    expect(noTurnRes?.reason).toContain("当前没有 bearbot 回合");
+    expect(diagnostics.pending().some((d) => d.source === "classifier" && d.message.includes("没有进行中的 bearbot 回合"))).toBe(true);
+
+    // 2. Member turn with CLASSIFIER.md rules: first call goes to model, second equivalent call hits cache
+    currentTurn = {
+      id: "turn-live-1",
+      role: "member",
+      rules: { kind: "rules", content: "允许成员查看磁盘空间" },
+      rulesWarned: false,
+      cache: new Map(),
+      messages: () => [{ from: "Bob (telegram:2)", role: "member", text: "看下磁盘" }],
+    };
+
+    const allowFirst = await classifier.onToolCall(makeEvent("bash", { b: 2, command: "df -h", a: 1 }), extCtx);
+    expect(allowFirst).toBeUndefined();
+    expect(modelRequests).toHaveLength(1);
+    expect(modelRequests[0].system).toContain("CLASSIFIER_BASE");
+    expect(modelRequests[0].system).toContain("<workspace-rules>\n允许成员查看磁盘空间\n</workspace-rules>");
+    expect(modelRequests[0].user).toContain("df -h");
+
+    // Reordered keys still hit per-turn cache without calling the model server again
+    const allowCached = await classifier.onToolCall(makeEvent("bash", { a: 1, command: "df -h", b: 2 }), extCtx);
+    expect(allowCached).toBeUndefined();
+    expect(modelRequests).toHaveLength(1);
+
+    // 3. Failure is NOT cached: first call fails -> denies & evicts cache; second call hits model and gets deny verdict
+    const failFirst = await classifier.onToolCall(makeEvent("bash", { command: "rm -rf /tmp/x" }), extCtx);
+    expect(failFirst?.block).toBe(true);
+    expect(failFirst?.reason).toContain("classifier 出错");
+    expect(modelRequests).toHaveLength(2);
+
+    const denySecond = await classifier.onToolCall(makeEvent("bash", { command: "rm -rf /tmp/x" }), extCtx);
+    expect(denySecond?.block).toBe(true);
+    expect(denySecond?.reason).toContain("禁止删除");
+    expect(modelRequests).toHaveLength(3);
+
+    await waitFor(() => recorded.length === 4, "4 main turn classifier decisions recorded");
+    expect(recorded.map((d) => ({ decision: d.decision, basis: d.basis }))).toEqual([
+      { decision: "allow", basis: "model" },
+      { decision: "allow", basis: "cache" },
+      { decision: "deny", basis: "classifier-error" },
+      { decision: "deny", basis: "model" },
+    ]);
+    expect(phaseEvents).toHaveLength(4);
+    expect(phaseEvents.every((p) => p.turnId === "turn-live-1")).toBe(true);
+  }, 20_000);
 });

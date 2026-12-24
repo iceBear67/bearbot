@@ -14,6 +14,18 @@ export function onUnauthorized(fn: () => void): void {
   unauthorizedListener = fn;
 }
 
+function isUnauthenticatedAuthPath(path: string): boolean {
+  const pathname = path.split("?")[0];
+  return (
+    pathname === "/auth/config" ||
+    pathname === "/auth/me" ||
+    pathname === "/auth/logout" ||
+    pathname.startsWith("/auth/token/") ||
+    pathname.startsWith("/auth/challenges/") ||
+    pathname.startsWith("/auth/passkey/")
+  );
+}
+
 export async function apiRequest<T>(
   path: string,
   options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
@@ -28,7 +40,11 @@ export async function apiRequest<T>(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(options.body);
   }
-  const resp = await fetch(`/ui/api/v1${path}`, {
+  const base =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "";
+  const resp = await fetch(`${base}/ui/api/v1${path}`, {
     method,
     headers,
     body,
@@ -45,7 +61,7 @@ export async function apiRequest<T>(
     }
   }
   if (!resp.ok) {
-    if (resp.status === 401 && !path.startsWith("/auth/")) {
+    if (resp.status === 401 && !isUnauthenticatedAuthPath(path)) {
       unauthorizedListener?.();
     }
     const msg =

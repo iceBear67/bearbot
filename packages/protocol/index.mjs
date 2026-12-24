@@ -1,6 +1,9 @@
+import { StringDecoder } from "node:string_decoder";
+
 export const METHOD_NOT_FOUND = -32601;
 export const INVALID_PARAMS = -32602;
 export const APP_ERROR = -32000;
+export const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
 
 export const AGENT_WIRE_STATES = Object.freeze([
   "stopped",
@@ -23,14 +26,52 @@ export const MAINTENANCE_STATES = new Set([
   "maintenance",
 ]);
 
-export function createLineReader(onLine) {
+export function createLineReader(onLine, options = {}) {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_LINE_BYTES;
+  const onOverflow = options.onOverflow;
+  const decoder = new StringDecoder("utf8");
   let buffer = "";
+  let bufferBytes = 0;
+  let overflowed = false;
+
+  const triggerOverflow = (bytes) => {
+    buffer = "";
+    bufferBytes = 0;
+    overflowed = true;
+    if (onOverflow) {
+      onOverflow(bytes, maxBytes);
+      return;
+    }
+    throw new RangeError(`line length ${bytes} exceeds maximum ${maxBytes} bytes`);
+  };
+
   return (chunk) => {
-    buffer += chunk;
-    for (let nl; (nl = buffer.indexOf("\n")) >= 0; ) {
-      const line = buffer.slice(0, nl);
-      buffer = buffer.slice(nl + 1);
+    if (overflowed) return;
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    let start = 0;
+    for (let nl; (nl = text.indexOf("\n", start)) >= 0; ) {
+      const piece = text.slice(start, nl);
+      const lineBytes = bufferBytes + Buffer.byteLength(piece, "utf8");
+      if (lineBytes > maxBytes) {
+        triggerOverflow(lineBytes);
+        return;
+      }
+      const raw = buffer === "" ? piece : buffer + piece;
+      buffer = "";
+      bufferBytes = 0;
+      start = nl + 1;
+      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
       if (line.trim() !== "" && onLine(line) === false) return;
+    }
+    const tail = start === 0 ? text : text.slice(start);
+    if (tail !== "") {
+      const nextBytes = bufferBytes + Buffer.byteLength(tail, "utf8");
+      if (nextBytes > maxBytes) {
+        triggerOverflow(nextBytes);
+        return;
+      }
+      buffer += tail;
+      bufferBytes = nextBytes;
     }
   };
 }
@@ -63,7 +104,16 @@ export class JsonRpcConnection {
     this.#socket = socket;
     this.#options = options;
     socket.setEncoding("utf8");
-    socket.on("data", createLineReader((line) => this.#onLine(line)));
+    socket.on(
+      "data",
+      createLineReader((line) => this.#onLine(line), {
+        maxBytes: options.maxLineBytes,
+        onOverflow: (bytes, maxBytes) => {
+          this.#options.logger.error({ connection: this.#options.name, bytes, maxBytes }, "line too long, closing connection");
+          this.#socket.destroy();
+        },
+      }),
+    );
     socket.on("error", (e) => options.logger.warn({ connection: options.name, err: e }, "connection error"));
     socket.on("close", () => this.#onClose());
   }
@@ -152,11 +202,11 @@ export class JsonRpcConnection {
       this.#options.logger.warn({ connection: this.#options.name, method }, "unknown notification");
       return;
     }
-    try {
-      handler(params, this);
-    } catch (e) {
-      this.#options.logger.error({ connection: this.#options.name, method, params, err: e }, "notification rejected");
-    }
+    Promise.resolve()
+      .then(() => handler(params, this))
+      .catch((e) => {
+        this.#options.logger.error({ connection: this.#options.name, method, params, err: e }, "notification rejected");
+      });
   }
 
   #handleRequest(id, method, params) {

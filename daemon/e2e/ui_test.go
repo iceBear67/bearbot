@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -184,20 +186,26 @@ func uiDo(t *testing.T, client *http.Client, origin, method, fullURL string, raw
 	return resp.StatusCode, data, resp.Header
 }
 
-func waitUIReady(t *testing.T, baseURL string) {
-	t.Helper()
+func waitUIReady(baseURL string, uiLogPath string) error {
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(30 * time.Second)
+	var lastErr error
 	for {
 		resp, err := client.Get(baseURL + "/ui/api/v1/auth/config")
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return
+				return nil
 			}
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+		if data, rerr := os.ReadFile(uiLogPath); rerr == nil && strings.Contains(string(data), "address already in use") {
+			return fmt.Errorf("address already in use: %w", lastErr)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("bearbot-ui at %s not ready within 30s (last err: %v)", baseURL, err)
+			return fmt.Errorf("bearbot-ui at %s not ready within 30s (last err: %v)", baseURL, lastErr)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -206,36 +214,127 @@ func waitUIReady(t *testing.T, baseURL string) {
 func startUIBed(t *testing.T, host string, passkey bool) (*bed, string, int) {
 	t.Helper()
 	uiBin := sharedUIBinary(t)
-	port := pickFreePort(t)
-	baseURL := fmt.Sprintf("http://%s:%d", host, port)
-	b := newBed(t, func(e *testenv.Env, cfg *testenv.Config) {
-		e.InstallUIBinary(t, uiBin)
-		cfg.UIEnabled = true
-		cfg.UIListen = fmt.Sprintf("127.0.0.1:%d", port)
-		cfg.UIBaseURL = baseURL
-		cfg.UIPasskey = passkey
-	})
-	b.startRunning(false)
-	waitUIReady(t, baseURL)
-	return b, baseURL, port
+	var lastErr error
+	for range 3 {
+		port := pickFreePort(t)
+		baseURL := fmt.Sprintf("http://%s:%d", host, port)
+		b := newBed(t, func(e *testenv.Env, cfg *testenv.Config) {
+			e.InstallUIBinary(t, uiBin)
+			cfg.UIEnabled = true
+			cfg.UIListen = fmt.Sprintf("127.0.0.1:%d", port)
+			cfg.UIBaseURL = baseURL
+			cfg.UIPasskey = passkey
+		})
+		b.startRunning(false)
+		err := waitUIReady(baseURL, b.env.Paths.UILog)
+		if err == nil {
+			return b, baseURL, port
+		}
+		lastErr = err
+		if !strings.Contains(err.Error(), "address already in use") {
+			t.Fatal(err)
+		}
+		b.d.Stop(t)
+	}
+	t.Fatalf("failed to start bearbot-ui after port retries: %v", lastErr)
+	return nil, "", 0
+}
+
+func assertSecurityHeaders(t *testing.T, hdr http.Header) {
+	t.Helper()
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := hdr.Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := hdr.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	csp := hdr.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("Content-Security-Policy = %q", csp)
+	}
+}
+
+func assertSessionCookieAttributes(t *testing.T, hdr http.Header) {
+	t.Helper()
+	cookies := (&http.Response{Header: hdr}).Cookies()
+	for _, c := range cookies {
+		if c.Name == "bbui_session" {
+			if c.Value == "" {
+				t.Fatal("bbui_session cookie value is empty")
+			}
+			if !c.HttpOnly {
+				t.Fatalf("bbui_session HttpOnly = false: %+v", c)
+			}
+			if c.SameSite != http.SameSiteLaxMode {
+				t.Fatalf("bbui_session SameSite = %v, want Lax", c.SameSite)
+			}
+			if c.Path != "/ui" {
+				t.Fatalf("bbui_session Path = %q, want /ui", c.Path)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing bbui_session Set-Cookie header: %v", hdr.Values("Set-Cookie"))
+}
+
+func assertPeerCredRejected(t *testing.T, sockPath string) {
+	t.Helper()
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+	for _, ep := range []string{"/ctl/v1/overview", "/ctl/v1/admins"} {
+		resp, err := client.Get("http://unix" + ep)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("unauthorized peer dialing %s %s got HTTP %d %s, want connection rejected", sockPath, ep, resp.StatusCode, body)
+		}
+	}
 }
 
 func TestWebUIPasskeyEndToEnd(t *testing.T) {
 	t.Parallel()
 	b, baseURL, port := startUIBed(t, "localhost", true)
 
-	// 1. Check GET / redirects with 307 to /ui
+	// 1. Check GET / redirects with 307 to /ui and includes security headers
 	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	code, _, hdr := uiDo(t, noRedirect, baseURL, http.MethodGet, baseURL+"/", nil)
 	if code != http.StatusTemporaryRedirect || hdr.Get("Location") != "/ui" {
 		t.Fatalf("GET / = %d Location=%q, want 307 /ui", code, hdr.Get("Location"))
 	}
+	assertSecurityHeaders(t, hdr)
+
+	// Direct dial from this test process (PID != bearbot-ui PID) must be rejected by SO_PEERCRED.
+	assertPeerCredRejected(t, b.env.Paths.UICtlSock)
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
 
+	// Unauthenticated /ui/api/v1/auth/me reports authenticated=false.
+	code, body, hdr := uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/me", nil)
+	if code != http.StatusOK {
+		t.Fatalf("unauthenticated /auth/me = %d %s", code, body)
+	}
+	assertSecurityHeaders(t, hdr)
+	var meUnauth struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.Unmarshal(body, &meUnauth); err != nil || meUnauth.Authenticated {
+		t.Fatalf("unauthenticated /auth/me body = %s err=%v", body, err)
+	}
+
 	// 2. Register new Passkey device via CLI approval
-	code, body, _ := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/register/challenge", []byte(`{"deviceName":"E2E Device"}`))
+	code, body, _ = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/register/challenge", []byte(`{"deviceName":"E2E Device"}`))
 	if code != http.StatusOK {
 		t.Fatalf("register challenge = %d %s", code, body)
 	}
@@ -271,16 +370,19 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 		t.Fatalf("bad reg options: %s", body)
 	}
 	auth := newE2EAuthenticator(t)
-	code, body, _ = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/register/finish", auth.regResponse(t, "localhost", baseURL, regOpts.Challenge))
+	code, body, hdr = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/register/finish", auth.regResponse(t, "localhost", baseURL, regOpts.Challenge))
 	if code != http.StatusOK || !strings.Contains(string(body), `"authenticated":true`) {
 		t.Fatalf("register finish = %d %s", code, body)
 	}
+	assertSessionCookieAttributes(t, hdr)
 	var regDone struct {
 		Passkey struct {
 			KeyID string `json:"keyId"`
 		} `json:"passkey"`
 	}
-	_ = json.Unmarshal(body, &regDone)
+	if err := json.Unmarshal(body, &regDone); err != nil || regDone.Passkey.KeyID == "" {
+		t.Fatalf("register finish decode: %s (%v)", body, err)
+	}
 
 	// 3. Logout and re-login via Passkey WITHOUT any token
 	code, _, _ = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/logout", []byte("{}"))
@@ -300,9 +402,25 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 		Challenge string `json:"challenge"`
 	}
 	_ = json.Unmarshal(body, &loginOpts)
-	code, body, _ = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/login/finish", auth.assertResponse(t, "localhost", baseURL, loginOpts.Challenge))
+	code, body, hdr = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/login/finish", auth.assertResponse(t, "localhost", baseURL, loginOpts.Challenge))
 	if code != http.StatusOK || !strings.Contains(string(body), `"authenticated":true`) {
 		t.Fatalf("login finish = %d %s", code, body)
+	}
+	assertSessionCookieAttributes(t, hdr)
+
+	// Authenticated /ui/api/v1/auth/me reports session details.
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/me", nil)
+	if code != http.StatusOK {
+		t.Fatalf("authenticated /auth/me = %d %s", code, body)
+	}
+	var meAuth struct {
+		Authenticated bool   `json:"authenticated"`
+		KeyID         string `json:"keyId"`
+		DeviceName    string `json:"deviceName"`
+		ExpiresAt     int64  `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(body, &meAuth); err != nil || !meAuth.Authenticated || meAuth.KeyID != regDone.Passkey.KeyID || meAuth.DeviceName != "E2E Device" || meAuth.ExpiresAt <= 0 {
+		t.Fatalf("authenticated /auth/me = %+v (%s, %v)", meAuth, body, err)
 	}
 
 	// 4. Report telemetry via agent.sock and verify overview + telemetry summary + session endpoints
@@ -326,12 +444,92 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 		t.Fatalf("overview = %d %s", code, body)
 	}
 
-	// Verify threads, incidents, snapshots, logs, diagnostics endpoints
-	for _, ep := range []string{"/ui/api/v1/threads", "/ui/api/v1/session", "/ui/api/v1/incidents", "/ui/api/v1/snapshots", "/ui/api/v1/logs?target=daemon&n=10", "/ui/api/v1/diagnostics/checks", "/ui/api/v1/admins"} {
-		code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+ep, nil)
-		if code != http.StatusOK {
-			t.Fatalf("GET %s = %d %s", ep, code, body)
-		}
+	// Verify threads, session, incidents, snapshots, logs, diagnostics, admins payloads
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/threads", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /threads = %d %s", code, body)
+	}
+	var threadsResp struct {
+		TotalThreads int               `json:"totalThreads"`
+		Threads      []json.RawMessage `json:"threads"`
+	}
+	if err := json.Unmarshal(body, &threadsResp); err != nil || threadsResp.Threads == nil || threadsResp.TotalThreads < 0 {
+		t.Fatalf("bad /threads payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/session", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /session = %d %s", code, body)
+	}
+	var sessionResp struct {
+		Status struct {
+			State string `json:"state"`
+		} `json:"status"`
+		Events      []json.RawMessage `json:"events"`
+		StartOffset int64             `json:"startOffset"`
+		NextOffset  int64             `json:"nextOffset"`
+	}
+	if err := json.Unmarshal(body, &sessionResp); err != nil || sessionResp.Status.State != "running" || sessionResp.Events == nil || sessionResp.NextOffset < sessionResp.StartOffset {
+		t.Fatalf("bad /session payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/incidents", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /incidents = %d %s", code, body)
+	}
+	var incidentsResp struct {
+		Incidents []json.RawMessage `json:"incidents"`
+	}
+	if err := json.Unmarshal(body, &incidentsResp); err != nil || incidentsResp.Incidents == nil {
+		t.Fatalf("bad /incidents payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/snapshots", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /snapshots = %d %s", code, body)
+	}
+	var snapshotsResp struct {
+		Entries []struct {
+			Ref string `json:"Ref"`
+		} `json:"Entries"`
+		Running string `json:"Running"`
+	}
+	if err := json.Unmarshal(body, &snapshotsResp); err != nil || len(snapshotsResp.Entries) == 0 || snapshotsResp.Running == "" {
+		t.Fatalf("bad /snapshots payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/logs?target=daemon&n=10", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /logs = %d %s", code, body)
+	}
+	var logsResp struct {
+		Target string   `json:"target"`
+		Lines  []string `json:"lines"`
+	}
+	if err := json.Unmarshal(body, &logsResp); err != nil || logsResp.Target != "daemon" || len(logsResp.Lines) == 0 {
+		t.Fatalf("bad /logs payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/diagnostics/checks", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /diagnostics/checks = %d %s", code, body)
+	}
+	var checksResp struct {
+		Checks []json.RawMessage `json:"checks"`
+	}
+	if err := json.Unmarshal(body, &checksResp); err != nil || checksResp.Checks == nil {
+		t.Fatalf("bad /diagnostics/checks payload: %s (%v)", body, err)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/admins", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /admins = %d %s", code, body)
+	}
+	var adminsResp struct {
+		Admins []json.RawMessage `json:"admins"`
+	}
+	if err := json.Unmarshal(body, &adminsResp); err != nil || adminsResp.Admins == nil {
+		t.Fatalf("bad /admins payload: %s (%v)", body, err)
 	}
 
 	// 5. Connect WebSocket, subscribe to overview, receive live sysmon push
@@ -370,6 +568,20 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 	out, errOut, exitCode = b.cli("ui", "passkey", "revoke", regDone.Passkey.KeyID)
 	if exitCode != 0 || !strings.Contains(out, regDone.Passkey.KeyID) {
 		t.Fatalf("ui passkey revoke = exit %d out=%q err=%q", exitCode, out, errOut)
+	}
+
+	// Active WebSocket must be closed by server upon passkey revocation.
+	_ = wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var msg string
+		err := websocket.Message.Receive(wsConn, &msg)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				t.Fatalf("WebSocket stayed open after passkey revoke: %v", err)
+			}
+			break
+		}
 	}
 
 	// Active session must now fail with 401

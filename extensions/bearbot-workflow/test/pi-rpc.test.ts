@@ -52,7 +52,7 @@ describe("bearbot-workflow in the real pi (trial mode)", () => {
       expect(result.tools).toContain(tool);
       expect(result.active).toContain(tool);
     }
-  });
+  }, 60_000);
 
   test("loads from an isolated /opt/bearbot container layout using /opt/bearbot/node_modules", async () => {
     const installDir = createIsolatedInstallDir(tempDir("bb-workflow-install-"), {
@@ -67,7 +67,7 @@ describe("bearbot-workflow in the real pi (trial mode)", () => {
     ]);
     expect(result.tools).toContain("workflow_run");
     expect(result.active).toContain("workflow_run");
-  });
+  }, 60_000);
 
   test("workspace extension can invoke submitWorkflow via bearbot-workflow:submit in real pi without extension_error", async () => {
     const sdkPath = join(REPO, "sdk", "index.ts");
@@ -115,5 +115,5 @@ export default function (pi: ExtensionAPI) {
     expect(result.ok).toBe(false);
     expect(result.error).toContain("试运行中不能启动工作流");
     expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
-  });
+  }, 60_000);
 });

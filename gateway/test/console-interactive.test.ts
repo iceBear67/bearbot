@@ -20,17 +20,26 @@ import {
 const PTY_ENV = { PATH: process.env.PATH ?? "/usr/bin:/bin", TZ: GATEWAY_TZ, TERM: "xterm" };
 const HINT = "docker attach 中按 Ctrl-P Ctrl-Q 断开；停止 bearbot 请执行 docker stop";
 
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 function gatewayLog(env: Env): string {
   const file = `${env.root}/gateway.log`;
   return existsSync(file) ? readFileSync(file, "utf8") : "";
 }
 
-function gatewayPid(env: Env): number {
+function tryGatewayPid(env: Env): number | null {
   const m = /"pid":(\d+)[^\n]*"msg":"gateway starting"/.exec(gatewayLog(env));
-  if (!m) {
+  return m ? Number(m[1]) : null;
+}
+
+function gatewayPid(env: Env): number {
+  const pid = tryGatewayPid(env);
+  if (pid === null) {
     throw new Error(`no "gateway starting" line in ${env.root}/gateway.log`);
   }
-  return Number(m[1]);
+  return pid;
 }
 
 function alive(pid: number): boolean {
@@ -53,7 +62,7 @@ class PtyGateway {
     readonly ownSession = false,
   ) {
     const log = `${env.root}/gateway.log`;
-    const gateway = `${process.execPath} ${MAIN_JS} --config ${env.configPath} 3<&0 4>&1 >${log} 2>&1`;
+    const gateway = `${shellQuote(process.execPath)} ${shellQuote(MAIN_JS)} --config ${shellQuote(env.configPath)} 3<&0 4>&1 >${shellQuote(log)} 2>&1`;
     const cmd = ownSession ? `exec setsid -w ${gateway}` : `exec ${gateway}`;
     this.child = spawn("script", ["-qfec", cmd, "/dev/null"], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -77,8 +86,8 @@ class PtyGateway {
 
   async stop(): Promise<void> {
     if (this.ownSession && existsSync(`${this.env.root}/gateway.log`)) {
-      const pid = gatewayPid(this.env);
-      if (alive(pid)) {
+      const pid = tryGatewayPid(this.env);
+      if (pid !== null && alive(pid)) {
         process.kill(pid, "SIGKILL");
         await waitFor(`gateway ${pid} gone`, () => (alive(pid) ? undefined : true));
       }
@@ -93,7 +102,7 @@ class TmuxGateway {
 
   constructor(env: Env, cols: number, rows: number) {
     this.socket = join(env.root, "tmux.sock");
-    const cmd = `exec ${process.execPath} ${MAIN_JS} --config ${env.configPath} 3<&0 4>&1 >${env.root}/gateway.log 2>&1`;
+    const cmd = `exec ${shellQuote(process.execPath)} ${shellQuote(MAIN_JS)} --config ${shellQuote(env.configPath)} 3<&0 4>&1 >${shellQuote(`${env.root}/gateway.log`)} 2>&1`;
     this.tmux(["-f", "/dev/null", "new-session", "-d", "-s", "gw", "-x", String(cols), "-y", String(rows), cmd], { ...PTY_ENV, HOME: env.dataDir });
   }
 
@@ -144,7 +153,16 @@ beforeAll(() => requireBuild());
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
-  while (cleanups.length > 0) await cleanups.pop()!();
+  const errors: unknown[] = [];
+  while (cleanups.length > 0) {
+    try {
+      await cleanups.pop()!();
+    } catch (e) {
+      errors.push(e);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "interactive console cleanup failed");
 });
 
 describe("interactive console (util-linux script provides the pty)", () => {
@@ -162,10 +180,12 @@ describe("interactive console (util-linux script provides the pty)", () => {
     await pty.waitScreen(/\[\d{2}:\d{2}:\d{2} 状态\] 控制台已连接\n> /);
     expect(pty.raw).toContain("\x1b[?2004h");
     await waitFor("sockets", () => (existsSync(env.gatewaySocket) ? true : undefined));
+    const from = pty.raw.length;
     const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    cleanups.push(() => ctl.close());
+    await pty.waitScreen(/\[\d{2}:\d{2}:\d{2} 状态\] agent：running\n> /, from);
     const { peer } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    cleanups.push(() => peer.close());
     return { env, pty, peer, ctl };
   }
 
@@ -301,9 +321,9 @@ describe("interactive console screen (tmux as the terminal)", () => {
     await waitFor("prompt", () => (tm.rows().at(-1) === ">" ? true : undefined));
     await waitFor("sockets", () => (existsSync(env.gatewaySocket) ? true : undefined));
     const ctl = await connectDaemon(env);
-    cleanups.push(() => void ctl.close());
+    cleanups.push(() => ctl.close());
     const { peer } = await connectBridge(env);
-    cleanups.push(() => void peer.close());
+    cleanups.push(() => peer.close());
     const line = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const edited = ["> abcdefghijklmnopqrstuvwxyz0123456789AB", "CDEFGHIJKLMNOPQRSTUVWXYZ"];
     const start = ["[T 状态] 控制台已连接", "[T 状态] agent：running"];

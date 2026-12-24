@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -316,4 +318,176 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	if strings.Join(hosts, ",") != "new.example.com" {
 		t.Fatalf("hosts after commit = %v, want [new.example.com]", hosts)
 	}
+}
+
+func TestDecodeParamsStrict(t *testing.T) {
+	var out AuditReportParams
+	if err := DecodeParams(nil, &out); err != nil {
+		t.Fatalf("nil raw: %v", err)
+	}
+	for _, rawStr := range []string{"", "   ", "null", "  null  "} {
+		raw := json.RawMessage(rawStr)
+		if err := DecodeParams(&raw, &out); err != nil {
+			t.Fatalf("DecodeParams(%q): %v", rawStr, err)
+		}
+	}
+	valid := json.RawMessage(`{"events":[],"auditGeneration":3}   `)
+	if err := DecodeParams(&valid, &out); err != nil || out.AuditGeneration != 3 || out.Events == nil {
+		t.Fatalf("valid DecodeParams: err=%v out=%+v", err, out)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"unknown field", `{"events":[],"unknownField":1}`},
+		{"trailing object", `{"events":[]} {"extra":1}`},
+		{"trailing null", `{"events":[]} null`},
+		{"trailing garbage", `{"events":[]} garbage`},
+		{"malformed json", `{"events":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(tc.raw)
+			var dst AuditReportParams
+			if err := DecodeParams(&raw, &dst); err == nil {
+				t.Fatalf("DecodeParams(%q) succeeded, want error", tc.raw)
+			}
+		})
+	}
+}
+
+func TestInitParamsValidate(t *testing.T) {
+	valid := InitParams{
+		CACertPEM:         "cert",
+		CAKeyPEM:          "key",
+		Snapshot:          SnapshotData{Version: 0, Credentials: []Credential{}},
+		InterceptTCPPorts: []int{80, 443},
+		ListenPort:        15001,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid InitParams rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*InitParams)
+	}{
+		{"empty cert", func(p *InitParams) { p.CACertPEM = "" }},
+		{"empty key", func(p *InitParams) { p.CAKeyPEM = "" }},
+		{"negative version", func(p *InitParams) { p.Snapshot.Version = -1 }},
+		{"nil credentials", func(p *InitParams) { p.Snapshot.Credentials = nil }},
+		{"listen port 0", func(p *InitParams) { p.ListenPort = 0 }},
+		{"listen port negative", func(p *InitParams) { p.ListenPort = -1 }},
+		{"listen port >65535", func(p *InitParams) { p.ListenPort = 65536 }},
+		{"intercept port 0", func(p *InitParams) { p.InterceptTCPPorts = []int{0} }},
+		{"intercept port negative", func(p *InitParams) { p.InterceptTCPPorts = []int{-5} }},
+		{"intercept port >65535", func(p *InitParams) { p.InterceptTCPPorts = []int{65536} }},
+		{"intercept port duplicate", func(p *InitParams) { p.InterceptTCPPorts = []int{80, 80} }},
+		{"intercept port equals listen port", func(p *InitParams) { p.InterceptTCPPorts = []int{80, 15001} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := valid
+			p.InterceptTCPPorts = append([]int{}, valid.InterceptTCPPorts...)
+			tc.mutate(&p)
+			if err := p.Validate(); err == nil {
+				t.Fatalf("Validate accepted %s: %+v", tc.name, p)
+			}
+		})
+	}
+}
+
+func TestControlEndpointEdgeCases(t *testing.T) {
+	if err := SendAuditReportWithGeneration(context.Background(), nil, nil, 0); err == nil {
+		t.Fatal("SendAuditReportWithGeneration accepted nil conn")
+	}
+
+	t.Run("nil audit returns internal error", func(t *testing.T) {
+		endpoint := newControlEndpoint(nil, discardSlog())
+		client, cleanup := startControlServer(t, endpoint)
+		defer cleanup()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Notifications are ignored without breaking the connection.
+		if err := client.Notify(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "a.example.com"}}}); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "a.example.com"}}}, nil)
+		var rpcErr *jsonrpc2.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInternal {
+			t.Fatalf("nil audit error = %v, want CodeInternal", err)
+		}
+	})
+
+	t.Run("validation unknown fields observer and closed audit", func(t *testing.T) {
+		audit, err := OpenAuditLog(testDBPath(t, "edge-audit.db"), AuditLogOptions{
+			SkipOwnerCheck:  true,
+			Now:             func() time.Time { return time.Unix(1700000000, 0) },
+			CleanupInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer audit.Close()
+
+		var observerCalls atomic.Int32
+		endpoint := newControlEndpoint(audit, discardSlog())
+		endpoint.onAuditChange = func() { observerCalls.Add(1) }
+		client, cleanup := startControlServer(t, endpoint)
+		defer cleanup()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Unknown field rejected with CodeInvalidParams.
+		err = client.Call(ctx, MethodAuditReport, json.RawMessage(`{"events":[],"extraField":true}`), nil)
+		var rpcErr *jsonrpc2.Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
+			t.Fatalf("unknown field error = %v, want CodeInvalidParams", err)
+		}
+
+		// Missing events array rejected.
+		err = client.Call(ctx, MethodAuditReport, json.RawMessage(`{}`), nil)
+		if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
+			t.Fatalf("missing events error = %v, want CodeInvalidParams", err)
+		}
+
+		// Empty events array succeeds without firing observer.
+		if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{}}, nil); err != nil {
+			t.Fatalf("empty events: %v", err)
+		}
+		if observerCalls.Load() != 0 {
+			t.Fatalf("observer fired for empty events: %d", observerCalls.Load())
+		}
+
+		// Invalid credential names and invalid hosts rejected.
+		for _, ev := range []AuditEvent{
+			{Credential: "", Host: "a.example.com"},
+			{Credential: "bad\nname", Host: "a.example.com"},
+			{Credential: "api", Host: "bad host"},
+			{Credential: "api", Host: "example.com."},
+		} {
+			err = client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{ev}}, nil)
+			if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
+				t.Fatalf("invalid event %+v error = %v, want CodeInvalidParams", ev, err)
+			}
+		}
+
+		// Valid event fires observer.
+		if err := client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "ok.example.com"}}}, nil); err != nil {
+			t.Fatalf("valid audit.report: %v", err)
+		}
+		if observerCalls.Load() != 1 {
+			t.Fatalf("observer calls = %d, want 1", observerCalls.Load())
+		}
+
+		// Closed audit log returns CodeInternal.
+		if err := audit.Close(); err != nil {
+			t.Fatal(err)
+		}
+		err = client.Call(ctx, MethodAuditReport, AuditReportParams{Events: []AuditEvent{{Credential: "api", Host: "closed.example.com"}}}, nil)
+		if !errors.As(err, &rpcErr) || rpcErr.Code != CodeInternal {
+			t.Fatalf("closed audit error = %v, want CodeInternal", err)
+		}
+	})
 }

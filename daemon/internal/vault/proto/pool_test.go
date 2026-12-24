@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,17 +21,31 @@ import (
 func startCountingUpstream(t *testing.T, pki *testPKI, hosts []string, handler http.Handler) (*testUpstream, *atomic.Int64) {
 	t.Helper()
 	var accepts atomic.Int64
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveLn := ln
 	var tlsCfg *tls.Config
 	if pki != nil {
 		tlsCfg = &tls.Config{Certificates: []tls.Certificate{pki.leaf(t, hosts...)}, NextProtos: []string{"http/1.1"}}
+		serveLn = tls.NewListener(ln, tlsCfg)
 	}
-	u := startHTTPServer(t, handler, tlsCfg)
-	u.server.ConnState = func(_ net.Conn, st http.ConnState) {
-		if st == http.StateNew {
-			accepts.Add(1)
-		}
+	srv := &http.Server{
+		Handler:   handler,
+		TLSConfig: tlsCfg,
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				accepts.Add(1)
+			}
+		},
 	}
-	return u, &accepts
+	go func() { _ = srv.Serve(serveLn) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	return &testUpstream{addr: netip.MustParseAddrPort(ln.Addr().String()), server: srv, listener: ln}, &accepts
 }
 
 func proxyHTTPSRequest(t *testing.T, proxyAddr, sni string, roots *x509.CertPool, dummy string) (int, string) {
@@ -197,4 +212,38 @@ func TestLocalLargeResponseCleaningNotTruncated(t *testing.T) {
 		len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" || resp.Header.Get("Content-Length") != "" {
 		t.Fatalf("大响应清洗错误：status=%d len=%d want=%d te=%v cl=%q", resp.StatusCode, len(body), len(want), resp.TransferEncoding, resp.Header.Get("Content-Length"))
 	}
+}
+
+func TestLocalCloseIdleConnectionsSuffixMatching(t *testing.T) {
+	pki := newTestPKI(t)
+	dummy := mustDummy(t)
+	hosts := []string{"sub.a.example.test", "deep.sub.a.example.test", "b.example.test", "nota.example.test"}
+	snap := mustSnapshot(t, 1, vault.Credential{Name: "suf", Secret: "suf-secret", Dummy: dummy, Hosts: hosts})
+	upstream, accepts := startCountingUpstream(t, pki, hosts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv, proxyRoots := newProxyForTest(t, pki, snap, nil)
+	proxyAddr := startProxyFront(t, srv, upstream.addr)
+
+	check := func(sni string, want int64) {
+		t.Helper()
+		if status, body := proxyHTTPSRequest(t, proxyAddr, sni, proxyRoots, dummy); status != 200 || body != "ok" {
+			t.Fatalf("%s 请求失败：%d %q", sni, status, body)
+		}
+		if accepts.Load() != want {
+			t.Fatalf("%s 后连接数 = %d，期望 %d", sni, accepts.Load(), want)
+		}
+	}
+	check("sub.a.example.test", 1)
+	check("deep.sub.a.example.test", 2)
+	check("b.example.test", 3)
+	check("nota.example.test", 4)
+
+	// Closing "a.example.test" must close sub.a.example.test and deep.sub.a.example.test,
+	// while keeping b.example.test and nota.example.test pooled!
+	srv.CloseIdleConnectionsForHosts([]string{"a.example.test"})
+	check("b.example.test", 4)
+	check("nota.example.test", 4)
+	check("sub.a.example.test", 5)
+	check("deep.sub.a.example.test", 6)
 }

@@ -490,7 +490,16 @@ func buildStreamingPotential(matcher *vault.Matcher, candidates []vault.Candidat
 	}
 	if len(candidates) > 0 {
 		for k := range trailer {
-			if err := potential.RecordPotentialPairs(headerPairs(candidates, strings.ToLower(k))); err != nil {
+			lower := strings.ToLower(k)
+			pairs := headerPairs(candidates, lower)
+			if lower == "authorization" {
+				for _, c := range candidates {
+					if !c.AllowsHeader("authorization") && c.AllowsBearerAuth() {
+						pairs = append(pairs, c.HeaderPair())
+					}
+				}
+			}
+			if err := potential.RecordPotentialPairs(pairs); err != nil {
 				return nil, fmt.Errorf("记录潜在拖车替换凭据失败：%w", err)
 			}
 		}

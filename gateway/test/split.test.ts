@@ -1,6 +1,6 @@
 import { TelegramFormatConverter } from "@chat-adapter/telegram";
 import { expect, test } from "vitest";
-import { SLACK_MARKDOWN_LIMIT, SLACK_TEXT_LIMIT, TELEGRAM_TEXT_LIMIT, splitText } from "../src/outbound.ts";
+import { OutboundError, SLACK_MARKDOWN_LIMIT, SLACK_TEXT_LIMIT, TELEGRAM_TEXT_LIMIT, splitText } from "../src/outbound.ts";
 
 const converter = new TelegramFormatConverter();
 const measure = (s: string) => converter.fromMarkdown(s).length;
@@ -62,4 +62,40 @@ test("longer closing fence crossing a split does not leave an empty code block",
   const text5 = "`````\n" + "x".repeat(20) + "\n``````\nafter";
   const parts5 = splitText(text5, 32, (s) => s.length, true);
   expect(parts5).toEqual(["`````\n" + "x".repeat(20) + "\n`````", "after"]);
+});
+
+test("single character exceeding limit throws OutboundError", () => {
+  expect(() => splitText("ab", 1, (s) => s.length * 2, false)).toThrow(OutboundError);
+  expect(() => splitText("ab", 1, (s) => s.length * 2, false)).toThrow("文本中的单个字符超过平台长度限制");
+});
+
+test("over-limit line inside a code fence is split while closing and reopening the fence", () => {
+  const text = "```js\n" + "a".repeat(35) + "\n```\nend";
+  const parts = splitText(text, 25, (s) => s.length, true);
+  expect(parts.length).toBeGreaterThanOrEqual(3);
+  for (const p of parts) {
+    expect(p.length).toBeLessThanOrEqual(25);
+    const fences = p.split("\n").filter((l) => l.startsWith("```")).length;
+    expect(fences % 2).toBe(0);
+  }
+  const codeBody = parts
+    .flatMap((p) => p.split("\n"))
+    .filter((l) => !l.startsWith("```") && l !== "end")
+    .join("");
+  expect(codeBody).toBe("a".repeat(35));
+  expect(parts.at(-1)!.endsWith("end")).toBe(true);
+});
+
+test("tilde ~~~ code fences are closed and reopened across splits including longer closing fences", () => {
+  const lines = Array.from({ length: 12 }, (_, i) => `row-${i}-${"v".repeat(10)}`).join("\n");
+  const text = `intro\n~~~yaml\n${lines}\n~~~~\noutro`;
+  const parts = splitText(text, 80, (s) => s.length, true);
+  expect(parts.length).toBeGreaterThan(2);
+  for (const p of parts) {
+    expect(p.length).toBeLessThanOrEqual(80);
+    const tildeLines = p.split("\n").filter((l) => /^~{3,}/.test(l)).length;
+    expect(tildeLines % 2).toBe(0);
+  }
+  expect(parts[1]!.startsWith("~~~yaml\n")).toBe(true);
+  expect(parts.at(-1)!.endsWith("outro")).toBe(true);
 });

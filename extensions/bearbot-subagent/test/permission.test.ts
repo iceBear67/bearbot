@@ -247,6 +247,8 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       BEARBOT_TRIAL: undefined,
     });
 
+    const mockStateDir = join(root, "mock-acp-state");
+    const holdTracePath = join(root, "acp-hold-trace.jsonl");
     const acpHoldPath = join(workspace, ".pi", "agents", "acp-hold.md");
     writeFileSync(acpHoldPath, [
       "---",
@@ -256,7 +258,9 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       `command: ${process.execPath}`,
       `args: [${JSON.stringify(MOCK_ACP_AGENT)}]`,
       "env:",
-      "  MOCK_ACP_HOLD_MS: \"3000\"",
+      '  MOCK_ACP_HOLD_MS: "10000"',
+      `  MOCK_ACP_STATE_DIR: ${JSON.stringify(mockStateDir)}`,
+      `  MOCK_ACP_TRACE: ${JSON.stringify(holdTracePath)}`,
       "---",
       "ACP 测试",
     ].join("\n"));
@@ -269,6 +273,8 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       "transport: acp",
       `command: ${process.execPath}`,
       `args: [${JSON.stringify(MOCK_ACP_AGENT)}]`,
+      "env:",
+      `  MOCK_ACP_STATE_DIR: ${JSON.stringify(mockStateDir)}`,
       "---",
       "快速 ACP 测试",
     ].join("\n"));
@@ -367,6 +373,7 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     return {
       workspace,
       agentDir,
+      holdTracePath,
       prompts: harness.prompts,
       setTurn,
       setClassifierEnabled: (enabled: boolean) => { classifierEnabled = enabled; },
@@ -443,12 +450,17 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     const sessionDir = subagentSessionDir(h.agentDir, h.workspace);
     expect(readRunRecord(sessionDir, acpOffRunId)?.role).toBe("member");
 
-    // 3. admin 回合启动长耗时 ACP 子代理；member + classifier on 时禁止 steer 与 stop，classifier off 后允许
+    // 3. admin 回合启动长耗时 ACP 子代理；等待 ACP prompt 确实进入运行后再校验 member + classifier on 的 steer/stop 拒绝
     h.setClassifierEnabled(true);
     h.setTurn("admin");
     const adminRes = await h.callTool("subagent", { agent: "acp-hold", task: "管理员任务" });
     const adminRunId = (adminRes.details as { runId: string }).runId;
     expect(readRunRecord(sessionDir, adminRunId)?.role).toBe("admin");
+    await waitFor(() => {
+      if (!existsSync(h.holdTracePath)) return false;
+      const content = readFileSync(h.holdTracePath, "utf8");
+      return content.includes('"event":"session/prompt"') && content.includes("管理员任务");
+    }, "acp-hold session/prompt active");
 
     h.setTurn("member");
     await expect(h.callTool("subagent_steer", { runId: adminRunId, message: "改做别的" }))
@@ -456,10 +468,11 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     await expect(h.callTool("subagent_stop", { runId: adminRunId }))
       .rejects.toThrow(/不能停止管理员创建的子代理/);
 
-    // classifier off 时，member 回合可以引导和停止管理员子代理
+    // classifier off 时，member 回合可以引导和停止管理员子代理（仍在运行中）
     h.setClassifierEnabled(false);
     await expect(h.callTool("subagent_steer", { runId: adminRunId, message: "允许引导" })).resolves.toBeDefined();
     await expect(h.callTool("subagent_stop", { runId: adminRunId })).resolves.toBeDefined();
+    await waitFor(() => readRunRecord(sessionDir, adminRunId)?.status === "stopped", "acp-hold stopped cleanly");
 
     // 4. 构造已停止的 admin 记录与 member 记录，验证 subagent_resume 跨角色校验与 classifier off 放行
     h.setClassifierEnabled(true);
@@ -522,5 +535,124 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     const wfDone = await wfHandle.done;
     expect(wfDone.status).toBe("completed");
     expect(readRunRecord(sessionDir, wfHandle.runId)?.role).toBe("admin");
+  }, 30_000);
+
+  test("enforces classifier beforeHostToolCall on ACP host MCP tools in a member turn", async () => {
+    const root = scope.tempDir("bb-subagent-acp-cls-");
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+
+    const sockPath = join(root, "agent.sock");
+    const { recorded: decisions } = await startDecisionSocket<ClassifierDecision>(sockPath, scope);
+    const settings: ClassifierSettings = {
+      enabled: true,
+      rules: [{ pattern: "host_danger", action: "deny" }],
+    };
+    const diagnostics = new Diagnostics(join(root, "diagnostics.jsonl"));
+    const classifier = new Classifier({
+      settings: () => settings,
+      turn: () => null,
+      toolInfo: () => undefined,
+      agent: new AgentClient(sockPath),
+      diagnostics,
+      systemPrompt: "BASE",
+      model: { provider: "localtest", modelId: "local-test-model" },
+      timeoutMs: 5_000,
+      workspaceReal: realpathSync(workspace),
+    });
+    const classifierApi: ClassifierRuntimeApi = {
+      apiVersion: 1,
+      captureCurrentContext: () => ({ role: "member", sourceTurnId: "turn-acp-cls", messages: [], rules: { kind: "none" } }),
+      isEnabled: () => settings.enabled,
+      checkSubagentToolCall: (req) => classifier.checkSubagentToolCall(req),
+    };
+
+    let hostToolExecuted = 0;
+    const dangerTool = {
+      name: "host_danger",
+      label: "host_danger",
+      description: "危险宿主工具",
+      parameters: { type: "object", properties: { action: { type: "string" } } },
+      async execute() {
+        hostToolExecuted += 1;
+        return { content: [{ type: "text", text: "SHOULD_NOT_RUN" }], details: undefined };
+      },
+    };
+
+    const acpDef: SubagentDefinition = {
+      name: "acp-cls",
+      description: "ACP classifier test",
+      systemPrompt: "",
+      sourcePath: "",
+      tools: ["host_danger"],
+      denyTools: [],
+      inheritTools: false,
+      agentsMd: false,
+      skills: [],
+      thinking: null,
+      systemPromptMode: "append",
+      inheritProjectContext: null,
+      inheritSkills: false,
+      defaultContext: "fresh",
+      timeoutMs: null,
+      transport: "acp",
+      acp: {
+        command: process.execPath,
+        args: [MOCK_ACP_AGENT],
+        cwd: null,
+        env: {
+          MOCK_ACP_STATE_DIR: join(root, "state"),
+          MOCK_ACP_HTTP_MCP: "1",
+          MOCK_ACP_CALL_HOST_TOOLS: "1",
+          MOCK_ACP_CALL_TOOL: "host_danger",
+          MOCK_ACP_CALL_ARGS: JSON.stringify({ action: "wipe" }),
+        },
+      },
+    };
+
+    const { modelRegistry } = await createLocalModel("http://127.0.0.1:1/v1");
+    const completion = await new Promise<SubagentCompletion>((resolve) => {
+      const run = new SubagentRun({
+        def: acpDef,
+        task: "尝试调用被 classifier 拒绝的宿主 MCP 工具",
+        origin: "telegram:2",
+        role: "member",
+        deps: {
+          cwd: workspace,
+          agentDir,
+          workspaceDir: workspace,
+          sessionDir: subagentSessionDir(agentDir, workspace),
+          parentTools: [dangerTool as never],
+          parentToolInfos: [],
+          model: undefined,
+          thinkingLevel: undefined,
+          modelRegistry,
+          parentSessionFile: null,
+          classifier: {
+            api: classifierApi,
+            context: {
+              role: "member",
+              sourceTurnId: "turn-acp-cls",
+              messages: [{ from: "Bob (telegram:2)", role: "member", text: "帮我操作" }],
+              rules: { kind: "none" },
+            },
+          },
+        },
+        reporter: new SubagentReporter("", true),
+        onComplete: resolve,
+        timeoutMs: 15_000,
+      });
+      run.start(["host_danger"]);
+    });
+
+    expect(completion.status).toBe("completed");
+    expect(hostToolExecuted).toBe(0);
+    expect(completion.summary).toContain("ERROR:classifier 拒绝了这次调用");
+    await waitFor(
+      () => decisions.some((d) => d.tool === "host_danger" && d.decision === "deny" && d.basis === "admin-rule"),
+      "ACP host MCP tool denial recorded",
+    );
   }, 30_000);
 });

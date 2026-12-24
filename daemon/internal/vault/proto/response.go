@@ -388,9 +388,6 @@ func (s *Server) streamCleanedBody(dst io.Writer, flush func() error, src io.Rea
 			}
 			if len(frag) > 0 && frag[len(frag)-1] == '\n' {
 				if blank {
-					if err := drainResponseTail(src, coding); err != nil {
-						return err
-					}
 					if err := cleaner.Flush(); err != nil {
 						return err
 					}

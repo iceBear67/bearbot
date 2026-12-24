@@ -12,7 +12,7 @@ import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
 import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
 
-const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
+export const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
   [...items].sort((a, b) => {
     const ar = a.status === "running";
     const br = b.status === "running";
@@ -23,7 +23,7 @@ const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
 const WF_TRUTHY_KEYS = ["name", "origin", "model", "script"] as const;
 const WF_DEFINED_KEYS = ["resumeCount", "timeoutMs", "maxSubagents", "subagentCount", "turns", "toolCalls", "totalTokens"] as const;
 
-function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun {
+export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun {
   const existingIdx = event.seq !== undefined ? run.events.findIndex((item) => item.seq === event.seq) : -1;
   const events =
     existingIdx >= 0

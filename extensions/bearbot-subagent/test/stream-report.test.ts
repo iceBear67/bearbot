@@ -107,7 +107,7 @@ describe("SubagentReporter", () => {
     });
 
     await listenServer(server, socketPath);
-    scope.addCleanup(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    scope.addCleanup(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
 
     const reporter = new SubagentReporter(socketPath, false);
     reporter.publish({ runId: "sa-order", ts: 1, kind: "started", agent: "worker", task: "t" });
@@ -198,7 +198,7 @@ describe("piSubagentBackend event stream ordering", () => {
       });
     });
     await listenServer(agentServer, sockPath);
-    scope.addCleanup(() => new Promise<void>((resolve) => agentServer.close(() => resolve())));
+    scope.addCleanup(() => new Promise<void>((resolve) => { agentServer.close(() => resolve()); agentServer.closeAllConnections(); }));
 
     const echoTool = {
       name: "echo_probe",
@@ -282,5 +282,5 @@ describe("piSubagentBackend event stream ordering", () => {
       { kind: "text", text: "检查完成。" },
       { kind: "completed" },
     ]);
-  });
+  }, 30_000);
 });

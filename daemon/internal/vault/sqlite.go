@@ -92,7 +92,7 @@ func prepareSQLiteFiles(path string, skipOwnerCheck bool) (bool, error) {
 			return false, err
 		}
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
 		companion := path + suffix
 		if _, err := os.Lstat(companion); err == nil {
 			if !exists {
@@ -130,7 +130,7 @@ func prepareSQLiteFiles(path string, skipOwnerCheck bool) (bool, error) {
 }
 
 func hardenSQLiteFiles(path string, skipOwnerCheck bool) error {
-	for i, p := range []string{path, path + "-wal", path + "-shm"} {
+	for i, p := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
 		fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) && i > 0 {

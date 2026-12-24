@@ -32,7 +32,12 @@ func TestLocalRequestBodyCompressionAndStreaming(t *testing.T) {
 			}
 			var mu sync.Mutex
 			var seen seenInfo
+			handlerEntered := make(chan struct{}, 1)
 			env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case handlerEntered <- struct{}{}:
+				default:
+				}
 				raw, _ := io.ReadAll(r.Body)
 				var decoded []byte
 				switch r.Header.Get("Content-Encoding") {
@@ -67,7 +72,11 @@ func TestLocalRequestBodyCompressionAndStreaming(t *testing.T) {
 				tc.encoding, len(payload))))
 			half := len(payload) / 2
 			writeAllTest(t, conn, payload[:half])
-			time.Sleep(5 * time.Millisecond)
+			select {
+			case <-handlerEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("upstream handler did not start streaming before second chunk")
+			}
 			writeAllTest(t, conn, payload[half:])
 
 			resp, respBody := readHTTPResponseRaw(t, bufio.NewReader(conn), "POST")
@@ -104,14 +113,20 @@ func TestLocalLargeRequestBodyStreamingAcrossChunks(t *testing.T) {
 	conn := dialProxyPlain(t, env.proxyAddr)
 	writeAllTest(t, conn, []byte(fmt.Sprintf(
 		"POST /big HTTP/1.1\r\nHost: large.example.test\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(reqBody))))
+	writeErrCh := make(chan error, 1)
 	go func() {
 		for off := 0; off < len(reqBody); off += 10 * 1024 {
-			_, _ = conn.Write([]byte(reqBody[off:min(off+10*1024, len(reqBody))]))
-			time.Sleep(time.Millisecond)
+			if _, err := conn.Write([]byte(reqBody[off:min(off+10*1024, len(reqBody))])); err != nil {
+				writeErrCh <- err
+				return
+			}
 		}
+		writeErrCh <- nil
 	}()
-	time.Sleep(20 * time.Millisecond)
 	resp, respBody := readHTTPResponseRaw(t, bufio.NewReader(conn), "POST")
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("写入大请求正文失败：%v", err)
+	}
 	if resp.StatusCode != 200 || string(respBody) != "done "+dummy {
 		t.Fatalf("代理响应错误：%d %q", resp.StatusCode, respBody)
 	}
@@ -144,7 +159,6 @@ func TestLocalChunkedRequestTrailersAndResponseCleaning(t *testing.T) {
 	writeAllTest(t, conn, []byte("POST /chunk HTTP/1.1\r\nHost: chunk.example.test\r\nTransfer-Encoding: chunked\r\nTrailer: X-Trailer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"))
 	for _, ch := range []string{"hello " + dummy[:12], dummy[12:] + " tail"} {
 		writeAllTest(t, conn, []byte(fmt.Sprintf("%x\r\n%s\r\n", len(ch), ch)))
-		time.Sleep(2 * time.Millisecond)
 	}
 	writeAllTest(t, conn, []byte("0\r\nX-Trailer: "+dummy+"\r\n\r\n"))
 
@@ -381,33 +395,48 @@ func TestLocalEarlyResponseStreamingBodyCleaning(t *testing.T) {
 
 		resp, respBody := sendPlainReq(t, env.proxyAddr, "POST", fmt.Sprintf(
 			"POST /br HTTP/1.1\r\nHost: br.example.test\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(dummy), dummy))
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("不支持压缩编码应返回 502，实际 %d：%q", resp.StatusCode, respBody)
+		if resp.StatusCode != http.StatusBadGateway || len(respBody) != 0 || bytes.Contains(respBody, []byte(secret)) || !resp.Close {
+			t.Fatalf("不支持压缩编码应返回空正文 502 且关闭连接，实际 status=%d close=%v body=%q", resp.StatusCode, resp.Close, respBody)
 		}
 	})
 }
 
 func TestLocalH2EarlyResponseStreamingBodyCleaning(t *testing.T) {
 	secret, dummy := "early-h2-secret-value-123456", mustDummy(t)
+	headSent := make(chan struct{})
+	var headOnce sync.Once
 	env := newTLSProxyEnv(t, []string{"h2early.example.test"}, []string{"h2", "http/1.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(200)
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
+		headOnce.Do(func() { close(headSent) })
 		_, _ = io.ReadAll(r.Body)
 		_, _ = io.WriteString(w, "h2echo="+secret)
 	}), vault.Credential{Name: "h2early", Secret: secret, Dummy: dummy, Hosts: []string{"h2early.example.test"}, CleanResponse: true})
 
 	client := newProxyHTTPClient(t, env.proxyAddr, "h2early.example.test", env.roots, true)
 	pr, pw := io.Pipe()
+	writeErrCh := make(chan error, 1)
 	go func() {
-		_, _ = io.WriteString(pw, "head-")
-		time.Sleep(30 * time.Millisecond)
-		_, _ = io.WriteString(pw, dummy)
-		_ = pw.Close()
+		if _, err := io.WriteString(pw, "head-"); err != nil {
+			writeErrCh <- err
+			_ = pw.CloseWithError(err)
+			return
+		}
+		<-headSent
+		if _, err := io.WriteString(pw, dummy); err != nil {
+			writeErrCh <- err
+			_ = pw.CloseWithError(err)
+			return
+		}
+		writeErrCh <- pw.Close()
 	}()
 	resp, body := doHTTPReq(t, client, "POST", "https://h2early.example.test/early", map[string]string{"Content-Type": "text/plain"}, pr)
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("H2 请求体写入失败：%v", err)
+	}
 	if resp.StatusCode != 200 || resp.ProtoMajor != 2 || string(body) != "h2echo="+dummy || strings.Contains(string(body), secret) {
 		t.Fatalf("HTTP/2 提前响应清洗失败：status=%d proto=%d body=%q", resp.StatusCode, resp.ProtoMajor, body)
 	}
@@ -478,7 +507,6 @@ func TestLocalDeflateResponseCleaningPreservesTrailers(t *testing.T) {
 					if f, ok := w.(http.Flusher); ok {
 						f.Flush()
 					}
-					time.Sleep(10 * time.Millisecond)
 					w.Header().Set("X-Resp-Trailer", "trailer-"+secret)
 				}), cred)
 				client := newProxyHTTPClient(t, env.proxyAddr, "deftrail.example.test", env.roots, useH2)
@@ -545,5 +573,139 @@ func TestLocalRequestTrailersReplacedWithoutBodyScan(t *testing.T) {
 			t.Fatalf("placements=%v trailers = %v", placements, gotTrailers)
 		}
 		mu.Unlock()
+	}
+}
+
+func TestLocalCompressedMultiEventSSECleaning(t *testing.T) {
+	type encCase struct {
+		name, header, kind string
+	}
+	encodings := []encCase{
+		{"gzip", "gzip", "gzip"},
+		{"deflate-zlib", "deflate", "zlib"},
+		{"deflate-raw", "deflate", "flate"},
+	}
+	for _, enc := range encodings {
+		for _, useH2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/h2=%v", enc.name, useH2), func(t *testing.T) {
+				secret, dummy := "sse-comp-secret-"+enc.name, mustDummy(t)
+				releaseEvent2 := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseEvent2) }) }
+				defer release()
+
+				nextProtos := []string{"http/1.1"}
+				if useH2 {
+					nextProtos = []string{"h2"}
+				}
+				env := newTLSProxyEnv(t, []string{"csse.example.test"}, nextProtos, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Content-Encoding", enc.header)
+					w.WriteHeader(200)
+					fl, _ := w.(http.Flusher)
+
+					var cw encoderFlusher
+					var err error
+					switch enc.kind {
+					case "gzip":
+						cw = gzip.NewWriter(w)
+					case "zlib":
+						cw = zlib.NewWriter(w)
+					case "flate":
+						cw, err = flate.NewWriter(w, flate.DefaultCompression)
+						if err != nil {
+							t.Errorf("flate.NewWriter: %v", err)
+							return
+						}
+					}
+					sendEvent := func(ev string) {
+						_, _ = io.WriteString(cw, ev)
+						_ = cw.Flush()
+						if fl != nil {
+							fl.Flush()
+						}
+					}
+					sendEvent("data: ev1 " + secret + "\n\n")
+					<-releaseEvent2
+					sendEvent("data: ev2 " + secret + "\n\n")
+					sendEvent("data: ev3 " + secret + "\n\n")
+					_ = cw.Close()
+					if fl != nil {
+						fl.Flush()
+					}
+				}), vault.Credential{
+					Name: "csse", Secret: secret, Dummy: dummy,
+					Hosts: []string{"csse.example.test"}, CleanResponse: true,
+				})
+
+				client := newProxyHTTPClient(t, env.proxyAddr, "csse.example.test", env.roots, useH2)
+				req, err := http.NewRequest("GET", "https://csse.example.test/events", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("X-Token", dummy)
+				req.Header.Set("Accept-Encoding", enc.header)
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("SSE 请求失败：%v", err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != enc.header {
+					t.Fatalf("SSE 响应头错误：status=%d ce=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"))
+				}
+
+				var decReader io.ReadCloser
+				switch enc.kind {
+				case "gzip":
+					decReader, err = gzip.NewReader(resp.Body)
+				case "zlib":
+					decReader, err = zlib.NewReader(resp.Body)
+				case "flate":
+					decReader = flate.NewReader(resp.Body)
+				}
+				if err != nil {
+					t.Fatalf("创建解压器失败：%v", err)
+				}
+				defer decReader.Close()
+
+				br := bufio.NewReader(decReader)
+				firstCh := make(chan string, 1)
+				errCh := make(chan error, 1)
+				go func() {
+					line1, err := br.ReadString('\n')
+					if err != nil {
+						errCh <- err
+						return
+					}
+					line2, err := br.ReadString('\n')
+					if err != nil {
+						errCh <- err
+						return
+					}
+					firstCh <- line1 + line2
+				}()
+
+				select {
+				case ev1 := <-firstCh:
+					if ev1 != "data: ev1 "+dummy+"\n\n" {
+						t.Fatalf("首个压缩 SSE 事件错误：%q", ev1)
+					}
+				case err := <-errCh:
+					t.Fatalf("读取首个压缩 SSE 事件失败：%v", err)
+				case <-time.After(3 * time.Second):
+					t.Fatal("首个压缩 SSE 事件在流结束前未到达")
+				}
+
+				release()
+				rest, err := io.ReadAll(br)
+				if err != nil {
+					t.Fatalf("读取剩余压缩 SSE 事件失败（可能流被破坏）：%v", err)
+				}
+				wantRest := "data: ev2 " + dummy + "\n\ndata: ev3 " + dummy + "\n\n"
+				if string(rest) != wantRest || bytes.Contains(rest, []byte(secret)) {
+					t.Fatalf("剩余压缩 SSE 事件 = %q，期望 %q", rest, wantRest)
+				}
+			})
+		}
 	}
 }

@@ -103,9 +103,10 @@ func dispatchRPC[P any](raw *json.RawMessage, fn func(P) (any, error)) (any, err
 }
 
 type vaultApp struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	logger *log.Logger
+	ctx        context.Context
+	cancel     context.CancelFunc
+	logger     *log.Logger
+	listenPort int
 
 	mu                  sync.Mutex
 	conn                *jsonrpc2.Conn
@@ -122,7 +123,7 @@ type vaultApp struct {
 
 func newVaultApp(parent context.Context, logger *log.Logger) *vaultApp {
 	ctx, cancel := context.WithCancel(parent)
-	return &vaultApp{ctx: ctx, cancel: cancel, logger: logger}
+	return &vaultApp{ctx: ctx, cancel: cancel, logger: logger, listenPort: config.VaultListenPort}
 }
 
 func (a *vaultApp) Handle(ctx context.Context, conn *jsonrpc2.Conn, req *jsonrpc2.Request) {
@@ -176,9 +177,9 @@ func (a *vaultApp) handleInit(conn *jsonrpc2.Conn, params vault.InitParams) (vau
 	if err := proto.ValidateUpstreamProxy(params.UpstreamProxy); err != nil {
 		return vault.InitResult{}, invalidParamsErr(err.Error())
 	}
-	if params.ListenPort != config.VaultListenPort {
+	if params.ListenPort != a.listenPort {
 		return vault.InitResult{}, invalidParamsErr(
-			fmt.Sprintf("vault 监听端口必须为 %d，收到 %d", config.VaultListenPort, params.ListenPort))
+			fmt.Sprintf("vault 监听端口必须为 %d，收到 %d", a.listenPort, params.ListenPort))
 	}
 	ca, err := proto.ParseCA([]byte(params.CACertPEM), []byte(params.CAKeyPEM))
 	if err != nil {

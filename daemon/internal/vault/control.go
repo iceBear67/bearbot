@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 
@@ -107,10 +108,21 @@ func DecodeParams(raw *json.RawMessage, v any) error {
 	if raw == nil {
 		return nil
 	}
-	if trimmed := bytes.TrimSpace(*raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		if err := json.Unmarshal(trimmed, v); err != nil {
+	trimmed := bytes.TrimSpace(*raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("参数不合法：%w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
 			return fmt.Errorf("参数不合法：%w", err)
 		}
+		return errors.New("参数包含多余数据")
 	}
 	return nil
 }

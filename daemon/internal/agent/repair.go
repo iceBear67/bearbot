@@ -364,18 +364,21 @@ func (s *Supervisor) runRepair(ctx context.Context, rec *IncidentRecord) (next s
 		}); err != nil {
 			return nil, err
 		}
-		startErr := s.startAgent(ctx, true)
-		if startErr == nil {
+		var readySaveErr error
+		startErr := s.startAgent(ctx, true, func() error {
 			a.Start = &StartSummary{OK: true}
 			sess.recMu.Lock()
 			rec.Repairs[len(rec.Repairs)-1].Result = fmt.Sprintf("第 %d 次修复通过检查，agent 已启动，进入观察期", a.N)
-			saveErr = s.saveAttempt(rec, *a)
+			readySaveErr = s.saveAttempt(rec, *a)
 			sess.recMu.Unlock()
-			if saveErr != nil {
-				return nil, saveErr
-			}
+			return readySaveErr
+		})
+		if startErr == nil {
 			s.notify(fmt.Sprintf("故障 %s 已由 recovery 修复（第 %d 次修复）：%s\nagent 已启动，进入观察期（%s），观察期结束后关闭故障。", rec.ID, a.N, strings.TrimSpace(a.Report.Summary), s.cfg.Agent.Probation))
 			return monitorStep{}, nil
+		}
+		if readySaveErr != nil {
+			return nil, startErr
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

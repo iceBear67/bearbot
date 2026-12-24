@@ -251,3 +251,47 @@ func TestReadSessionJSONLPageResetsAndPartialTail(t *testing.T) {
 	}
 	requireEventIDs(t, pTailAfter, "t2")
 }
+
+func TestReadSessionJSONLPageBeforeEdgesAndPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	sid := "bearbot-20261224-edges"
+	content := `{"id":"e1","text":"one"}` + "\n" + `{"id":"e2","text":"two"}` + "\n" + `{"id":"e3","text":"three"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, sid+".jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Before == 0 returns empty non-reset page at offset 0.
+	pZero := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 5, Before: int64Ptr(0)})
+	if pZero.Reset || pZero.HasMore || pZero.StartOffset != 0 || pZero.NextOffset != 0 || len(pZero.Events) != 0 {
+		t.Fatalf("Before == 0 = %+v", pZero)
+	}
+
+	// Before < 0 triggers reset to tail.
+	pNeg := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 2, Before: int64Ptr(-10)})
+	if !pNeg.Reset || !pNeg.HasMore {
+		t.Fatalf("Before < 0 = %+v, want reset", pNeg)
+	}
+	requireEventIDs(t, pNeg, "e2,e3")
+
+	// Before > fileSize triggers reset to tail.
+	pOver := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 2, Before: int64Ptr(int64(len(content)) + 100)})
+	if !pOver.Reset || !pOver.HasMore {
+		t.Fatalf("Before > size = %+v, want reset", pOver)
+	}
+	requireEventIDs(t, pOver, "e2,e3")
+
+	// Misaligned Before (not immediately after '\n') triggers reset to tail.
+	pMis := mustReadPage(t, dir, sid, SessionEventsQuery{SessionID: sid, Limit: 2, Before: int64Ptr(5)})
+	if !pMis.Reset {
+		t.Fatalf("misaligned Before = %+v, want reset", pMis)
+	}
+	requireEventIDs(t, pMis, "e2,e3")
+
+	// findSessionJSONL rejects path traversal / separator characters.
+	for _, badSID := range []string{"", "../secret", "a/b", `a\b`, "a\x00b", "foo..bar"} {
+		got, err := findSessionJSONL(dir, badSID)
+		if err != nil || got != "" {
+			t.Errorf("findSessionJSONL(%q) = %q, %v; want empty, nil", badSID, got, err)
+		}
+	}
+}

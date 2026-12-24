@@ -355,19 +355,69 @@ func TestRunEnvIsExplicit(t *testing.T) {
 	}
 }
 
+type signalWriter struct {
+	needle string
+	ch     chan struct{}
+	buf    strings.Builder
+}
+
+func (w *signalWriter) Write(p []byte) (int, error) {
+	w.buf.Write(p)
+	if w.ch != nil && strings.Contains(w.buf.String(), w.needle) {
+		close(w.ch)
+		w.ch = nil
+	}
+	return len(p), nil
+}
+
 func TestRunTimeoutKillsTree(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
+	tmpFile := pidFile + ".tmp"
+	startedCh := make(chan struct{})
+	out := &signalWriter{needle: "started\n", ch: startedCh}
+
+	type runOutcome struct {
+		res *Result
+		err error
+	}
+	runDone := make(chan runOutcome, 1)
 	start := time.Now()
-	res, err := Run(context.Background(), RunSpec{
-		Path:    "/bin/sh",
-		Args:    []string{"-c", "setsid sleep 300 & echo $! > " + pidFile + "; echo started; wait"},
-		Env:     testEnv,
-		Dir:     "/",
-		Timeout: 500 * time.Millisecond,
-	})
+	go func() {
+		res, err := Run(context.Background(), RunSpec{
+			Path:    "/bin/sh",
+			Args:    []string{"-c", "setsid sleep 300 & echo $! > " + tmpFile + " && mv " + tmpFile + " " + pidFile + " && echo started; wait"},
+			Env:     testEnv,
+			Dir:     "/",
+			Stdout:  out,
+			Timeout: 800 * time.Millisecond,
+		})
+		runDone <- runOutcome{res: res, err: err}
+	}()
+
+	select {
+	case <-startedCh:
+	case got := <-runDone:
+		t.Fatalf("Run finished before child pidFile was written: res=%+v err=%v", got.res, got.err)
+	}
+
+	data, err := os.ReadFile(pidFile)
 	if err != nil {
 		t.Fatal(err)
 	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := ReadEntry(pid)
+	if err != nil {
+		t.Fatalf("read child %d before timeout: %v", pid, err)
+	}
+
+	got := <-runDone
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	res := got.res
 	if !res.TimedOut || res.OK() {
 		t.Fatalf("result = %+v", res)
 	}
@@ -377,26 +427,25 @@ func TestRunTimeoutKillsTree(t *testing.T) {
 	if !strings.Contains(res.Err().Error(), "没有结束") {
 		t.Fatalf("Err = %v", res.Err())
 	}
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e, err := ReadEntry(pid); err == nil {
-		requireDead(t, []Entry{e})
-	}
+	requireDead(t, []Entry{entry})
 }
 
 func TestRunContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readyCh := make(chan struct{})
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		<-readyCh
 		cancel()
 	}()
-	res, err := Run(ctx, RunSpec{Path: "/bin/sleep", Args: []string{"300"}, Env: testEnv, Dir: "/", Timeout: time.Minute})
+	res, err := Run(ctx, RunSpec{
+		Path:    "/bin/sh",
+		Args:    []string{"-c", "echo ready; exec sleep 300"},
+		Env:     testEnv,
+		Dir:     "/",
+		Stdout:  &signalWriter{needle: "ready\n", ch: readyCh},
+		Timeout: time.Minute,
+	})
 	if err != context.Canceled {
 		t.Fatalf("err = %v", err)
 	}
@@ -406,8 +455,26 @@ func TestRunContextCancel(t *testing.T) {
 }
 
 func TestRunLingeringPipeHolder(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "linger.pid")
 	start := time.Now()
-	res, err := Run(context.Background(), RunSpec{Path: "/bin/sh", Args: []string{"-c", "sleep 5 & echo hi"}, Env: testEnv, Dir: "/", Timeout: time.Minute})
+	res, err := Run(context.Background(), RunSpec{
+		Path:    "/bin/sh",
+		Args:    []string{"-c", "sleep 30 & echo $! > " + pidFile + "; echo hi"},
+		Env:     testEnv,
+		Dir:     "/",
+		Timeout: time.Minute,
+	})
+	t.Cleanup(func() {
+		data, rerr := os.ReadFile(pidFile)
+		if rerr != nil {
+			return
+		}
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil {
+			if e, eerr := ReadEntry(pid); eerr == nil {
+				_ = KillAll([]Entry{e})
+			}
+		}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,14 @@ const flags = {
   stdoutOverflowNewline: process.env.MOCK_ACP_STDOUT_OVERFLOW_NEWLINE === "1",
   resumeFail: process.env.MOCK_ACP_RESUME_FAIL === "1",
   ignoreSigterm: process.env.MOCK_ACP_IGNORE_SIGTERM === "1",
+  ignoreCancel: process.env.MOCK_ACP_IGNORE_CANCEL === "1",
 };
+const holdMs = Number.parseInt(process.env.MOCK_ACP_HOLD_MS ?? "0", 10) || 0;
+const protocolVersionOverride = process.env.MOCK_ACP_PROTOCOL_VERSION !== undefined
+  ? Number(process.env.MOCK_ACP_PROTOCOL_VERSION)
+  : 1;
+const stopReasonOverride = process.env.MOCK_ACP_STOP_REASON ?? "";
+const grandchildPidFile = process.env.MOCK_ACP_GRANDCHILD_PID_FILE ?? "";
 const callToolAlias = process.env.MOCK_ACP_CALL_TOOL_ALIAS ?? "";
 const callToolName = callToolAlias === "1" ? "deepseek_search" : (process.env.MOCK_ACP_CALL_TOOL ?? "");
 const callToolArgsRaw = process.env.MOCK_ACP_CALL_ARGS ?? "{}";
@@ -257,8 +264,45 @@ const executePrompt = async (session, promptText, requestId) => {
     respondError(requestId, -32000, `bridge token=${serverAuthToken(session)}`);
     return;
   }
+  if (grandchildPidFile !== "") {
+    const grandScript = flags.ignoreSigterm
+      ? `const fs = require("node:fs"); process.on("SIGTERM", () => {}); fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid)); setInterval(() => {}, 1000);`
+      : `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const grand = spawn(process.execPath, ["-e", grandScript], { stdio: "ignore" });
+    await new Promise((resolveReady) => {
+      const check = () => {
+        if (existsSync(grandchildPidFile) && readFileSync(grandchildPidFile, "utf8").trim() !== "") resolveReady();
+        else setTimeout(check, 15);
+      };
+      check();
+    });
+    trace({ event: "grandchild-spawned", pid: grand.pid });
+  }
+  if (holdMs > 0 && !promptText.includes("<subagent-steer") && !promptText.includes("<subagent-resume")) {
+    let cancelled = false;
+    await new Promise((resolveHold) => {
+      const timer = setTimeout(() => {
+        activePrompts.delete(session.sessionId);
+        resolveHold();
+      }, holdMs);
+      activePrompts.set(session.sessionId, {
+        requestId,
+        session,
+        onCancel: () => {
+          cancelled = true;
+          clearTimeout(timer);
+          resolveHold();
+        },
+      });
+    });
+    if (cancelled) return;
+  }
   if (promptText.includes("BAD_STOP")) {
     respond(requestId, { stopReason: `weird-${process.env.MOCK_SECRET ?? ""}` });
+    return;
+  }
+  if (stopReasonOverride !== "") {
+    respond(requestId, { stopReason: stopReasonOverride });
     return;
   }
   if (promptText.includes("STDOUT_OVERFLOW")) {
@@ -371,9 +415,14 @@ const handleMessage = async (message) => {
   if (method === undefined) return;
   if (id === undefined) {
     if (method === "session/cancel") {
+      if (flags.ignoreCancel) {
+        trace({ event: "cancel-ignored", sessionId: params.sessionId });
+        return;
+      }
       const active = activePrompts.get(params.sessionId);
       if (active) {
         activePrompts.delete(params.sessionId);
+        active.onCancel?.();
         trace({ event: "cancelled", sessionId: params.sessionId });
         respond(active.requestId, { stopReason: "cancelled" });
       }
@@ -390,7 +439,7 @@ const handleMessage = async (message) => {
           mcpCapabilities: flags.httpMcp ? { http: true } : {},
         });
         respond(id, {
-          protocolVersion: 1,
+          protocolVersion: protocolVersionOverride,
           agentCapabilities: {
             loadSession: flags.loadSession,
             promptCapabilities: { image: false, audio: false, embeddedContext: false },

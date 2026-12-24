@@ -3,6 +3,7 @@ import type { Socket } from "node:net";
 export declare const METHOD_NOT_FOUND = -32601;
 export declare const INVALID_PARAMS = -32602;
 export declare const APP_ERROR = -32000;
+export declare const DEFAULT_MAX_LINE_BYTES: number;
 
 export declare const AGENT_WIRE_STATES: readonly [
   "stopped",
@@ -26,7 +27,15 @@ export interface RpcLogger {
   error(fields: Record<string, unknown>, message: string): void;
 }
 
-export declare function createLineReader(onLine: (line: string) => boolean | void): (chunk: string) => void;
+export interface LineReaderOptions {
+  maxBytes?: number;
+  onOverflow?: (bytes: number, maxBytes: number) => void;
+}
+
+export declare function createLineReader(
+  onLine: (line: string) => boolean | void,
+  options?: LineReaderOptions,
+): (chunk: string | Buffer) => void;
 
 export declare class RpcError extends Error {
   readonly code: number;
@@ -34,12 +43,13 @@ export declare class RpcError extends Error {
 }
 
 export type RequestHandler = (params: unknown, conn: JsonRpcConnection) => unknown;
-export type NotificationHandler = (params: unknown, conn: JsonRpcConnection) => void;
+export type NotificationHandler = (params: unknown, conn: JsonRpcConnection) => void | Promise<void>;
 
 export interface JsonRpcConnectionOptions {
   name: string;
   logger: RpcLogger;
   idPrefix?: string;
+  maxLineBytes?: number;
   requests: Record<string, RequestHandler>;
   notifications?: Record<string, NotificationHandler>;
 }
