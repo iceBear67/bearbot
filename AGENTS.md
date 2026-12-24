@@ -14,6 +14,7 @@ Several other documents repeat parts of DESIGN.md for different readers. A chang
 |---|---|---|
 | `skills/bearbot-middleware/SKILL.md` | the agent, when it writes middleware | message routing and steering rules (DESIGN 7.2), the `InboundMessage` type (8.2), initial `trigger` values (6.5), middleware semantics (8.3) |
 | `skills/bearbot-extension-dev/SKILL.md` | the agent, when it writes extensions | the SDK API (DESIGN 8), check and apply (5.6, 9) |
+| `skills/bearbot-subagent/SKILL.md` | the agent, when it defines, dispatches, steers, resumes, or stops subagents | `subagent_*` tools, markdown frontmatter fields (pi and ACP), tool selectors and deny rules, model/timeout priority, role/classifier rules, artifacts and resume semantics (DESIGN 7.12) |
 | `skills/bearbot-workflow/SKILL.md` | the agent, when it writes workflow orchestration scripts | `workflow_*` tools, QuickJS sandbox limits, `wf`/`p` API, phase checkpoints and resume semantics (DESIGN 7.13) |
 | `skills/bearbot-recovery/SKILL.md` | the recovery agent | the repair flow (DESIGN 5.7, 10) |
 | `extensions/bearbot-im/prompt/*.md` | the model, in every turn | the turn text (DESIGN 7.3), roles (7.4), btw (7.11) |

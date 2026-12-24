@@ -47,6 +47,10 @@ describe("bearbot-subagent in the real pi (trial mode)", () => {
     running.push(proc);
     const state = await proc.request("boot", { type: "get_state" });
     expect(state.success).toBe(true);
+    const cmdsResp = await proc.request("cmds", { type: "get_commands" });
+    expect(cmdsResp.success).toBe(true);
+    const cmdNames = ((cmdsResp.data as { commands: Array<{ name: string }> }).commands ?? []).map((c) => c.name);
+    expect(cmdNames).toContain("skill:bearbot-subagent");
     const before = proc.notifications().length;
     const response = await proc.request("probe", { type: "prompt", message: "/subagentprobe" });
     expect(response.success).toBe(true);
@@ -71,6 +75,7 @@ describe("bearbot-subagent in the real pi (trial mode)", () => {
     cpSync(join(REPO, "extensions", "bearbot-subagent"), join(installDir, "extensions", "bearbot-subagent"), { recursive: true, filter: skipTests });
     cpSync(join(REPO, "extensions", "shared"), join(installDir, "extensions", "shared"), { recursive: true });
     cpSync(join(REPO, "sdk"), join(installDir, "sdk"), { recursive: true });
+    cpSync(join(REPO, "skills", "bearbot-subagent"), join(installDir, "skills", "bearbot-subagent"), { recursive: true });
     mkdirSync(join(installDir, "node_modules", "@agentclientprotocol"), { recursive: true });
     cpSync(join(REPO, "node_modules", "@agentclientprotocol", "sdk"), join(installDir, "node_modules", "@agentclientprotocol", "sdk"), { recursive: true });
     cpSync(join(REPO, "node_modules", "zod"), join(installDir, "node_modules", "zod"), { recursive: true });
@@ -92,6 +97,10 @@ describe("bearbot-subagent in the real pi (trial mode)", () => {
     running.push(proc);
     const state = await proc.request("boot", { type: "get_state" });
     expect(state.success).toBe(true);
+    const cmdsResp = await proc.request("cmds", { type: "get_commands" });
+    expect(cmdsResp.success).toBe(true);
+    const cmdNames = ((cmdsResp.data as { commands: Array<{ name: string }> }).commands ?? []).map((c) => c.name);
+    expect(cmdNames).toContain("skill:bearbot-subagent");
     const before = proc.notifications().length;
     const response = await proc.request("probe", { type: "prompt", message: "/subagentprobe" });
     expect(response.success).toBe(true);

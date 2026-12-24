@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, SessionManager, truncateHead } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
 import {
@@ -123,6 +125,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   const bearbot = useBearbot(pi, { name: "bearbot-subagent" });
   const classifierBridge = useClassifierRuntime(pi, { name: "bearbot-subagent" });
   const reporter = new SubagentReporter(process.env.BEARBOT_AGENT_SOCKET ?? "", trial);
+  const subagentSkillDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "bearbot-subagent");
   const maxConcurrent = resolveMaxRuns();
   const running = new Map<string, SubagentRun>();
   let reservedSlots = 0;
@@ -136,6 +139,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   const seenCompletions = new Set<string>();
   const pendingByOrigin = new Map<string, { items: SubagentCompletion[]; timer: NodeJS.Timeout | null }>();
   let lastDiagnosticAt = 0;
+
+  pi.on("resources_discover", () => (existsSync(subagentSkillDir) ? { skillPaths: [subagentSkillDir] } : undefined));
 
   const drainSlotQueue = (): void => {
     while (running.size + reservedSlots < maxConcurrent && slotWaiters.length > 0) {

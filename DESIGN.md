@@ -367,7 +367,7 @@ daemon 启动时工作区目录为空，就写入以下模板（`bearbot:bearbot
 ├── extensions/bearbot-im/              对接扩展（package.json 清单只列出 index.ts，目录中的 test/ 不会被 pi 加载，第 7.1 节）
 ├── extensions/bearbot-recovery/        recovery 扩展（目录中的 tsconfig.json 与 test/ 不会被 pi 加载）
 ├── sdk/index.ts                        bearbot SDK
-├── skills/                             bearbot 自带技能：bearbot-extension-dev、bearbot-middleware、bearbot-workflow、bearbot-recovery（第 9.1 节）
+├── skills/                             bearbot 自带技能：bearbot-extension-dev、bearbot-middleware、bearbot-subagent、bearbot-workflow、bearbot-recovery（第 9.1 节）
 ├── recovery-profile/settings.json      recovery profile 模板
 ├── toolchain/                          typescript 7.1.2、@types/node 24（检查使用）
 └── python/                             uv 安装的 CPython（第 4.7 节）
@@ -1608,7 +1608,7 @@ gateway 通知 message
 
 ### 7.12 原生子代理（`bearbot-subagent` 扩展）
 
-`extensions/bearbot-subagent/` 是 bearbot 一方的 pi 扩展，随主 agent 通过 `AgentArgs` 与 `TrialArgs` 的 `-e /opt/bearbot/extensions/bearbot-subagent` 加载（试运行中注册工具但拒绝派发、恢复与停止，不发起会话）。它复用 pi 的 `createAgentSession`、`SessionManager` 与 `DefaultResourceLoader`，不依赖第三方 pi-subagents 包；旧 pi-subagents 与旧 `subagent-bridge` 的适配问题按以下设计吸收，不再回退。
+`extensions/bearbot-subagent/` 是 bearbot 一方的 pi 扩展，随主 agent 通过 `AgentArgs` 与 `TrialArgs` 的 `-e /opt/bearbot/extensions/bearbot-subagent` 加载，并通过 `resources_discover` 暴露自带技能 `/opt/bearbot/skills/bearbot-subagent`（试运行中注册工具但拒绝派发、恢复与停止，不发起会话）。它复用 pi 的 `createAgentSession`、`SessionManager` 与 `DefaultResourceLoader`，不依赖第三方 pi-subagents 包；旧 pi-subagents 与旧 `subagent-bridge` 的适配问题按以下设计吸收，不再回退。
 
 - **定义文件**：每个子代理是一个 markdown 文件，放在 `<workspace>/.pi/agents/*.md`（工作区）或 `<agentDir>/agents/*.md`（全局）；同名定义工作区覆盖全局。frontmatter 字段：
   - `name`（可选，默认文件名，必须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`）；
@@ -1962,10 +1962,11 @@ agent 可以用 `sudo apt-get` 或 `sudo apt` 安装临时工具（第 13 节）
 
 - `bearbot-extension-dev`：pi 扩展文档位置（全局安装的 pi 包中的 `docs/`、`examples/`）、pi 如何发现扩展（跳过以 `.` 开头的条目）、pi 提供给扩展的 22 个模块、bearbot SDK 用法、写入位置与位置检查、扩展目录与 `package.json` 的写法、会让 agent 进程无法启动或退出的写法（工具同名、在扩展中调用 `process.exit`、留下未处理的 Promise 拒绝、与内置工具或内置扩展同名的工具与命令）、试运行中先检查 `trial` 再执行对外动作、检查与应用的流程、在 `AGENTS.md` 中登记扩展。
 - `bearbot-middleware`：第 8 节的中间件语义、第 7.2 节的处理过程、第 11 节的功能对应关系，以及完整的示例扩展。
+- `bearbot-subagent`：第 7.12 节的后台子代理指南，包含工具清单与参数、markdown 定义位置与全部 frontmatter 字段（pi 与外部 ACP 后端）、工具选择器与禁用规则、模型与超时优先级、角色与 classifier 权限约束、产物通知与恢复语义。
 - `bearbot-workflow`：第 7.13 节的多阶段工作流编排指南，包含工具参数、QuickJS 沙箱约束、全局 `wf` 与阶段对象 `p` 的完整接口、返回结构、并发与配额规则、动态派发与审查修复循环范例、产物读取以及检查点恢复写法。
 - `bearbot-recovery`：只给 recovery 使用（第 10 节）：修复步骤、日志的读法、快照仓库的命令、报告的写法。
 
-agent 进程中的技能由 `bearbot-im` 的 `resources_discover`（`bearbot-extension-dev`、`bearbot-middleware`）与 `bearbot-workflow` 的 `resources_discover`（`bearbot-workflow`）分别交给 pi（第 7.1、7.13 节）；pi 会加载给出的目录中的全部技能，所以不能给出整个 `/opt/bearbot/skills/`。recovery 用 `-ns --skill /opt/bearbot/skills/bearbot-recovery` 只加载 `bearbot-recovery`（第 10.2 节）。
+agent 进程中的技能由 `bearbot-im` 的 `resources_discover`（`bearbot-extension-dev`、`bearbot-middleware`）、`bearbot-subagent` 的 `resources_discover`（`bearbot-subagent`）与 `bearbot-workflow` 的 `resources_discover`（`bearbot-workflow`）分别交给 pi（第 7.1、7.12、7.13 节）；pi 会加载给出的目录中的全部技能，所以不能给出整个 `/opt/bearbot/skills/`。recovery 用 `-ns --skill /opt/bearbot/skills/bearbot-recovery` 只加载 `bearbot-recovery`（第 10.2 节）。
 
 ### 9.2 流程
 
@@ -2498,6 +2499,7 @@ bearbot/
     ├── bearbot-extension-dev/SKILL.md
     ├── bearbot-middleware/SKILL.md
     ├── bearbot-recovery/SKILL.md
+    ├── bearbot-subagent/SKILL.md
     └── bearbot-workflow/SKILL.md
 ```
 
