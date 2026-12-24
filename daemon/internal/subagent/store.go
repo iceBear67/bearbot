@@ -63,6 +63,8 @@ type Event struct {
 	ResumeCount   int    `json:"resumeCount,omitempty"`
 	Resumable     bool   `json:"resumable,omitempty"`
 	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+	WorkflowID    string `json:"workflowId,omitempty"`
+	WorkflowPhase string `json:"workflowPhase,omitempty"`
 	Seq           int64  `json:"seq,omitempty"`
 }
 
@@ -90,6 +92,8 @@ type Summary struct {
 	ResumeCount   int    `json:"resumeCount,omitempty"`
 	Resumable     bool   `json:"resumable,omitempty"`
 	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+	WorkflowID    string `json:"workflowId,omitempty"`
+	WorkflowPhase string `json:"workflowPhase,omitempty"`
 	EventCount    int    `json:"eventCount"`
 }
 
@@ -112,16 +116,16 @@ func NewStore() *Store {
 	return &Store{runs: make(map[string]*Run)}
 }
 
-// Apply 合并一条扩展事件并返回更新后的摘要；未知或非法事件返回 false。
-func (s *Store) Apply(ev Event) (Summary, bool) {
+// Apply 合并一条扩展事件并返回更新后的摘要与带序号的事件副本；未知或非法事件返回 false。
+func (s *Store) Apply(ev Event) (Summary, Event, bool) {
 	if s == nil || !ValidID(ev.RunID) {
-		return Summary{}, false
+		return Summary{}, Event{}, false
 	}
 	if ev.TS <= 0 {
 		ev.TS = time.Now().UnixMilli()
 	}
 	if !validKinds[ev.Kind] {
-		return Summary{}, false
+		return Summary{}, Event{}, false
 	}
 	ev = truncateEvent(ev)
 	s.mu.Lock()
@@ -129,7 +133,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	run, ok := s.runs[ev.RunID]
 	if !ok {
 		if ev.Kind != "started" && ev.Kind != "resumed" && ev.Kind != "stopped" {
-			return Summary{}, false
+			return Summary{}, Event{}, false
 		}
 		run = &Run{Summary: Summary{ID: ev.RunID, StartedAt: ev.TS, Status: "running"}}
 		s.runs[ev.RunID] = run
@@ -148,6 +152,13 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	if ev.TimeoutMs > 0 {
 		run.TimeoutMs = ev.TimeoutMs
 	}
+	if ev.WorkflowID != "" {
+		run.WorkflowID = ev.WorkflowID
+	}
+	if ev.WorkflowPhase != "" {
+		run.WorkflowPhase = ev.WorkflowPhase
+	}
+	var applied Event
 	switch ev.Kind {
 	case "started":
 		run.Agent = ev.Agent
@@ -158,7 +169,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		run.ThinkingLevel = ev.ThinkingLevel
 		run.Status = "running"
 		run.Resumable = false
-		run.appendEvent(ev)
+		applied = run.appendEvent(ev)
 	case "resumed":
 		run.applyMeta(ev)
 		run.Status = "running"
@@ -170,23 +181,24 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		if run.ResumeCount == 0 {
 			run.ResumeCount++
 		}
-		run.appendEvent(ev)
+		applied = run.appendEvent(ev)
 	case "thinking", "text":
 		// 扩展发送的是当前助手消息的累积正文；相邻同类事件合并存储，保留最终完整内容。
 		if n := len(run.Events); n > 0 && run.Events[n-1].Kind == ev.Kind {
 			ev.Seq = run.Events[n-1].Seq
 			run.Events[n-1] = ev
+			applied = ev
 		} else {
-			run.appendEvent(ev)
+			applied = run.appendEvent(ev)
 		}
 	case "tool_start":
 		run.CurrentTool = ev.ToolName
-		run.appendEvent(ev)
+		applied = run.appendEvent(ev)
 	case "tool_end":
 		if run.CurrentTool == ev.ToolName {
 			run.CurrentTool = ""
 		}
-		run.appendEvent(ev)
+		applied = run.appendEvent(ev)
 	case "completed", "failed", "timed_out", "stopped":
 		run.applyMeta(ev)
 		run.Status = ev.Kind
@@ -199,7 +211,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 		if ev.Error != "" {
 			run.Error = ev.Error
 		}
-		run.appendEvent(ev)
+		applied = run.appendEvent(ev)
 	}
 	if ev.Turns > 0 {
 		run.Turns = ev.Turns
@@ -212,7 +224,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 	}
 	run.EventCount = len(run.Events)
 	s.evictLocked()
-	return run.SummaryCopy(), true
+	return run.SummaryCopy(), applied, true
 }
 
 func truncateRunes(s string, maxLen int) string {
@@ -239,6 +251,8 @@ func truncateEvent(ev Event) Event {
 	ev.Error = truncateRunes(ev.Error, errorMaxLen)
 	ev.SessionFile = truncateRunes(ev.SessionFile, pathFieldMaxLen)
 	ev.ArtifactPath = truncateRunes(ev.ArtifactPath, pathFieldMaxLen)
+	ev.WorkflowID = truncateRunes(ev.WorkflowID, metaFieldMaxLen)
+	ev.WorkflowPhase = truncateRunes(ev.WorkflowPhase, metaFieldMaxLen)
 	return ev
 }
 
@@ -263,7 +277,7 @@ func (r *Run) applyMeta(ev Event) {
 	}
 }
 
-func (r *Run) appendEvent(ev Event) {
+func (r *Run) appendEvent(ev Event) Event {
 	r.nextSeq++
 	ev.Seq = r.nextSeq
 	if len(r.Events) >= maxEvents {
@@ -271,6 +285,7 @@ func (r *Run) appendEvent(ev Event) {
 		r.Events = r.Events[:len(r.Events)-1]
 	}
 	r.Events = append(r.Events, ev)
+	return ev
 }
 
 func (r *Run) SummaryCopy() Summary { return r.Summary }

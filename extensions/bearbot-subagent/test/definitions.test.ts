@@ -271,6 +271,7 @@ describe("subagent markdown definitions", () => {
       name: "remote",
       description: "远程代理",
       sourcePath: "/tmp/remote.md",
+      model: null,
       tools: ["deepseek_search"],
       denyTools: ["bash"],
       transport: "acp",
@@ -329,6 +330,24 @@ describe("subagent markdown definitions", () => {
     };
     expect(resolveSubagentTools(base, ["grep"], ["grep"])).toEqual(["grep", "read"]);
     expect(resolveSubagentTools({ ...base, denyTools: ["read"] }, ["grep"], ["grep"])).toEqual(["grep"]);
+  });
+
+  test("parses frontmatter model for pi definitions and rejects invalid or ACP model", () => {
+    const dir = temp();
+    const okPath = join(dir, "coder.md");
+    writeFileSync(okPath, "---\nname: coder\ndescription: d\nmodel: openrouter/anthropic/claude-sonnet-4\n---\n");
+    const ok = parseDefinitionFile(okPath, "coder");
+    expect(ok.error).toBeUndefined();
+    expect(ok.def?.model).toBe("openrouter/anthropic/claude-sonnet-4");
+    expect(toPublicSubagentDefinition(ok.def!).model).toBe("openrouter/anthropic/claude-sonnet-4");
+
+    const badFormat = join(dir, "bad-model.md");
+    writeFileSync(badFormat, "---\nname: bad\ndescription: d\nmodel: /leading-slash\n---\n");
+    expect(parseDefinitionFile(badFormat, "bad").error).toContain("model");
+
+    const acpWithModel = join(dir, "acp-model.md");
+    writeFileSync(acpWithModel, "---\nname: remote\ndescription: d\ntransport: acp\ncommand: /bin/true\nmodel: openai/gpt-5\n---\n");
+    expect(parseDefinitionFile(acpWithModel, "remote").error).toContain("transport: acp 不支持 model");
   });
 
   test("rejects invalid name and missing description", () => {

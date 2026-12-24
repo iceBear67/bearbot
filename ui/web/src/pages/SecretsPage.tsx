@@ -17,7 +17,9 @@ import { useWSTopic, type WSEvent } from "../api/ws";
 import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { iconHtml } from "../components/iconHtml";
+import { Pagination } from "../components/Pagination";
 import { TonalCard } from "../components/TonalCard";
+import { paginate } from "../utils/pagination";
 
 const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
   { value: "header:*", label: "全部请求头（header:*）" },
@@ -28,6 +30,7 @@ const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
   { value: "body", label: "请求正文（body）" },
 ];
 const PRESET_PLACEMENT_SET = new Set(PRESET_PLACEMENTS.map((p) => p.value));
+const AUDIT_PAGE_SIZE = 20;
 
 export const SecretsPage: React.FC = () => {
   const [tab, setTab] = useState<"credentials" | "audit">("credentials");
@@ -44,6 +47,7 @@ export const SecretsPage: React.FC = () => {
   const [auditStatus, setAuditStatus] = useState<VaultAuditStatus | null>(null);
   const [auditSearch, setAuditSearch] = useState("");
   const [auditView, setAuditView] = useState<"grouped" | "flat">("grouped");
+  const [auditPage, setAuditPage] = useState(1);
   const [auditErr, setAuditErr] = useState<string | null>(null);
   const [clearAuditModal, setClearAuditModal] = useState(false);
   const [clearingAudit, setClearingAudit] = useState(false);
@@ -278,6 +282,7 @@ export const SecretsPage: React.FC = () => {
     try {
       await apiRequest("/vault/hosts/clear", { method: "POST" });
       setClearAuditModal(false);
+      setAuditPage(1);
       await loadAudit();
     } catch (e) {
       setAuditErr(e instanceof Error ? e.message : String(e));
@@ -334,6 +339,15 @@ export const SecretsPage: React.FC = () => {
       }))
       .sort((a, b) => b.latestAt - a.latestAt || a.credential.localeCompare(b.credential));
   }, [filteredAudit]);
+
+  const auditPageData = useMemo(
+    () => paginate(filteredAudit, auditPage, AUDIT_PAGE_SIZE),
+    [filteredAudit, auditPage],
+  );
+
+  useEffect(() => {
+    setAuditPage((prev) => Math.min(prev, auditPageData.totalPages));
+  }, [auditPageData.totalPages]);
 
   const distinctHostCount = useMemo(() => new Set(auditEntries.map((e) => e.host)).size, [auditEntries]);
   const distinctCredCount = useMemo(() => new Set(auditEntries.map((e) => e.credential)).size, [auditEntries]);
@@ -403,7 +417,10 @@ export const SecretsPage: React.FC = () => {
                     placeholder="搜索凭据或域名..."
                     value={auditSearch}
                     className="w-full"
-                    onInput={(e) => setAuditSearch((e.detail as { value?: string })?.value ?? "")}
+                    onInput={(e) => {
+                      setAuditSearch((e.detail as { value?: string })?.value ?? "");
+                      setAuditPage(1);
+                    }}
                   />
                 </div>
                 <ButtonGroup
@@ -416,7 +433,10 @@ export const SecretsPage: React.FC = () => {
                   value={auditView}
                   onChange={(e) => {
                     const next = e.detail.value;
-                    if (next === "grouped" || next === "flat") setAuditView(next);
+                    if (next === "grouped" || next === "flat") {
+                      setAuditView(next);
+                      setAuditPage(1);
+                    }
                   }}
                 >
                   <ButtonGroupItem value="grouped" label="按凭据分组" />
@@ -507,7 +527,7 @@ export const SecretsPage: React.FC = () => {
                     </div>
                   </TonalCard>
                 ) : (
-                  filteredAudit.map((entry, idx) => (
+                  auditPageData.items.map((entry, idx) => (
                     <TonalCard
                       key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
                       tone="low"
@@ -543,7 +563,7 @@ export const SecretsPage: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      filteredAudit.map((entry, idx) => (
+                      auditPageData.items.map((entry, idx) => (
                         <tr
                           key={`${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
                           className="transition-colors hover:bg-md-surface-container/70"
@@ -559,6 +579,12 @@ export const SecretsPage: React.FC = () => {
                   </tbody>
                 </table>
               </TonalCard>
+              <Pagination
+                page={auditPageData.page}
+                totalPages={auditPageData.totalPages}
+                total={auditPageData.total}
+                onPageChange={setAuditPage}
+              />
             </>
           )}
 

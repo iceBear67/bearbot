@@ -1,0 +1,690 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  SessionManager,
+  type AgentToolResult,
+  type ExtensionAPI,
+  type ExtensionError,
+  type ExtensionFactory,
+  type ExtensionToolContext,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  BEARBOT_CONNECT_EVENT,
+  type BearbotApi,
+  type BearbotConnectRequest,
+  type PromptRequest,
+  type TurnInfo,
+} from "../../../sdk/index.ts";
+import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import bearbotWorkflow from "../index.ts";
+import { readWorkflowRecord, workflowStoreDir, writeWorkflowRecord, type WorkflowRecord } from "../src/store.ts";
+
+const ACP_WORKER = fileURLToPath(new URL("./test-acp-worker.mjs", import.meta.url));
+const tempDirs: string[] = [];
+const savedEnv: Record<string, string | undefined> = {};
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function setEnv(key: string, value: string | undefined): void {
+  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  for (const k of Object.keys(savedEnv)) delete savedEnv[k];
+});
+
+interface TestHarness {
+  workspace: string;
+  agentDir: string;
+  prompts: PromptRequest[];
+  diagnostics: { level: "error" | "warning"; message: string; detail?: string }[];
+  tools: Map<string, ToolDefinition>;
+  callTool(name: string, params: Record<string, unknown>, sessionIdOverride?: string): Promise<AgentToolResult<unknown>>;
+  triggerTurnStart(origin: string): void;
+  shutdown(): Promise<void>;
+}
+
+async function createWorkflowHarness(): Promise<TestHarness> {
+  const root = makeTempDir("bb-wf-");
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+
+  writeFileSync(
+    join(workspace, ".pi", "agents", "worker.md"),
+    [
+      "---",
+      "name: worker",
+      "description: 测试用 ACP 子代理",
+      "transport: acp",
+      `command: ${process.execPath}`,
+      "args:",
+      `  - ${ACP_WORKER}`,
+      "---",
+      "你是测试子代理。",
+    ].join("\n"),
+    "utf8",
+  );
+
+  setEnv("PI_CODING_AGENT_DIR", agentDir);
+  setEnv("BEARBOT_WORKSPACE_DIR", workspace);
+  setEnv("BEARBOT_TRIAL", undefined);
+  setEnv("BEARBOT_AGENT_SOCKET", "");
+
+  const prompts: PromptRequest[] = [];
+  const diagnostics: { level: "error" | "warning"; message: string; detail?: string }[] = [];
+  const turnStartListeners: ((turn: TurnInfo) => void)[] = [];
+  const registeredTools = new Map<string, ToolDefinition>();
+
+  const bearbotHarness: ExtensionFactory = (pi: ExtensionAPI) => {
+    const api: BearbotApi = {
+      apiVersion: 1,
+      workspace: { dir: workspace },
+      trial: false,
+      onMessage: () => () => {},
+      onAction: () => () => {},
+      onTurnStart: (listener) => {
+        turnStartListeners.push(listener);
+        return () => {
+          const i = turnStartListeners.indexOf(listener);
+          if (i >= 0) turnStartListeners.splice(i, 1);
+        };
+      },
+      onTurnEnd: () => () => {},
+      onBindingsChange: () => () => {},
+      use: () => () => {},
+      useOutbound: () => () => {},
+      prompt: async (req) => {
+        prompts.push(req);
+      },
+      post: async () => ({ ref: "test|1", held: false }),
+      edit: async () => {},
+      delete: async () => {},
+      react: async () => {},
+      history: async () => [],
+      user: async () => null,
+      avatar: async () => null,
+      bindings: () => [],
+      isAdmin: () => true,
+      diagnostic: (entry) => {
+        diagnostics.push(entry);
+      },
+    };
+    pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
+      (data as BearbotConnectRequest).resolve(api);
+    });
+  };
+
+  const captureTools = (factory: ExtensionFactory): ExtensionFactory => (pi: ExtensionAPI) => {
+    const origRegister = pi.registerTool.bind(pi);
+    pi.registerTool = ((def: ToolDefinition) => {
+      registeredTools.set(def.name, def);
+      return origRegister(def);
+    }) as ExtensionAPI["registerTool"];
+    return factory(pi);
+  };
+
+  const loader = new DefaultResourceLoader({
+    cwd: workspace,
+    agentDir,
+    extensionFactories: [
+      { name: "bearbot-harness", factory: bearbotHarness },
+      { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
+      { name: "bearbot-workflow", factory: captureTools(bearbotWorkflow) },
+    ],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
+  });
+  await loader.reload();
+
+  const { session } = await createAgentSession({
+    cwd: workspace,
+    agentDir,
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(),
+  });
+  const errors: ExtensionError[] = [];
+  await session.bindExtensions({ onError: (err) => errors.push(err) });
+  expect(errors).toEqual([]);
+
+  const triggerTurnStart = (origin: string): void => {
+    const turn: TurnInfo = { origin, role: "admin", senders: [], messages: [] };
+    for (const listener of turnStartListeners) listener(turn);
+  };
+
+  const callTool = async (
+    name: string,
+    params: Record<string, unknown>,
+    sessionIdOverride?: string,
+  ): Promise<AgentToolResult<unknown>> => {
+    const def = registeredTools.get(name);
+    if (!def) throw new Error(`未注册工具：${name}`);
+    const fakeCtx = {
+      cwd: workspace,
+      model: undefined,
+      modelRegistry: undefined,
+      thinkingLevel: "off",
+      tools: [],
+      sessionManager: {
+        getSessionId: () => sessionIdOverride ?? session.sessionManager.getSessionId(),
+        getSessionFile: () => session.sessionManager.getSessionFile(),
+      },
+    } as unknown as ExtensionToolContext;
+    return await def.execute("tc-1", params, undefined, undefined, fakeCtx);
+  };
+
+  return {
+    workspace,
+    agentDir,
+    prompts,
+    diagnostics,
+    tools: registeredTools,
+    callTool,
+    triggerTurnStart,
+    shutdown: async () => {
+      session.dispose();
+    },
+  };
+}
+
+async function waitFor<T>(fn: () => T | undefined | null | false, label: string, timeoutMs = 10_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+describe("bearbot-workflow", () => {
+  test("validates JS syntax synchronously before starting a background run", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      await expect(
+        h.callTool("workflow_run", {
+          name: "syntax-error",
+          script: "const x = ;",
+        }),
+      ).rejects.toThrow(/语法错误/);
+      const listRes = await h.callTool("workflow_list", {});
+      expect((listRes.details as { workflows: unknown[] }).workflows).toEqual([]);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("executes multi-phase workflow with dynamic subagent fan-out, artifact reading and single completion notification", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100999");
+      const startRes = await h.callTool("workflow_run", {
+        name: "dynamic-fanout",
+        input: { modules: "alpha,beta,gamma,delta" },
+        maxConcurrency: 2,
+        script: `
+          const defs = await wf.agents();
+          if (!defs.some((d) => d.name === "worker")) throw new Error("missing worker");
+
+          const plan = await wf.phase("plan", async (p) => {
+            const r = await p.spawn({
+              agent: "worker",
+              label: "planner",
+              task: "[PLAN:" + wf.input.modules + "]",
+            });
+            return wf.parseJson(r.summary);
+          });
+
+          const impl = await wf.phase("implement", { maxSubagents: 6 }, async (p) => {
+            const results = await p.spawnAll(
+              plan.items.map((item) => ({
+                agent: "worker",
+                label: "impl-" + item,
+                task: "[ECHO:" + item + "]",
+              })),
+              { concurrency: 2 },
+            );
+            const firstArtifact = await wf.readArtifact(results[0].artifactPath, { maxBytes: 4096 });
+            return {
+              outputs: results.map((r) => r.summary.trim()),
+              hasArtifactHeading: firstArtifact.content.includes("# 子代理运行"),
+              runIds: results.map((r) => r.runId),
+            };
+          });
+
+          return { count: impl.outputs.length, outputs: impl.outputs, hasArtifactHeading: impl.hasArtifactHeading };
+        `,
+      });
+      const details = startRes.details as { workflowId: string };
+      expect(details.workflowId).toMatch(/^wf-/);
+
+      const prompt = await waitFor(() => h.prompts[0], "工作流完成通知");
+      expect(h.prompts).toHaveLength(1);
+      expect(prompt.origin).toBe("telegram:-100999");
+      expect(prompt.role).toBe("member");
+      expect(prompt.text).toContain("dynamic-fanout");
+      expect(prompt.text).toContain("已完成");
+
+      const statusRes = await h.callTool("workflow_status", { workflowId: details.workflowId });
+      const rec = (statusRes.details as { workflow: WorkflowRecord }).workflow;
+      expect(rec.status).toBe("completed");
+      expect(rec.phases).toHaveLength(2);
+      expect(rec.phases[0].name).toBe("plan");
+      expect(rec.phases[0].subagents).toHaveLength(1);
+      expect(rec.phases[1].name).toBe("implement");
+      expect(rec.phases[1].subagents).toHaveLength(4);
+      expect(rec.result).toEqual({
+        count: 4,
+        outputs: ["DONE:alpha", "DONE:beta", "DONE:gamma", "DONE:delta"],
+        hasArtifactHeading: true,
+      });
+      expect(rec.artifactPath).toBe(`workflow-out/${details.workflowId}.md`);
+      const artifactContent = readFileSync(join(h.workspace, rec.artifactPath!), "utf8");
+      expect(artifactContent).toContain("dynamic-fanout");
+      expect(artifactContent).toContain("DONE:delta");
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("supports allowFailure with phase.resume and workflow_resume checkpoint skipping", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100888");
+      const startRes = await h.callTool("workflow_run", {
+        name: "checkpoint-resume",
+        script: `
+          const p1 = await wf.phase("prepare", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:phase1]" });
+            return { text: r.summary.trim(), runId: r.runId };
+          });
+
+          const p2 = await wf.phase("execute", async (p) => {
+            const first = await p.spawn({ agent: "worker", task: "[FAIL_ONCE]", allowFailure: true });
+            if (first.ok) return { recovered: false };
+            const recovered = await p.resume(first.runId, { instruction: "继续完成" });
+            throw new Error("故意中断以验证 workflow_resume 检查点：" + recovered.summary.trim());
+          });
+
+          return { p1, p2 };
+        `,
+      });
+      const { workflowId } = startRes.details as { workflowId: string };
+      const firstPrompt = await waitFor(() => h.prompts[0], "首次失败通知");
+      expect(firstPrompt.text).toContain("失败");
+      expect(firstPrompt.text).toContain("RESUMED_OK");
+
+      const failedRec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(failedRec.status).toBe("failed");
+      expect(failedRec.phases[0].status).toBe("completed");
+      const phase1RunId = failedRec.phases[0].subagents[0].runId;
+      expect(failedRec.phases[1].status).toBe("failed");
+
+      // 使用修正后的脚本恢复：prepare 阶段应命中检查点直接跳过，不新派发子代理。
+      await h.callTool("workflow_resume", {
+        workflowId,
+        script: `
+          const p1 = await wf.phase("prepare", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:should-not-run]" });
+            return { text: r.summary.trim(), runId: r.runId };
+          });
+
+          const p2 = await wf.phase("execute", async (p) => {
+            const prevCount = p.previousRuns.length;
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:phase2-fixed]" });
+            return { prevCount, text: r.summary.trim() };
+          });
+
+          return { p1, p2 };
+        `,
+      });
+
+      const secondPrompt = await waitFor(() => h.prompts[1], "恢复完成通知");
+      expect(secondPrompt.text).toContain("已完成");
+      const doneRec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(doneRec.status).toBe("completed");
+      expect(doneRec.resumeCount).toBe(1);
+      expect(doneRec.result).toEqual({
+        p1: { text: "DONE:phase1", runId: phase1RunId },
+        p2: { prevCount: 2, text: "DONE:phase2-fixed" },
+      });
+      // prepare 阶段仍保持原 runId，未重复派发。
+      expect(doneRec.phases[0].subagents).toHaveLength(1);
+      expect(doneRec.phases[0].subagents[0].runId).toBe(phase1RunId);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("cancels running workflow and stops active subagents without sending completion notification", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100777");
+      const startRes = await h.callTool("workflow_run", {
+        name: "cancel-me",
+        script: `
+          return await wf.phase("slow-phase", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[DELAY:8000][ECHO:slow]" });
+            return r.summary;
+          });
+        `,
+      });
+      const { workflowId } = startRes.details as { workflowId: string };
+      await waitFor(() => {
+        const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId);
+        return rec && rec.phases[0]?.subagents.length === 1;
+      }, "子代理启动");
+
+      await h.callTool("workflow_cancel", { workflowId, reason: "测试手动取消" });
+
+      const rec = await waitFor(() => {
+        const r = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId);
+        return r && r.status === "cancelled" ? r : null;
+      }, "工作流进入 cancelled");
+      expect(rec.error).toContain("测试手动取消");
+      await new Promise((r) => setTimeout(r, 100));
+      expect(h.prompts).toHaveLength(0);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("guards against infinite loops, nested phases, arbitrary artifact reads and subagent recursion", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      // 子代理会话拒绝调用 workflow_run。
+      await expect(
+        h.callTool("workflow_run", { name: "blocked", script: "return 1;" }, "subagent-sa-123"),
+      ).rejects.toThrow(/子代理会话不能启动工作流/);
+
+      h.triggerTurnStart("telegram:-100666");
+
+      // 嵌套 phase 报错。
+      const nestedRes = await h.callTool("workflow_run", {
+        name: "nested-phase",
+        script: `
+          return await wf.phase("outer", async () => {
+            return await wf.phase("inner", async () => 1);
+          });
+        `,
+      });
+      const nestedId = (nestedRes.details as { workflowId: string }).workflowId;
+      const nestedRec = await waitFor(() => {
+        const r = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), nestedId);
+        return r && r.status === "failed" ? r : null;
+      }, "嵌套阶段失败");
+      expect(nestedRec.error).toContain("不支持在阶段 outer 内部嵌套阶段 inner");
+
+      // 越权读取工作区文件被拒绝。
+      const readRes = await h.callTool("workflow_run", {
+        name: "bad-artifact-read",
+        script: `return await wf.readArtifact("../../../etc/passwd");`,
+      });
+      const readId = (readRes.details as { workflowId: string }).workflowId;
+      const readRec = await waitFor(() => {
+        const r = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), readId);
+        return r && r.status === "failed" ? r : null;
+      }, "越权读取失败");
+      expect(readRec.error).toContain("只能读取本工作流已产生子代理的产物文件");
+
+      // 同步死循环被强制中断，不卡死主进程。
+      const loopRes = await h.callTool("workflow_run", {
+        name: "infinite-loop",
+        script: `while (true) {}`,
+      });
+      const loopId = (loopRes.details as { workflowId: string }).workflowId;
+      const loopRec = await waitFor(() => {
+        const r = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), loopId);
+        return r && r.status === "failed" ? r : null;
+      }, "死循环中断", 6000);
+      expect(loopRec.error).toMatch(/超过|interrupted/);
+
+      // eval、Function、AsyncFunction、GeneratorFunction、AsyncGeneratorFunction 均被禁用，常规函数与 instanceof Function 正常。
+      const dynRes = await h.callTool("workflow_run", {
+        name: "block-dynamic-eval",
+        script: `
+          const blocked = [];
+          const probes = [
+            ["eval", () => eval("1 + 1")],
+            ["indirect-eval", () => (0, eval)("1 + 1")],
+            ["Function", () => Function("return 1")()],
+            ["new-Function", () => new Function("return 1")()],
+            ["arrow-ctor", () => (() => {}).constructor("return 1")()],
+            ["async-ctor", () => (async () => {}).constructor("return 1")()],
+            ["gen-ctor", () => (function* () {}).constructor("return 1")()],
+            ["async-gen-ctor", () => (async function* () {}).constructor("return 1")()],
+          ];
+          for (const [label, run] of probes) {
+            try {
+              run();
+            } catch (err) {
+              blocked.push({ label, msg: String(err && err.message || err) });
+            }
+          }
+          function* gen() { yield 42; }
+          async function* agen() { yield 99; }
+          const agenFirst = (await agen().next()).value;
+          return {
+            blockedCount: blocked.length,
+            allMatched: blocked.every((b) => b.msg.includes("禁止使用 eval 或 Function")),
+            instanceofOk: (() => 1) instanceof Function,
+            genValue: gen().next().value,
+            agenValue: agenFirst,
+          };
+        `,
+      });
+      const dynId = (dynRes.details as { workflowId: string }).workflowId;
+      const dynRec = await waitFor(() => {
+        const r = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), dynId);
+        return r && r.status === "completed" ? r : null;
+      }, "动态求值拦截验证完成");
+      expect(dynRec.result).toEqual({
+        blockedCount: 8,
+        allMatched: true,
+        instanceofOk: true,
+        genValue: 42,
+        agenValue: 99,
+      });
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("reconciles stale running workflow records on session_start", async () => {
+    const root = makeTempDir("bb-wf-stale-");
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    const storeDir = workflowStoreDir(agentDir, workspace);
+    writeWorkflowRecord(storeDir, {
+      workflowId: "wf-stale-1",
+      name: "interrupted-before-restart",
+      origin: "telegram:-100555",
+      cwd: workspace,
+      script: "return 1;",
+      status: "running",
+      startedAt: Date.now() - 5000,
+      updatedAt: Date.now() - 5000,
+      timeoutMs: 60_000,
+      maxSubagents: 8,
+      maxConcurrency: 2,
+      resumeCount: 0,
+      subagentCount: 1,
+      turns: 0,
+      toolCalls: 0,
+      totalTokens: 0,
+      phases: [
+        {
+          key: "step1",
+          name: "step1",
+          index: 0,
+          status: "running",
+          startedAt: Date.now() - 4000,
+          subagents: [
+            {
+              runId: "sa-stale-1",
+              agent: "worker",
+              status: "running",
+              resumable: false,
+              turns: 0,
+              toolCalls: 0,
+              totalTokens: 0,
+              resumeCount: 0,
+              startedAt: Date.now() - 4000,
+            },
+          ],
+        },
+      ],
+      logs: [],
+    });
+
+    setEnv("PI_CODING_AGENT_DIR", agentDir);
+    setEnv("BEARBOT_WORKSPACE_DIR", workspace);
+    setEnv("BEARBOT_TRIAL", undefined);
+    setEnv("BEARBOT_AGENT_SOCKET", "");
+
+    const harness: ExtensionFactory = (pi: ExtensionAPI) => {
+      pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
+        (data as BearbotConnectRequest).resolve({
+          apiVersion: 1,
+          workspace: { dir: workspace },
+          trial: false,
+          onMessage: () => () => {},
+          onAction: () => () => {},
+          onTurnStart: () => () => {},
+          onTurnEnd: () => () => {},
+          onBindingsChange: () => () => {},
+          use: () => () => {},
+          useOutbound: () => () => {},
+          prompt: async () => {},
+          post: async () => ({ ref: "test|1", held: false }),
+          edit: async () => {},
+          delete: async () => {},
+          react: async () => {},
+          history: async () => [],
+          user: async () => null,
+          avatar: async () => null,
+          bindings: () => [],
+          isAdmin: () => true,
+          diagnostic: () => {},
+        });
+      });
+    };
+
+    const loader = new DefaultResourceLoader({
+      cwd: workspace,
+      agentDir,
+      extensionFactories: [
+        { name: "bearbot-harness", factory: harness },
+        { name: "bearbot-subagent", factory: bearbotSubagent },
+        { name: "bearbot-workflow", factory: bearbotWorkflow },
+      ],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      disabledBuiltinExtensions: ["mcp", "codemode", "tool-search", "llama.cpp"],
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd: workspace,
+      agentDir,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(),
+    });
+    await session.bindExtensions({});
+    try {
+      const rec = readWorkflowRecord(storeDir, "wf-stale-1")!;
+      expect(existsSync(join(storeDir, "wf-stale-1.json"))).toBe(true);
+      expect(rec.status).toBe("cancelled");
+      expect(rec.phases[0].status).toBe("cancelled");
+      expect(rec.phases[0].subagents[0].status).toBe("stopped");
+      expect(rec.phases[0].subagents[0].resumable).toBe(true);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  test("supports phase.start handle stop, enforces maxSubagents quota, and replays from fromPhase", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100444");
+      const startRes = await h.callTool("workflow_run", {
+        name: "handle-and-quota",
+        maxSubagents: 2,
+        script: `
+          const p1 = await wf.phase("p1", async (p) => {
+            const handle = await p.start({ agent: "worker", task: "[DELAY:4000][ECHO:stopme]", allowFailure: true });
+            await handle.stop("提前停止");
+            const r = await handle.wait();
+            return { stoppedRunId: r.runId, status: r.status };
+          });
+
+          const p2 = await wf.phase("p2", async (p) => {
+            await p.spawn({ agent: "worker", task: "[ECHO:second]" });
+            // 第三次超过 maxSubagents: 2 应报错失败
+            await p.spawn({ agent: "worker", task: "[ECHO:third]" });
+            return "unreachable";
+          });
+
+          return { p1, p2 };
+        `,
+      });
+      const { workflowId } = startRes.details as { workflowId: string };
+      const failedPrompt = await waitFor(() => h.prompts[0], "超额失败通知");
+      expect(failedPrompt.text).toContain("已达上限 2");
+
+      const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(rec.status).toBe("failed");
+      expect(rec.phases[0].status).toBe("completed");
+      expect((rec.phases[0].output as { status: string }).status).toBe("stopped");
+      expect(rec.phases[1].status).toBe("failed");
+
+      // 使用 fromPhase: "p1" 清除 p1 检查点并重跑（新脚本只用 2 次子代理）。
+      await h.callTool("workflow_resume", {
+        workflowId,
+        fromPhase: "p1",
+        script: `
+          const p1 = await wf.phase("p1", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:p1-replayed]" });
+            return { text: r.summary.trim() };
+          });
+          const p2 = await wf.phase("p2", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:p2-replayed]" });
+            return { text: r.summary.trim() };
+          });
+          return { p1, p2 };
+        `,
+      });
+      const donePrompt = await waitFor(() => h.prompts[1], "fromPhase 恢复完成通知");
+      expect(donePrompt.text).toContain("已完成");
+      const doneRec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(doneRec.result).toEqual({
+        p1: { text: "DONE:p1-replayed" },
+        p2: { text: "DONE:p2-replayed" },
+      });
+    } finally {
+      await h.shutdown();
+    }
+  });
+});

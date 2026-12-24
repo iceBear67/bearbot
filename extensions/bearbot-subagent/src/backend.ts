@@ -1,4 +1,5 @@
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SubagentRole } from "../../shared/classifier-bridge.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import type { SubagentEvent } from "./report.ts";
 import type { RunRecord } from "./resume.ts";
@@ -25,14 +26,14 @@ export function summarizeArgs(args: unknown): string {
 
 /**
  * 节流的思考/正文流式推送器：pi 与 ACP 后端共用，避免在两个后端里重复维护定时器与缓冲。
+ * 单活跃流状态机保证切换思考/正文或触发 flush 时先同步发送旧类型未推送尾部，且只发送发生变更的内容。
  */
 export class ThrottledStreamEmitter {
-  private thinkingBuf = "";
-  private textBuf = "";
-  private lastThinkingPush = 0;
-  private lastTextPush = 0;
-  private thinkingTimer: NodeJS.Timeout | null = null;
-  private textTimer: NodeJS.Timeout | null = null;
+  private activeKind: "thinking" | "text" | null = null;
+  private buf = "";
+  private dirty = false;
+  private lastPush = 0;
+  private timer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly emit: (kind: "thinking" | "text", text: string) => void,
@@ -40,72 +41,81 @@ export class ThrottledStreamEmitter {
   ) {}
 
   thinking(text: string): void {
-    this.thinkingBuf = truncateText(this.transform(text), MAX_EVENTS_TEXT);
-    const now = Date.now();
-    const elapsed = now - this.lastThinkingPush;
-    if (elapsed >= THOUGHT_THROTTLE_MS) this.pushThinking();
-    else if (!this.thinkingTimer) {
-      this.thinkingTimer = setTimeout(() => this.pushThinking(), THOUGHT_THROTTLE_MS - elapsed);
-      this.thinkingTimer.unref();
-    }
+    this.update("thinking", text, THOUGHT_THROTTLE_MS);
   }
 
   text(text: string): void {
-    this.textBuf = truncateText(this.transform(text), MAX_EVENTS_TEXT);
-    if (this.textBuf === "") return;
-    const now = Date.now();
-    const elapsed = now - this.lastTextPush;
-    if (elapsed >= TEXT_THROTTLE_MS) this.pushText();
-    else if (!this.textTimer) {
-      this.textTimer = setTimeout(() => this.pushText(), Math.max(0, TEXT_THROTTLE_MS - elapsed));
-      this.textTimer.unref();
-    }
+    this.update("text", text, TEXT_THROTTLE_MS);
   }
 
   resetBuffers(): void {
     this.flush();
-    this.thinkingBuf = "";
-    this.textBuf = "";
+    this.lastPush = 0;
   }
 
   flush(): void {
-    if (this.thinkingBuf !== "") this.pushThinking();
-    if (this.textBuf !== "") this.pushText();
+    if (this.dirty && this.activeKind !== null && this.buf !== "") {
+      this.pushActive();
+    } else {
+      this.clearTimer();
+    }
+    this.activeKind = null;
+    this.buf = "";
+    this.dirty = false;
   }
 
   clear(): void {
-    if (this.thinkingTimer) {
-      clearTimeout(this.thinkingTimer);
-      this.thinkingTimer = null;
+    this.clearTimer();
+    this.activeKind = null;
+    this.buf = "";
+    this.dirty = false;
+    this.lastPush = 0;
+  }
+
+  private update(kind: "thinking" | "text", text: string, throttleMs: number): void {
+    const formatted = truncateText(this.transform(text), MAX_EVENTS_TEXT);
+    if (formatted === "") return;
+    if (this.activeKind !== null && this.activeKind !== kind) {
+      this.flush();
     }
-    if (this.textTimer) {
-      clearTimeout(this.textTimer);
-      this.textTimer = null;
+    const isNewKind = this.activeKind !== kind;
+    this.activeKind = kind;
+    if (!isNewKind && formatted === this.buf) return;
+    this.buf = formatted;
+    this.dirty = true;
+    const now = Date.now();
+    const elapsed = now - this.lastPush;
+    if (isNewKind || elapsed >= throttleMs) {
+      this.pushActive();
+    } else if (!this.timer) {
+      this.timer = setTimeout(() => this.pushActive(), Math.max(0, throttleMs - elapsed));
+      this.timer.unref();
     }
   }
 
-  private pushThinking(): void {
-    if (this.thinkingTimer) {
-      clearTimeout(this.thinkingTimer);
-      this.thinkingTimer = null;
-    }
-    this.lastThinkingPush = Date.now();
-    if (this.thinkingBuf !== "") this.emit("thinking", truncateText(this.transform(this.thinkingBuf), MAX_EVENTS_TEXT));
+  private pushActive(): void {
+    this.clearTimer();
+    if (!this.dirty || this.activeKind === null || this.buf === "") return;
+    const kind = this.activeKind;
+    const text = this.buf;
+    this.dirty = false;
+    this.lastPush = Date.now();
+    this.emit(kind, text);
   }
 
-  private pushText(): void {
-    if (this.textTimer) {
-      clearTimeout(this.textTimer);
-      this.textTimer = null;
+  private clearTimer(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
     }
-    this.lastTextPush = Date.now();
-    if (this.textBuf !== "") this.emit("text", truncateText(this.transform(this.textBuf), MAX_EVENTS_TEXT));
   }
 }
 
 export interface SubagentBackendContext {
   readonly runId: string;
   readonly def: SubagentDefinition;
+  readonly task: string;
+  readonly role: SubagentRole;
   readonly origin: string;
   readonly deps: SubagentRunDeps;
   readonly attachedFiles: readonly string[];

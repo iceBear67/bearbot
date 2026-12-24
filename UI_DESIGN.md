@@ -142,6 +142,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
    - 订阅 `session_start`、`model_select`、`thinking_level_select`、`session_compact`、`message_end`：
    - 记录当前 `provider`、`modelId`、`thinkingLevel`、上下文窗口占用（通过 `ctx.getContextUsage()` 获取 `tokens`、`contextWindow`、`percent`）。
    - 在每条 assistant 消息结束（`message_end`）时读取 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens`、`cost.total` 等），上报至 `POST /v1/telemetry/usage`。
+   - 同时跟踪每条 assistant 消息首个流式增量事件（`thinking_delta`、`text_delta`、`toolcall_delta`，无增量时退至首个内容块开始事件）的到达时刻，相对 `message.timestamp` 计算首字延迟 `ttftMs`（并约束在 `0..durationMs` 范围内），在 `message_end` 时通过 `pi.appendEntry("bearbot-telemetry:timing", { messageTimestamp, ttftMs })` 持久化到会话 JSONL（不进入模型上下文）。
 2. **回合各阶段耗时**：
    - 结合 pi 生命周期钩子（`before_agent_start`、`agent_start`、`turn_start`、`message_start`、`message_end`、`tool_execution_start`、`tool_execution_end`、`turn_end`、`agent_settled`）与 `bearbot-im` 通过 `pi.events` 发出的内部阶段计时事件（`bearbot:telemetry:phase`），采集每个回合的 7 项耗时（毫秒）：
      - `totalMs`（总耗时）
@@ -172,7 +173,12 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 - `bearbot-subagent` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），工具派发/恢复/停止立即返回；后台会话把 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 连同轮次/工具调用/Token、会话文件、产物路径、恢复次数与超时上报到 `POST /v1/subagents/event`（只允许 agent 状态的 `agent.sock` 请求）。
 - daemon 的 `internal/subagent.Store` 在内存中保留运行摘要、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、当前工具、轮次、工具调用数、Token 统计、会话文件/产物路径、恢复次数与最多 500 条事件（最多 50 次运行）；思考/文本事件存储为当前助手消息的累积正文，相邻同类事件替换合并，详情页一次读取即可还原完整步骤。`resumed` 事件把状态改回运行中并清空旧错误/结果，`timed_out`/`stopped` 标记为可恢复。
 - 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流并支持可选 `afterSeq` 查询参数按递增序号增量拉取（缓冲区淘汰或序号重置时返回全量事件并置 `reset: true`）；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
-- 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表与详情展示“可恢复”标记、恢复次数、超时、会话 id 与产物路径，详情页在失败/超时/停止时提示主会话用 `subagent_resume` 继续，页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
+- 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表与详情展示“可恢复”标记、恢复次数、超时、会话 id 与产物路径（由工作流派发时同时展示所属工作流标识并支持跳转），详情页在失败/超时/停止时提示主会话用 `subagent_resume` 继续，页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
+
+#### 4.4 工作流实时数据通路（`extensions/bearbot-workflow/` 与 `daemon/internal/workflow/`）
+- `bearbot-workflow` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），将 `started`、`resumed`、`phase_started`、`phase_completed`、`phase_failed`、`subagent_linked`、`log`、`completed`、`failed`、`timed_out`、`cancelled` 上报到 `POST /v1/workflows/event`（只允许 agent 状态的 `agent.sock` 请求）。
+- daemon 的 `internal/workflow.Store` 保留最近 50 次工作流摘要、阶段明细、关联子代理引用与最多 500 条带递增 `seq` 的事件，经 UI Hub 广播 `workflows` 与 `workflow:<workflowId>` 主题。
+- 控制接口：`GET /ctl/v1/workflows` 返回摘要列表，`GET /ctl/v1/workflows/{id}` 返回阶段明细与事件流（支持 `afterSeq` 增量拉取）；Web UI 侧 `/ui/api/v1/workflows` 与 `/ui/api/v1/workflows/{id}` 经统一认证代理并设置 `no-store`，页面位于 `ui/web/src/pages/WorkflowsPage.tsx`，保持只读并支持与「子代理」详情页双向跳转。
 
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
 
@@ -202,6 +208,8 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
   - `{ "type": "event", "topic": "vault", "ts": ..., "data": { "kind": "sync"|"audit_hosts", ... } }`
   - `{ "type": "event", "topic": "subagents", "ts": ..., "data": { "kind": "update", "run": { ...SubagentSummary } } }`
   - `{ "type": "event", "topic": "subagent:<runId>", "ts": ..., "data": { "kind": "event", "event": { ...SubagentEvent } } }`
+  - `{ "type": "event", "topic": "workflows", "ts": ..., "data": { "kind": "update", "run": { ...WorkflowSummary } } }`
+  - `{ "type": "event", "topic": "workflow:<workflowId>", "ts": ..., "data": { "kind": "event", "event": { ...WorkflowEvent } } }`
   - `{ "type": "event", "topic": "incidents", "ts": ..., "data": { "kind": "recovery_start"|"recovery_stop", "incidentId": "..." } }`
   - `{ "type": "event", "topic": "recovery:<incidentId>", "ts": ..., "data": { "kind": "state"|"tool_start"|"tool_end"|"thinking"|"text_delta"|"message", ... } }`
 - **断线重连**：前端封装统一的 WebSocket 管理器，连接断开后按 1 秒至 15 秒退避重连，重连成功后自动重新订阅当前页面所需主题并触发一次全量状态同步刷新。
@@ -270,7 +278,7 @@ ui/
   1. **运行总览（Overview）**：
      - 顶部日期与区间控制条：提供「今日 / 昨日 / 近 7 天 / 近 14 天 / 近 30 天」快捷预设、前后时段步进按钮，以及基于 `material/react` 模态区间 `Datepicker` 的日期选择器（双击同一天即为单日）；
      - Material 3 Expressive 便当盒主指标区：所选时段 Token 与费用主卡片与 90 天累计卡片采用高对比彩色容器色阶与占据主体约三分之二面积的大字号彩色核心数字，搭配费用、消息数与缓存命中率胶囊徽标；侧栏紧凑呈现活跃讨论串统计与当前模型/思考等级；
-     - 用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，点击柱条可直接切至对应单日）；
+     - 用量趋势（Recharts 堆叠柱状图：输入 / 输出 / 缓存命中 / 缓存写入，支持切换 Token / 费用 / 消息数，点击柱条可直接切至对应单日；纵轴刻度与提示框按当前指标格式化：Token 使用 `formatNumber` 的 K / M / B 缩写，费用带 `$` 前缀，消息数为整数）；
      - 所选时段 Token 构成（Recharts 环形图与居中总量数字，配合分量占比色阶网格）；
      - 最近回合处理耗时（p50 / p90 阶段摘要卡片，配合最近 20 轮回合的模型生成 / 工具调用 / 发送消息 / 其他阶段堆叠柱状图）；
      - 服务器资源面板（内存、根分区磁盘、CPU 负载三个环形仪表盘，配合系统运行时长、各 bearbot 子进程 PID / RSS / 状态列表，每 2 秒通过 WebSocket 实时刷新）；
@@ -281,14 +289,15 @@ ui/
   3. **Pi 主会话（Main Session）**：
      - 顶部会话操作条：模型与思考等级、实时阶段徽标，以及快捷操作（新建会话、压缩会话、重启 Agent、事件流抽屉）；
      - 底部状态与控制胶囊条：实时活动状态（思考中 / 生成回复 / 执行工具 / 空闲与来源讨论串）、上下文窗口使用率进度条（已用 Token / 窗口上限）、系统与内部消息显隐开关，以及中止当前回合或手动刷新按钮；
-     - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）。
-  4. **子代理（Subagents）**：卡片列表展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、可恢复与恢复次数标记、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径与会话 id，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` 主题实时刷新。
-  5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看。
+     - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）；每条助手消息底部除模型、耗时与 Token/费用外，还展示首字延迟（`TTFT`）与输出速度（`tok/s`，存在 `bearbot-telemetry:timing` 时按扣除 TTFT 的解码耗时计算，缺少 TTFT 的历史消息按整体模型耗时计算；同一回合多轮工具调用合并为一条消息时汇总各次请求并支持悬停查看逐次明细）。
+  4. **子代理（Subagents）**：卡片列表展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、可恢复与恢复次数标记、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径、会话 id 与（若属于工作流）所属工作流跳转入口，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` 主题实时刷新。
+  5. **工作流（Workflows）**：卡片列表展示工作流名称、状态、当前阶段、已完成/总阶段数、关联子代理数与耗时；详情页按阶段时间线展示每阶段状态、阶段产出、关联子代理跳转卡片、脚本折叠查看、日志流、产物路径与 `workflow_resume` 恢复提示，通过 `workflows` / `workflow:<workflowId>` 主题实时刷新，保持只读。
+  5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看；使用审计支持按凭据分组与时间明细视图，时间明细按每页 20 条分页。
   6. **日志与审计（Audit & Logs）**：
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
   7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行（维护状态直接恢复，修复中先 `steer` 中断 recovery 并进入 `resuming` 中间状态，待其退出后切换为恢复运行）与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 分页增量回放与流式实时活动视图（复用主会话的 `useJsonlLiveSession`、`SessionTimeline`、`useAutoFollowScroll`）、实时恢复日志，通过 `incidents` / `recovery:<incidentId>` 主题实时刷新。
-  8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告详情、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
+  8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告列表与详情（列表按每页 10 条分页）、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
 
 ### 9. 构建与测试方案
 

@@ -31,6 +31,7 @@ timeoutMs: 18000000
 | `inheritTools` | `false` | 为 `true` 时继承主会话当前工具，可用 `tools` 与 `denyTools` 进一步限制 |
 | `agentsMd` | `true` | 是否把工作区 `AGENTS.md` 注入系统提示 |
 | `skills` | 无 | 注入指定技能 |
+| `model` | 沿用上层或主会话 | 覆盖 `pi` 后端默认模型（`<provider>/<modelId>` 或唯一 `<modelId>`）；`acp` 后端配置会报错 |
 | `thinking` | 沿用主会话 | 覆盖思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`） |
 | `systemPromptMode` | `append` | `append` 追加在默认系统提示后；`replace` 用定义正文替换默认系统提示 |
 | `inheritSkills` | `false` | 为 `true` 时继承主会话可用技能 |
@@ -42,7 +43,7 @@ timeoutMs: 18000000
 
 ## 派发与恢复
 
-子代理派发时传入定义名称和完整的任务说明。子代理没有主会话历史，任务说明需要写清背景与要求。主会话可以用 `attachedFiles`（字符串数组）标记需要强调的相关文件：这些路径会写入子代理任务提示，ACP 后端还会按逗号 join 到环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`，恢复时沿用原列表。
+子代理派发时传入定义名称和完整的任务说明，也可按次传入 `model` 覆盖 `pi` 后端模型（在多阶段工作流中还可在 `workflow_run` / `workflow_resume` 设置默认模型，或在单次子代理调用中覆盖）。子代理没有主会话历史，任务说明需要写清背景与要求。主会话可以用 `attachedFiles`（字符串数组）标记需要强调的相关文件：这些路径会写入子代理任务提示，ACP 后端还会按逗号 join 到环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`，恢复时沿用原列表。
 
 主会话可以列出子代理定义、向运行中的子代理追加指示、停止子代理，或者在子代理失败、超时或停止后恢复运行，沿用原来的上下文继续执行。已完成的运行不能恢复。
 

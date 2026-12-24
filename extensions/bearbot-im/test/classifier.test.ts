@@ -1,14 +1,17 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ToolInfo } from "@earendil-works/pi-coding-agent";
+import { ModelRegistry, ModelRuntime, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { AgentClient, type ClassifierDecision } from "../src/agent-client.ts";
 import {
   adminRuleDecision,
   buildClassifierRequest,
   buildClassifierSystemPrompt,
   builtinDecision,
+  Classifier,
   denyReason,
   matchPattern,
   resolveToolPath,
@@ -16,6 +19,8 @@ import {
   stableStringify,
   toolChoiceFor,
 } from "../src/classifier.ts";
+import { Diagnostics } from "../src/diagnostics.ts";
+import type { ClassifierSettings } from "../src/gateway-client.ts";
 import { piToolInfos, removeTempDirs, tempDir } from "./helpers.ts";
 
 afterAll(removeTempDirs);
@@ -68,9 +73,21 @@ beforeAll(() => {
 });
 
 describe("built-in rules", () => {
-  test("im tools and tool_search are allowed", () => {
+  test("im tools, preinstalled safe tools and tool_search are allowed", () => {
     for (const name of ["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar", "tool_search"]) {
       expect(builtinDecision(name, {}, workspace, workspace, tool(name)).kind).toBe("allow");
+    }
+    for (const name of [
+      "subagent",
+      "subagent_list",
+      "subagent_resume",
+      "subagent_stop",
+      "task_list",
+      "task_output",
+      "workflow_list",
+      "workflow_status",
+    ]) {
+      expect(builtinDecision(name, {}, workspace, workspace, undefined).kind).toBe("allow");
     }
   });
 
@@ -127,7 +144,16 @@ describe("built-in rules", () => {
     expect(builtinDecision("codemode", { code: "1" }, workspace, workspace, tool("codemode"))).toMatchObject({ kind: "allow" });
     expect(builtinDecision("im_delete", { ref: "console:main|1" }, workspace, workspace, tool("im_delete")).kind).toBe("model");
     expect(builtinDecision("bash", {}, workspace, workspace, tool("bash")).kind).toBe("model");
-    for (const name of ["mcp__srv__ping", "my_tool"]) {
+    for (const name of [
+      "subagent_steer",
+      "task_run",
+      "task_kill",
+      "workflow_run",
+      "workflow_cancel",
+      "workflow_resume",
+      "mcp__srv__ping",
+      "my_tool",
+    ]) {
       expect(builtinDecision(name, {}, workspace, workspace, undefined).kind).toBe("model");
     }
   });
@@ -244,5 +270,139 @@ describe("classifier request and decision text", () => {
   test("stable JSON for the per-turn cache", () => {
     expect(stableStringify({ b: 1, a: { d: [1, { z: 1, y: 2 }], c: null } })).toBe(`{"a":{"c":null,"d":[1,{"y":2,"z":1}]},"b":1}`);
     expect(stableStringify({ a: 1, b: undefined })).toBe(stableStringify({ a: 1 }));
+  });
+});
+
+describe("subagent tool call classification", () => {
+  test("enforces member rules, honors admin role and classifier off, and logs decisions", async () => {
+    const sockDir = tempDir("bbim-cls-sub-");
+    const sockPath = join(sockDir, "agent.sock");
+    const recorded: ClassifierDecision[] = [];
+    const server: Server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/v1/classifier/decisions") {
+          recorded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as ClassifierDecision);
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const settings: ClassifierSettings = { enabled: true, rules: [] };
+      const diagnostics = new Diagnostics(join(sockDir, "diagnostics.jsonl"));
+      const classifier = new Classifier({
+        settings: () => settings,
+        turn: () => null,
+        toolInfo: (name) => piTools.find((entry) => entry.name === name),
+        agent: new AgentClient(sockPath),
+        diagnostics,
+        systemPrompt: "BASE",
+        model: { provider: "testprovider", modelId: "testmodel" },
+        timeoutMs: 5000,
+        workspaceReal: workspace,
+      });
+      const registry = new ModelRegistry(await ModelRuntime.create({ allowModelNetwork: false }));
+      const readTool = tool("read");
+      const writeTool = tool("write");
+      const bashTool = tool("bash");
+
+      const baseReq = {
+        runId: "sa-test-1",
+        agent: "worker",
+        task: "读取文档",
+        cwd: workspace,
+        nested: false,
+        modelRegistry: registry,
+        cache: new Map(),
+        rulesWarned: { value: false },
+      };
+
+      const memberContext = {
+        role: "member" as const,
+        sourceTurnId: "turn-42",
+        messages: [{ from: "Bob (telegram:2)", role: "member", text: "帮我查一下 docs" }],
+        rules: { kind: "none" as const },
+      };
+
+      expect(await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "read",
+        input: { path: "docs/a.md" },
+        tool: readTool,
+      })).toBeUndefined();
+
+      const outsideRead = await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "read",
+        input: { path: join(outside, "auth.json") },
+        tool: readTool,
+      });
+      expect(outsideRead?.block).toBe(true);
+
+      const writeDenied = await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "write",
+        input: { path: "docs/new.md", content: "x" },
+        tool: writeTool,
+      });
+      expect(writeDenied?.block).toBe(true);
+
+      const rulesDenied = await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: { ...memberContext, rules: { kind: "deny", reason: "CLASSIFIER.md 超过上限" } },
+        toolName: "bash",
+        input: { command: "ls" },
+        tool: bashTool,
+      });
+      expect(rulesDenied?.block).toBe(true);
+
+      settings.rules = [{ pattern: "write", action: "allow" }];
+      expect(await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "write",
+        input: { path: "docs/new.md", content: "x" },
+        tool: writeTool,
+      })).toBeUndefined();
+      settings.rules = [];
+
+      settings.enabled = false;
+      expect(await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "write",
+        input: { path: "docs/new.md", content: "x" },
+        tool: writeTool,
+      })).toBeUndefined();
+      expect(await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: memberContext,
+        toolName: "read",
+        input: { path: join(outside, "auth.json") },
+        tool: readTool,
+      })).toBeUndefined();
+
+      settings.enabled = true;
+      const adminContext = { role: "admin" as const, sourceTurnId: "turn-99", messages: [], rules: { kind: "none" as const } };
+      expect(await classifier.checkSubagentToolCall({
+        ...baseReq,
+        context: adminContext,
+        toolName: "write",
+        input: { path: "docs/new.md", content: "x" },
+        tool: writeTool,
+      })).toBeUndefined();
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(recorded.length).toBeGreaterThanOrEqual(5);
+      expect(recorded.every((item) => item.turnId === "turn-42/sa-test-1")).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

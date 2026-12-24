@@ -90,24 +90,33 @@ function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   if (event.resumeCount !== undefined) next.resumeCount = event.resumeCount;
   if (event.resumable !== undefined) next.resumable = event.resumable;
   if (event.timeoutMs !== undefined) next.timeoutMs = event.timeoutMs;
+  if (event.workflowId !== undefined) next.workflowId = event.workflowId;
+  if (event.workflowPhase !== undefined) next.workflowPhase = event.workflowPhase;
   if (event.turns !== undefined) next.turns = event.turns;
   if (event.toolCalls !== undefined) next.toolCalls = event.toolCalls;
   if (event.totalTokens !== undefined) next.totalTokens = event.totalTokens;
   return next;
 }
 
-function buildSteps(events: SubagentEvent[]): AssistantStep[] {
+export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
   const steps: AssistantStep[] = [];
+  let lastStreamKind: "thinking" | "text" | null = null;
+  let lastStreamSeq: number | undefined;
   for (const event of events) {
-    if (event.kind === "thinking") {
+    if (event.kind === "thinking" || event.kind === "text") {
       const last = steps[steps.length - 1];
-      if (last && last.kind === "thinking") last.text = event.text ?? "";
-      else steps.push({ kind: "thinking", text: event.text ?? "" });
-    } else if (event.kind === "text") {
-      const last = steps[steps.length - 1];
-      if (last && last.kind === "text") last.text = event.text ?? "";
-      else steps.push({ kind: "text", text: event.text ?? "" });
+      const sameUnsequenced = event.seq === undefined && lastStreamSeq === undefined && lastStreamKind === event.kind;
+      const sameSequenced = event.seq !== undefined && lastStreamSeq === event.seq && lastStreamKind === event.kind;
+      if (last && last.kind === event.kind && (sameUnsequenced || sameSequenced)) {
+        last.text = event.text ?? "";
+      } else {
+        steps.push({ kind: event.kind, text: event.text ?? "" });
+      }
+      lastStreamKind = event.kind;
+      lastStreamSeq = event.seq;
     } else if (event.kind === "tool_start") {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
       steps.push({
         kind: "tool",
         toolCallId: event.toolCallId ?? `tool-${event.ts}`,
@@ -117,6 +126,8 @@ function buildSteps(events: SubagentEvent[]): AssistantStep[] {
         done: false,
       });
     } else if (event.kind === "tool_end") {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
       let idx = -1;
       for (let i = steps.length - 1; i >= 0; i--) {
         const s = steps[i];
@@ -150,6 +161,9 @@ function buildSteps(events: SubagentEvent[]): AssistantStep[] {
           s.done = true;
         }
       }
+    } else {
+      lastStreamKind = null;
+      lastStreamSeq = undefined;
     }
   }
   return steps;
@@ -187,10 +201,20 @@ function computeAfterSeq(run: SubagentRun | null, id: string): number | null {
   return tailStreaming ? Math.max(0, maxSeq - 1) : maxSeq;
 }
 
-export const SubagentsPage: React.FC = () => {
+interface SubagentsPageProps {
+  initialRunId?: string | null;
+  onConsumedInitial?: () => void;
+  onOpenWorkflow?: (workflowId: string) => void;
+}
+
+export const SubagentsPage: React.FC<SubagentsPageProps> = ({
+  initialRunId,
+  onConsumedInitial,
+  onOpenWorkflow,
+}) => {
   const nowMs = useNowTick(1000);
   const [runs, setRuns] = useState<SubagentSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialRunId ?? null);
   const [detail, setDetail] = useState<SubagentRun | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -244,6 +268,13 @@ export const SubagentsPage: React.FC = () => {
       if (!silent && reqId === loadReqIdRef.current) setLoadingDetail(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (initialRunId) {
+      setSelectedId(initialRunId);
+      onConsumedInitial?.();
+    }
+  }, [initialRunId, onConsumedInitial]);
 
   useEffect(() => {
     void loadList();
@@ -311,6 +342,15 @@ export const SubagentsPage: React.FC = () => {
     const end = run.endedAt || nowMs;
     return formatMs(Math.max(0, end - run.startedAt));
   };
+
+  const streamingPhase = useMemo(() => {
+    if (!detail) return "thinking";
+    if (detail.currentTool) return "tool_running";
+    const lastStep = detailSteps[detailSteps.length - 1];
+    if (lastStep?.kind === "text") return "responding";
+    if (lastStep?.kind === "tool" && !lastStep.done) return "tool_running";
+    return "thinking";
+  }, [detail, detailSteps]);
 
   const assistantItem = useMemo<Extract<ChatItem, { kind: "assistant" }> | null>(() => {
     if (!detail) return null;
@@ -456,6 +496,11 @@ export const SubagentsPage: React.FC = () => {
                         </span>
                       )}
                       {(run.resumeCount ?? 0) > 0 && <span>恢复 {run.resumeCount} 次</span>}
+                      {run.workflowId && (
+                        <span className="rounded-full bg-md-primary-container px-2 py-0.5 font-mono text-md-on-primary-container">
+                          工作流 {run.workflowPhase ? `· ${run.workflowPhase}` : ""}
+                        </span>
+                      )}
                       <span>{run.turns} 轮</span>
                       <span>{run.toolCalls} 工具</span>
                       <span>{formatNumber(run.totalTokens)} tokens</span>
@@ -488,6 +533,15 @@ export const SubagentsPage: React.FC = () => {
               <span>轮次：{selected.turns}</span>
               <span>工具调用：{selected.toolCalls}</span>
               <span>Tokens：{formatNumber(selected.totalTokens)}</span>
+              {selected.workflowId && (
+                <button
+                  type="button"
+                  onClick={() => onOpenWorkflow?.(selected.workflowId!)}
+                  className="inline-flex items-center gap-1 rounded-full bg-md-primary-container px-2.5 py-0.5 font-mono text-md-on-primary-container transition hover:opacity-85"
+                >
+                  工作流：{selected.workflowId}{selected.workflowPhase ? ` / ${selected.workflowPhase}` : ""}
+                </button>
+              )}
               {selected.currentTool && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2 py-0.5 font-mono text-md-on-warning-container">
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -524,7 +578,7 @@ export const SubagentsPage: React.FC = () => {
                     item={assistantItem}
                     nowMs={nowMs}
                     streaming={detail.status === "running"}
-                    streamingPhase={detail.currentTool ? "tool_running" : "thinking"}
+                    streamingPhase={streamingPhase}
                   />
                 )}
                 {detail.status === "completed" && detail.summary && detailSteps.every((s) => s.kind !== "text") && (

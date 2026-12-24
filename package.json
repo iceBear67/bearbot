@@ -28,6 +28,7 @@
     "ws": "8.23.4"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.15.0"
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "quickjs-wasi": "3.6.2"
   }
 }

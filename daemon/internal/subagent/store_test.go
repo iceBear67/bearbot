@@ -8,23 +8,23 @@ import (
 
 func TestStoreTracksLifecycleAndMergesStreaming(t *testing.T) {
 	s := NewStore()
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "started", Agent: "worker", Task: "do", Origin: "telegram:1", TS: 100}); !ok {
-		t.Fatal("started event rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "started", Agent: "worker", Task: "do", Origin: "telegram:1", TS: 100}); !ok || ev.Seq != 1 {
+		t.Fatalf("started event = %+v ok=%v", ev, ok)
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "text", Text: "hel", TS: 110}); !ok {
-		t.Fatal("text event rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "text", Text: "hel", TS: 110}); !ok || ev.Seq != 2 {
+		t.Fatalf("text event = %+v ok=%v", ev, ok)
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "text", Text: "hello", TS: 120}); !ok {
-		t.Fatal("second text event rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "text", Text: "hello", TS: 120}); !ok || ev.Seq != 2 || ev.Text != "hello" {
+		t.Fatalf("second text event = %+v ok=%v", ev, ok)
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "tool_start", ToolName: "read", ArgsSummary: `{"path":"x"}`, TS: 130}); !ok {
-		t.Fatal("tool event rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "tool_start", ToolName: "read", ArgsSummary: `{"path":"x"}`, TS: 130}); !ok || ev.Seq != 3 {
+		t.Fatalf("tool event = %+v ok=%v", ev, ok)
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "tool_end", ToolName: "read", ResultPreview: "ok", TS: 140}); !ok {
-		t.Fatal("tool end rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "tool_end", ToolName: "read", ResultPreview: "ok", TS: 140}); !ok || ev.Seq != 4 {
+		t.Fatalf("tool end = %+v ok=%v", ev, ok)
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-1", Kind: "completed", Summary: "done", Turns: 2, ToolCalls: 1, TotalTokens: 99, TS: 150}); !ok {
-		t.Fatal("completed event rejected")
+	if _, ev, ok := s.Apply(Event{RunID: "sa-1", Kind: "completed", Summary: "done", Turns: 2, ToolCalls: 1, TotalTokens: 99, TS: 150}); !ok || ev.Seq != 5 {
+		t.Fatalf("completed event = %+v ok=%v", ev, ok)
 	}
 	list := s.List()
 	if len(list) != 1 || list[0].Status != "completed" {
@@ -51,16 +51,16 @@ func TestStoreTracksLifecycleAndMergesStreaming(t *testing.T) {
 
 func TestStoreRejectsUnknownRunAndInvalidID(t *testing.T) {
 	s := NewStore()
-	if _, ok := s.Apply(Event{RunID: "sa-x", Kind: "completed"}); ok {
+	if _, _, ok := s.Apply(Event{RunID: "sa-x", Kind: "completed"}); ok {
 		t.Fatal("accepted event for unknown run")
 	}
-	if _, ok := s.Apply(Event{RunID: "../bad", Kind: "started"}); ok {
+	if _, _, ok := s.Apply(Event{RunID: "../bad", Kind: "started"}); ok {
 		t.Fatal("accepted invalid run id")
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-2", Kind: "started"}); !ok {
+	if _, _, ok := s.Apply(Event{RunID: "sa-2", Kind: "started"}); !ok {
 		t.Fatal("valid started rejected")
 	}
-	if _, ok := s.Apply(Event{RunID: "sa-2", Kind: "unknown"}); ok {
+	if _, _, ok := s.Apply(Event{RunID: "sa-2", Kind: "unknown"}); ok {
 		t.Fatal("accepted invalid kind")
 	}
 	if _, ok := s.Get("missing"); ok {
@@ -87,24 +87,24 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 	s := NewStore()
 	s.Apply(Event{RunID: "sa-r1", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100, SessionFile: "/agent/subagent-sessions/x_subagent-sa-r1.jsonl", TimeoutMs: 18000000})
 	s.Apply(Event{RunID: "sa-r1", Kind: "tool_start", ToolName: "read", TS: 110, Turns: 1, ToolCalls: 1, TotalTokens: 10})
-	summary, ok := s.Apply(Event{RunID: "sa-r1", Kind: "timed_out", Error: "超时", TS: 200, Turns: 2, ToolCalls: 1, TotalTokens: 20})
+	summary, _, ok := s.Apply(Event{RunID: "sa-r1", Kind: "timed_out", Error: "超时", TS: 200, Turns: 2, ToolCalls: 1, TotalTokens: 20})
 	if !ok || summary.Status != "timed_out" || !summary.Resumable {
 		t.Fatalf("timed_out summary = %+v ok=%v", summary, ok)
 	}
 	if summary.ArtifactPath != "" || summary.SessionFile == "" {
 		t.Fatalf("paths in summary = %+v", summary)
 	}
-	summary, ok = s.Apply(Event{RunID: "sa-r1", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 300, Turns: 2, ToolCalls: 1, TotalTokens: 20})
+	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 300, Turns: 2, ToolCalls: 1, TotalTokens: 20})
 	if !ok || summary.Status != "running" || summary.Resumable || summary.EndedAt != 0 || summary.ResumeCount != 1 || summary.Error != "" {
 		t.Fatalf("resumed summary = %+v ok=%v", summary, ok)
 	}
-	summary, ok = s.Apply(Event{RunID: "sa-r1", Kind: "stopped", Error: "已手动停止", TS: 400, Turns: 3, ToolCalls: 2, TotalTokens: 30})
+	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "stopped", Error: "已手动停止", TS: 400, Turns: 3, ToolCalls: 2, TotalTokens: 30})
 	if !ok || summary.Status != "stopped" || !summary.Resumable || summary.Turns != 3 || summary.ToolCalls != 2 || summary.TotalTokens != 30 {
 		t.Fatalf("stopped summary = %+v ok=%v", summary, ok)
 	}
 	// 恢复事件也能在 daemon 重启后为新仓库创建运行记录。
 	fresh := NewStore()
-	summary, ok = fresh.Apply(Event{RunID: "sa-r2", Kind: "resumed", Agent: "worker", Task: "继续", Origin: "telegram:1", ResumeCount: 1, TS: 500})
+	summary, _, ok = fresh.Apply(Event{RunID: "sa-r2", Kind: "resumed", Agent: "worker", Task: "继续", Origin: "telegram:1", ResumeCount: 1, TS: 500})
 	if !ok || summary.Status != "running" || summary.ID != "sa-r2" || summary.ResumeCount != 1 {
 		t.Fatalf("fresh resumed summary = %+v ok=%v", summary, ok)
 	}
@@ -112,9 +112,9 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 
 func TestStoreAcceptsStaleStoppedForUnknownRun(t *testing.T) {
 	s := NewStore()
-	summary, ok := s.Apply(Event{RunID: "sa-stale", Kind: "stopped", Agent: "worker", Task: "长任务", Origin: "telegram:1", Error: "会话重启中断", Resumable: true, TS: 200})
-	if !ok || summary.Status != "stopped" || summary.Agent != "worker" || summary.Task != "长任务" || !summary.Resumable || summary.EndedAt != 200 {
-		t.Fatalf("stale stopped summary = %+v ok=%v", summary, ok)
+	summary, applied, ok := s.Apply(Event{RunID: "sa-stale", Kind: "stopped", Agent: "worker", Task: "长任务", Origin: "telegram:1", Error: "会话重启中断", Resumable: true, TS: 200})
+	if !ok || summary.Status != "stopped" || summary.Agent != "worker" || summary.Task != "长任务" || !summary.Resumable || summary.EndedAt != 200 || applied.Seq != 1 {
+		t.Fatalf("stale stopped summary = %+v applied=%+v ok=%v", summary, applied, ok)
 	}
 	run, ok := s.Get("sa-stale")
 	if !ok || len(run.Events) != 1 || run.Events[0].Seq != 1 {
@@ -124,12 +124,12 @@ func TestStoreAcceptsStaleStoppedForUnknownRun(t *testing.T) {
 
 func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
 	s := NewStore()
-	if _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100}); !ok {
+	if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100}); !ok {
 		t.Fatal("started event rejected")
 	}
 	// 注入超过 500 条事件，验证环形缓冲截断后 seq 仍由独立计数器递增，不会停在 maxEvents+1。
 	for i := 0; i < 505; i++ {
-		if _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "tool_start", ToolName: "read", ToolCallID: "tc", ArgsSummary: "x", TS: int64(101 + i)}); !ok {
+		if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "tool_start", ToolName: "read", ToolCallID: "tc", ArgsSummary: "x", TS: int64(101 + i)}); !ok {
 			t.Fatalf("event %d rejected", i)
 		}
 	}
@@ -157,9 +157,9 @@ func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
 		t.Fatalf("retained seq range = %d..%d, want 7..506", first, last)
 	}
 	// 截断后继续上报与恢复仍沿用同一计数器继续递增。
-	summary, ok := s.Apply(Event{RunID: "sa-ring", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 1000})
-	if !ok || summary.Status != "running" {
-		t.Fatalf("resumed summary = %+v ok=%v", summary, ok)
+	summary, applied, ok := s.Apply(Event{RunID: "sa-ring", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 1000})
+	if !ok || summary.Status != "running" || applied.Seq != 507 {
+		t.Fatalf("resumed summary = %+v applied=%+v ok=%v", summary, applied, ok)
 	}
 	run, _ = s.Get("sa-ring")
 	if len(run.Events) != maxEvents {
@@ -187,11 +187,11 @@ func TestStoreTruncatesLongTextFields(t *testing.T) {
 		RunID: "sa-long", Kind: "tool_end", ToolName: long(500), ToolCallID: long(500),
 		ResultPreview: long(resultPreviewMaxLen + 10), TS: 130,
 	})
-	summary, ok := s.Apply(Event{
+	summary, applied, ok := s.Apply(Event{
 		RunID: "sa-long", Kind: "completed", Summary: long(summaryMaxLen + 10), Error: long(errorMaxLen + 10), TS: 140,
 	})
-	if !ok {
-		t.Fatal("completed event rejected")
+	if !ok || applied.Seq != 5 {
+		t.Fatalf("completed event = %+v ok=%v", applied, ok)
 	}
 	run, ok := s.Get("sa-long")
 	if !ok {

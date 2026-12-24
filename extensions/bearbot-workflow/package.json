@@ -1,0 +1,9 @@
+{
+  "name": "bearbot-workflow",
+  "private": true,
+  "type": "module",
+  "description": "bearbot 内置工作流扩展：基于 QuickJS WASM 沙箱编排多阶段后台子代理",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -28,9 +28,12 @@ import { StatusBadge } from "../components/Badges";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { DiffViewer } from "../components/DiffViewer";
 import { iconHtml } from "../components/iconHtml";
+import { Pagination } from "../components/Pagination";
 import { TonalCard } from "../components/TonalCard";
+import { paginate } from "../utils/pagination";
 
 type SubTab = "snapshots" | "classifier" | "checks" | "admins" | "passkeys";
+const CHECKS_PAGE_SIZE = 10;
 
 export const DiagnosticsPage: React.FC = () => {
   const [subTab, setSubTab] = useState<SubTab>("snapshots");
@@ -56,6 +59,7 @@ export const DiagnosticsPage: React.FC = () => {
   const [checks, setChecks] = useState<CheckReport[]>([]);
   const [selectedCheck, setSelectedCheck] = useState<CheckReport | null>(null);
   const [runningCheck, setRunningCheck] = useState(false);
+  const [checksPage, setChecksPage] = useState(1);
 
   // Admins
   const [admins, setAdmins] = useState<AdminInfo[]>([]);
@@ -121,6 +125,7 @@ export const DiagnosticsPage: React.FC = () => {
     try {
       const rep = await apiRequest<CheckReport>("/diagnostics/check", { method: "POST" });
       setSelectedCheck(rep);
+      setChecksPage(1);
       await loadCurrent();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -189,6 +194,12 @@ export const DiagnosticsPage: React.FC = () => {
     ["admins", "IM 管理员"],
     ["passkeys", "Passkey 设备"],
   ];
+
+  const checksPageData = useMemo(() => paginate(checks, checksPage, CHECKS_PAGE_SIZE), [checks, checksPage]);
+
+  useEffect(() => {
+    setChecksPage((prev) => Math.min(prev, checksPageData.totalPages));
+  }, [checksPageData.totalPages]);
 
   const filteredDecisions = [...decisions]
     .reverse()
@@ -487,7 +498,7 @@ export const DiagnosticsPage: React.FC = () => {
                 {checks.length === 0 ? (
                   <div className="p-6 text-center text-xs text-md-on-surface-variant">暂无历史检查报告</div>
                 ) : (
-                  checks.map((c) => (
+                  checksPageData.items.map((c) => (
                     <button
                       key={c.id}
                       type="button"
@@ -504,6 +515,13 @@ export const DiagnosticsPage: React.FC = () => {
                   ))
                 )}
               </div>
+              <Pagination
+                className="mt-3"
+                page={checksPageData.page}
+                totalPages={checksPageData.totalPages}
+                total={checksPageData.total}
+                onPageChange={setChecksPage}
+              />
             </TonalCard>
             <TonalCard tone="low" className="w-full rounded-[24px]! lg:col-span-2">
               {selectedCheck ? (

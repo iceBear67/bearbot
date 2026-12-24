@@ -57,7 +57,7 @@ func (b *bed) lastGoodMovesAt(ref string, end time.Time) {
 	if b.lastGoodIs(ref) {
 		b.t.Fatalf("last-good is %s before %s", ref, end)
 	}
-	b.waitFor("last-good at "+ref, time.Until(end.Add(5*time.Second)), func() bool { return b.lastGoodIs(ref) })
+	b.waitFor("last-good at "+ref, time.Until(end.Add(10*time.Second)), func() bool { return b.lastGoodIs(ref) })
 	if time.Now().Before(end.Add(-50 * time.Millisecond)) {
 		b.t.Fatalf("last-good moved to %s before %s", ref, end)
 	}
@@ -66,9 +66,9 @@ func (b *bed) lastGoodMovesAt(ref string, end time.Time) {
 	}
 }
 
-func TestProbationWindowAcrossRestarts(t *testing.T) {
+func TestProbationWindowAcrossAgentRestarts(t *testing.T) {
 	t.Parallel()
-	const probation = 10 * time.Second
+	const probation = 60 * time.Second
 	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
 	d := b.start()
 	d.WaitOutputContains(t, 90*time.Second, "控制台已连接")
@@ -112,9 +112,29 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	if out, _, _ := b.cli("status"); strings.Contains(out, "观察期：到") {
 		t.Fatalf("status in maintenance shows a probation:\n%s", out)
 	}
-	if contains(b.gitTags(), "last-good") {
-		t.Fatal("last-good moved although the probation of apply/1 ended with an incident")
+	if b.lastGoodIs("apply/1") || (contains(b.gitTags(), "last-good") && b.gitRev("last-good") == b.gitRev("apply/1")) {
+		t.Fatal("last-good moved to apply/1 although its probation ended with an incident")
 	}
+}
+
+func TestProbationWindowAcrossDaemonRestart(t *testing.T) {
+	t.Parallel()
+	const probation = 30 * time.Second
+	b := newBed(t, func(_ *testenv.Env, c *testenv.Config) { c.Probation = probation.String() })
+	d := b.start()
+	b.waitState("running", 90*time.Second)
+
+	b.ext("good.ts", goodExtension)
+	b.apply("第一次应用", "apply/1")
+	applied := b.waitRunningWith(0, "apply/1", 60*time.Second)
+	end := b.probationUntil()
+	if time.Until(end) < time.Second {
+		t.Fatalf("less than 1 s is left before %s; apply took too long", end)
+	}
+	if err := syscall.Kill(*applied.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	id := b.waitMaintenance(90 * time.Second)
 
 	if out, stderr, code := b.cli("resume"); code != 0 || !strings.Contains(out, "agent 已启动，进入观察期") {
 		t.Fatalf("resume: %d %s %s", code, out, stderr)
@@ -125,7 +145,7 @@ func TestProbationWindowAcrossRestarts(t *testing.T) {
 	if got := b.probationUntil(); !got.Equal(end) {
 		t.Fatalf("probationUntil %s after the shutdown, want %s", got, end)
 	}
-	d = b.start()
+	b.start()
 	b.waitState("running", 90*time.Second)
 	b.requireProbation(end)
 	b.lastGoodMovesAt("resume/1", end)

@@ -206,7 +206,7 @@ describe("bearbot-task-monitor", () => {
     }
   });
 
-  test("runs a shell command in background and wakes agent with role member", async () => {
+  test("inherits admin role from the originating admin turn and preserves output/status", async () => {
     const root = makeTempDir("bbtm-run-");
     const workspace = join(root, "workspace");
     const agentDir = join(root, "agent");
@@ -236,7 +236,7 @@ describe("bearbot-task-monitor", () => {
       expect(toolText(startRes)).toContain("task-1");
 
       await waitFor(() => ctx.prompts.length === 1);
-      expect(ctx.prompts[0].role).toBe("member");
+      expect(ctx.prompts[0].role).toBe("admin");
       expect(ctx.prompts[0].origin).toBe("telegram:-100123");
       expect(ctx.prompts[0].text).toContain("task-1");
       expect(ctx.prompts[0].text).toContain("demo-job");
@@ -283,6 +283,88 @@ describe("bearbot-task-monitor", () => {
       expect(ctx.prompts[1].role).toBe("member");
       expect(ctx.prompts[1].text).toContain("timed_out");
       expect(ctx.prompts[1].text).toContain("slow-job");
+    } finally {
+      ctx.session.dispose();
+    }
+  });
+
+  test("falls back to member role for member/system turns and when no turn is active", async () => {
+    const root = makeTempDir("bbtm-role-fallback-");
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+
+    const ctx = await createTestSession(workspace, agentDir);
+    try {
+      const runTool = getTool(ctx.session, "task_run");
+
+      ctx.triggerTurnStart({ origin: "telegram:-100123", role: "member", senders: [], messages: [] });
+      await runTool.execute("tc-member", { command: "echo member-job" }, undefined, undefined);
+      await waitFor(() => ctx.prompts.length === 1);
+      expect(ctx.prompts[0].role).toBe("member");
+      expect(ctx.prompts[0].origin).toBe("telegram:-100123");
+      expect(ctx.prompts[0].text).toContain("member-job");
+
+      ctx.triggerTurnEnd();
+      ctx.triggerTurnStart({ origin: "system:cron", role: "system", senders: [], messages: [] });
+      await runTool.execute("tc-system", { command: "echo system-job" }, undefined, undefined);
+      await waitFor(() => ctx.prompts.length === 2);
+      expect(ctx.prompts[1].role).toBe("member");
+      expect(ctx.prompts[1].origin).toBe("system:cron");
+
+      ctx.triggerTurnEnd();
+      await runTool.execute("tc-no-turn", { command: "echo no-turn-job" }, undefined, undefined);
+      await waitFor(() => ctx.prompts.length === 3);
+      expect(ctx.prompts[2].role).toBe("member");
+      expect(ctx.prompts[2].origin).toBeUndefined();
+    } finally {
+      ctx.session.dispose();
+    }
+  });
+
+  test("failure and timeout wake paths keep the role recorded at task creation", async () => {
+    const root = makeTempDir("bbtm-role-inherit-");
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+
+    const ctx = await createTestSession(workspace, agentDir);
+    try {
+      const runTool = getTool(ctx.session, "task_run");
+
+      ctx.triggerTurnStart({ origin: "telegram:-100123", role: "admin", senders: [], messages: [] });
+      await runTool.execute(
+        "tc-admin-fail",
+        { command: "sleep 0.2; echo oops >&2; exit 7" },
+        undefined,
+        undefined,
+      );
+      ctx.triggerTurnEnd();
+      ctx.triggerTurnStart({ origin: "telegram:-100123", role: "member", senders: [], messages: [] });
+      await waitFor(() => ctx.prompts.length === 1);
+      expect(ctx.prompts[0].role).toBe("admin");
+      expect(ctx.prompts[0].origin).toBe("telegram:-100123");
+      expect(ctx.prompts[0].text).toContain("failed");
+      expect(ctx.prompts[0].text).toContain("退出码：7");
+      expect(ctx.prompts[0].text).toContain("oops");
+
+      ctx.triggerTurnEnd();
+      ctx.triggerTurnStart({ origin: "telegram:-100123", role: "admin", senders: [], messages: [] });
+      await runTool.execute(
+        "tc-admin-timeout",
+        { command: "sleep 30", timeout_seconds: 1, label: "slow-admin-job" },
+        undefined,
+        undefined,
+      );
+      ctx.triggerTurnEnd();
+      ctx.triggerTurnStart({ origin: "telegram:-100123", role: "member", senders: [], messages: [] });
+      await waitFor(() => ctx.prompts.length === 2, 8000);
+      expect(ctx.prompts[1].role).toBe("admin");
+      expect(ctx.prompts[1].origin).toBe("telegram:-100123");
+      expect(ctx.prompts[1].text).toContain("timed_out");
+      expect(ctx.prompts[1].text).toContain("slow-admin-job");
     } finally {
       ctx.session.dispose();
     }

@@ -517,8 +517,30 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   axisLine={false}
                   tickLine={false}
                 />
-                <YAxis tick={{ fontSize: 11, fill: chartPalette.axisText }} axisLine={false} tickLine={false} />
-                <Tooltip contentStyle={tooltipStyle} labelStyle={{ color: chartPalette.tooltipMuted, marginBottom: 4 }} />
+                <YAxis
+                  tick={{ fontSize: 11, fill: chartPalette.axisText }}
+                  tickFormatter={(v: number) =>
+                    metric === "tokens"
+                      ? formatNumber(v)
+                      : metric === "cost"
+                        ? v === 0
+                          ? "$0"
+                          : `$${v.toFixed(v < 0.1 ? 3 : 2)}`
+                        : v.toLocaleString("zh-CN")
+                  }
+                  axisLine={false}
+                  tickLine={false}
+                  width={56}
+                />
+                <Tooltip
+                  contentStyle={tooltipStyle}
+                  labelStyle={{ color: chartPalette.tooltipMuted, marginBottom: 4 }}
+                  formatter={(value: number, name: string) => {
+                    if (metric === "tokens") return [formatNumber(value), name];
+                    if (metric === "cost") return [`$${value.toFixed(4)}`, name];
+                    return [value.toLocaleString("zh-CN"), name];
+                  }}
+                />
                 <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
                 {metric === "tokens" && (
                   <Bar dataKey="inputTokens" name="输入" stackId="a" fill={chartPalette.input} onClick={handleBarClick} className="cursor-pointer" />

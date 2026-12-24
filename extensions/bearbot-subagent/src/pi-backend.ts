@@ -10,9 +10,11 @@ import {
   type CreateAgentSessionOptions,
   type ExtensionContext,
   type ExtensionToolContext,
+  type InlineExtension,
   type Skill,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { ClassifierVerdict } from "../../shared/classifier-bridge.ts";
 import {
   RESULT_MAX_CHARS,
   summarizeArgs,
@@ -120,6 +122,7 @@ export function selectSubagentSkills(
 export async function createSubagentResourceLoader(
   def: Pick<SubagentDefinition, "systemPrompt" | "systemPromptMode" | "inheritProjectContext" | "agentsMd" | "skills" | "inheritSkills">,
   deps: Pick<SubagentRunDeps, "cwd" | "agentDir">,
+  extensionFactories: InlineExtension[] = [],
 ): Promise<{ loader: DefaultResourceLoader; missingSkills: string[] }> {
   const appendSystemPrompt: string[] = [];
   let systemPrompt: string | undefined;
@@ -143,6 +146,7 @@ export async function createSubagentResourceLoader(
     cwd: deps.cwd,
     agentDir: deps.agentDir,
     noExtensions: true,
+    ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
     noSkills: !wantsSkills,
     noPromptTemplates: true,
     noThemes: true,
@@ -197,7 +201,41 @@ export const piSubagentBackend: SubagentBackend = {
       try {
         if (!ctx.deps.model) throw new Error("agent 当前没有选择模型，无法运行 pi 子代理");
         if (!ctx.sessionManager) throw new Error("pi 子代理缺少会话管理器");
-        const { loader, missingSkills } = await createSubagentResourceLoader(ctx.def, ctx.deps);
+        const extensionFactories: InlineExtension[] = [];
+        if (ctx.role === "member" && ctx.deps.classifier) {
+          const classifier = ctx.deps.classifier;
+          const parentToolInfoByName = new Map((ctx.deps.parentToolInfos ?? []).map((t) => [t.name, t]));
+          const cache = new Map<string, Promise<ClassifierVerdict>>();
+          const rulesWarned = { value: false };
+          extensionFactories.push({
+            name: "bearbot-subagent-classifier",
+            factory: (subPi) => {
+              subPi.on("tool_call", (event, extCtx) => {
+                const subTool = subPi.getAllTools().find((t) => t.name === event.toolName);
+                const tool = subTool?.sourceInfo.path.startsWith("builtin:")
+                  ? subTool
+                  : (parentToolInfoByName.get(event.toolName) ?? subTool);
+                const signal = extCtx.signal ? AbortSignal.any([extCtx.signal, ctx.signal]) : ctx.signal;
+                return classifier.api.checkSubagentToolCall({
+                  runId: ctx.runId,
+                  agent: ctx.def.name,
+                  task: ctx.task,
+                  context: classifier.context,
+                  toolName: event.toolName,
+                  input: event.input as Record<string, unknown>,
+                  cwd: extCtx.cwd,
+                  tool,
+                  nested: event.parentToolCallId !== undefined,
+                  modelRegistry: ctx.deps.modelRegistry,
+                  signal,
+                  cache,
+                  rulesWarned,
+                });
+              });
+            },
+          });
+        }
+        const { loader, missingSkills } = await createSubagentResourceLoader(ctx.def, ctx.deps, extensionFactories);
         if (missingSkills.length > 0) {
           process.stderr.write(`bearbot-subagent：定义 ${ctx.def.name} 引用的技能不存在：${missingSkills.join(", ")}\n`);
         }
@@ -230,19 +268,41 @@ export const piSubagentBackend: SubagentBackend = {
             textBuf = "";
           } else if (event.type === "message_update") {
             const sub = event.assistantMessageEvent;
-            if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
+            if (sub.type === "thinking_start") {
+              stream.flush();
+              thinkingBuf = "";
+            } else if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
               thinkingBuf += sub.delta;
               stream.thinking(thinkingBuf);
+            } else if (sub.type === "thinking_end") {
+              if (thinkingBuf === "" && typeof sub.content === "string" && sub.content !== "") {
+                thinkingBuf = sub.content;
+                stream.thinking(thinkingBuf);
+              }
+              stream.flush();
+              thinkingBuf = "";
+            } else if (sub.type === "text_start") {
+              stream.flush();
+              textBuf = "";
             } else if (sub.type === "text_delta" && typeof sub.delta === "string") {
               textBuf += sub.delta;
               stream.text(textBuf);
+            } else if (sub.type === "text_end") {
+              if (textBuf === "" && typeof sub.content === "string" && sub.content !== "") {
+                textBuf = sub.content;
+                stream.text(textBuf);
+              }
+              stream.flush();
+              textBuf = "";
             }
           } else if (event.type === "message_end" && event.message.role === "assistant") {
             const msg = event.message as AssistantMessage;
             if (msg.usage && typeof msg.usage.totalTokens === "number") ctx.addTokens(msg.usage.totalTokens);
             const text = msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
             if (text.trim() !== "") finalText = text.trim();
-            stream.flush();
+            stream.resetBuffers();
+            thinkingBuf = "";
+            textBuf = "";
           } else if (event.type === "turn_end") {
             ctx.addTurn();
           } else if (event.type === "tool_execution_start") {

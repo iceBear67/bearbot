@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bot,
   Cpu,
+  GitBranch,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -33,6 +34,7 @@ export type PageId =
   | "threads"
   | "session"
   | "subagents"
+  | "workflows"
   | "secrets"
   | "logs"
   | "incidents"
@@ -50,13 +52,14 @@ const NAV_ITEMS: NavItem[] = [
   { id: "threads", label: "讨论串对话", shortLabel: "讨论串", icon: MessageSquare },
   { id: "session", label: "Pi 主会话", shortLabel: "主会话", icon: Cpu },
   { id: "subagents", label: "子代理", shortLabel: "子代理", icon: Bot },
+  { id: "workflows", label: "工作流", shortLabel: "工作流", icon: GitBranch },
   { id: "secrets", label: "凭据库", shortLabel: "凭据库", icon: KeyRound },
   { id: "logs", label: "日志", shortLabel: "日志", icon: ScrollText },
   { id: "incidents", label: "故障与恢复", shortLabel: "故障", icon: AlertTriangle },
   { id: "diagnostics", label: "诊断与快照", shortLabel: "诊断", icon: Wrench },
 ];
 
-const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "logs"]);
+const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "workflows", "logs"]);
 
 function isPageId(value: string | null | undefined): value is PageId {
   return NAV_ITEMS.some((item) => item.id === value);

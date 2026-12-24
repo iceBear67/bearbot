@@ -6,7 +6,13 @@ import {
   truncateTail,
   type ExtensionContext,
   type ExtensionToolContext,
+  type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
+import type {
+  ClassifierRuntimeApi,
+  SubagentClassifierContext,
+  SubagentRole,
+} from "../../shared/classifier-bridge.ts";
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { acpSubagentBackend } from "./acp-backend.ts";
 import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "./backend.ts";
@@ -44,6 +50,8 @@ export interface SubagentCompletion {
   agent: string;
   task: string;
   origin: string;
+  provider?: string;
+  model?: string;
   status: Exclude<SubagentStatus, "running">;
   summary?: string;
   error?: string;
@@ -61,10 +69,17 @@ export interface SubagentRunDeps {
   workspaceDir: string;
   sessionDir: string;
   parentTools: ExtensionToolContext["tools"];
+  /** 父会话全部工具元信息（含 description、annotations 与 sourceInfo），用于子代理 classifier 检查。 */
+  parentToolInfos?: readonly ToolInfo[];
   model: ExtensionContext["model"];
   modelRegistry: ExtensionContext["modelRegistry"];
   thinkingLevel: ExtensionContext["thinkingLevel"];
   parentSessionFile: string | null;
+  /** member 权限子代理使用的 classifier 检查句柄与发起回合上下文快照。 */
+  classifier?: {
+    api: ClassifierRuntimeApi;
+    context: SubagentClassifierContext;
+  };
   /** ACP 模式下 contact_supervisor 向父会话发消息的回调。 */
   contactSupervisor?: (message: string, info: { runId: string; agent: string; origin: string }) => Promise<void> | void;
 }
@@ -76,10 +91,16 @@ export interface SubagentRunInit {
   deps: SubagentRunDeps;
   reporter: SubagentReporter;
   onComplete: (completion: SubagentCompletion) => void;
+  /** 无论是否触发主会话通知，每次运行进入终态都会调用一次（供工作流编排器收集结果）。 */
+  onFinished?: ((completion: SubagentCompletion) => void) | null;
   onSettled?: ((runId: string) => void) | null;
   timeoutMs: number;
   /** 主代理派发时强调的相关文件路径列表；恢复时从运行记录沿用。 */
   attachedFiles?: string[];
+  /** 继承的权限角色（admin 或 member，默认 member）。 */
+  role?: SubagentRole;
+  /** 所属工作流上下文（可选，仅由 bearbot-workflow 传入）。 */
+  workflow?: { id: string; phase: string };
   /** 恢复已有运行时提供原记录、打开的会话管理器与继续指令；新运行不传。 */
   resumeRecord?: RunRecord;
   sessionManager?: SessionManager;
@@ -187,6 +208,7 @@ export function writeRunArtifact(
     "",
     `- 定义：${record.agent}`,
     `- 后端：${record.backend === "acp" ? "ACP" : "pi"}`,
+    ...(record.model ? [`- 模型：${record.provider ? `${record.provider}/${record.model}` : record.model}`] : []),
     `- 状态：${statusLabel(info.status)}`,
     `- 来源：${record.origin || "—"}`,
     `- 工作目录：${record.cwd || "—"}`,
@@ -196,6 +218,7 @@ export function writeRunArtifact(
     `- 恢复次数：${record.resumeCount}`,
     `- 会话：${record.sessionId}（${record.sessionFile}）`,
     ...(record.acpSessionId ? [`- ACP 会话：${record.acpSessionId}`] : []),
+    ...(record.workflowId ? [`- 所属工作流：${record.workflowId}${record.workflowPhase ? `（阶段：${record.workflowPhase}）` : ""}`] : []),
     "",
     "## 任务",
     "",
@@ -246,6 +269,7 @@ export class SubagentRun {
   readonly sessionId: string;
   readonly timeoutMs: number;
   readonly backend: SubagentDefinition["transport"];
+  readonly role: SubagentRole;
   private readonly def: SubagentDefinition;
   private readonly task: string;
   private readonly origin: string;
@@ -253,7 +277,10 @@ export class SubagentRun {
   private readonly deps: SubagentRunDeps;
   private readonly reporter: SubagentReporter;
   private readonly onComplete: (completion: SubagentCompletion) => void;
+  private readonly onFinished: ((completion: SubagentCompletion) => void) | null;
   private readonly onSettled: ((runId: string) => void) | null;
+  private readonly workflowId: string | null;
+  private readonly workflowPhase: string | null;
   private readonly sessionManager: SessionManager | null;
   private readonly promptText: string;
   private readonly resumeRecord: RunRecord | null;
@@ -276,13 +303,17 @@ export class SubagentRun {
   constructor(init: SubagentRunInit) {
     this.def = init.def;
     this.backend = init.def.transport;
+    this.role = init.role ?? init.resumeRecord?.role ?? "member";
     this.task = init.task;
     this.origin = init.origin;
     this.attachedFiles = normalizeAttachedFiles(init.resumeRecord?.attachedFiles ?? init.attachedFiles) ?? [];
     this.deps = init.deps;
     this.reporter = init.reporter;
     this.onComplete = init.onComplete;
+    this.onFinished = init.onFinished ?? null;
     this.onSettled = init.onSettled ?? null;
+    this.workflowId = init.workflow?.id ?? init.resumeRecord?.workflowId ?? null;
+    this.workflowPhase = init.workflow?.phase ?? init.resumeRecord?.workflowPhase ?? null;
     this.timeoutMs = init.timeoutMs;
     this.resumeRecord = init.resumeRecord ?? null;
     this.resumeInstruction = init.resumeInstruction?.trim() ?? null;
@@ -342,6 +373,8 @@ export class SubagentRun {
     const handle = backendFor(this.def).start(toolNames, {
       runId: this.runId,
       def: this.def,
+      task: this.task,
+      role: this.role,
       origin: this.origin,
       deps: this.deps,
       attachedFiles: this.attachedFiles,
@@ -432,6 +465,8 @@ export class SubagentRun {
       turns: this.turns,
       toolCalls: this.toolCalls,
       totalTokens: this.totalTokens,
+      ...(this.workflowId ? { workflowId: this.workflowId } : {}),
+      ...(this.workflowPhase ? { workflowPhase: this.workflowPhase } : {}),
       ...fields,
     };
   }
@@ -456,7 +491,13 @@ export class SubagentRun {
       artifactPath: artifactRelativePath(this.runId),
       ...(this.attachedFiles.length > 0 ? { attachedFiles: this.attachedFiles } : {}),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
+      ...(this.def.transport === "pi" && this.deps.model
+        ? { provider: this.deps.model.provider, model: this.deps.model.id }
+        : {}),
+      role: this.role,
       ...(this.acpSessionId ? { acpSessionId: this.acpSessionId } : {}),
+      ...(this.workflowId ? { workflowId: this.workflowId } : {}),
+      ...(this.workflowPhase ? { workflowPhase: this.workflowPhase } : {}),
       ...patch,
     };
   }
@@ -522,8 +563,7 @@ export class SubagentRun {
       ...(info.error === undefined ? {} : { error: info.error }),
     }));
     this.onSettled?.(this.runId);
-    if (info.notify === false || this.disposed) return;
-    this.onComplete({
+    const completion: SubagentCompletion = {
       runId: this.runId,
       sessionId: this.sessionId,
       sessionFile: this.sessionFile,
@@ -531,6 +571,9 @@ export class SubagentRun {
       agent: this.def.name,
       task: this.task,
       origin: this.origin,
+      ...(this.def.transport === "pi" && this.deps.model
+        ? { provider: this.deps.model.provider, model: this.deps.model.id }
+        : {}),
       status,
       ...(info.summary === undefined ? {} : { summary: info.summary }),
       ...(info.error === undefined ? {} : { error: info.error }),
@@ -540,7 +583,10 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       resumable,
       timeoutMs: this.timeoutMs,
-    });
+    };
+    this.onFinished?.(completion);
+    if (info.notify === false || this.disposed) return;
+    this.onComplete(completion);
   }
 }
 

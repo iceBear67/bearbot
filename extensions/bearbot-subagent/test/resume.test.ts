@@ -64,10 +64,11 @@ describe("run records and resume lookup", () => {
     const sessionFile = mgr.getSessionFile()!;
     expect(sessionFile).not.toBeNull();
     expect(existsSync(sessionFile)).toBe(true);
-    writeRunRecord(sessionDir, recordFor(runId, sessionFile, { cwd: root }));
+    writeRunRecord(sessionDir, recordFor(runId, sessionFile, { cwd: root, role: "admin" }));
 
     const byRun = findRunRecord(sessionDir, runId, root);
     expect(byRun?.record.sessionId).toBe(sessionId);
+    expect(byRun?.record.role).toBe("admin");
     expect(byRun?.sessionFile).toBe(sessionFile);
     expect(findRunRecord(sessionDir, sessionId, root)?.record.runId).toBe(runId);
     expect(findRunRecord(sessionDir, sessionFile, root)?.record.runId).toBe(runId);

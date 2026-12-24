@@ -1,3 +1,4 @@
+import type { ClassifierVerdict } from "../../shared/classifier-bridge.ts";
 import {
   AcpClient,
   acpStopReasonError,
@@ -105,15 +106,22 @@ export const acpSubagentBackend: SubagentBackend = {
       }
       let finalText = "";
       let messageText = "";
+      let segmentText = "";
       let thinkingText = "";
       let currentMessageId: string | null = null;
       const toolNames = new Map<string, string>();
       const endedTools = new Set<string>();
 
+      const endStreamSegment = (): void => {
+        stream.flush();
+        segmentText = "";
+        thinkingText = "";
+      };
       const beginNewMessage = (): void => {
         stream.resetBuffers();
         if (messageText.trim() !== "") finalText = redact(messageText.trim());
         messageText = "";
+        segmentText = "";
         thinkingText = "";
         ctx.addTurn();
       };
@@ -125,7 +133,7 @@ export const acpSubagentBackend: SubagentBackend = {
           ?? (typeof update.title === "string" && update.title !== "" ? update.title : null)
           ?? toolCallId;
         const status = typeof update.status === "string" ? update.status : "";
-        stream.flush();
+        endStreamSegment();
         ctx.emit("tool_end", {
           toolCallId,
           toolName: redact(toolName || toolCallId),
@@ -140,6 +148,7 @@ export const acpSubagentBackend: SubagentBackend = {
         if (kind === "agent_thought_chunk") {
           const chunk = acpContentText(update.content);
           if (chunk !== "") {
+            if (segmentText !== "") endStreamSegment();
             thinkingText += chunk;
             stream.thinking(thinkingText);
           }
@@ -150,11 +159,14 @@ export const acpSubagentBackend: SubagentBackend = {
           if (currentMessageId === null || (messageId !== null && messageId !== currentMessageId)) {
             beginNewMessage();
             currentMessageId = messageId ?? `message-${Math.random().toString(36).slice(2, 8)}`;
+          } else if (thinkingText !== "") {
+            endStreamSegment();
           }
           const chunk = acpContentText(update.content);
           if (chunk !== "") {
             messageText += chunk;
-            stream.text(messageText);
+            segmentText += chunk;
+            stream.text(segmentText);
           }
           return;
         }
@@ -168,7 +180,7 @@ export const acpSubagentBackend: SubagentBackend = {
               : typeof update.kind === "string" && update.kind !== "" ? update.kind : toolCallId;
           toolNames.set(toolCallId, toolName);
           ctx.addToolCall();
-          stream.flush();
+          endStreamSegment();
           ctx.emit("tool_start", {
             toolCallId,
             toolName: redact(toolName),
@@ -189,10 +201,36 @@ export const acpSubagentBackend: SubagentBackend = {
 
       try {
         const sessionCwd = resolveAcpSessionCwd(acpConfig.cwd, ctx.deps.cwd);
+        let beforeHostToolCall:
+          | ((toolName: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<{ block?: boolean; reason?: string } | undefined>)
+          | undefined;
+        if (ctx.role === "member" && ctx.deps.classifier) {
+          const classifier = ctx.deps.classifier;
+          const parentToolInfoByName = new Map((ctx.deps.parentToolInfos ?? []).map((t) => [t.name, t]));
+          const cache = new Map<string, Promise<ClassifierVerdict>>();
+          const rulesWarned = { value: false };
+          beforeHostToolCall = (toolName, args, signal) =>
+            classifier.api.checkSubagentToolCall({
+              runId: ctx.runId,
+              agent: def.name,
+              task: ctx.task,
+              context: classifier.context,
+              toolName,
+              input: args,
+              cwd: sessionCwd,
+              tool: parentToolInfoByName.get(toolName),
+              nested: false,
+              modelRegistry: ctx.deps.modelRegistry,
+              signal: AbortSignal.any([signal, ctx.signal]),
+              cache,
+              rulesWarned,
+            });
+        }
         const hostTools = createAcpHostTools(def, ctx.deps.parentTools, hostToolNames, {
           contactSupervisor: ctx.deps.contactSupervisor
             ? (message) => ctx.deps.contactSupervisor!(redact(message), { runId: ctx.runId, agent: def.name, origin: ctx.origin })
             : undefined,
+          ...(beforeHostToolCall ? { beforeHostToolCall } : {}),
         });
         toolset = new AcpHostToolset(hostTools, ctx.runId);
         await toolset.start();

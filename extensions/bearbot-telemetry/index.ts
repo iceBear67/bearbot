@@ -3,6 +3,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const PHASE_EVENT = "bearbot:telemetry:phase";
+const TIMING_ENTRY_TYPE = "bearbot-telemetry:timing";
 const POST_TIMEOUT_MS = 3000;
 const THINKING_THROTTLE_MS = 200;
 const THINKING_MAX_CHARS = 4000;
@@ -166,6 +167,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
   let turn: TurnAcc | null = null;
   let pendingImContext: { turnId: string; threadId: string; channelId: string; queueWaitMs: number } | null = null;
   let assistantMsgStart = 0;
+  let assistantFirstDeltaAt: number | null = null;
+  let assistantFirstBlockAt: number | null = null;
   const toolStarts = new Map<string, number>();
 
   let thinkingBuf = "";
@@ -345,6 +348,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
     currentPhase = "idle";
     toolStarts.clear();
     assistantMsgStart = 0;
+    assistantFirstDeltaAt = null;
+    assistantFirstBlockAt = null;
     syncContext(ctx, "state");
   });
 
@@ -401,6 +406,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
       }
       thinkingBuf = "";
       textBuf = "";
+      assistantFirstDeltaAt = null;
+      assistantFirstBlockAt = null;
       const userText = extractText((event.message as { content?: unknown }).content);
       postAsync("/v1/telemetry/live", {
         ts: Date.now(),
@@ -413,6 +420,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
     }
     if (event.message.role === "assistant") {
       assistantMsgStart = Date.now();
+      assistantFirstDeltaAt = null;
+      assistantFirstBlockAt = null;
       if (thinkingTimer) {
         clearTimeout(thinkingTimer);
         thinkingTimer = null;
@@ -436,6 +445,20 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
   pi.on("message_update", (event) => {
     const sub = event.assistantMessageEvent;
     if (!sub) return;
+    if (
+      assistantFirstDeltaAt === null &&
+      (sub.type === "thinking_delta" || sub.type === "text_delta" || sub.type === "toolcall_delta") &&
+      typeof sub.delta === "string" &&
+      sub.delta.length > 0
+    ) {
+      assistantFirstDeltaAt = Date.now();
+    }
+    if (
+      assistantFirstBlockAt === null &&
+      (sub.type === "thinking_start" || sub.type === "text_start" || sub.type === "toolcall_start")
+    ) {
+      assistantFirstBlockAt = Date.now();
+    }
     if (sub.type === "thinking_delta" && typeof sub.delta === "string") {
       currentPhase = "thinking";
       scheduleThinkingPush(sub.delta);
@@ -449,6 +472,19 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
     if (event.message.role !== "assistant") return;
     const msg = event.message as AssistantMessage;
     const now = Date.now();
+    const firstTokenAt = assistantFirstDeltaAt ?? assistantFirstBlockAt;
+    assistantFirstDeltaAt = null;
+    assistantFirstBlockAt = null;
+    if (firstTokenAt !== null && typeof msg.timestamp === "number" && msg.timestamp > 0) {
+      let ttftMs = Math.max(0, Math.round(firstTokenAt - msg.timestamp));
+      if (typeof msg.durationMs === "number" && msg.durationMs >= 0) {
+        ttftMs = Math.min(ttftMs, msg.durationMs);
+      }
+      pi.appendEntry(TIMING_ENTRY_TYPE, {
+        messageTimestamp: msg.timestamp,
+        ttftMs,
+      });
+    }
     if (assistantMsgStart > 0) {
       const cur = ensureTurn();
       cur.modelMs += Math.max(0, now - assistantMsgStart);
@@ -575,6 +611,8 @@ export default function bearbotTelemetry(pi: ExtensionAPI): void {
     textBuf = "";
     toolStarts.clear();
     assistantMsgStart = 0;
+    assistantFirstDeltaAt = null;
+    assistantFirstBlockAt = null;
     currentPhase = "idle";
     const cur = turn;
     if (cur && !cur.flushed && !cur.fromIm) {

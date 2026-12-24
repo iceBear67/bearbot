@@ -8,6 +8,12 @@ import type {
   ActionEvent, BearbotApi, BearbotConnectRequest, Binding,
   InboundMessage, InboundMiddleware, OutboundMiddleware, OutboundReply, UserProfile,
 } from "../../../sdk/index.ts";
+import {
+  BEARBOT_CLASSIFIER_CONNECT_EVENT,
+  type ClassifierConnectRequest,
+  type ClassifierRuntimeApi,
+  type SubagentClassifierContext,
+} from "../../shared/classifier-bridge.ts";
 import { AgentClient, type AgentWireState, type BridgeEvent, type IncidentNotice, type ReadyResult, type ToolChanges } from "./agent-client.ts";
 import { Btw, parseBtwRequest } from "./btw.ts";
 import { Classifier } from "./classifier.ts";
@@ -27,6 +33,7 @@ import { RollbackState, rollbackReminder, rollbackTurnBody } from "./rollback.ts
 import { assertNotTrial, parseTrialFlag } from "./trial.ts";
 
 export const CONNECT_EVENT = "bearbot:connect";
+export { BEARBOT_CLASSIFIER_CONNECT_EVENT };
 export type ActionListener = (event: Readonly<ActionEvent>) => void | Promise<void>;
 
 export interface BridgeConfig {
@@ -494,6 +501,49 @@ export class Bridge {
       return;
     }
     req.resolve(this.createApi(generation, req.name));
+  }
+
+  connectClassifier(generation: number, data: unknown): void {
+    const req = data as Partial<ClassifierConnectRequest> | null;
+    if (!req || typeof req !== "object" || typeof req.resolve !== "function" || typeof req.name !== "string" || req.name === "") {
+      this.diagnostics.warn("sdk", "收到格式不正确的 bearbot-classifier:connect 请求");
+      return;
+    }
+    if (req.apiVersion !== 1) {
+      this.diagnostics.err(`extension:${req.name}`, `扩展 ${req.name} 请求的 classifier API 版本 ${String(req.apiVersion)} 不受支持（支持 1）`);
+      return;
+    }
+    const name = req.name;
+    const live = () => {
+      if (this.staleGenerations.has(generation)) {
+        throw new Error(`扩展 ${name} 使用的 classifier API 已经失效（会话已替换）：请在 session_shutdown 中停止后台工作`);
+      }
+    };
+    const api: ClassifierRuntimeApi = {
+      apiVersion: 1,
+      captureCurrentContext: (): SubagentClassifierContext => {
+        live();
+        const t = this.dispatcher.turn;
+        if (t && t.role === "admin") {
+          return { role: "admin", sourceTurnId: t.id, messages: [], rules: { kind: "none" } };
+        }
+        return {
+          role: "member",
+          sourceTurnId: t?.id ?? null,
+          messages: t?.classifier ? [...t.classifier.messages()] : [],
+          rules: t?.classifier ? t.classifier.rules : { kind: "none" },
+        };
+      },
+      isEnabled: () => {
+        live();
+        return this.classifierSettings.enabled;
+      },
+      checkSubagentToolCall: (checkReq) => {
+        live();
+        return this.classifier.checkSubagentToolCall(checkReq);
+      },
+    };
+    req.resolve(api);
   }
 
   private createApi(generation: number, name: string): BearbotApi {

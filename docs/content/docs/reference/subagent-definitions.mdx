@@ -17,6 +17,7 @@ icon: FileText
 | `inheritTools` | 布尔 | `false` | pi | 为 `true` 时以主会话当前工具为候选；`acp` 下设为 `true` 会报错 |
 | `agentsMd` | 布尔 | `true` | pi | 未声明 `inheritProjectContext` 时是否注入工作区 `AGENTS.md` |
 | `skills` / `skill` | 字符串或数组 | 无 | pi | 加载对应技能并注入名称、描述与 `SKILL.md` 路径；找不到时告警继续 |
+| `model` | 字符串 | 沿用上层或主会话 | pi | 默认模型（`<provider>/<modelId>` 或唯一 `<modelId>`）；`acp` 下声明会报错 |
 | `thinking` | 枚举或 `false` | 沿用主会话 | pi | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`false` 等价 `off` |
 | `systemPromptMode` | `append` / `replace` | `append` | pi / acp | `append` 追加到默认系统提示后；`replace` 用正文替换 |
 | `inheritProjectContext` | 布尔 | 沿用 `agentsMd` | pi | 显式决定是否继承标准项目上下文文件 |
@@ -51,6 +52,15 @@ icon: FileText
 
 ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`bash`、`grep`、`find`、`ls`、`edit`、`powershell`。`contact_supervisor` 始终追加。
 
+## 模型优先级（`pi` 后端）
+
+1. 单次调用参数 `model`（`subagent`、`subagent_resume`、工作流内 `p.spawn` / `p.start` / `p.spawnAll` / `p.resume`）
+2. 工作流默认 `model`（`workflow_run` / `workflow_resume` 的 `model` 参数）
+3. 子代理定义 frontmatter 的 `model`
+4. 主会话当前选择的模型
+
+外部 ACP 子代理由外部命令自行管理模型：自动忽略工作流默认 `model`，单次显式传入 `model` 或在定义文件中填写 `model` 均会报错。
+
 ## 超时优先级
 
 1. `subagent` 工具参数 `timeoutMs`
@@ -65,4 +75,4 @@ ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`b
 - 产物文件：`<workspace>/subagent-out/<runId>.md`，超过 512 KB 时保留并标注截断。
 - 会话文件与元数据：`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`。
 - 完成通知通过 `bearbot.prompt()` 发起 `member` 回合，按 `runId:resumeCount` 去重，1.5 秒内同来源的完成或失败合并成一次。
-- 子代理会话不加载 `bearbot-im` 等扩展，也不经过 classifier。
+- 单独派发或恢复的子代理继承当前回合的角色权限：管理员回合创建的子代理不受 classifier 限制；成员回合创建的子代理受与主会话相同的 classifier 约束（classifier 开启时不允许运行外部 ACP 子代理，也不允许成员回合恢复、引导或停止管理员创建的子代理；关闭 classifier 时全部放行）。通过工作流启动的子代理均以管理员权限运行。
