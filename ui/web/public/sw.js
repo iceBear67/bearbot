@@ -2,6 +2,7 @@ const CACHE_NAME = "bearbot-ui-shell-v2";
 const PRECACHE_URLS = [
   "/ui/manifest.webmanifest",
   "/ui/theme-init.js",
+  "/ui/locale-init.js",
   "/ui/icons/icon-192.png",
   "/ui/icons/icon-512.png",
   "/ui/icons/apple-touch-icon.png",
@@ -60,7 +61,8 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/ui" ||
     url.pathname === "/ui/" ||
     url.pathname === "/ui/manifest.webmanifest" ||
-    url.pathname === "/ui/theme-init.js"
+    url.pathname === "/ui/theme-init.js" ||
+    url.pathname === "/ui/locale-init.js"
   ) {
     event.respondWith(
       fetch(req)
@@ -78,7 +80,12 @@ self.addEventListener("fetch", (event) => {
             const fallback = (await caches.match("/ui/")) || (await caches.match("/ui"));
             if (fallback) return fallback;
           }
-          return new Response("离线且暂无缓存，请检查网络连接后重试。", {
+          const acceptLanguage = (req.headers.get("Accept-Language") || "").toLowerCase();
+          const english = acceptLanguage.length > 0 && !acceptLanguage.split(",").some((part) => part.trim().startsWith("zh"));
+          const fallbackText = english
+            ? "Offline and no cached content available. Check your network connection and try again."
+            : "离线且暂无缓存，请检查网络连接后重试。";
+          return new Response(fallbackText, {
             status: 503,
             headers: { "Content-Type": "text/plain; charset=utf-8" },
           });

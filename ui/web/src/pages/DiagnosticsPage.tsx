@@ -35,6 +35,7 @@ import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { paginate } from "../utils/pagination";
+import { useI18n, type MessageKey } from "../i18n";
 
 type SubTab = "snapshots" | "classifier" | "checks" | "admins" | "passkeys";
 type ConfirmAction =
@@ -43,12 +44,12 @@ type ConfirmAction =
   | { kind: "revokePasskey"; id: string };
 
 const CHECKS_PAGE_SIZE = 10;
-const TABS: Array<[SubTab, string]> = [
-  ["snapshots", "快照与差异"],
-  ["classifier", "分类器决策"],
-  ["checks", "检查报告"],
-  ["admins", "IM 管理员"],
-  ["passkeys", "Passkey 设备"],
+const TABS: Array<[SubTab, MessageKey]> = [
+  ["snapshots", "diag.tab.snapshots"],
+  ["classifier", "diag.tab.classifier"],
+  ["checks", "diag.tab.checks"],
+  ["admins", "diag.tab.admins"],
+  ["passkeys", "diag.tab.passkeys"],
 ];
 
 const CheckSection: React.FC<{ title: string; badge: React.ReactNode; children?: React.ReactNode }> = ({
@@ -66,6 +67,7 @@ const CheckSection: React.FC<{ title: string; badge: React.ReactNode; children?:
 );
 
 export const DiagnosticsPage: React.FC = () => {
+  const { t } = useI18n();
   const isSm = useMediaQuery("(min-width: 640px)", true);
   const [subTab, setSubTab] = useState<SubTab>("snapshots");
   const [error, setError] = useState<string | null>(null);
@@ -214,10 +216,10 @@ export const DiagnosticsPage: React.FC = () => {
 
   const confirmModalCopy = confirmAction
     ? confirmAction.kind === "rollback"
-      ? { title: `回滚至快照 ${confirmAction.ref}`, description: "将恢复工作区与配置到该快照状态并重启 Agent。", confirmLabel: "确认回滚" }
+      ? { title: t("diag.rollbackTitle", { ref: confirmAction.ref }), description: t("diag.rollbackDesc"), confirmLabel: t("diag.rollbackConfirm") }
       : confirmAction.kind === "revokeAdmin"
-        ? { title: `撤销管理员 ${confirmAction.id}`, description: "撤销后该身份将失去 IM 管理命令权限。", confirmLabel: "确认撤销" }
-        : { title: `撤销 Passkey ${confirmAction.id}`, description: "撤销后该 Passkey 无法继续登录，关联的活跃会话将立即失效。", confirmLabel: "确认撤销" }
+        ? { title: t("diag.revokeAdminTitle", { id: confirmAction.id }), description: t("diag.revokeAdminDesc"), confirmLabel: t("diag.revokeConfirm") }
+        : { title: t("diag.revokePasskeyTitle", { id: confirmAction.id }), description: t("diag.revokePasskeyDesc"), confirmLabel: t("diag.revokeConfirm") }
     : null;
 
   return (
@@ -227,20 +229,20 @@ export const DiagnosticsPage: React.FC = () => {
           <Tabs
             variant="secondary"
             scrollable={!isSm}
-            ariaLabel="诊断模块"
+            ariaLabel={t("diag.modulesAria")}
             value={subTab}
             onChange={(e) => {
               const next = e.detail.value as SubTab | null;
               if (next && TABS.some(([id]) => id === next)) setSubTab(next);
             }}
           >
-            {TABS.map(([id, label]) => (
-              <Tab key={id} value={id} label={label} />
+            {TABS.map(([id, labelKey]) => (
+              <Tab key={id} value={id} label={t(labelKey)} />
             ))}
           </Tabs>
         </div>
         <Button variant="tonal" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void loadCurrent()}>
-          刷新
+          {t("common.refresh")}
         </Button>
       </div>
 
@@ -252,13 +254,13 @@ export const DiagnosticsPage: React.FC = () => {
           <TonalCard tone="container" className="w-full">
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-md-on-surface-variant">
               <span>
-                当前运行：<strong className="font-mono text-md-on-surface">{snapshots?.Running || "—"}</strong>
+                {t("diag.currentRunning")}<strong className="font-mono text-md-on-surface">{snapshots?.Running || "—"}</strong>
               </span>
               <span>
-                last-good：<strong className="font-mono text-md-on-surface">{snapshots?.LastGood || "—"}</strong>
+                {t("diag.lastGood")}<strong className="font-mono text-md-on-surface">{snapshots?.LastGood || "—"}</strong>
               </span>
               <span>
-                默认回滚目标：<strong className="font-mono text-md-on-surface">{snapshots?.DefaultTarget || "—"}</strong>
+                {t("diag.defaultTarget")}<strong className="font-mono text-md-on-surface">{snapshots?.DefaultTarget || "—"}</strong>
               </span>
             </div>
           </TonalCard>
@@ -266,7 +268,7 @@ export const DiagnosticsPage: React.FC = () => {
           <ResponsiveTable
             rows={snapshots?.Entries ?? []}
             rowKey={(e) => e.Ref}
-            emptyText="暂无快照记录"
+            emptyText={t("diag.emptySnapshots")}
             renderCard={(e) => (
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -274,10 +276,10 @@ export const DiagnosticsPage: React.FC = () => {
                   <span className="font-mono text-[11px] text-md-on-surface-variant">{formatTime(e.Time)}</span>
                 </div>
                 <div className="text-md-on-surface">{e.Summary}</div>
-                <div className="font-mono text-[11px] text-md-on-surface-variant">发起者：{e.Requester || "—"}</div>
+                <div className="font-mono text-[11px] text-md-on-surface-variant">{t("diag.requester")}{e.Requester || "—"}</div>
                 <div className="flex items-center gap-2 pt-1">
                   <Button variant="tonal" size="xs" icon={iconHtml(GitCompare, 14)} onClick={() => openSnapshotDiff(e.Ref)}>
-                    差异
+                    {t("diag.diff")}
                   </Button>
                   <Button
                     variant="tonal"
@@ -286,24 +288,24 @@ export const DiagnosticsPage: React.FC = () => {
                     className="mtrl-danger-button"
                     onClick={() => setConfirmAction({ kind: "rollback", ref: e.Ref })}
                   >
-                    回滚
+                    {t("diag.rollback")}
                   </Button>
                 </div>
               </div>
             )}
             columns={[
-              { header: "引用", tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (e) => e.Ref },
-              { header: "时间", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => formatTime(e.Time) },
-              { header: "摘要", tdClassName: "text-md-on-surface", render: (e) => e.Summary },
-              { header: "发起者", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => e.Requester || "—" },
+              { header: t("diag.col.ref"), tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (e) => e.Ref },
+              { header: t("diag.col.time"), tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => formatTime(e.Time) },
+              { header: t("diag.col.summary"), tdClassName: "text-md-on-surface", render: (e) => e.Summary },
+              { header: t("diag.col.requester"), tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (e) => e.Requester || "—" },
               {
-                header: "操作",
+                header: t("diag.col.actions"),
                 thClassName: "whitespace-nowrap text-right",
                 tdClassName: "whitespace-nowrap text-right",
                 render: (e) => (
                   <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
                     <Button variant="tonal" size="xs" icon={iconHtml(GitCompare, 13)} onClick={() => openSnapshotDiff(e.Ref)}>
-                      差异
+                      {t("diag.diff")}
                     </Button>
                     <Button
                       variant="tonal"
@@ -312,7 +314,7 @@ export const DiagnosticsPage: React.FC = () => {
                       className="mtrl-danger-button"
                       onClick={() => setConfirmAction({ kind: "rollback", ref: e.Ref })}
                     >
-                      回滚
+                      {t("diag.rollback")}
                     </Button>
                   </div>
                 ),
@@ -331,20 +333,20 @@ export const DiagnosticsPage: React.FC = () => {
               selection="single"
               required
               size="xs"
-              ariaLabel="决策过滤"
+              ariaLabel={t("diag.decisionFilter")}
               value={decisionFilter}
               onChange={(e) => {
                 const next = e.detail.value;
                 if (next === "all" || next === "allow" || next === "deny") setDecisionFilter(next);
               }}
             >
-              <ButtonGroupItem value="all" label="全部" />
-              <ButtonGroupItem value="allow" label="仅放行" />
-              <ButtonGroupItem value="deny" label="仅拒绝" />
+              <ButtonGroupItem value="all" label={t("diag.all")} />
+              <ButtonGroupItem value="allow" label={t("diag.allowOnly")} />
+              <ButtonGroupItem value="deny" label={t("diag.denyOnly")} />
             </ButtonGroup>
             <div className="w-full sm:w-64">
               <Search
-                placeholder="搜索工具名或理由..."
+                placeholder={t("diag.searchDecisions")}
                 value={decisionSearch}
                 className="w-full"
                 onInput={(e) => setDecisionSearch((e.detail as { value?: string })?.value ?? "")}
@@ -355,7 +357,7 @@ export const DiagnosticsPage: React.FC = () => {
           <ResponsiveTable
             rows={filteredDecisions}
             rowKey={(_, i) => i}
-            emptyText="暂无匹配决策记录"
+            emptyText={t("diag.emptyDecisions")}
             renderCard={(d) => (
               <div className="space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -363,7 +365,7 @@ export const DiagnosticsPage: React.FC = () => {
                   <StatusBadge value={String(d.decision ?? "")} />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-md-on-surface-variant">
-                  <span>依据：{String(d.basis ?? "—")}</span>
+                  <span>{t("diag.basis")}{String(d.basis ?? "—")}</span>
                   <span>{formatTime(String(d.time ?? ""))}</span>
                 </div>
                 {Boolean(d.reason) && (
@@ -372,14 +374,14 @@ export const DiagnosticsPage: React.FC = () => {
               </div>
             )}
             columns={[
-              { header: "时间", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => formatTime(String(d.time ?? "")) },
-              { header: "工具", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (d) => String(d.tool ?? "—") },
-              { header: "决策", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap", render: (d) => <StatusBadge value={String(d.decision ?? "")} /> },
-              { header: "依据", thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => String(d.basis ?? "—") },
-              { header: "理由", tdClassName: "text-md-on-surface", render: (d) => String(d.reason ?? "") },
+              { header: t("diag.col.time"), thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => formatTime(String(d.time ?? "")) },
+              { header: t("diag.col.tool"), thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono font-semibold text-md-on-surface", render: (d) => String(d.tool ?? "—") },
+              { header: t("diag.col.decision"), thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap", render: (d) => <StatusBadge value={String(d.decision ?? "")} /> },
+              { header: t("diag.col.basis"), thClassName: "whitespace-nowrap", tdClassName: "whitespace-nowrap font-mono text-md-on-surface-variant", render: (d) => String(d.basis ?? "—") },
+              { header: t("diag.col.reason"), tdClassName: "text-md-on-surface", render: (d) => String(d.reason ?? "") },
             ]}
           />
-          <div className="text-right text-[11px] text-md-on-surface-variant">仅展示最近 30 条决策记录</div>
+          <div className="text-right text-[11px] text-md-on-surface-variant">{t("diag.recentDecisions")}</div>
         </div>
       )}
 
@@ -394,14 +396,14 @@ export const DiagnosticsPage: React.FC = () => {
               icon={iconHtml(Play, 15)}
               onClick={() => void handleRunCheck()}
             >
-              {runningCheck ? "正在执行检查..." : "立即运行检查"}
+              {runningCheck ? t("diag.runningCheck") : t("diag.runCheck")}
             </Button>
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <TonalCard tone="low" className="w-full">
               <div className="space-y-1">
                 {checks.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-md-on-surface-variant">暂无历史检查报告</div>
+                  <div className="p-6 text-center text-xs text-md-on-surface-variant">{t("diag.emptyChecks")}</div>
                 ) : (
                   checksPageData.items.map((c) => (
                     <button
@@ -415,7 +417,7 @@ export const DiagnosticsPage: React.FC = () => {
                       }`}
                     >
                       <span className="truncate font-mono font-medium">{c.id}</span>
-                      <StatusBadge value={c.passed ? "completed" : "error"} label={c.passed ? "通过" : "未通过"} />
+                      <StatusBadge value={c.passed ? "completed" : "error"} label={c.passed ? t("common.pass") : t("common.fail")} />
                     </button>
                   ))
                 )}
@@ -442,16 +444,16 @@ export const DiagnosticsPage: React.FC = () => {
                     </div>
                     <StatusBadge
                       value={selectedCheck.passed ? "completed" : "error"}
-                      label={selectedCheck.passed ? "通过" : "未通过"}
+                      label={selectedCheck.passed ? t("common.pass") : t("common.fail")}
                     />
                   </div>
 
                   <CheckSection
-                    title="位置检查"
+                    title={t("diag.checkLocation")}
                     badge={
                       <StatusBadge
                         value={selectedCheck.location.passed ? "completed" : "error"}
-                        label={selectedCheck.location.passed ? "通过" : "失败"}
+                        label={selectedCheck.location.passed ? t("common.pass") : t("common.failed")}
                       />
                     }
                   >
@@ -468,18 +470,18 @@ export const DiagnosticsPage: React.FC = () => {
                   </CheckSection>
 
                   <CheckSection
-                    title="类型检查"
+                    title={t("diag.checkTypecheck")}
                     badge={
                       <StatusBadge
                         value={!selectedCheck.typecheck.ran ? "idle" : selectedCheck.typecheck.passed ? "completed" : "error"}
-                        label={!selectedCheck.typecheck.ran ? "未运行" : selectedCheck.typecheck.passed ? "通过" : "失败"}
+                        label={!selectedCheck.typecheck.ran ? t("common.notRun") : selectedCheck.typecheck.passed ? t("common.pass") : t("common.failed")}
                       />
                     }
                   >
                     {selectedCheck.typecheck.ran &&
                       (selectedCheck.typecheck.errors?.length ?? 0) === 0 &&
                       selectedCheck.typecheck.passed && (
-                        <p className="mt-2 text-md-on-surface-variant">未发现类型错误。</p>
+                        <p className="mt-2 text-md-on-surface-variant">{t("diag.typecheckClean")}</p>
                       )}
                     {(selectedCheck.typecheck.errors?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-2">
@@ -510,17 +512,17 @@ export const DiagnosticsPage: React.FC = () => {
                   </CheckSection>
 
                   <CheckSection
-                    title="试运行"
+                    title={t("diag.checkTrial")}
                     badge={
                       <div className="flex items-center gap-1.5">
                         {selectedCheck.trial.timedOut && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2.5 py-0.5 text-[11px] font-medium text-md-on-warning-container">
-                            <AlertTriangle className="h-3 w-3" /> 超时
+                            <AlertTriangle className="h-3 w-3" /> {t("diag.timeout")}
                           </span>
                         )}
                         <StatusBadge
                           value={!selectedCheck.trial.ran ? "idle" : selectedCheck.trial.passed ? "completed" : "error"}
-                          label={!selectedCheck.trial.ran ? "未运行" : selectedCheck.trial.passed ? "通过" : "失败"}
+                          label={!selectedCheck.trial.ran ? t("common.notRun") : selectedCheck.trial.passed ? t("common.pass") : t("common.failed")}
                         />
                       </div>
                     }
@@ -530,11 +532,11 @@ export const DiagnosticsPage: React.FC = () => {
                       (selectedCheck.trial.extensionErrors?.length ?? 0) === 0 &&
                       (selectedCheck.trial.warnings?.length ?? 0) === 0 &&
                       !selectedCheck.trial.stderr && (
-                        <p className="mt-2 text-md-on-surface-variant">试运行通过，无扩展错误或警告。</p>
+                        <p className="mt-2 text-md-on-surface-variant">{t("diag.trialClean")}</p>
                       )}
                     {(selectedCheck.trial.extensionErrors?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-2">
-                        <div className="text-[11px] font-medium text-md-error">扩展错误</div>
+                        <div className="text-[11px] font-medium text-md-error">{t("diag.extErrors")}</div>
                         {selectedCheck.trial.extensionErrors.map((err, i) => (
                           <div key={i} className="rounded-xl bg-md-error-container/70 p-2.5 text-md-on-error-container">
                             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
@@ -550,7 +552,7 @@ export const DiagnosticsPage: React.FC = () => {
                     )}
                     {(selectedCheck.trial.warnings?.length ?? 0) > 0 && (
                       <div className="mt-2 space-y-1">
-                        <div className="text-[11px] font-medium text-md-warning">警告</div>
+                        <div className="text-[11px] font-medium text-md-warning">{t("diag.warnings")}</div>
                         <ul className="space-y-1 rounded-xl bg-md-warning-container/70 p-2.5 font-mono text-[11px] text-md-on-warning-container">
                           {selectedCheck.trial.warnings.map((w, i) => (
                             <li key={i} className="break-words">{w}</li>
@@ -560,7 +562,7 @@ export const DiagnosticsPage: React.FC = () => {
                     )}
                     {selectedCheck.trial.stderr && (
                       <div className="mt-2">
-                        <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">标准错误输出</div>
+                        <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">{t("diag.stderr")}</div>
                         <pre className="max-h-56 overflow-auto rounded-xl bg-md-terminal-bg p-2.5 font-mono text-[11px] text-md-terminal-fg">
                           {selectedCheck.trial.stderr}
                         </pre>
@@ -569,7 +571,7 @@ export const DiagnosticsPage: React.FC = () => {
                   </CheckSection>
                 </div>
               ) : (
-                <div className="py-8 text-center text-xs text-md-on-surface-variant">选择检查报告查看详情</div>
+                <div className="py-8 text-center text-xs text-md-on-surface-variant">{t("diag.selectCheck")}</div>
               )}
             </TonalCard>
           </div>
@@ -581,17 +583,17 @@ export const DiagnosticsPage: React.FC = () => {
           <TonalCard tone="low" className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
-                <Shield className="h-4 w-4 text-md-primary" /> IM 平台管理员
+                <Shield className="h-4 w-4 text-md-primary" /> {t("diag.imAdmins")}
               </div>
               <Button variant="filled" size="s" icon={iconHtml(KeyRound, 15)} onClick={() => void handleCreateAdminToken()}>
-                生成管理员绑定令牌
+                {t("diag.createAdminToken")}
               </Button>
             </div>
           </TonalCard>
           {newAdminToken && (
             <div className="rounded-2xl bg-md-success-container p-4 text-xs text-md-on-success-container">
               <div className="flex items-center gap-1.5 font-semibold">
-                <CheckCircle2 className="h-4 w-4" /> 已生成管理员令牌（到期时间：{newAdminToken.expiresAt}）
+                <CheckCircle2 className="h-4 w-4" /> {t("diag.adminTokenCreated", { expiresAt: newAdminToken.expiresAt })}
               </div>
               <code className="mt-2 block overflow-x-auto rounded-xl bg-md-terminal-bg px-3.5 py-2.5 font-mono text-[#96ccff]">
                 {newAdminToken.token}
@@ -614,26 +616,26 @@ export const DiagnosticsPage: React.FC = () => {
                       className="mtrl-danger-button"
                       onClick={() => setConfirmAction({ kind: "revokeAdmin", id: a.identity })}
                     >
-                      撤销
+                      {t("diag.revoke")}
                     </Button>
                   )}
                 </div>
-                <div className="text-md-on-surface-variant">显示名：{a.displayName || "—"}</div>
+                <div className="text-md-on-surface-variant">{t("diag.displayName")}{a.displayName || "—"}</div>
                 <div className="break-all font-mono text-[11px] text-md-on-surface-variant">
-                  通知讨论串：{a.notifyThread || "—"}
+                  {t("diag.notifyThread")}{a.notifyThread || "—"}
                 </div>
                 <div className="font-mono text-[11px] text-md-on-surface-variant">
-                  添加时间：{a.builtin ? "内置" : formatTime(a.addedAt)}
+                  {t("diag.addedAt")}{a.builtin ? t("diag.builtin") : formatTime(a.addedAt)}
                 </div>
               </div>
             )}
             columns={[
-              { header: "身份", tdClassName: "font-mono font-semibold text-md-on-surface", render: (a) => a.identity },
-              { header: "显示名", tdClassName: "text-md-on-surface", render: (a) => a.displayName || "—" },
-              { header: "通知讨论串", tdClassName: "font-mono text-md-on-surface-variant", render: (a) => a.notifyThread || "—" },
-              { header: "添加时间", tdClassName: "font-mono text-md-on-surface-variant", render: (a) => (a.builtin ? "内置" : formatTime(a.addedAt)) },
+              { header: t("diag.col.identity"), tdClassName: "font-mono font-semibold text-md-on-surface", render: (a) => a.identity },
+              { header: t("diag.col.displayName"), tdClassName: "text-md-on-surface", render: (a) => a.displayName || "—" },
+              { header: t("diag.col.notifyThread"), tdClassName: "font-mono text-md-on-surface-variant", render: (a) => a.notifyThread || "—" },
+              { header: t("diag.col.addedAt"), tdClassName: "font-mono text-md-on-surface-variant", render: (a) => (a.builtin ? t("diag.builtin") : formatTime(a.addedAt)) },
               {
-                header: "操作",
+                header: t("diag.col.actions"),
                 thClassName: "text-right",
                 tdClassName: "text-right",
                 render: (a) =>
@@ -645,7 +647,7 @@ export const DiagnosticsPage: React.FC = () => {
                       className="mtrl-danger-button"
                       onClick={() => setConfirmAction({ kind: "revokeAdmin", id: a.identity })}
                     >
-                      撤销
+                      {t("diag.revoke")}
                     </Button>
                   ),
               },
@@ -658,17 +660,17 @@ export const DiagnosticsPage: React.FC = () => {
         <div className="space-y-4">
           <TonalCard tone="low" className="w-full">
             <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
-              <Fingerprint className="h-4 w-4 text-md-primary" /> 已注册的 Passkey 设备（{passkeys.length}）
+              <Fingerprint className="h-4 w-4 text-md-primary" /> {t("diag.passkeysRegistered", { count: passkeys.length })}
             </div>
             <p className="mt-1 text-xs text-md-on-surface-variant">
-              撤销任意 Passkey 后，该设备绑定的全部活跃浏览器会话与 WebSocket 连接会立即断开。
+              {t("diag.passkeysDesc")}
             </p>
           </TonalCard>
 
           <ResponsiveTable
             rows={passkeys}
             rowKey={(pk) => pk.keyId}
-            emptyText="暂无已注册的 Passkey 设备"
+            emptyText={t("diag.emptyPasskeys")}
             renderCard={(pk) => (
               <div className="space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -680,23 +682,23 @@ export const DiagnosticsPage: React.FC = () => {
                     className="mtrl-danger-button"
                     onClick={() => setConfirmAction({ kind: "revokePasskey", id: pk.keyId })}
                   >
-                    撤销
+                    {t("diag.revoke")}
                   </Button>
                 </div>
                 <div className="text-md-on-surface">{pk.name}</div>
                 <div className="flex flex-wrap justify-between gap-1 font-mono text-[11px] text-md-on-surface-variant">
-                  <span>注册：{formatTime(pk.createdAt)}</span>
-                  <span>最近：{formatTime(pk.lastUsedAt)}</span>
+                  <span>{t("diag.registered")}{formatTime(pk.createdAt)}</span>
+                  <span>{t("diag.lastUsed")}{formatTime(pk.lastUsedAt)}</span>
                 </div>
               </div>
             )}
             columns={[
-              { header: "标识", tdClassName: "font-mono font-semibold text-md-on-surface", render: (pk) => pk.keyId },
-              { header: "设备名称", tdClassName: "text-md-on-surface", render: (pk) => pk.name },
-              { header: "注册时间", tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.createdAt) },
-              { header: "最近使用", tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.lastUsedAt) },
+              { header: t("diag.col.id"), tdClassName: "font-mono font-semibold text-md-on-surface", render: (pk) => pk.keyId },
+              { header: t("diag.col.deviceName"), tdClassName: "text-md-on-surface", render: (pk) => pk.name },
+              { header: t("diag.col.createdAt"), tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.createdAt) },
+              { header: t("diag.col.lastUsedAt"), tdClassName: "font-mono text-md-on-surface-variant", render: (pk) => formatTime(pk.lastUsedAt) },
               {
-                header: "操作",
+                header: t("diag.col.actions"),
                 thClassName: "text-right",
                 tdClassName: "text-right",
                 render: (pk) => (
@@ -707,7 +709,7 @@ export const DiagnosticsPage: React.FC = () => {
                     className="mtrl-danger-button"
                     onClick={() => setConfirmAction({ kind: "revokePasskey", id: pk.keyId })}
                   >
-                    撤销
+                    {t("diag.revoke")}
                   </Button>
                 ),
               },
@@ -718,13 +720,13 @@ export const DiagnosticsPage: React.FC = () => {
 
       <Dialog
         open={diffModalOpen}
-        headline="快照差异"
+        headline={t("diag.diffTitle")}
         size="large"
         closeButton
         onClose={() => setDiffModalOpen(false)}
         actions={
           <Button variant="text" onClick={() => setDiffModalOpen(false)}>
-            关闭
+            {t("common.close")}
           </Button>
         }
       >
@@ -733,7 +735,7 @@ export const DiagnosticsPage: React.FC = () => {
             <TextField
               variant="filled"
               density="compact"
-              label="基准快照 ref"
+              label={t("diag.baseRef")}
               value={diffRef}
               className="w-full sm:w-44"
               onInput={(e) => setDiffRef(e.detail.value)}
@@ -741,7 +743,7 @@ export const DiagnosticsPage: React.FC = () => {
             <TextField
               variant="filled"
               density="compact"
-              label="对比快照 ref2（留空与父提交比较）"
+              label={t("diag.compareRef")}
               value={diffRef2}
               className="w-full sm:w-60"
               onInput={(e) => setDiffRef2(e.detail.value)}
@@ -754,13 +756,13 @@ export const DiagnosticsPage: React.FC = () => {
               icon={iconHtml(GitCompare, 15)}
               onClick={() => void loadDiff(diffRef, diffRef2)}
             >
-              {diffLoading ? "加载中..." : "比较"}
+              {diffLoading ? t("common.loading") : t("diag.compare")}
             </Button>
           </div>
           {diffLoading && (
             <div className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-md-on-surface-variant">
               <LoadingIndicator />
-              <span>正在加载差异...</span>
+              <span>{t("diag.loadingDiff")}</span>
             </div>
           )}
           {!diffLoading && diffError && <AlertBanner className="py-3">{diffError}</AlertBanner>}
@@ -772,7 +774,7 @@ export const DiagnosticsPage: React.FC = () => {
         open={confirmModalCopy !== null}
         title={confirmModalCopy?.title ?? ""}
         description={confirmModalCopy?.description ?? ""}
-        confirmLabel={confirmModalCopy?.confirmLabel ?? "确认"}
+        confirmLabel={confirmModalCopy?.confirmLabel ?? t("common.confirm")}
         danger
         busy={busy}
         onConfirm={runConfirm}

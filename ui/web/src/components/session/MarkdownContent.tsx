@@ -3,9 +3,11 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { useI18n } from "../../i18n";
 
 const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = ({ className, children }) => {
   const { copied, copy } = useCopyFeedback(1600);
+  const { t } = useI18n();
   const langMatch = /language-([^\s]+)/.exec(className ?? "");
   const lang = langMatch?.[1] ?? "";
   const raw = String(children ?? "").replace(/\n$/, "");
@@ -20,7 +22,7 @@ const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = 
           className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-md-terminal-fg/80 transition-colors hover:bg-white/10 hover:text-white"
         >
           {copied ? <Check className="h-3 w-3 text-[#6dd58c]" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? "已复制" : "复制"}</span>
+          <span>{copied ? t("common.copied") : t("common.copy")}</span>
         </button>
       </div>
       <pre className="overflow-x-auto p-3.5 text-xs leading-relaxed">

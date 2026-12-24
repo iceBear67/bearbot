@@ -1,11 +1,13 @@
 import React from "react";
+import { useI18n } from "../i18n";
 
 export const DiffViewer: React.FC<{ unified: string; stat?: string }> = ({ unified, stat }) => {
+  const { t } = useI18n();
   const lines = unified ? unified.split("\n") : [];
   if (lines.length === 0 && !stat) {
     return (
       <div className="rounded-2xl bg-md-surface-container-low p-5 text-center text-sm text-md-on-surface-variant">
-        没有文件差异
+        {t("diff.empty")}
       </div>
     );
   }

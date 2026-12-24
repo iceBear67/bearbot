@@ -15,9 +15,11 @@ import { AlertBanner } from "../components/AlertBanner";
 import { iconHtml } from "../components/iconHtml";
 import { useNowTick } from "../components/session/useNowTick";
 import { ThemeCycleButton } from "../components/ThemeSelector";
+import { LanguageCycleButton } from "../components/LanguageSelector";
 import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
 import { useCopyFeedback } from "../hooks/useCopyFeedback";
+import { useI18n } from "../i18n";
 
 interface LoginPageProps {
   config: AuthConfig;
@@ -25,18 +27,21 @@ interface LoginPageProps {
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated }) => {
+  const { t } = useI18n();
   const [tab, setTab] = useState<"login" | "register">(
     config.passkeyEnabled && config.hasPasskeys ? "login" : "register",
   );
-  const [deviceName, setDeviceName] = useState(() => {
+  const defaultDeviceName = (() => {
     const ua = navigator.userAgent;
-    if (ua.includes("iPhone") || ua.includes("iPad")) return "iOS 浏览器";
-    if (ua.includes("Android")) return "Android 浏览器";
-    if (ua.includes("Macintosh")) return "Mac 浏览器";
-    if (ua.includes("Windows")) return "Windows 浏览器";
-    if (ua.includes("Linux")) return "Linux 浏览器";
-    return "管理员设备";
-  });
+    if (ua.includes("iPhone") || ua.includes("iPad")) return t("login.device.ios");
+    if (ua.includes("Android")) return t("login.device.android");
+    if (ua.includes("Macintosh")) return t("login.device.mac");
+    if (ua.includes("Windows")) return t("login.device.windows");
+    if (ua.includes("Linux")) return t("login.device.linux");
+    return t("login.device.default");
+  })();
+  const [deviceNameInput, setDeviceNameInput] = useState<string | null>(null);
+  const deviceName = deviceNameInput ?? defaultDeviceName;
   const [challenge, setChallenge] = useState<ChallengeInfo | null>(null);
   const nowMs = useNowTick(1000);
   const [busy, setBusy] = useState(false);
@@ -83,7 +88,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
       const path = purpose === "passkey_register" ? "/auth/passkey/register/challenge" : "/auth/token/challenge";
       const ch = await apiRequest<ChallengeInfo>(path, {
         method: "POST",
-        body: { deviceName: deviceName.trim() || "管理员设备" },
+        body: { deviceName: deviceName.trim() || t("login.device.default") },
       });
       setChallenge(ch);
       void pollChallenge(ch);
@@ -143,10 +148,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
         <div className="flex items-center justify-between gap-2 text-xs text-md-on-surface-variant">
           <span className="flex items-center gap-1.5">
             <Terminal className="h-3.5 w-3.5 shrink-0" />
-            请在终端执行以下命令批准
+            {t("login.approvePrompt")}
           </span>
           <span className="shrink-0 font-mono tabular-nums">
-            {challenge?.status === "expired" || remainingSec === 0 ? "已过期" : `剩余 ${remainingSec}s`}
+            {challenge?.status === "expired" || remainingSec === 0 ? t("login.expired") : t("login.remaining", { sec: remainingSec })}
           </span>
         </div>
         <div className="mt-2.5 flex items-center gap-2">
@@ -157,15 +162,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
             variant="tonal"
             size="s"
             icon={iconHtml(copied ? Check : Copy, 18)}
-            ariaLabel="复制命令"
-            title="复制命令"
+            ariaLabel={t("login.copyCommand")}
+            title={t("login.copyCommand")}
             onClick={() => void copy(approveCmd)}
           />
         </div>
       </div>
       {challenge?.status === "expired" || remainingSec === 0 ? (
         <Button variant="tonal" className="w-full" onClick={() => void startTokenChallenge(purpose)}>
-          重新生成令牌
+          {t("login.regenerateToken")}
         </Button>
       ) : (
         <div className="flex items-center justify-center gap-2 py-1 text-xs text-md-on-surface-variant">
@@ -178,7 +183,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
 
   return (
     <div className="relative flex min-h-dvh flex-col items-center justify-center bg-md-surface px-4 py-8 text-md-on-surface">
-      <div className="absolute right-4 top-4 sm:right-6 sm:top-6">
+      <div className="absolute right-4 top-4 flex items-center gap-1.5 sm:right-6 sm:top-6">
+        <LanguageCycleButton showLabel />
         <ThemeCycleButton showLabel />
       </div>
 
@@ -192,10 +198,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
             />
             <div className="min-w-0">
               <h1 className="truncate text-xl font-semibold tracking-tight text-md-on-surface">
-                {config.rpName} 控制台
+                {t("login.title", { name: config.rpName })}
               </h1>
               <p className="mt-0.5 text-xs text-md-on-surface-variant">
-                {config.passkeyEnabled ? "Passkey 与 CLI 审批认证" : "CLI 一次性令牌认证"}
+                {config.passkeyEnabled ? t("login.subtitlePasskey") : t("login.subtitleCli")}
               </p>
             </div>
           </div>
@@ -209,7 +215,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                 required
                 size="s"
                 equalWidth
-                ariaLabel="登录方式"
+                ariaLabel={t("login.method")}
                 value={tab}
                 className="w-full"
                 onChange={(e) => {
@@ -222,8 +228,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                   }
                 }}
               >
-                <ButtonGroupItem value="login" label="Passkey 登录" />
-                <ButtonGroupItem value="register" label="注册新设备" />
+                <ButtonGroupItem value="login" label={t("login.tabLogin")} />
+                <ButtonGroupItem value="register" label={t("login.tabRegister")} />
               </ButtonGroup>
             </div>
           )}
@@ -234,11 +240,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
             <div className="mt-6 space-y-4">
               {!config.hasPasskeys ? (
                 <div className="rounded-2xl bg-md-warning-container p-4 text-xs leading-relaxed text-md-on-warning-container">
-                  当前还没有已注册的 Passkey 设备，请切换至「注册新设备」并通过命令行审批完成首次绑定。
+                  {t("login.noPasskeys")}
                 </div>
               ) : (
                 <p className="text-sm leading-relaxed text-md-on-surface-variant">
-                  已注册 {config.passkeyCount} 台设备，点击下方按钮使用系统生物识别或安全密钥登录。
+                  {t("login.passkeyCount", { count: config.passkeyCount })}
                 </p>
               )}
               <Button
@@ -249,7 +255,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                 onClick={() => void handlePasskeyLogin()}
                 className="w-full"
               >
-                使用 Passkey 登录
+                {t("login.withPasskey")}
               </Button>
             </div>
           )}
@@ -260,12 +266,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                 <>
                   <TextField
                     variant="filled"
-                    label="设备名称"
-                    placeholder="例如 MacBook Pro"
+                    label={t("login.deviceName")}
+                    placeholder={t("login.devicePlaceholder")}
                     maxlength={64}
                     value={deviceName}
                     className="w-full"
-                    onInput={(e) => setDeviceName(e.detail.value)}
+                    onInput={(e) => setDeviceNameInput(e.detail.value)}
                   />
                   <Button
                     variant="filled"
@@ -275,14 +281,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                     onClick={() => void startTokenChallenge("passkey_register")}
                     className="w-full"
                   >
-                    生成注册审批令牌
+                    {t("login.generateRegisterToken")}
                   </Button>
                 </>
               ) : challenge.status === "approved" ? (
                 <div className="space-y-4">
                   <div className="flex items-center gap-2.5 rounded-2xl bg-md-success-container p-4 text-sm text-md-on-success-container">
                     <ShieldCheck className="h-5 w-5 shrink-0" />
-                    <span>CLI 审批已通过，请点击下方按钮完成 Passkey 绑定。</span>
+                    <span>{t("login.approved")}</span>
                   </div>
                   <Button
                     variant="filled"
@@ -292,11 +298,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                     onClick={() => void handleCreatePasskey()}
                     className="w-full"
                   >
-                    创建 Passkey
+                    {t("login.createPasskey")}
                   </Button>
                 </div>
               ) : (
-                renderChallengeBox("passkey_register", "正在等待命令行审批...")
+                renderChallengeBox("passkey_register", t("login.waitingCli"))
               )}
             </div>
           )}
@@ -312,10 +318,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ config, onAuthenticated })
                   onClick={() => void startTokenChallenge("token_login")}
                   className="w-full"
                 >
-                  生成一次性登录令牌
+                  {t("login.generateLoginToken")}
                 </Button>
               ) : (
-                renderChallengeBox("token_login", "审批通过后将自动进入控制台...")
+                renderChallengeBox("token_login", t("login.waitingLogin"))
               )}
             </div>
           )}

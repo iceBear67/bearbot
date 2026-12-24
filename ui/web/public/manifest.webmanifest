@@ -1,8 +1,8 @@
 {
   "id": "/ui/",
-  "name": "bearbot 控制台",
+  "name": "bearbot",
   "short_name": "bearbot",
-  "description": "bearbot 智能体运维与实时监控控制台",
+  "description": "bearbot console",
   "start_url": "/ui/",
   "scope": "/ui/",
   "display": "standalone",
@@ -10,7 +10,6 @@
   "orientation": "any",
   "background_color": "#F9F9FF",
   "theme_color": "#F9F9FF",
-  "lang": "zh-CN",
   "icons": [
     {
       "src": "/ui/icons/icon-192.png",

@@ -4,6 +4,7 @@ import { formatTime } from "../../api/client";
 import { PlatformBadge } from "../Badges";
 import { ImageThumbnailList } from "../ImageThumbnailList";
 import type { ChatItem, SessionImage } from "./parseSession";
+import { useI18n, type MessageKey } from "../../i18n";
 
 type UserItem = Extract<ChatItem, { kind: "user" }>;
 
@@ -13,28 +14,29 @@ interface UserMessageBubbleProps {
   onPreviewImage?: (img: SessionImage) => void;
 }
 
-const ROLE_BADGE: Record<string, { label: string; cls: string }> = {
-  admin: { label: "管理员", cls: "bg-md-primary-container text-md-on-primary-container" },
-  member: { label: "成员", cls: "bg-md-surface-container-highest text-md-on-surface-variant" },
-  system: { label: "系统", cls: "bg-md-tertiary-container text-md-on-tertiary-container" },
+const ROLE_BADGE: Record<string, { labelKey: MessageKey; cls: string }> = {
+  admin: { labelKey: "user.role.admin", cls: "bg-md-primary-container text-md-on-primary-container" },
+  member: { labelKey: "user.role.member", cls: "bg-md-surface-container-highest text-md-on-surface-variant" },
+  system: { labelKey: "user.role.system", cls: "bg-md-tertiary-container text-md-on-tertiary-container" },
 };
 
-const KIND_LABELS: Record<string, string> = {
-  steer: "插入指令",
-  prompt: "扩展提示",
-  applied: "应用通知",
-  incident: "故障通知",
-  rollback: "回滚通知",
+const KIND_LABELS: Record<string, MessageKey> = {
+  steer: "user.kind.steer",
+  prompt: "user.kind.prompt",
+  applied: "user.kind.applied",
+  incident: "user.kind.incident",
+  rollback: "user.kind.rollback",
 };
 
 export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, streaming = false, onPreviewImage }) => {
   const [showRaw, setShowRaw] = useState(false);
   const [showContext, setShowContext] = useState(false);
+  const { t } = useI18n();
 
   const turn = item.parsedTurn;
   const isSystemTurn = turn?.role === "system";
   const roleMeta = turn?.role ? ROLE_BADGE[turn.role] : undefined;
-  const kindLabel = turn?.kind ? KIND_LABELS[turn.kind] ?? turn.kind : undefined;
+  const kindLabel = turn?.kind ? (KIND_LABELS[turn.kind] ? t(KIND_LABELS[turn.kind]) : turn.kind) : undefined;
   const extraContextCount = (turn?.observedLines.length ?? 0) + (turn?.contexts.length ?? 0);
 
   return (
@@ -46,7 +48,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
           <span className="max-w-44 truncate font-medium text-md-on-surface">{turn.channel.name}</span>
         )}
         {roleMeta && (
-          <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${roleMeta.cls}`}>{roleMeta.label}</span>
+          <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${roleMeta.cls}`}>{t(roleMeta.labelKey)}</span>
         )}
         {kindLabel && (
           <span className="inline-flex items-center gap-0.5 rounded-md bg-md-warning-container px-1.5 py-0.5 text-[10px] font-medium text-md-on-warning-container">
@@ -60,18 +62,18 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
         )}
         {streaming && (
           <span className="rounded-full bg-md-primary-container px-2 py-0.5 text-[10px] font-medium text-md-on-primary-container">
-            进行中
+            {t("user.streaming")}
           </span>
         )}
         {turn && (
           <button
             type="button"
             onClick={() => setShowRaw((v) => !v)}
-            title={showRaw ? "返回对话视图" : "查看原始信封"}
+            title={showRaw ? t("user.rawHide") : t("user.rawShow")}
             className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
           >
             <Code2 className="h-3 w-3" />
-            <span>{showRaw ? "解析" : "原始"}</span>
+            <span>{showRaw ? t("user.parsed") : t("user.raw")}</span>
           </button>
         )}
       </div>
@@ -85,7 +87,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
         }`}
       >
         {showRaw || !turn ? (
-          <div className="whitespace-pre-wrap break-words font-sans text-sm">{item.rawText || "（空消息）"}</div>
+          <div className="whitespace-pre-wrap break-words font-sans text-sm">{item.rawText || t("user.empty")}</div>
         ) : (
           <div className="space-y-2.5">
             {extraContextCount > 0 && (
@@ -97,11 +99,14 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
                 >
                   <span className="inline-flex items-center gap-1">
                     <Eye className="h-3 w-3 opacity-75" />
-                    附带上下文（
-                    {turn.observedLines.length > 0 ? `${turn.observedLines.length} 条旁观消息` : ""}
-                    {turn.observedLines.length > 0 && turn.contexts.length > 0 ? "，" : ""}
-                    {turn.contexts.length > 0 ? `${turn.contexts.length} 段注入上下文` : ""}
-                    ）
+                    {t("user.contextTitle", {
+                      summary: [
+                        turn.observedLines.length > 0 ? t("user.observed", { count: turn.observedLines.length }) : "",
+                        turn.contexts.length > 0 ? t("user.contexts", { count: turn.contexts.length }) : "",
+                      ]
+                        .filter(Boolean)
+                        .join(", "),
+                    })}
                   </span>
                   {showContext ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
                 </button>
@@ -139,7 +144,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
                             <Terminal className="h-2.5 w-2.5" />/{m.command} {m.args}
                           </span>
                         )}
-                        {m.edited && <span className="text-[10px] opacity-75">已编辑</span>}
+                        {m.edited && <span className="text-[10px] opacity-75">{t("user.edited")}</span>}
                       </div>
                     )}
                     {m.replyTo && (
@@ -153,7 +158,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
                     )}
                     {m.text && <div className="whitespace-pre-wrap break-words">{m.text}</div>}
                     {!m.text && m.kind === "reaction" && (
-                      <div className="text-xs italic opacity-80">表情反馈 {m.emoji}</div>
+                      <div className="text-xs italic opacity-80">{t("user.reaction", { emoji: m.emoji ?? "" })}</div>
                     )}
                     {m.attachments.length > 0 && (
                       <div className="mt-1.5 space-y-1 text-xs">
@@ -161,8 +166,8 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
                           <div key={aIdx} className="inline-flex max-w-full items-center gap-1.5 rounded-xl bg-md-surface-container-lowest/65 px-2.5 py-1 dark:bg-md-surface-container-low/65">
                             <Paperclip className="h-3 w-3 shrink-0" />
                             <span className="truncate">
-                              [{att.type}] {att.name || att.path || "附件"}
-                              {att.error ? `（错误：${att.error}）` : ""}
+                              [{att.type}] {att.name || att.path || t("user.attachment")}
+                              {att.error ? t("user.attachmentError", { err: att.error ?? "" }) : ""}
                             </span>
                           </div>
                         ))}
@@ -185,7 +190,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
 
         <ImageThumbnailList
           images={item.images}
-          altPrefix="附件图片"
+          altPrefix={t("user.imageAlt")}
           className="mt-2.5"
           btnClassName="overflow-hidden rounded-2xl transition hover:opacity-90"
           imgClassName="max-h-48 max-w-xs object-contain"

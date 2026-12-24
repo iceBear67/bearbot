@@ -6,6 +6,7 @@ import type { AuthConfig, AuthMe } from "./api/types";
 import { useWSStatus, useWSTopic, wsManager, type WSEvent } from "./api/ws";
 import { isPageId, Layout, type PageId } from "./components/Layout";
 import { errMsg } from "./hooks/errMsg";
+import { useI18n } from "./i18n";
 import { AuditLogsPage } from "./pages/AuditLogsPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { IncidentsPage } from "./pages/IncidentsPage";
@@ -23,6 +24,7 @@ function pageFromLocation(): PageId {
 }
 
 export const App: React.FC = () => {
+  const { t } = useI18n();
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [me, setMe] = useState<AuthMe | null>(null);
   const [page, setPage] = useState<PageId>(pageFromLocation);
@@ -119,11 +121,11 @@ export const App: React.FC = () => {
       <div className="flex min-h-dvh items-center justify-center bg-md-surface p-6">
         <TonalCard tone="low" padding="lg" className="w-full max-w-md rounded-[28px]!">
           <div className="p-2 text-center">
-            <div className="text-base font-medium text-md-error">无法连接 bearbot 后端</div>
+            <div className="text-base font-medium text-md-error">{t("app.bootError")}</div>
             <p className="mt-2 text-xs leading-relaxed text-md-on-surface-variant">{bootErr}</p>
             <div className="mt-5">
               <Button variant="filled" onClick={loadAuth}>
-                重试
+                {t("common.retry")}
               </Button>
             </div>
           </div>
@@ -136,7 +138,7 @@ export const App: React.FC = () => {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-md-surface text-sm text-md-on-surface-variant">
         <LoadingIndicator />
-        <span>正在加载控制台...</span>
+        <span>{t("app.loading")}</span>
       </div>
     );
   }

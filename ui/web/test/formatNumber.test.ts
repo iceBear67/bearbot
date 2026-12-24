@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatNumber } from "../src/api/client";
+import { formatClockTime, formatNumber, formatShortTime } from "../src/api/client";
 
 describe("formatNumber", () => {
   it("abbreviates thousands, millions and billions", () => {
@@ -16,5 +16,27 @@ describe("formatNumber", () => {
     expect(formatNumber(999_500_000)).toBe("1B");
     expect(formatNumber(1_000_000_000)).toBe("1B");
     expect(formatNumber(2_500_000_000)).toBe("2.5B");
+  });
+});
+
+
+describe("locale-aware time formatting", () => {
+  const ts = new Date(2025, 7, 12, 20, 0, 0).getTime();
+
+  it("formats short date/time without fixed-index slicing across locales", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const short = formatShortTime(ts, locale);
+      expect(short).toContain("8/12");
+      expect(short).toContain("20:00");
+      expect(short).not.toContain("2025");
+    }
+  });
+
+  it("formats clock time consistently across locales", () => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const clock = formatClockTime(ts, locale);
+      expect(clock).toContain("20:00:00");
+      expect(clock).not.toContain("2025");
+    }
   });
 });

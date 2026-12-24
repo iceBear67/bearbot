@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Sparkles } from "lucide-react";
+import { useI18n } from "../../i18n";
 
 interface ThinkingBlockProps {
   text: string;
@@ -9,13 +10,14 @@ interface ThinkingBlockProps {
 
 export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ text, redacted = false, streaming = false }) => {
   const [open, setOpen] = useState(streaming);
+  const { t } = useI18n();
   const charCount = text.trim().length;
 
   if (redacted && charCount === 0) {
     return (
       <div className="my-1.5 inline-flex items-center gap-1.5 rounded-full bg-md-surface-container px-3 py-1 text-xs text-md-on-surface-variant">
         <Sparkles className="h-3.5 w-3.5 text-md-tertiary" />
-        <span>思考过程已由模型提供方隐藏</span>
+        <span>{t("thinking.redacted")}</span>
       </div>
     );
   }
@@ -31,7 +33,7 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ text, redacted = f
       >
         <span className="flex items-center gap-1.5">
           <Sparkles className={`h-3.5 w-3.5 shrink-0 text-md-tertiary ${streaming ? "animate-pulse" : ""}`} />
-          <span>{streaming ? "正在思考..." : `思考过程（${charCount} 字）`}</span>
+          <span>{streaming ? t("thinking.streaming") : t("thinking.done", { count: charCount })}</span>
         </span>
         {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" />}
       </button>

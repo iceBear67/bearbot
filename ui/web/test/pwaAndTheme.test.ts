@@ -9,6 +9,7 @@ import { getAppScheme } from "../src/theme/theme";
 const PUBLIC_DIR = path.resolve(import.meta.dirname, "../public");
 const SW_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "sw.js"), "utf8");
 const THEME_INIT_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "theme-init.js"), "utf8");
+const MANIFEST_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "manifest.webmanifest"), "utf8");
 
 function hexFromArgb(argb: number): string {
   return "#" + (argb & 0xffffff).toString(16).padStart(6, "0");
@@ -179,6 +180,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     expect(sw.wasSkipWaitingCalled()).toBe(true);
     expect(sw.store.buckets.has("bearbot-ui-shell-v2")).toBe(true);
     expect(sw.store.buckets.get("bearbot-ui-shell-v2")?.has(`${origin}/ui/theme-init.js`)).toBe(true);
+    expect(sw.store.buckets.get("bearbot-ui-shell-v2")?.has(`${origin}/ui/locale-init.js`)).toBe(true);
 
     // Seed an obsolete bearbot cache and an unrelated cache
     await sw.store.caches.open("bearbot-ui-shell-v1");
@@ -231,6 +233,28 @@ describe("public/sw.js caching and API bypass rules", () => {
     expect(offlineResp.status).toBe(503);
     expect(await offlineResp.text()).toContain("离线");
     serverOnline = true;
+  });
+
+  it("uses English offline fallback for English Accept-Language requests", async () => {
+    serverOnline = false;
+    const sw = loadSW();
+    const req = new Request(`${origin}/ui/overview`, {
+      headers: { "Accept-Language": "en-US,en;q=0.9" },
+    });
+    Object.defineProperty(req, "mode", { value: "navigate" });
+    const resp = await sw.dispatchFetch(req)!;
+    expect(resp.status).toBe(503);
+    expect(await resp.text()).toContain("Offline");
+    serverOnline = true;
+  });
+});
+
+describe("PWA manifest language neutrality", () => {
+  it("does not hard-code Chinese name, description or lang", () => {
+    expect(MANIFEST_SOURCE).not.toMatch(/[\u4e00-\u9fff]/);
+    const manifest = JSON.parse(MANIFEST_SOURCE) as Record<string, unknown>;
+    expect(manifest.lang).toBeUndefined();
+    expect(manifest.name).toBe("bearbot");
   });
 });
 

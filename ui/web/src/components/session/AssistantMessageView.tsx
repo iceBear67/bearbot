@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import { AlertTriangle, Ban, Bot, Check, Clock, Coins, Copy, Timer, Zap } from "lucide-react";
 import { formatMs, formatNumber, formatTime } from "../../api/client";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { useI18n, type MessageKey } from "../../i18n";
 import { MarkdownContent } from "./MarkdownContent";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallCard } from "./ToolCallCard";
@@ -13,35 +14,54 @@ function formatTps(tps: number): string {
   return tps >= 100 ? `${Math.round(tps)} tok/s` : `${tps.toFixed(1)} tok/s`;
 }
 
-function buildTtftTooltip(speed: AssistantSpeedSummary): string {
+type TranslateFn = (key: MessageKey, params?: Record<string, string | number>) => string;
+
+function buildTtftTooltip(speed: AssistantSpeedSummary, t: TranslateFn): string {
   const callsWithTtft = speed.calls.filter((c) => c.ttftMs !== undefined);
   if (callsWithTtft.length <= 1) {
-    return `首字延迟 ${formatMs(speed.ttftMs!)}`;
+    return t("assistant.ttftSingle", { ms: formatMs(speed.ttftMs!) });
   }
   const lines = [
-    `${callsWithTtft.length} 次请求平均首字延迟 ${formatMs(speed.ttftMs!)}（首次 ${formatMs(speed.firstTtftMs!)}）`,
+    t("assistant.ttftMulti", {
+      count: callsWithTtft.length,
+      avg: formatMs(speed.ttftMs!),
+      first: formatMs(speed.firstTtftMs!),
+    }),
   ];
   callsWithTtft.forEach((c, idx) => {
-    lines.push(`#${idx + 1}：${formatMs(c.ttftMs!)}`);
+    lines.push(t("assistant.ttftLine", { n: idx + 1, ms: formatMs(c.ttftMs!) }));
   });
   return lines.join("\n");
 }
 
-function buildTpsTooltip(speed: AssistantSpeedSummary): string {
+function buildTpsTooltip(speed: AssistantSpeedSummary, t: TranslateFn): string {
   const timedCalls = speed.calls.filter((c) => c.tps !== undefined && c.durationMs !== undefined);
   const multi = timedCalls.length > 1;
-  const prefix = multi ? `${timedCalls.length} 次请求` : "";
+  const prefix = multi ? t("assistant.tpsPrefixMulti", { count: timedCalls.length }) : "";
   const isDecode = speed.tpsKind === "decode" && speed.decodeMs !== undefined && speed.overallTps !== undefined;
   const head = isDecode
-    ? `${prefix}${multi ? "平均" : ""}解码速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.decodeMs!)} 解码）· 整体 ${formatTps(speed.overallTps!)}${multi ? "" : `（含首字延迟 ${formatMs(speed.ttftMs!)}，总耗时 ${formatMs(speed.durationMs)}）`}`
-    : `${prefix}整体输出速度 ${formatTps(speed.tps!)}（${formatNumber(speed.outputTokens)} 输出令牌 / ${formatMs(speed.durationMs)} 模型耗时，含首字等待）`;
+    ? t("assistant.tpsDecode", {
+        prefix,
+        avg: multi ? t("assistant.tpsAvg") : "",
+        tps: formatTps(speed.tps!),
+        tokens: formatNumber(speed.outputTokens),
+        decodeMs: formatMs(speed.decodeMs!),
+        overall: formatTps(speed.overallTps!),
+        suffix: multi ? "" : t("assistant.tpsDecodeSuffix", { ttft: formatMs(speed.ttftMs!), total: formatMs(speed.durationMs) }),
+      })
+    : t("assistant.tpsOverall", {
+        prefix,
+        tps: formatTps(speed.tps!),
+        tokens: formatNumber(speed.outputTokens),
+        duration: formatMs(speed.durationMs),
+      });
   if (!multi) return head;
   return [
     head,
     ...timedCalls.map((c, idx) => {
-      const durText = c.tpsKind === "decode" && c.decodeMs !== undefined ? `${formatMs(c.decodeMs)} 解码` : formatMs(c.durationMs!);
-      const ttftText = c.ttftMs !== undefined ? `，TTFT ${formatMs(c.ttftMs)}` : "";
-      return `#${idx + 1}：${formatTps(c.tps!)}（${formatNumber(c.outputTokens)} tok / ${durText}${ttftText}）`;
+      const durText = c.tpsKind === "decode" && c.decodeMs !== undefined ? t("assistant.tpsDecodeDuration", { ms: formatMs(c.decodeMs) }) : formatMs(c.durationMs!);
+      const ttftText = c.ttftMs !== undefined ? t("assistant.tpsTtftSuffix", { ms: formatMs(c.ttftMs) }) : "";
+      return t("assistant.tpsLine", { n: idx + 1, tps: formatTps(c.tps!), tokens: formatNumber(c.outputTokens), dur: durText, ttft: ttftText });
     }),
   ].join("\n");
 }
@@ -62,6 +82,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
   onPreviewImage,
 }) => {
   const { copied, copy } = useCopyFeedback(1600);
+  const { t } = useI18n();
 
   const plainResponseText = useMemo(
     () =>
@@ -97,7 +118,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
               <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-md-primary [animation-delay:-0.15s]" />
               <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-md-primary" />
             </span>
-            <span className="text-xs">{streamingPhase === "compacting" ? "正在压缩上下文..." : "正在思考..."}</span>
+            <span className="text-xs">{streamingPhase === "compacting" ? t("assistant.waitingCompacting") : t("assistant.waitingThinking")}</span>
           </div>
         )}
 
@@ -130,7 +151,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
           <div className="mt-2 flex items-start gap-2 rounded-2xl bg-md-error-container px-3.5 py-2.5 text-xs text-md-on-error-container">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="min-w-0 whitespace-pre-wrap break-words">
-              {item.errorMessage || "模型响应异常结束"}
+              {item.errorMessage || t("assistant.errorEnded")}
             </div>
           </div>
         )}
@@ -138,7 +159,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
         {item.stopReason === "aborted" && (
           <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-md-warning-container px-3 py-1 text-xs font-medium text-md-on-warning-container">
             <Ban className="h-3.5 w-3.5" />
-            <span>本轮响应已中止</span>
+            <span>{t("assistant.aborted")}</span>
           </div>
         )}
 
@@ -152,12 +173,12 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
               >
                 {copied ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3" />}
-                <span>{copied ? "已复制" : "复制"}</span>
+                <span>{copied ? t("common.copied") : t("common.copy")}</span>
               </button>
             )}
             {modelLabel && <span className="font-mono">{modelLabel}</span>}
             {item.durationMs !== undefined && item.durationMs > 0 && (
-              <span className="inline-flex items-center gap-1 font-mono tabular-nums" title="模型累计耗时">
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums" title={t("assistant.durationTitle")}>
                 <Clock className="h-3 w-3" />
                 {formatMs(item.durationMs)}
               </span>
@@ -165,7 +186,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
             {item.speed?.ttftMs !== undefined && (
               <span
                 className="inline-flex items-center gap-1 font-mono tabular-nums"
-                title={buildTtftTooltip(item.speed)}
+                title={buildTtftTooltip(item.speed, t)}
               >
                 <Timer className="h-3 w-3" />
                 TTFT {formatMs(item.speed.ttftMs)}
@@ -174,7 +195,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
             {item.speed?.tps !== undefined && (
               <span
                 className="inline-flex items-center gap-1 font-mono tabular-nums"
-                title={buildTpsTooltip(item.speed)}
+                title={buildTpsTooltip(item.speed, t)}
               >
                 <Zap className="h-3 w-3" />
                 {formatTps(item.speed.tps)}
@@ -183,7 +204,7 @@ export const AssistantMessageView: React.FC<AssistantMessageViewProps> = ({
             {item.usage && (
               <span
                 className="inline-flex items-center gap-1 font-mono tabular-nums"
-                title={`输入 ${formatNumber(item.usage.input)} / 输出 ${formatNumber(item.usage.output)} / 缓存读 ${formatNumber(item.usage.cacheRead)} / 缓存写 ${formatNumber(item.usage.cacheWrite)}`}
+                title={t("assistant.usageTitle", { input: formatNumber(item.usage.input), output: formatNumber(item.usage.output), cacheRead: formatNumber(item.usage.cacheRead), cacheWrite: formatNumber(item.usage.cacheWrite) })}
               >
                 <Coins className="h-3 w-3" />
                 {formatNumber(item.usage.totalTokens)} tok

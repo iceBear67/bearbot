@@ -19,7 +19,7 @@ import { apiRequest, formatNumber, formatTime } from "../api/client";
 import type { SubagentEvent, SubagentRun, SubagentSummary, WorkflowSummary } from "../api/types";
 import { useWSTopic, type WSEvent } from "../api/ws";
 import { AlertBanner } from "../components/AlertBanner";
-import { STATE_LABELS, StatusBadge } from "../components/Badges";
+import { STATE_LABEL_KEYS, StatusBadge } from "../components/Badges";
 import { iconHtml } from "../components/iconHtml";
 import { AssistantMessageView } from "../components/session/AssistantMessageView";
 import { MarkdownContent } from "../components/session/MarkdownContent";
@@ -30,6 +30,7 @@ import { useNowTick } from "../components/session/useNowTick";
 import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
 import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
+import { tCurrent, useI18n, type MessageKey } from "../i18n";
 
 type SortBy = "status" | "time";
 type SortDir = "asc" | "desc";
@@ -96,12 +97,12 @@ export function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortB
   return a.id.localeCompare(b.id);
 }
 
-const GROUP_STATUS_PILLS: Array<{ key: keyof WorkflowGroupEntry["statusCounts"]; label: string; cls: string }> = [
-  { key: "running", label: "运行中", cls: "bg-md-info-container text-md-on-info-container" },
-  { key: "completed", label: "已完成", cls: "bg-md-success-container text-md-on-success-container" },
-  { key: "failed", label: "失败", cls: "bg-md-error-container text-md-on-error-container" },
-  { key: "timed_out", label: "超时", cls: "bg-md-warning-container text-md-on-warning-container" },
-  { key: "stopped", label: "已停止", cls: "bg-md-error-container text-md-on-error-container" },
+const GROUP_STATUS_PILLS: Array<{ key: keyof WorkflowGroupEntry["statusCounts"]; labelKey: MessageKey; cls: string }> = [
+  { key: "running", labelKey: "state.running", cls: "bg-md-info-container text-md-on-info-container" },
+  { key: "completed", labelKey: "state.completed", cls: "bg-md-success-container text-md-on-success-container" },
+  { key: "failed", labelKey: "state.failed", cls: "bg-md-error-container text-md-on-error-container" },
+  { key: "timed_out", labelKey: "state.timed_out", cls: "bg-md-warning-container text-md-on-warning-container" },
+  { key: "stopped", labelKey: "state.stopped", cls: "bg-md-error-container text-md-on-error-container" },
 ];
 
 const SUBAGENT_META_KEYS = [
@@ -223,9 +224,9 @@ export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
 }
 
 export const formatTimeoutLabel = (ms: number): string => {
-  if (ms % 3600000 === 0) return `${ms / 3600000} 小时`;
-  if (ms % 60000 === 0) return `${ms / 60000} 分钟`;
-  if (ms % 1000 === 0) return `${ms / 1000} 秒`;
+  if (ms % 3600000 === 0) return tCurrent("subagent.timeout.hours", { count: ms / 3600000 });
+  if (ms % 60000 === 0) return tCurrent("subagent.timeout.minutes", { count: ms / 60000 });
+  if (ms % 1000 === 0) return tCurrent("subagent.timeout.seconds", { count: ms / 1000 });
   return `${ms} ms`;
 };
 
@@ -247,6 +248,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
   onConsumedInitial,
   onOpenWorkflow,
 }) => {
+  const { t } = useI18n();
   const nowMs = useNowTick(1000);
   const [runs, setRuns] = useState<SubagentSummary[]>([]);
   const [workflowsById, setWorkflowsById] = useState<Record<string, WorkflowSummary>>({});
@@ -493,11 +495,11 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
   const sortDirLabel =
     sortBy === "status"
       ? sortDir === "asc"
-        ? "未完成优先"
-        : "已完成优先"
+        ? t("subagent.sort.statusAsc")
+        : t("subagent.sort.statusDesc")
       : sortDir === "desc"
-        ? "最新优先"
-        : "最早优先";
+        ? t("subagent.sort.timeDesc")
+        : t("subagent.sort.timeAsc");
 
   const renderRunCard = (run: SubagentSummary, inWorkflowGroup = false) => {
     const wfName = run.workflowId ? workflowsById[run.workflowId]?.name : undefined;
@@ -533,10 +535,10 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                     : "rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container"
                 }
               >
-                {run.status === "completed" ? "可继续" : "可恢复"}
+                {run.status === "completed" ? t("subagent.canContinue") : t("subagent.resumable")}
               </span>
             )}
-            {(run.resumeCount ?? 0) > 0 && <span>恢复 {run.resumeCount} 次</span>}
+            {(run.resumeCount ?? 0) > 0 && <span>{t("subagent.resumedTimes", { count: run.resumeCount ?? 0 })}</span>}
             {inWorkflowGroup
               ? run.workflowPhase && (
                   <span className="rounded-full bg-md-primary-container px-2 py-0.5 font-mono text-md-on-primary-container">
@@ -548,12 +550,12 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                     className="max-w-full truncate rounded-full bg-md-primary-container px-2 py-0.5 font-mono text-md-on-primary-container"
                     title={wfName ? `${wfName} (${run.workflowId})` : run.workflowId}
                   >
-                    {wfName ? `工作流 · ${wfName}` : "工作流"}
+                    {wfName ? t("subagent.workflowNamed", { name: wfName }) : t("subagent.workflow")}
                     {run.workflowPhase ? ` / ${run.workflowPhase}` : ""}
                   </span>
                 )}
-            <span>{run.turns} 轮</span>
-            <span>{run.toolCalls} 工具</span>
+            <span>{t("subagent.turns", { count: run.turns })}</span>
+            <span>{t("subagent.tools", { count: run.toolCalls })}</span>
             <span>{formatNumber(run.totalTokens)} tokens</span>
             <span className="ml-auto font-mono opacity-80">{formatElapsed(run, nowMs)}</span>
           </div>
@@ -572,7 +574,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
         {selectedId && selected ? (
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
             <Button variant="tonal" size="xs" icon={iconHtml(ArrowLeft, 14)} onClick={() => setSelectedId(null)}>
-              返回列表
+              {t("workflow.back")}
             </Button>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-md-surface-container-high px-3 py-1 text-xs font-semibold text-md-on-surface">
               <Bot className="h-3.5 w-3.5 text-md-primary" />
@@ -598,9 +600,9 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <Bot className="h-4 w-4 text-md-primary" />
-            <span className="text-sm font-semibold text-md-on-surface">后台子代理</span>
+            <span className="text-sm font-semibold text-md-on-surface">{t("subagent.title")}</span>
             <span className="rounded-full bg-md-surface-container-high px-2.5 py-0.5 text-[11px] font-medium text-md-on-surface-variant">
-              {runs.filter((r) => r.status === "running").length} 运行中 / {runs.length} 总计
+              {t("subagent.summary", { running: runs.filter((r) => r.status === "running").length, total: runs.length })}
             </span>
           </div>
         )}
@@ -613,15 +615,15 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                 selection="single"
                 required
                 size="xs"
-                ariaLabel="子代理排序方式"
+                ariaLabel={t("subagent.sortAria")}
                 value={sortBy}
                 onChange={(e) => {
                   const next = e.detail.value;
                   if (next === "status" || next === "time") setSortBy(next);
                 }}
               >
-                <ButtonGroupItem value="status" label="按完成状态" icon={iconHtml(ListChecks, 14)} />
-                <ButtonGroupItem value="time" label="按时间" icon={iconHtml(Clock, 14)} />
+                <ButtonGroupItem value="status" label={t("subagent.sortStatus")} icon={iconHtml(ListChecks, 14)} />
+                <ButtonGroupItem value="time" label={t("subagent.sortTime")} icon={iconHtml(Clock, 14)} />
               </ButtonGroup>
               <Button
                 variant="tonal"
@@ -638,7 +640,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                 aria-pressed={groupByWorkflow}
                 onClick={() => setGroupByWorkflow((prev) => !prev)}
               >
-                按工作流合并
+                {t("subagent.groupByWorkflow")}
               </Button>
             </>
           )}
@@ -651,7 +653,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               if (selectedId) void loadDetail(selectedId, true, true);
             }}
           >
-            刷新
+            {t("common.refresh")}
           </Button>
         </div>
       </div>
@@ -665,8 +667,8 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               <div className="flex h-14 w-14 items-center justify-center rounded-3xl bg-md-surface-container-high text-md-on-surface-variant">
                 <Bot className="h-7 w-7 opacity-70" />
               </div>
-              <span className="mt-1 font-medium text-md-on-surface">当前没有子代理运行记录</span>
-              <span className="text-xs">主会话通过 subagent 派发后会在这里显示实时进度</span>
+              <span className="mt-1 font-medium text-md-on-surface">{t("subagent.emptyTitle")}</span>
+              <span className="text-xs">{t("subagent.emptyDesc")}</span>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -698,12 +700,12 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                           <span className="truncate text-sm font-semibold text-md-on-surface">{entry.name}</span>
                           <StatusBadge value={entry.status} />
                           <span className="rounded-full bg-md-primary-container px-2 py-0.5 text-[11px] font-medium text-md-on-primary-container">
-                            {entry.runs.length} 个子代理
+                            {t("subagent.count", { count: entry.runs.length })}
                           </span>
                           {GROUP_STATUS_PILLS.map((pill) =>
                             statusCounts[pill.key] > 0 ? (
                               <span key={pill.key} className={`rounded-full px-2 py-0.5 text-[11px] ${pill.cls}`}>
-                                {statusCounts[pill.key]} {pill.label}
+                                {statusCounts[pill.key]} {t(pill.labelKey)}
                               </span>
                             ) : null,
                           )}
@@ -711,7 +713,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-8 text-[11px] text-md-on-surface-variant">
                           {entry.workflow?.currentPhase && (
                             <span className="rounded-full bg-md-surface-container-high px-2 py-0.5 text-md-on-surface">
-                              当前阶段：{entry.workflow.currentPhase}
+                              {t("subagent.currentPhase", { phase: entry.workflow.currentPhase })}
                             </span>
                           )}
                           {entry.activeTools.slice(0, 2).map((tool, idx) => (
@@ -728,8 +730,8 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                               +{entry.activeTools.length - 2}
                             </span>
                           )}
-                          <span>{entry.totalTurns} 轮</span>
-                          <span>{entry.totalToolCalls} 工具</span>
+                          <span>{t("subagent.turns", { count: entry.totalTurns })}</span>
+                          <span>{t("subagent.tools", { count: entry.totalToolCalls })}</span>
                           <span>{formatNumber(entry.totalTokens)} tokens</span>
                           <span className="font-mono opacity-80">{formatElapsed(entry, nowMs)}</span>
                           <span className="truncate font-mono opacity-75">{entry.workflowId}</span>
@@ -743,7 +745,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                           icon={iconHtml(ExternalLink, 13)}
                           onClick={() => onOpenWorkflow(entry.workflowId)}
                         >
-                          工作流详情
+                          {t("subagent.workflowDetails")}
                         </Button>
                       )}
                     </div>
@@ -764,24 +766,24 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
           {selected && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 bg-md-surface-container-high/60 px-4 py-2.5 text-[11px] text-md-on-surface-variant">
               <span>
-                模型：
+                {t("subagent.model")}
                 <span className="font-mono text-md-on-surface">
                   {selected.provider && selected.model ? `${selected.provider}/${selected.model}` : selected.model || "—"}
                 </span>
               </span>
               <span>
-                来源：<span className="font-mono">{selected.origin || "—"}</span>
+                {t("subagent.origin")}<span className="font-mono">{selected.origin || "—"}</span>
               </span>
-              <span>轮次：{selected.turns}</span>
-              <span>工具调用：{selected.toolCalls}</span>
-              <span>Tokens：{formatNumber(selected.totalTokens)}</span>
+              <span>{t("subagent.turnsLabel")}{selected.turns}</span>
+              <span>{t("subagent.toolCallsLabel")}{selected.toolCalls}</span>
+              <span>{t("subagent.tokens")}{formatNumber(selected.totalTokens)}</span>
               {selected.workflowId && (
                 <button
                   type="button"
                   onClick={() => onOpenWorkflow?.(selected.workflowId!)}
                   className="inline-flex items-center gap-1 rounded-full bg-md-primary-container px-2.5 py-0.5 font-mono text-md-on-primary-container transition hover:opacity-85"
                 >
-                  工作流：{selected.workflowId}{selected.workflowPhase ? ` / ${selected.workflowPhase}` : ""}
+                  {t("subagent.workflowLabel")}{selected.workflowId}{selected.workflowPhase ? ` / ${selected.workflowPhase}` : ""}
                 </button>
               )}
               {selected.currentTool && (
@@ -790,17 +792,17 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                   {selected.currentTool}
                 </span>
               )}
-              {selected.endedAt && <span>结束：{formatTime(selected.endedAt)}</span>}
-              {selected.timeoutMs && <span>超时：{formatTimeoutLabel(selected.timeoutMs)}</span>}
-              {(selected.resumeCount ?? 0) > 0 && <span>恢复：{selected.resumeCount} 次</span>}
+              {selected.endedAt && <span>{t("subagent.ended")}{formatTime(selected.endedAt)}</span>}
+              {selected.timeoutMs && <span>{t("subagent.timeout")}{formatTimeoutLabel(selected.timeoutMs)}</span>}
+              {(selected.resumeCount ?? 0) > 0 && <span>{t("subagent.resumed")}{selected.resumeCount}</span>}
               {selected.artifactPath && (
                 <span className="break-all">
-                  产物：<span className="font-mono">{selected.artifactPath}</span>
+                  {t("subagent.artifact")}<span className="font-mono">{selected.artifactPath}</span>
                 </span>
               )}
               {selected.sessionFile && (
                 <span title={selected.sessionFile}>
-                  会话：<span className="font-mono">{selected.id}</span>
+                  {t("subagent.session")}<span className="font-mono">{selected.id}</span>
                 </span>
               )}
             </div>
@@ -810,7 +812,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
             {loadingDetail && !detail ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-md-on-surface-variant">
                 <LoadingIndicator />
-                <span>正在加载子代理详情...</span>
+                <span>{t("subagent.loadingDetail")}</span>
               </div>
             ) : detail ? (
               <div ref={detailScroll.contentRef} className="mx-auto max-w-4xl space-y-4">
@@ -830,7 +832,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                 )}
                 {detail.status !== "completed" && detail.status !== "running" && detail.error && (
                   <AlertBanner className="py-3">
-                    子代理{STATE_LABELS[detail.status] ?? detail.status}：{detail.error}
+                    {t("subagent.errorBadge", { state: STATE_LABEL_KEYS[detail.status] ? t(STATE_LABEL_KEYS[detail.status]) : detail.status, error: detail.error })}
                   </AlertBanner>
                 )}
                 {resumableStatus(detail) && detail.status !== "running" && (
@@ -843,14 +845,14 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                   >
                     {detail.status === "completed" ? (
                       <>
-                        可继续：会话与上下文已保留，在主会话调用 <span className="font-mono font-semibold">subagent_resume</span>
-                        （runId：<span className="font-mono font-semibold">{detail.id}</span>，并传入{" "}
-                        <span className="font-mono font-semibold">instruction</span>）即可继承上下文继续执行。
+                        {t("subagent.resumeContinue.before")}<span className="font-mono font-semibold">subagent_resume</span>
+                        {t("subagent.resumeContinue.mid")}<span className="font-mono font-semibold">{detail.id}</span>{t("subagent.resumeContinue.between")}
+                        <span className="font-mono font-semibold">instruction</span>{t("subagent.resumeContinue.after")}
                       </>
                     ) : (
                       <>
-                        可恢复：会话与上下文已保留，在主会话调用 <span className="font-mono font-semibold">subagent_resume</span>
-                        （runId：<span className="font-mono font-semibold">{detail.id}</span>）即可继续，不会重复已完成的步骤。
+                        {t("subagent.resumeRetry.before")}<span className="font-mono font-semibold">subagent_resume</span>
+                        {t("subagent.resumeRetry.mid")}<span className="font-mono font-semibold">{detail.id}</span>{t("subagent.resumeRetry.after")}
                       </>
                     )}
                   </div>
@@ -858,7 +860,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               </div>
             ) : (
               <div className="flex h-full items-center justify-center text-sm text-md-on-surface-variant">
-                没有找到该子代理记录
+                {t("subagent.notFound")}
               </div>
             )}
           </div>

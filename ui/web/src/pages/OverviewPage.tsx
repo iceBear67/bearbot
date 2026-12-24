@@ -34,6 +34,7 @@ import { iconHtml } from "../components/iconHtml";
 import { ResponsiveTable } from "../components/ResponsiveTable";
 import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
+import { useI18n, type MessageKey } from "../i18n";
 import { useTheme } from "../theme/ThemeProvider";
 import {
   describeRange,
@@ -50,11 +51,11 @@ import {
 
 type DatepickerHost = HTMLElement & { show?: () => void; close?: () => void };
 
-const LATENCY_PHASES: Array<[string, string]> = [
-  ["total", "总耗时"],
-  ["model", "模型"],
-  ["tool", "工具"],
-  ["send", "发送"],
+const LATENCY_PHASES: Array<[string, MessageKey]> = [
+  ["total", "overview.latencyTotal"],
+  ["model", "overview.latencyModel"],
+  ["tool", "overview.latencyTool"],
+  ["send", "overview.latencySend"],
 ];
 
 const HERO_TONE = {
@@ -127,6 +128,7 @@ const TokenHeroCard: React.FC<{
 
 export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> = ({ onAgentState }) => {
   const { chartPalette } = useTheme();
+  const { t, locale } = useI18n();
   const [today, setToday] = useState<string>(() => getTodayLocalDate());
   const [range, setRange] = useState<LocalDateRange>(() => {
     const t = getTodayLocalDate();
@@ -144,7 +146,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
 
   const minSelectableDate = useMemo(() => shiftLocalDate(today, -89), [today]);
   const activePreset = useMemo(() => detectPreset(range, today), [range, today]);
-  const rangeCopy = useMemo(() => describeRange(range, today), [range, today]);
+  const rangeCopy = useMemo(() => describeRange(range, today), [range, today, locale]);
 
   const load = useCallback(
     async (targetRange: LocalDateRange = range) => {
@@ -249,7 +251,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
     return (
       <div className="flex flex-col items-center justify-center gap-3 py-16 text-sm text-md-on-surface-variant">
         <LoadingIndicator />
-        <span>正在加载运行总览...</span>
+        <span>{t("overview.loading")}</span>
       </div>
     );
   }
@@ -283,9 +285,9 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
   });
 
   const phaseMap = new Map((latencies?.phases ?? []).map((p) => [p.phase, p]));
-  const latencySummaryPills = LATENCY_PHASES.map(([key, label]) => ({
+  const latencySummaryPills = LATENCY_PHASES.map(([key, labelKey]) => ({
     key,
-    label,
+    label: t(labelKey),
     p50: phaseMap.get(key)?.p50Ms ?? 0,
     p90: phaseMap.get(key)?.p90Ms ?? 0,
   }));
@@ -298,10 +300,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
     cumulativeTotalTokens > 0 ? Math.min(100, Math.round((selectedTotalTokens / cumulativeTotalTokens) * 100)) : 0;
 
   const pieCategories = [
-    { key: "input", name: "输入", value: selected?.inputTokens ?? 0, color: chartPalette.input },
-    { key: "output", name: "输出", value: selected?.outputTokens ?? 0, color: chartPalette.output },
-    { key: "cacheRead", name: "缓存命中", value: selected?.cacheReadTokens ?? 0, color: chartPalette.cacheRead },
-    { key: "cacheWrite", name: "缓存写入", value: selected?.cacheWriteTokens ?? 0, color: chartPalette.cacheWrite },
+    { key: "input", name: t("overview.pieInput"), value: selected?.inputTokens ?? 0, color: chartPalette.input },
+    { key: "output", name: t("overview.pieOutput"), value: selected?.outputTokens ?? 0, color: chartPalette.output },
+    { key: "cacheRead", name: t("overview.pieCacheRead"), value: selected?.cacheReadTokens ?? 0, color: chartPalette.cacheRead },
+    { key: "cacheWrite", name: t("overview.pieCacheWrite"), value: selected?.cacheWriteTokens ?? 0, color: chartPalette.cacheWrite },
   ];
   const pieData = pieCategories.filter((d) => d.value > 0);
 
@@ -323,7 +325,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
           className="rounded-[24px] py-3 text-sm"
           action={
             <Button variant="text" size="xs" icon={iconHtml(RefreshCw, 14)} onClick={() => void load()}>
-              重试
+              {t("common.retry")}
             </Button>
           }
         >
@@ -340,15 +342,15 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               variant="tonal"
               selection="single"
               size="xs"
-              ariaLabel="快捷日期预设"
+              ariaLabel={t("overview.quickPresets")}
               value={activePreset === "custom" ? "" : activePreset}
               onChange={(e) => handlePresetChange(e.detail.value)}
             >
-              <ButtonGroupItem value="today" label="今日" />
-              <ButtonGroupItem value="yesterday" label="昨日" />
-              <ButtonGroupItem value="7d" label="近 7 天" />
-              <ButtonGroupItem value="14d" label="近 14 天" />
-              <ButtonGroupItem value="30d" label="近 30 天" />
+              <ButtonGroupItem value="today" label={t("range.today")} />
+              <ButtonGroupItem value="yesterday" label={t("range.yesterday")} />
+              <ButtonGroupItem value="7d" label={t("range.7d")} />
+              <ButtonGroupItem value="14d" label={t("range.14d")} />
+              <ButtonGroupItem value="30d" label={t("range.30d")} />
             </ButtonGroup>
           </div>
 
@@ -358,8 +360,8 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                 variant="standard"
                 size="xs"
                 icon={iconHtml(ChevronLeft, 18)}
-                ariaLabel="上一时段"
-                title="上一时段"
+                ariaLabel={t("overview.prevPeriod")}
+                title={t("overview.prevPeriod")}
                 onClick={() => handleStep(-1)}
               />
               <span className="px-1.5 font-mono text-xs font-medium tabular-nums text-md-on-surface">
@@ -369,8 +371,8 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                 variant="standard"
                 size="xs"
                 icon={iconHtml(ChevronRight, 18)}
-                ariaLabel="下一时段"
-                title="下一时段"
+                ariaLabel={t("overview.nextPeriod")}
+                title={t("overview.nextPeriod")}
                 disabled={!canStepNext}
                 onClick={() => handleStep(1)}
               />
@@ -383,7 +385,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                 icon={iconHtml(CalendarRange, 14)}
                 onClick={() => rangePickerRef.current?.show?.()}
               >
-                选择日期
+                {t("overview.selectDate")}
               </Button>
             </div>
           </div>
@@ -397,10 +399,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             }}
             variant="modal"
             selectionMode="range"
-            locale="zh-CN"
+            locale={locale}
             dateFormat="YYYY-MM-DD"
-            label="选择日期或区间"
-            ariaLabel="选择统计日期或区间"
+            label={t("overview.pickerLabel")}
+            ariaLabel={t("overview.pickerAria")}
             min={minSelectableDate}
             max={today}
             value={`${range.start}/${range.end}`}
@@ -418,19 +420,19 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
           topBadge={rangeCopy.shortLabel}
           tokens={selectedTotalTokens}
           costUsd={selected?.costUsd ?? 0}
-          countLabel={`${selected?.messages ?? 0} 条助手消息`}
-          extraChip={selectedTotalTokens > 0 ? `缓存命中 ${cacheHitPct}%` : undefined}
+          countLabel={t("overview.assistantMessages", { count: selected?.messages ?? 0 })}
+          extraChip={selectedTotalTokens > 0 ? t("overview.cacheHit", { pct: cacheHitPct }) : undefined}
         />
 
         <TokenHeroCard
           tone="tertiary"
           icon={<Layers className="h-4 w-4" />}
-          title="累计 Token 与费用"
-          topBadge="近 90 天留存"
+          title={t("overview.cumulativeTitle")}
+          topBadge={t("overview.last90")}
           tokens={cumulativeTotalTokens}
           costUsd={total?.costUsd ?? 0}
-          countLabel={`共 ${total?.messages ?? 0} 条`}
-          extraChip={cumulativeTotalTokens > 0 ? `当前占 ${periodSharePct}%` : undefined}
+          countLabel={t("overview.totalCount", { count: total?.messages ?? 0 })}
+          extraChip={cumulativeTotalTokens > 0 ? t("overview.periodShare", { pct: periodSharePct }) : undefined}
         />
 
         {/* Side Expressive Stack: Threads + Active Model */}
@@ -441,7 +443,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             className="flex min-h-[106px] flex-col justify-between rounded-[28px]!"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-md-on-secondary-container/85">讨论串与消息</span>
+              <span className="text-xs font-semibold text-md-on-secondary-container/85">{t("overview.threadsAndMessages")}</span>
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-md-secondary text-md-on-secondary">
                 <MessageSquare className="h-3.5 w-3.5" />
               </span>
@@ -452,10 +454,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               </span>
               <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
                 <span className="rounded-full bg-md-surface/70 px-2.5 py-0.5 font-mono tabular-nums text-md-on-surface">
-                  入站 {data?.threads?.totalInbound ?? 0}
+                  {t("overview.inbound", { count: data?.threads?.totalInbound ?? 0 })}
                 </span>
                 <span className="rounded-full bg-md-surface/70 px-2.5 py-0.5 font-mono tabular-nums text-md-on-surface">
-                  出站 {data?.threads?.totalOutbound ?? 0}
+                  {t("overview.outbound", { count: data?.threads?.totalOutbound ?? 0 })}
                 </span>
               </div>
             </div>
@@ -467,23 +469,23 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             className="flex min-h-[106px] flex-col justify-between rounded-[28px]!"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-md-on-surface-variant">当前模型与思考等级</span>
+              <span className="text-xs font-semibold text-md-on-surface-variant">{t("overview.currentModel")}</span>
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-md-success-container text-md-on-success-container">
                 <Cpu className="h-3.5 w-3.5" />
               </span>
             </div>
             <div
               className="mt-2 truncate font-mono text-base font-bold text-md-on-surface"
-              title={data?.live?.modelId || "尚未上报"}
+              title={data?.live?.modelId || t("overview.notReported")}
             >
-              {data?.live?.modelId || "尚未上报"}
+              {data?.live?.modelId || t("overview.notReported")}
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="max-w-full truncate rounded-full bg-md-surface-container-highest px-2.5 py-0.5 text-md-on-surface">
-                {data?.live?.provider || "未上报提供方"}
+                {data?.live?.provider || t("overview.noProvider")}
               </span>
               <span className="rounded-full bg-md-primary-container px-2.5 py-0.5 font-medium text-md-on-primary-container">
-                思考：{data?.live?.thinkingLevel || "off"}
+                {t("overview.thinking", { level: data?.live?.thinkingLevel || "off" })}
               </span>
             </div>
           </TonalCard>
@@ -504,7 +506,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               selection="single"
               required
               size="xs"
-              ariaLabel="趋势指标"
+              ariaLabel={t("overview.trendMetrics")}
               value={metric}
               onChange={(e) => {
                 const next = e.detail.value;
@@ -514,8 +516,8 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               }}
             >
               <ButtonGroupItem value="tokens" label="Token" />
-              <ButtonGroupItem value="cost" label="费用" />
-              <ButtonGroupItem value="messages" label="消息数" />
+              <ButtonGroupItem value="cost" label={t("overview.metricCost")} />
+              <ButtonGroupItem value="messages" label={t("overview.metricMessages")} />
             </ButtonGroup>
           </div>
           <div className="h-64 w-full sm:h-72">
@@ -538,7 +540,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                         ? v === 0
                           ? "$0"
                           : `$${v.toFixed(v < 0.1 ? 3 : 2)}`
-                        : v.toLocaleString("zh-CN")
+                        : v.toLocaleString(locale)
                   }
                   axisLine={false}
                   tickLine={false}
@@ -550,17 +552,17 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   formatter={(value: number, name: string) => {
                     if (metric === "tokens") return [formatNumber(value), name];
                     if (metric === "cost") return [`$${value.toFixed(4)}`, name];
-                    return [value.toLocaleString("zh-CN"), name];
+                    return [value.toLocaleString(locale), name];
                   }}
                 />
                 <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
                 {metric === "tokens" ? (
                   (
                     [
-                      ["inputTokens", "输入", chartPalette.input],
-                      ["outputTokens", "输出", chartPalette.output],
-                      ["cacheReadTokens", "缓存命中", chartPalette.cacheRead],
-                      ["cacheWriteTokens", "缓存写入", chartPalette.cacheWrite, [6, 6, 0, 0]],
+                      ["inputTokens", t("overview.pieInput"), chartPalette.input],
+                      ["outputTokens", t("overview.pieOutput"), chartPalette.output],
+                      ["cacheReadTokens", t("overview.pieCacheRead"), chartPalette.cacheRead],
+                      ["cacheWriteTokens", t("overview.pieCacheWrite"), chartPalette.cacheWrite, [6, 6, 0, 0]],
                     ] as const
                   ).map(([dataKey, name, fill, radius]) => (
                     <Bar
@@ -577,7 +579,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                 ) : (
                   <Bar
                     dataKey={metric === "cost" ? "costUsd" : "messages"}
-                    name={metric === "cost" ? "费用 (USD)" : "消息数"}
+                    name={metric === "cost" ? t("overview.costUsd") : t("overview.metricMessages")}
                     fill={metric === "cost" ? chartPalette.cost : chartPalette.messages}
                     radius={[8, 8, 0, 0]}
                     onClick={handleBarClick}
@@ -600,13 +602,13 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
         <TonalCard tone="low" padding="lg" className="flex flex-col justify-between rounded-[28px]!">
           <div>
             <h2 className="text-base font-semibold tracking-tight text-md-on-surface">{rangeCopy.pieTitle}</h2>
-            <p className="mt-0.5 text-xs text-md-on-surface-variant">输入 / 输出 / 缓存分量占比</p>
+            <p className="mt-0.5 text-xs text-md-on-surface-variant">{t("overview.pieSubtitle")}</p>
           </div>
 
           <div className="relative my-2 h-48 w-full sm:h-52">
             {pieData.length === 0 ? (
               <div className="flex h-full items-center justify-center rounded-[22px] bg-md-surface-container text-xs text-md-on-surface-variant">
-                {rangeCopy.shortLabel}暂无 Token 消耗记录
+                {t("overview.noTokenRecords", { label: rangeCopy.shortLabel })}
               </div>
             ) : (
               <>
@@ -624,7 +626,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                   <span className="text-xl font-extrabold tracking-tight tabular-nums text-md-on-surface">
                     {formatNumber(selectedTotalTokens)}
                   </span>
-                  <span className="text-[11px] text-md-on-surface-variant">总计</span>
+                  <span className="text-[11px] text-md-on-surface-variant">{t("overview.total")}</span>
                 </div>
               </>
             )}
@@ -657,10 +659,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
         <TonalCard tone="low" padding="lg" className="flex flex-col rounded-[28px]!">
           <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">最近回合处理耗时</h2>
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">{t("overview.recentTurns")}</h2>
               <p className="mt-0.5 text-xs text-md-on-surface-variant">
-                {rangeCopy.shortLabel}共 {latencies?.sampleCount ?? 0} 个回合
-                {recentTurnChartData.length > 0 ? ` · 展示最近 ${recentTurnChartData.length} 轮阶段拆分` : ""}
+                {t("overview.recentTurnsSummary", { label: rangeCopy.shortLabel, count: latencies?.sampleCount ?? 0 })}
+                {recentTurnChartData.length > 0 ? t("overview.recentTurnsShown", { count: recentTurnChartData.length }) : ""}
               </p>
             </div>
           </div>
@@ -685,7 +687,7 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
           <div className="min-h-64 w-full flex-1">
             {recentTurnChartData.length === 0 ? (
               <div className="flex h-full min-h-64 items-center justify-center rounded-[22px] bg-md-surface-container text-xs text-md-on-surface-variant">
-                {rangeCopy.shortLabel}暂无回合耗时记录
+                {t("overview.noTurnRecords", { label: rangeCopy.shortLabel })}
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
@@ -709,17 +711,17 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                     labelFormatter={(_label, payload) => {
                       const row = payload?.[0]?.payload as (typeof recentTurnChartData)[number] | undefined;
                       if (!row) return "";
-                      return `${row.fullTime} · 总计 ${formatMs(row.totalMs)}${row.toolCalls > 0 ? ` · ${row.toolCalls} 次工具` : ""}`;
+                      return `${t("overview.tooltipTotal", { time: row.fullTime, total: formatMs(row.totalMs) })}${row.toolCalls > 0 ? t("overview.tooltipTools", { count: row.toolCalls }) : ""}`;
                     }}
                     formatter={(value: number) => formatMs(value)}
                   />
                   <Legend wrapperStyle={{ fontSize: 12, color: chartPalette.axisText }} />
                   {(
                     [
-                      ["modelMs", "模型生成", chartPalette.input],
-                      ["toolMs", "工具调用", chartPalette.output],
-                      ["sendMs", "发送消息", chartPalette.cacheRead],
-                      ["otherMs", "其他阶段", chartPalette.cacheWrite, [6, 6, 0, 0]],
+                      ["modelMs", t("overview.chartModel"), chartPalette.input],
+                      ["toolMs", t("overview.chartTool"), chartPalette.output],
+                      ["sendMs", t("overview.chartSend"), chartPalette.cacheRead],
+                      ["otherMs", t("overview.chartOther"), chartPalette.cacheWrite, [6, 6, 0, 0]],
                     ] as const
                   ).map(([dataKey, name, fill, radius]) => (
                     <Bar
@@ -743,22 +745,22 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               <Server className="h-4 w-4" />
             </span>
             <div className="min-w-0">
-              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">服务器与进程资源</h2>
+              <h2 className="text-base font-semibold tracking-tight text-md-on-surface">{t("overview.serverResources")}</h2>
               <p className="text-xs text-md-on-surface-variant">
-                系统已运行 {formatDurationSec(sys?.uptimeSec ?? 0)} · 每 2 秒实时推送
+                {t("overview.uptime", { duration: formatDurationSec(sys?.uptimeSec ?? 0) })}
               </p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Gauge
-              label="内存"
+              label={t("overview.memory")}
               percent={sys?.memory.percent ?? 0}
               detail={`${formatBytes(sys?.memory.usedBytes ?? 0)} / ${formatBytes(sys?.memory.totalBytes ?? 0)}`}
-              subDetail={sys?.memory.source === "cgroup" ? "容器限额" : "主机内存"}
+              subDetail={sys?.memory.source === "cgroup" ? t("overview.containerLimit") : t("overview.hostMemory")}
             />
             <Gauge
-              label="根分区磁盘"
+              label={t("overview.disk")}
               percent={sys?.disk.percent ?? 0}
               detail={`${formatBytes(sys?.disk.usedBytes ?? 0)} / ${formatBytes(sys?.disk.totalBytes ?? 0)}`}
               subDetail="/"
@@ -766,8 +768,8 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
             <Gauge
               label="CPU"
               percent={sys?.cpu.usagePercent ?? 0}
-              detail={`负载 ${(sys?.cpu.load1 ?? 0).toFixed(2)} / ${(sys?.cpu.load5 ?? 0).toFixed(2)}`}
-              subDetail={`${sys?.cpu.cores ?? 0} 核心`}
+              detail={t("overview.load", { load1: (sys?.cpu.load1 ?? 0).toFixed(2), load5: (sys?.cpu.load5 ?? 0).toFixed(2) })}
+              subDetail={t("overview.cores", { count: sys?.cpu.cores ?? 0 })}
             />
           </div>
 
@@ -791,11 +793,11 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
               </div>
             )}
             columns={[
-              { header: "进程", tdClassName: "font-mono font-medium text-md-on-surface", render: (p) => p.name },
-              { header: "状态", render: (p) => <StatusBadge value={p.status} /> },
+              { header: t("overview.col.process"), tdClassName: "font-mono font-medium text-md-on-surface", render: (p) => p.name },
+              { header: t("overview.col.status"), render: (p) => <StatusBadge value={p.status} /> },
               { header: "PID", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => p.pid ?? "—" },
-              { header: "RSS 内存", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—") },
-              { header: "运行时长", tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—") },
+              { header: t("overview.col.rss"), tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.rssBytes > 0 ? formatBytes(p.rssBytes) : "—") },
+              { header: t("overview.col.uptime"), tdClassName: "font-mono tabular-nums text-md-on-surface-variant", render: (p) => (p.uptimeSec > 0 ? formatDurationSec(p.uptimeSec) : "—") },
             ]}
           />
         </TonalCard>
@@ -803,10 +805,10 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
 
       {/* Platform status strip */}
       <TonalCard tone="low" padding="lg" className="rounded-[28px]!">
-        <h2 className="mb-3 text-base font-semibold tracking-tight text-md-on-surface">Gateway 与接入平台状态</h2>
+        <h2 className="mb-3 text-base font-semibold tracking-tight text-md-on-surface">{t("overview.gateway")}</h2>
         <div className="flex flex-wrap gap-2.5">
           {(data?.platforms ?? []).length === 0 ? (
-            <span className="text-xs text-md-on-surface-variant">没有启用的平台</span>
+            <span className="text-xs text-md-on-surface-variant">{t("overview.noPlatforms")}</span>
           ) : (
             (data?.platforms ?? []).map((p) => (
               <div
@@ -826,11 +828,11 @@ export const OverviewPage: React.FC<{ onAgentState?: (state: string) => void }> 
                     <span className="font-medium">
                       {p.state === "connected"
                         ? p.lastErrorAt
-                          ? `上次错误（${formatTime(p.lastErrorAt)}，当前已恢复）：`
-                          : "上次错误（当前已恢复）："
+                          ? t("overview.lastErrorRecovered", { time: formatTime(p.lastErrorAt) })
+                          : t("overview.lastErrorRecoveredNoTime")
                         : p.lastErrorAt
-                          ? `最近错误（${formatTime(p.lastErrorAt)}）：`
-                          : "最近错误："}
+                          ? t("overview.lastErrorTime", { time: formatTime(p.lastErrorAt) })
+                          : t("overview.lastErrorNoTime")}
                     </span>
                     {p.lastError}
                   </div>

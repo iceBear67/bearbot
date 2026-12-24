@@ -16,21 +16,13 @@ import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { useJsonlLiveSession } from "../components/session/useJsonlLiveSession";
 import { useNowTick } from "../components/session/useNowTick";
 import { errMsg } from "../hooks/errMsg";
+import { useI18n, type MessageKey } from "../i18n";
 
-const INCIDENT_MODAL_COPY = {
-  repair: {
-    title: "启动 Recovery 修复",
-    description: "在维护状态下重新运行 recovery 修复；勾选强制修复可在运行中直接中止 Agent 并建立故障。",
-  },
-  resume: {
-    title: "恢复运行",
-    description: "在维护状态下直接恢复运行 Agent；若当前正在修复，将先发送 steer 中断 recovery，待其退出后切换为恢复运行。",
-  },
-  rollback: {
-    title: "回滚快照",
-    description: "将工作区与配置回滚至指定快照（留空则使用默认回滚目标）。",
-  },
-} as const;
+const INCIDENT_MODAL_KEYS: Record<"repair" | "resume" | "rollback", { title: MessageKey; description: MessageKey }> = {
+  repair: { title: "incident.modal.repair.title", description: "incident.modal.repair.desc" },
+  resume: { title: "incident.modal.resume.title", description: "incident.modal.resume.desc" },
+  rollback: { title: "incident.modal.rollback.title", description: "incident.modal.rollback.desc" },
+};
 
 interface IncidentDetailResponse {
   incident: IncidentRecord;
@@ -52,6 +44,7 @@ const INITIAL_LIMIT = 500;
 const INCREMENTAL_LIMIT = 100;
 
 export const IncidentsPage: React.FC = () => {
+  const { t, locale } = useI18n();
   const nowMs = useNowTick(500);
   const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -162,7 +155,7 @@ export const IncidentsPage: React.FC = () => {
   const detail = session.data;
   const inc = detail?.meta.incident;
   const recoveryLog = detail?.meta.recoveryLog ?? [];
-  const parsedReplay = useMemo(() => parseSessionEvents(detail?.events ?? []), [detail?.events]);
+  const parsedReplay = useMemo(() => parseSessionEvents(detail?.events ?? []), [detail?.events, locale]);
   const live = detail?.live ?? null;
   const { items: timelineItems, isLiveActive, streamingUserItem, streamingAssistantItem } = useMemo(
     () => buildStreamingItems(live, parsedReplay.items, "recovery-live"),
@@ -186,16 +179,16 @@ export const IncidentsPage: React.FC = () => {
       {/* Control bar */}
       <TonalCard tone="low" className="w-full">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="text-sm font-semibold text-md-on-surface">故障与恢复控制</div>
+          <div className="text-sm font-semibold text-md-on-surface">{t("incident.controls")}</div>
           <div className="flex flex-wrap gap-2">
             <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 15)} onClick={handleRefresh}>
-              刷新
+              {t("common.refresh")}
             </Button>
             <Button variant="tonal" size="s" icon={iconHtml(Wrench, 15)} onClick={() => setModal("repair")}>
-              执行修复
+              {t("incident.repair")}
             </Button>
             <Button variant="filled" size="s" icon={iconHtml(Play, 15)} onClick={() => setModal("resume")}>
-              恢复运行
+              {t("incident.resume")}
             </Button>
             <Button
               variant="filled"
@@ -204,7 +197,7 @@ export const IncidentsPage: React.FC = () => {
               className="mtrl-danger-button"
               onClick={() => setModal("rollback")}
             >
-              回滚快照
+              {t("incident.rollback")}
             </Button>
           </div>
         </div>
@@ -217,11 +210,11 @@ export const IncidentsPage: React.FC = () => {
         {/* Left list */}
         <TonalCard tone="low" className={`${showMobileDetail ? "hidden lg:block" : "block"} w-full`}>
           <div className="pb-2.5 text-xs font-semibold text-md-on-surface-variant">
-            故障记录（{incidents.length}）
+            {t("incident.records", { count: incidents.length })}
           </div>
           <div className="max-h-[calc(100dvh-18rem)] space-y-1 overflow-y-auto">
             {incidents.length === 0 ? (
-              <div className="p-8 text-center text-xs text-md-on-surface-variant">暂无故障记录</div>
+              <div className="p-8 text-center text-xs text-md-on-surface-variant">{t("incident.empty")}</div>
             ) : (
               incidents.map((item) => (
                 <button
@@ -242,7 +235,7 @@ export const IncidentsPage: React.FC = () => {
                     <StatusBadge value={item.status} />
                   </div>
                   <div className="mt-1 text-xs opacity-80">
-                    触发：{item.trigger} · 修复 {item.attempts?.length ?? 0} 次
+                    {t("incident.triggerSummary", { trigger: item.trigger, count: item.attempts?.length ?? 0 })}
                   </div>
                   <div className="mt-0.5 font-mono text-[11px] opacity-65">{formatTime(item.createdAt)}</div>
                 </button>
@@ -256,7 +249,7 @@ export const IncidentsPage: React.FC = () => {
           {showMobileDetail && (
             <div className="lg:hidden">
               <Button variant="tonal" size="xs" icon={iconHtml(ArrowLeft, 14)} onClick={() => setMobileView("list")}>
-                返回故障列表
+                {t("incident.back")}
               </Button>
             </div>
           )}
@@ -264,7 +257,7 @@ export const IncidentsPage: React.FC = () => {
           {!inc ? (
             <TonalCard tone="low" className="w-full">
               <div className="py-8 text-center text-xs text-md-on-surface-variant">
-                选择左侧故障查看详情与 Recovery Session 回放
+                {t("incident.select")}
               </div>
             </TonalCard>
           ) : (
@@ -276,18 +269,18 @@ export const IncidentsPage: React.FC = () => {
                 </div>
                 <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-md-on-surface-variant sm:grid-cols-2">
                   <div>
-                    触发方式：<span className="text-md-on-surface">{inc.trigger}</span>
+                    {t("incident.triggerLabel")}<span className="text-md-on-surface">{inc.trigger}</span>
                   </div>
                   <div>
-                    建立时间：<span className="font-mono text-md-on-surface">{formatTime(inc.createdAt)}</span>
+                    {t("incident.createdAt")}<span className="font-mono text-md-on-surface">{formatTime(inc.createdAt)}</span>
                   </div>
                   <div className="break-all">
-                    故障快照：<span className="font-mono text-md-on-surface">{inc.before || "—"}</span>
+                    {t("incident.snapshot")}<span className="font-mono text-md-on-surface">{inc.before || "—"}</span>
                   </div>
                   <div className="break-all">
-                    解决方式：
+                    {t("incident.resolution")}
                     <span className="text-md-on-surface">
-                      {inc.resolution ? `${inc.resolution.kind} ${inc.resolution.detail}` : "尚未解决"}
+                      {inc.resolution ? `${inc.resolution.kind} ${inc.resolution.detail}` : t("incident.unresolved")}
                     </span>
                   </div>
                 </div>
@@ -300,28 +293,28 @@ export const IncidentsPage: React.FC = () => {
 
               {(inc.attempts ?? []).length > 0 && (
                 <TonalCard tone="low" className="w-full">
-                  <h4 className="mb-3 text-sm font-semibold text-md-on-surface">修复尝试记录</h4>
+                  <h4 className="mb-3 text-sm font-semibold text-md-on-surface">{t("incident.attempts")}</h4>
                   <div className="space-y-3">
                     {inc.attempts.map((a) => (
                       <div key={a.n} className="rounded-2xl bg-md-surface-container p-3.5 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-semibold text-md-on-surface">
-                            第 {a.n} 次修复（{a.snapshot}）
+                            {t("incident.attemptNth", { n: a.n, snapshot: a.snapshot })}
                           </span>
                           <span className="font-mono text-md-on-surface-variant">{formatTime(a.reportedAt)}</span>
                         </div>
                         <p className="mt-1.5 leading-relaxed text-md-on-surface-variant">{a.report.summary}</p>
                         {a.report.changed_files?.length > 0 && (
                           <div className="mt-1.5 break-all font-mono text-[11px] text-md-on-surface-variant">
-                            改动：{a.report.changed_files.join(", ")}
+                            {t("incident.changedFiles")}{a.report.changed_files.join(", ")}
                           </div>
                         )}
                         {a.check && (
                           <div className="mt-2 flex items-center gap-1.5">
-                            <span className="text-md-on-surface-variant">检查：</span>
+                            <span className="text-md-on-surface-variant">{t("incident.check")}</span>
                             <StatusBadge
                               value={a.check.passed ? "completed" : "error"}
-                              label={a.check.passed ? "通过" : "未通过"}
+                              label={a.check.passed ? t("common.pass") : t("common.fail")}
                             />
                           </div>
                         )}
@@ -334,12 +327,12 @@ export const IncidentsPage: React.FC = () => {
               <TonalCard tone="low" className="w-full">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-sm font-semibold text-md-on-surface">
-                    Recovery Session 回放（{detail.events.length} 条）
+                    {t("incident.replay", { count: detail.events.length })}
                   </h4>
                   {isLiveActive && (
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-md-primary-container px-2.5 py-0.5 text-[11px] font-medium text-md-on-primary-container">
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      实时更新中
+                      {t("incident.liveUpdating")}
                     </span>
                   )}
                 </div>
@@ -350,7 +343,7 @@ export const IncidentsPage: React.FC = () => {
                 >
                   <div ref={eventsScroll.contentRef} className="space-y-4">
                     {timelineItems.length === 0 && !streamingUserItem && !streamingAssistantItem ? (
-                      <div className="text-xs text-md-on-surface-variant">暂无 Recovery 会话记录</div>
+                      <div className="text-xs text-md-on-surface-variant">{t("incident.emptyReplay")}</div>
                     ) : (
                       <SessionTimeline
                         items={timelineItems}
@@ -365,13 +358,13 @@ export const IncidentsPage: React.FC = () => {
               </TonalCard>
 
               <TonalCard tone="low" className="w-full">
-                <h4 className="mb-3 text-sm font-semibold text-md-on-surface">Recovery 日志</h4>
+                <h4 className="mb-3 text-sm font-semibold text-md-on-surface">{t("incident.recoveryLog")}</h4>
                 <pre
                   ref={logScroll.scrollRef}
                   onScroll={logScroll.onScroll}
                   className="max-h-60 overflow-auto rounded-2xl bg-md-terminal-bg p-3.5 font-mono text-[11px] text-md-terminal-fg"
                 >
-                  {recoveryLog.length ? recoveryLog.join("\n") : "暂无恢复日志"}
+                  {recoveryLog.length ? recoveryLog.join("\n") : t("incident.emptyLog")}
                 </pre>
               </TonalCard>
             </>
@@ -381,8 +374,8 @@ export const IncidentsPage: React.FC = () => {
 
       <ConfirmModal
         open={modal !== null}
-        title={modal ? INCIDENT_MODAL_COPY[modal].title : ""}
-        description={modal ? INCIDENT_MODAL_COPY[modal].description : ""}
+        title={modal ? t(INCIDENT_MODAL_KEYS[modal].title) : ""}
+        description={modal ? t(INCIDENT_MODAL_KEYS[modal].description) : ""}
         danger={modal === "rollback"}
         busy={busy}
         onConfirm={executeAction}
@@ -392,23 +385,23 @@ export const IncidentsPage: React.FC = () => {
           <div className="space-y-3 text-xs">
             <TextField
               variant="filled"
-              label="修复说明（可选）"
+              label={t("incident.note")}
               rows={3}
-              placeholder="可选：给 recovery 的修复说明..."
+              placeholder={t("incident.notePlaceholder")}
               value={repairNote}
               className="w-full"
               onInput={(e) => setRepairNote(e.detail.value)}
             />
             <Checkbox checked={repairForce} onChange={(e) => setRepairForce(e.detail.checked)}>
-              强制修复（--force，停止运行中的 Agent 并建立故障）
+              {t("incident.force")}
             </Checkbox>
           </div>
         )}
         {modal === "rollback" && (
           <TextField
             variant="filled"
-            label="目标快照引用（可选）"
-            placeholder="例如 last-good 或 apply/1^"
+            label={t("incident.rollbackSnap")}
+            placeholder={t("incident.rollbackSnapPlaceholder")}
             value={rollbackSnap}
             className="w-full"
             onInput={(e) => setRollbackSnap(e.detail.value)}

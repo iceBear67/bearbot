@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from "react";
 import { Terminal, X } from "lucide-react";
 import { Chip, Chips, IconButton, SideSheet } from "material/react";
-import { formatMs, formatTime } from "../../api/client";
+import { formatClockTime, formatMs } from "../../api/client";
 import type { LiveEvent } from "../../api/types";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { iconHtml } from "../iconHtml";
+import { useI18n } from "../../i18n";
 
 interface TelemetryDrawerProps {
   open: boolean;
@@ -17,6 +18,7 @@ const KIND_FILTERS = ["all", "state", "thinking", "text_delta", "tool_start", "t
 export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, onClose }) => {
   const [filter, setFilter] = useState<string>("all");
   const isDesktop = useMediaQuery("(min-width: 64rem)", true);
+  const { t } = useI18n();
 
   const filtered = useMemo(() => {
     const rev = [...events].reverse();
@@ -35,7 +37,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, 
       }}
     >
       {KIND_FILTERS.map((k) => (
-        <Chip key={k} value={k} variant="filter" label={k === "all" ? "全部" : k} selected={filter === k} />
+        <Chip key={k} value={k} variant="filter" label={k === "all" ? t("telemetry.all") : k} selected={filter === k} />
       ))}
     </Chips>
   );
@@ -43,7 +45,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, 
   const eventList = (
     <div className="space-y-2">
       {filtered.length === 0 ? (
-        <div className="py-10 text-center text-xs text-md-on-surface-variant">暂无匹配的实时事件</div>
+        <div className="py-10 text-center text-xs text-md-on-surface-variant">{t("telemetry.empty")}</div>
       ) : (
         filtered.map((ev, i) => (
           <div
@@ -59,7 +61,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, 
               </span>
               <span className="shrink-0 font-mono text-[10px] text-md-on-surface-variant">
                 {ev.durationMs !== undefined ? `${formatMs(ev.durationMs)} · ` : ""}
-                {formatTime(ev.ts).slice(11)}
+                {formatClockTime(ev.ts)}
               </span>
             </div>
             {(ev.argsSummary || ev.resultPreview || ev.text) && (
@@ -79,14 +81,14 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, 
         <div className="flex items-center justify-between px-4 pt-3 pb-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-md-on-surface">
             <Terminal className="h-4 w-4 text-md-primary" />
-            <span>实时遥测事件流（{filtered.length}）</span>
+            <span>{t("telemetry.title", { count: filtered.length })}</span>
           </div>
           <IconButton
             variant="standard"
             size="xs"
             icon={iconHtml(X, 16)}
-            ariaLabel="关闭抽屉"
-            title="关闭抽屉"
+            ariaLabel={t("telemetry.close")}
+            title={t("telemetry.close")}
             onClick={onClose}
           />
         </div>
@@ -100,7 +102,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({ open, events, 
     <SideSheet
       modal
       open={open}
-      headline={`实时遥测事件流（${filtered.length}）`}
+      headline={t("telemetry.title", { count: filtered.length })}
       width={384}
       onClose={onClose}
     >

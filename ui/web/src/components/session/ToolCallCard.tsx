@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Loader2, Wrench } from "lucide-react";
 import { formatMs } from "../../api/client";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { useI18n } from "../../i18n";
 import { ImageThumbnailList } from "../ImageThumbnailList";
 import type { AssistantStep, SessionImage } from "./parseSession";
 
@@ -72,6 +73,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
   const [open, setOpen] = useState(false);
   const [showFullResult, setShowFullResult] = useState(false);
   const { copied, copy } = useCopyFeedback(1500);
+  const { t } = useI18n();
 
   const running = !step.done;
   const elapsed = running && step.startedAt ? Math.max(0, nowMs - step.startedAt) : step.durationMs;
@@ -81,7 +83,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
 
   const resultText = step.resultText ?? "";
   const isLongResult = resultText.length > 2400;
-  const displayedResult = isLongResult && !showFullResult ? `${resultText.slice(0, 2400)}\n…（共 ${resultText.length} 字符）` : resultText;
+  const displayedResult = isLongResult && !showFullResult ? `${resultText.slice(0, 2400)}\n${t("tool.resultTruncated", { count: resultText.length })}` : resultText;
 
   return (
     <div
@@ -131,13 +133,13 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
         <div className="space-y-2.5 bg-md-surface-container-lowest/90 px-3.5 py-3 dark:bg-md-surface-container-low">
           {step.argsError && (
             <div className="rounded-xl bg-md-error-container px-3 py-2 text-[11px] text-md-on-error-container">
-              参数解析错误：{step.argsError}
+              {t("tool.argsError", { err: step.argsError })}
             </div>
           )}
 
           {fullArgs && (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">调用参数</div>
+              <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">{t("tool.args")}</div>
               <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-md-surface-container p-2.5 font-mono text-[11px] text-md-on-surface">
                 {fullArgs}
               </pre>
@@ -148,7 +150,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
             <div>
               <div className="mb-1 flex items-center justify-between">
                 <span className={`text-[11px] font-medium ${step.isError ? "text-md-error" : "text-md-on-surface-variant"}`}>
-                  {step.isError ? "执行错误" : "执行结果"}
+                  {step.isError ? t("tool.error") : t("tool.result")}
                 </span>
                 {resultText && (
                   <button
@@ -160,7 +162,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-md-on-surface-variant transition-colors hover:bg-md-surface-container-high hover:text-md-on-surface"
                   >
                     {copied ? <Check className="h-3 w-3 text-md-success" /> : <Copy className="h-3 w-3" />}
-                    <span>{copied ? "已复制" : "复制"}</span>
+                    <span>{copied ? t("common.copied") : t("common.copy")}</span>
                   </button>
                 )}
               </div>
@@ -181,19 +183,19 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ step, nowMs, onPrevi
                       onClick={() => setShowFullResult((v) => !v)}
                       className="mt-1.5 text-[11px] font-medium text-md-primary hover:underline"
                     >
-                      {showFullResult ? "收起完整输出" : "展开完整输出"}
+                      {showFullResult ? t("tool.collapse") : t("tool.expand")}
                     </button>
                   )}
                 </>
               )}
-              <ImageThumbnailList images={step.resultImages} altPrefix="工具返回图片" onPreview={onPreviewImage} />
+              <ImageThumbnailList images={step.resultImages} altPrefix={t("tool.imageAlt")} onPreview={onPreviewImage} />
             </div>
           )}
 
           {step.nestedCalls && step.nestedCalls.length > 0 && (
             <div>
               <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">
-                嵌套工具调用（{step.nestedCalls.length}）
+                {t("tool.nested", { count: step.nestedCalls.length })}
               </div>
               <div className="space-y-1">
                 {step.nestedCalls.map((nc) => (

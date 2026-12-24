@@ -24,14 +24,15 @@ import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
 import { useCopyFeedback } from "../hooks/useCopyFeedback";
 import { paginate } from "../utils/pagination";
+import { useI18n, type MessageKey } from "../i18n";
 
-const PRESET_PLACEMENTS: Array<{ value: string; label: string }> = [
-  { value: "header:*", label: "全部请求头（header:*）" },
-  { value: "authorization:bearer", label: "Bearer 认证（authorization:bearer）" },
-  { value: "authorization:basic", label: "Basic 认证（authorization:basic）" },
-  { value: "query:*", label: "全部查询参数（query:*）" },
-  { value: "path", label: "URL 路径（path）" },
-  { value: "body", label: "请求正文（body）" },
+const PRESET_PLACEMENTS: Array<{ value: string; labelKey: MessageKey }> = [
+  { value: "header:*", labelKey: "secrets.placement.headerAll" },
+  { value: "authorization:bearer", labelKey: "secrets.placement.bearer" },
+  { value: "authorization:basic", labelKey: "secrets.placement.basic" },
+  { value: "query:*", labelKey: "secrets.placement.queryAll" },
+  { value: "path", labelKey: "secrets.placement.path" },
+  { value: "body", labelKey: "secrets.placement.body" },
 ];
 const PRESET_PLACEMENT_SET = new Set(PRESET_PLACEMENTS.map((p) => p.value));
 const AUDIT_PAGE_SIZE = 20;
@@ -67,6 +68,7 @@ const parseLines = (s: string): string[] =>
     .filter(Boolean);
 
 export const SecretsPage: React.FC = () => {
+  const { t } = useI18n();
   const [tab, setTab] = useState<"credentials" | "audit">("credentials");
   const [vaultEnabled, setVaultEnabled] = useState(true);
   const [runtime, setRuntime] = useState<VaultRuntimeInfo | null>(null);
@@ -367,9 +369,9 @@ export const SecretsPage: React.FC = () => {
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-3xl bg-md-surface-container-high text-md-on-surface-variant">
             <KeyRound className="h-7 w-7" />
           </div>
-          <h2 className="mt-4 text-base font-semibold text-md-on-surface">凭据库（Vault）未启用</h2>
+          <h2 className="mt-4 text-base font-semibold text-md-on-surface">{t("secrets.disabledTitle")}</h2>
           <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-md-on-surface-variant">
-            在 bearbot.toml 中配置 [vault] enabled = true 并以 root 容器模式启动后可管理透明注入凭据。
+            {t("secrets.disabledDesc")}
           </p>
         </div>
       </TonalCard>
@@ -384,15 +386,15 @@ export const SecretsPage: React.FC = () => {
         selection="single"
         required
         size="s"
-        ariaLabel="凭据库视图"
+        ariaLabel={t("secrets.viewAria")}
         value={tab}
         onChange={(e) => {
           const next = e.detail.value;
           if (next === "credentials" || next === "audit") setTab(next);
         }}
       >
-        <ButtonGroupItem value="credentials" label="凭据列表" icon={iconHtml(KeyRound, 16)} />
-        <ButtonGroupItem value="audit" label="使用审计" icon={iconHtml(ShieldCheck, 16)} />
+        <ButtonGroupItem value="credentials" label={t("secrets.tab.credentials")} icon={iconHtml(KeyRound, 16)} />
+        <ButtonGroupItem value="audit" label={t("secrets.tab.audit")} icon={iconHtml(ShieldCheck, 16)} />
       </ButtonGroup>
 
       {tab === "audit" ? (
@@ -402,17 +404,17 @@ export const SecretsPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
                 <StatusBadge
                   value={auditStatus?.Accepting ? "connected" : "maintenance"}
-                  label={auditStatus?.Accepting ? "接受上报" : "已暂停上报"}
+                  label={auditStatus?.Accepting ? t("secrets.auditAccepting") : t("secrets.auditPaused")}
                 />
                 <span>
-                  共 {auditEntries.length} 条日志（{distinctCredCount} 个凭据、{distinctHostCount} 个域名）
+                  {t("secrets.auditSummary", { entries: auditEntries.length, creds: distinctCredCount, hosts: distinctHostCount })}
                 </span>
                 {auditStatus?.LastCleanupError && <span className="text-md-error">{auditStatus.LastCleanupError}</span>}
               </div>
               <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                 <div className="min-w-0 flex-1 sm:w-52 sm:flex-none">
                   <Search
-                    placeholder="搜索凭据或域名..."
+                    placeholder={t("secrets.searchAudit")}
                     value={auditSearch}
                     className="w-full"
                     onInput={(e) => {
@@ -427,7 +429,7 @@ export const SecretsPage: React.FC = () => {
                   selection="single"
                   required
                   size="xs"
-                  ariaLabel="审计视图"
+                  ariaLabel={t("secrets.auditViewAria")}
                   value={auditView}
                   onChange={(e) => {
                     const next = e.detail.value;
@@ -437,15 +439,15 @@ export const SecretsPage: React.FC = () => {
                     }
                   }}
                 >
-                  <ButtonGroupItem value="grouped" label="按凭据分组" />
-                  <ButtonGroupItem value="flat" label="时间明细" />
+                  <ButtonGroupItem value="grouped" label={t("secrets.auditGrouped")} />
+                  <ButtonGroupItem value="flat" label={t("secrets.auditFlat")} />
                 </ButtonGroup>
                 <IconButton
                   variant="tonal"
                   size="xs"
                   icon={iconHtml(RefreshCw, 16)}
-                  ariaLabel="刷新"
-                  title="刷新"
+                  ariaLabel={t("common.refresh")}
+                  title={t("common.refresh")}
                   onClick={() => void loadAudit()}
                 />
                 <Button
@@ -455,7 +457,7 @@ export const SecretsPage: React.FC = () => {
                   className="mtrl-danger-button"
                   onClick={() => setClearAuditModal(true)}
                 >
-                  清空记录
+                  {t("secrets.clearRecords")}
                 </Button>
               </div>
             </div>
@@ -467,7 +469,7 @@ export const SecretsPage: React.FC = () => {
             groupedAudit.length === 0 ? (
               <TonalCard tone="low" className="w-full">
                 <div className="py-8 text-center text-xs text-md-on-surface-variant">
-                  暂无凭据使用记录（仅记录实际替换了凭据的域名）
+                  {t("secrets.emptyAudit")}
                 </div>
               </TonalCard>
             ) : (
@@ -479,11 +481,11 @@ export const SecretsPage: React.FC = () => {
                         <KeyRound className="h-3.5 w-3.5 text-md-primary" />
                         <span className="font-mono text-xs font-semibold text-md-on-surface">{group.credential}</span>
                         <span className="rounded-full bg-md-surface-container-highest px-2 py-0.5 text-[11px] text-md-on-surface-variant">
-                          {group.hosts.length} 个域名
+                          {t("secrets.hostCount", { count: group.hosts.length })}
                         </span>
                       </div>
                       <span className="font-mono text-[11px] text-md-on-surface-variant">
-                        最近：{formatTime(group.latestAt * 1000)}
+                        {t("secrets.latest", { time: formatTime(group.latestAt * 1000) })}
                       </span>
                     </div>
                     <div className="space-y-1.5">
@@ -496,7 +498,7 @@ export const SecretsPage: React.FC = () => {
                             <span className="break-all font-mono text-md-on-surface">{item.host}</span>
                             {item.count > 1 && (
                               <span className="rounded-full bg-md-surface-container-high px-2 py-0.5 font-mono text-[10px] text-md-on-surface-variant">
-                                {item.count} 次
+                                {t("secrets.times", { count: item.count })}
                               </span>
                             )}
                           </div>
@@ -515,7 +517,7 @@ export const SecretsPage: React.FC = () => {
               <ResponsiveTable
                 rows={filteredAudit.length === 0 ? [] : auditPageData.items}
                 rowKey={(entry, idx) => `${entry.credential}:${entry.host}:${entry.lastSeenAt}:${idx}`}
-                emptyText="暂无凭据使用记录（仅记录实际替换了凭据的域名）"
+                emptyText={t("secrets.emptyAudit")}
                 renderCard={(entry) => (
                   <div className="space-y-1 text-xs">
                     <div className="font-mono font-semibold text-md-on-surface">{entry.credential}</div>
@@ -526,9 +528,9 @@ export const SecretsPage: React.FC = () => {
                   </div>
                 )}
                 columns={[
-                  { header: "凭据名称", tdClassName: "font-mono font-semibold text-md-on-surface", render: (e) => e.credential },
-                  { header: "访问域名", tdClassName: "font-mono text-md-on-surface", render: (e) => e.host },
-                  { header: "最近使用时间", tdClassName: "font-mono text-md-on-surface-variant", render: (e) => formatTime(e.lastSeenAt * 1000) },
+                  { header: t("secrets.col.credential"), tdClassName: "font-mono font-semibold text-md-on-surface", render: (e) => e.credential },
+                  { header: t("secrets.col.host"), tdClassName: "font-mono text-md-on-surface", render: (e) => e.host },
+                  { header: t("secrets.col.lastSeen"), tdClassName: "font-mono text-md-on-surface-variant", render: (e) => formatTime(e.lastSeenAt * 1000) },
                 ]}
               />
               <Pagination
@@ -542,9 +544,9 @@ export const SecretsPage: React.FC = () => {
 
           <ConfirmModal
             open={clearAuditModal}
-            title="清空凭据使用审计记录"
-            description="将清空 vault-audit.db 中的全部凭据与域名使用记录，并通知 bearbot-vault 重置上报状态。"
-            confirmLabel="确认清空"
+            title={t("secrets.clearTitle")}
+            description={t("secrets.clearDesc")}
+            confirmLabel={t("secrets.clearConfirm")}
             danger
             busy={clearingAudit}
             onConfirm={handleClearAudit}
@@ -559,20 +561,20 @@ export const SecretsPage: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2.5 text-xs text-md-on-surface-variant">
                 <StatusBadge value={runtime?.ready ? "ready" : runtime?.running ? "starting" : "stopped"} />
                 <span className="font-mono text-md-on-surface">
-                  快照版本：v{status?.version ?? 0}（Vault 已确认 v{status?.vaultVersion ?? 0}）
+                  {t("secrets.version", { version: status?.version ?? 0, vaultVersion: status?.vaultVersion ?? 0 })}
                 </span>
                 <StatusBadge
                   value={status?.synced ? "connected" : "draining"}
-                  label={status?.synced ? "已同步" : "待同步"}
+                  label={status?.synced ? t("secrets.synced") : t("secrets.pendingSync")}
                 />
                 {status?.lastSyncError && <span className="text-md-error">{status.lastSyncError}</span>}
               </div>
               <div className="flex items-center gap-2">
                 <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 15)} onClick={() => void load()}>
-                  刷新
+                  {t("common.refresh")}
                 </Button>
                 <Button variant="filled" size="s" icon={iconHtml(Plus, 15)} onClick={openAdd}>
-                  新增凭据
+                  {t("secrets.add")}
                 </Button>
               </div>
             </div>
@@ -584,14 +586,14 @@ export const SecretsPage: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-md-warning-container p-4 text-md-on-warning-container">
               <div className="min-w-0 flex-1">
                 <div className="text-xs font-semibold">
-                  明文凭据：{revealed.name}（{Math.max(0, Math.ceil((revealed.hideAt - nowMs) / 1000))} 秒后自动隐藏，本次查看已记入审计日志）
+                  {t("secrets.revealed", { name: revealed.name, sec: Math.max(0, Math.ceil((revealed.hideAt - nowMs) / 1000)) })}
                 </div>
                 <code className="mt-1.5 block break-all rounded-xl bg-md-surface-container-lowest/80 px-3 py-2 font-mono text-xs text-md-on-surface dark:bg-md-surface-container-low">
                   {revealed.secret}
                 </code>
               </div>
               <Button variant="tonal" size="xs" icon={iconHtml(EyeOff, 14)} onClick={() => setRevealed(null)}>
-                立即隐藏
+                {t("secrets.hideNow")}
               </Button>
             </div>
           )}
@@ -600,7 +602,7 @@ export const SecretsPage: React.FC = () => {
           <TonalCard tone="low" className="w-full">
             <div className="mb-3 w-full sm:max-w-sm">
               <Search
-                placeholder="搜索凭据名称、占位令牌或主机..."
+                placeholder={t("secrets.searchCreds")}
                 value={search}
                 className="w-full"
                 onInput={(e) => setSearch((e.detail as { value?: string })?.value ?? "")}
@@ -612,7 +614,7 @@ export const SecretsPage: React.FC = () => {
               rowKey={(c) => c.name}
               layout="embedded"
               mobileListClassName="space-y-3 md:hidden"
-              emptyText="暂无凭据记录"
+              emptyText={t("secrets.emptyCreds")}
               renderCard={(c) => (
                 <div className="space-y-2.5 rounded-2xl bg-md-surface-container p-3.5 text-xs">
                   <div className="flex items-start justify-between gap-2">
@@ -626,8 +628,8 @@ export const SecretsPage: React.FC = () => {
                           variant="standard"
                           size="xs"
                           icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
-                          ariaLabel="复制占位令牌"
-                          title="复制占位令牌"
+                          ariaLabel={t("secrets.copyDummy")}
+                          title={t("secrets.copyDummy")}
                           onClick={() => void copyDummy(c.dummy, c.name)}
                         />
                       </div>
@@ -638,19 +640,19 @@ export const SecretsPage: React.FC = () => {
                   </div>
                   <div className="space-y-1 text-[11px] text-md-on-surface-variant">
                     <div className="break-all">
-                      主机：<span className="font-mono text-md-on-surface">{c.hosts?.length ? c.hosts.join(", ") : "所有主机"}</span>
+                      {t("secrets.hostsLabel")}<span className="font-mono text-md-on-surface">{c.hosts?.length ? c.hosts.join(", ") : t("secrets.allHosts")}</span>
                     </div>
-                    <div className="break-all">路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                    <div className="break-all">{t("secrets.pathsLabel")}{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : t("secrets.all")}</div>
                     <div>
-                      位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
+                      {t("secrets.placementsLabel")}{c.placements?.length ? c.placements.join(", ") : t("secrets.all")} · {t("secrets.httpLabel")}{c.applyToHttp ? t("secrets.allowed") : t("secrets.forbidden")} · {t("secrets.cleanLabel")}{c.cleanResponse ? t("secrets.on") : t("secrets.off")}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <Button variant="tonal" size="xs" icon={iconHtml(Eye, 14)} onClick={() => void handleReveal(c.name)}>
-                      明文
+                      {t("secrets.reveal")}
                     </Button>
                     <Button variant="tonal" size="xs" icon={iconHtml(Pencil, 14)} onClick={() => openEdit(c)}>
-                      编辑
+                      {t("secrets.edit")}
                     </Button>
                     <Button
                       variant="tonal"
@@ -661,7 +663,7 @@ export const SecretsPage: React.FC = () => {
                         setRotateSecret("");
                       }}
                     >
-                      轮换
+                      {t("secrets.rotate")}
                     </Button>
                     <Button
                       variant="tonal"
@@ -670,15 +672,15 @@ export const SecretsPage: React.FC = () => {
                       className="mtrl-danger-button"
                       onClick={() => setDeleteTarget(c.name)}
                     >
-                      删除
+                      {t("secrets.delete")}
                     </Button>
                   </div>
                 </div>
               )}
               columns={[
-                { header: "名称", tdClassName: "font-mono font-semibold text-md-on-surface", render: (c) => c.name },
+                { header: t("secrets.col.name"), tdClassName: "font-mono font-semibold text-md-on-surface", render: (c) => c.name },
                 {
-                  header: "占位令牌",
+                  header: t("secrets.col.dummy"),
                   render: (c) => (
                     <div className="inline-flex items-center gap-1">
                       <code className="rounded-lg bg-md-surface-container-high px-2 py-0.5 font-mono text-[11px] text-md-on-surface">
@@ -688,49 +690,49 @@ export const SecretsPage: React.FC = () => {
                         variant="standard"
                         size="xs"
                         icon={iconHtml(copiedDummy === c.name ? Check : Copy, 14)}
-                        ariaLabel="复制占位令牌"
-                        title="复制占位令牌"
+                        ariaLabel={t("secrets.copyDummy")}
+                        title={t("secrets.copyDummy")}
                         onClick={() => void copyDummy(c.dummy, c.name)}
                       />
                     </div>
                   ),
                 },
                 {
-                  header: "主机限制",
+                  header: t("secrets.col.hosts"),
                   tdClassName: "font-mono text-[11px] text-md-on-surface-variant",
-                  render: (c) => (c.hosts?.length ? c.hosts.join(", ") : "所有主机"),
+                  render: (c) => (c.hosts?.length ? c.hosts.join(", ") : t("secrets.allHosts")),
                 },
                 {
-                  header: "路径 / 位置",
+                  header: t("secrets.col.pathPlacements"),
                   tdClassName: "text-[11px] text-md-on-surface-variant",
                   render: (c) => (
                     <>
-                      <div>路径：{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : "全部"}</div>
+                      <div>{t("secrets.pathsLabel")}{c.pathPrefixes?.length ? c.pathPrefixes.join(", ") : t("secrets.all")}</div>
                       <div>
-                        位置：{c.placements?.length ? c.placements.join(", ") : "全部"} · HTTP：{c.applyToHttp ? "允许" : "禁止"} · 响应清洗：{c.cleanResponse ? "开启" : "关闭"}
+                        {t("secrets.placementsLabel")}{c.placements?.length ? c.placements.join(", ") : t("secrets.all")} · {t("secrets.httpLabel")}{c.applyToHttp ? t("secrets.allowed") : t("secrets.forbidden")} · {t("secrets.cleanLabel")}{c.cleanResponse ? t("secrets.on") : t("secrets.off")}
                       </div>
                     </>
                   ),
                 },
                 {
-                  header: "更新时间",
+                  header: t("secrets.col.updatedAt"),
                   tdClassName: "font-mono text-[11px] text-md-on-surface-variant",
                   render: (c) => formatTime(c.updatedAt),
                 },
                 {
-                  header: "操作",
+                  header: t("diag.col.actions"),
                   thClassName: "text-right",
                   tdClassName: "text-right",
                   render: (c) => (
                     <div className="inline-flex items-center gap-0.5">
-                      <IconButton variant="standard" size="xs" icon={iconHtml(Eye, 15)} ariaLabel="查看明文" title="查看明文" onClick={() => void handleReveal(c.name)} />
-                      <IconButton variant="standard" size="xs" icon={iconHtml(Pencil, 15)} ariaLabel="编辑规则" title="编辑规则" onClick={() => openEdit(c)} />
+                      <IconButton variant="standard" size="xs" icon={iconHtml(Eye, 15)} ariaLabel={t("secrets.viewPlain")} title={t("secrets.viewPlain")} onClick={() => void handleReveal(c.name)} />
+                      <IconButton variant="standard" size="xs" icon={iconHtml(Pencil, 15)} ariaLabel={t("secrets.editRule")} title={t("secrets.editRule")} onClick={() => openEdit(c)} />
                       <IconButton
                         variant="standard"
                         size="xs"
                         icon={iconHtml(RefreshCw, 15)}
-                        ariaLabel="轮换密钥"
-                        title="轮换密钥"
+                        ariaLabel={t("secrets.rotateSecret")}
+                        title={t("secrets.rotateSecret")}
                         onClick={() => {
                           setRotateTarget(c.name);
                           setRotateSecret("");
@@ -740,8 +742,8 @@ export const SecretsPage: React.FC = () => {
                         variant="standard"
                         size="xs"
                         icon={iconHtml(Trash2, 15)}
-                        ariaLabel="删除"
-                        title="删除"
+                        ariaLabel={t("secrets.delete")}
+                        title={t("secrets.delete")}
                         className="mtrl-danger-button"
                         onClick={() => setDeleteTarget(c.name)}
                       />
@@ -756,7 +758,7 @@ export const SecretsPage: React.FC = () => {
           <SideSheet
             modal
             open={drawerMode !== null}
-            headline={drawerMode === "add" ? "新增凭据" : `编辑规则：${form.name}`}
+            headline={drawerMode === "add" ? t("secrets.add") : t("secrets.editTitle", { name: form.name })}
             width={448}
             onClose={() => setDrawerMode(null)}
           >
@@ -766,8 +768,8 @@ export const SecretsPage: React.FC = () => {
                   <TextField
                     variant="filled"
                     required
-                    label="凭据名称"
-                    placeholder="例如 openai_api_key"
+                    label={t("secrets.field.name")}
+                    placeholder={t("secrets.field.namePlaceholder")}
                     value={form.name}
                     className="w-full"
                     onInput={(e) => patchForm({ name: e.detail.value })}
@@ -776,7 +778,7 @@ export const SecretsPage: React.FC = () => {
                     variant="filled"
                     required
                     type="password"
-                    label="真实密钥"
+                    label={t("secrets.field.secret")}
                     value={form.secret}
                     className="w-full"
                     onInput={(e) => patchForm({ secret: e.detail.value })}
@@ -785,7 +787,7 @@ export const SecretsPage: React.FC = () => {
               )}
               <TextField
                 variant="filled"
-                label="允许的主机后缀（每行一个，留空表示所有主机）"
+                label={t("secrets.field.hosts")}
                 rows={3}
                 placeholder="api.openai.com"
                 value={form.hosts}
@@ -794,7 +796,7 @@ export const SecretsPage: React.FC = () => {
               />
               <TextField
                 variant="filled"
-                label="路径前缀（每行一个，留空表示所有路径）"
+                label={t("secrets.field.paths")}
                 rows={2}
                 placeholder="/v1/"
                 value={form.paths}
@@ -803,7 +805,7 @@ export const SecretsPage: React.FC = () => {
               />
 
               <div className="space-y-2">
-                <div className="font-medium text-md-on-surface-variant">允许替换的位置（全部留空表示全部位置）</div>
+                <div className="font-medium text-md-on-surface-variant">{t("secrets.field.placements")}</div>
                 <div className="grid grid-cols-1 gap-1.5">
                   {PRESET_PLACEMENTS.map((p) => (
                     <Checkbox
@@ -819,14 +821,14 @@ export const SecretsPage: React.FC = () => {
                         }));
                       }}
                     >
-                      <span className="font-mono text-xs">{p.label}</span>
+                      <span className="font-mono text-xs">{t(p.labelKey)}</span>
                     </Checkbox>
                   ))}
                 </div>
                 <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <TextField
                     variant="filled"
-                    label="指定请求头（每行一个）"
+                    label={t("secrets.field.headers")}
                     rows={2}
                     placeholder="Authorization"
                     value={form.headerNames}
@@ -835,7 +837,7 @@ export const SecretsPage: React.FC = () => {
                   />
                   <TextField
                     variant="filled"
-                    label="指定查询参数（每行一个）"
+                    label={t("secrets.field.queries")}
                     rows={2}
                     placeholder="api_key"
                     value={form.queryNames}
@@ -847,24 +849,24 @@ export const SecretsPage: React.FC = () => {
 
               <div className="space-y-3 rounded-2xl bg-md-surface-container p-3.5">
                 <Switch checked={form.applyHTTP} onChange={(e) => patchForm({ applyHTTP: e.detail.checked })}>
-                  允许在明文 HTTP 请求中替换
+                  {t("secrets.toggleHttp")}
                 </Switch>
                 <div>
                   <Switch checked={form.cleanResponse} onChange={(e) => patchForm({ cleanResponse: e.detail.checked })}>
-                    清洗 HTTP 响应中回显的真实凭据
+                    {t("secrets.toggleClean")}
                   </Switch>
                   <p className="mt-1 text-[11px] leading-relaxed text-md-on-surface-variant">
-                    开启后会对命中该凭据的响应执行解压、多编码扫描和重新编码，并收敛上游 Accept-Encoding。
+                    {t("secrets.toggleCleanDesc")}
                   </p>
                 </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <Button variant="text" onClick={() => setDrawerMode(null)}>
-                  取消
+                  {t("common.cancel")}
                 </Button>
                 <Button variant="filled" type="submit" disabled={saving} loading={saving}>
-                  {saving ? "保存中..." : "保存"}
+                  {saving ? t("common.saving") : t("common.save")}
                 </Button>
               </div>
             </form>
@@ -872,9 +874,9 @@ export const SecretsPage: React.FC = () => {
 
           <ConfirmModal
             open={rotateTarget !== null}
-            title={`轮换凭据：${rotateTarget}`}
-            description="输入新的真实密钥值，保存后将立即同步至 bearbot-vault。"
-            confirmLabel="确认轮换"
+            title={t("secrets.rotateTitle", { name: rotateTarget ?? "" })}
+            description={t("secrets.rotateDesc")}
+            confirmLabel={t("secrets.rotateConfirm")}
             busy={saving}
             onConfirm={handleRotate}
             onCancel={() => setRotateTarget(null)}
@@ -882,8 +884,8 @@ export const SecretsPage: React.FC = () => {
             <TextField
               variant="filled"
               type="password"
-              label="新密钥"
-              placeholder="输入新密钥..."
+              label={t("secrets.newSecret")}
+              placeholder={t("secrets.newSecretPlaceholder")}
               value={rotateSecret}
               className="w-full"
               onInput={(e) => setRotateSecret(e.detail.value)}
@@ -892,9 +894,9 @@ export const SecretsPage: React.FC = () => {
 
           <ConfirmModal
             open={deleteTarget !== null}
-            title={`删除凭据：${deleteTarget}`}
-            description="删除后该占位令牌将立即失效并从凭据库中移除。"
-            confirmLabel="确认删除"
+            title={t("secrets.deleteTitle", { name: deleteTarget ?? "" })}
+            description={t("secrets.deleteDesc")}
+            confirmLabel={t("secrets.deleteConfirm")}
             danger
             busy={saving}
             onConfirm={handleDelete}
