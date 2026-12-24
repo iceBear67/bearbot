@@ -549,7 +549,7 @@ func TestVaultEnv(t *testing.T) {
 		"PIP_CERT":            "/run/bearbot/vault-ca/ca-bundle.pem",
 		"NPM_CONFIG_CAFILE":   "/run/bearbot/vault-ca/ca-bundle.pem",
 		"NODE_EXTRA_CA_CERTS": "/usr/local/share/ca-certificates/bearbot-vault.crt",
-		"UV_NATIVE_TLS":       "true",
+		"UV_SYSTEM_CERTS":     "true",
 	}
 	envs := map[string]func(*config.Config) []string{
 		"AgentEnv":    func(c *config.Config) []string { return p.AgentEnv(c) },

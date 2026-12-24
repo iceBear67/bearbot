@@ -531,7 +531,7 @@ GIT_SSL_CAINFO=/run/bearbot/vault-ca/ca-bundle.pem
 PIP_CERT=/run/bearbot/vault-ca/ca-bundle.pem
 NPM_CONFIG_CAFILE=/run/bearbot/vault-ca/ca-bundle.pem
 NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/bearbot-vault.crt
-UV_NATIVE_TLS=true
+UV_SYSTEM_CERTS=true
 GIT_CONFIG_COUNT=1
 GIT_CONFIG_KEY_0=safe.directory
 GIT_CONFIG_VALUE_0=/bearbot/profile/bearbot/snapshots.git
@@ -2643,7 +2643,7 @@ bearbot/
 - `bearbot-vault` 是独立程序，属主 root，权限 0755。daemon 以 `bearbot-vault` 用户启动 `<根目录>/usr/local/bin/bearbot-vault --ctl-sock <根目录>/run/bearbot/vault-ctl.sock`，工作目录为路径根，环境只有固定的 root PATH（`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`）与 daemon 设置了才有的 `TZ`、`LANG`，stdout 与 stderr 按顺序写入 `/bearbot/profile/bearbot/logs/vault.log`（root 0600，lumberjack 轮转）。进程入口 `daemon/cmd/bearbot-vault/main.go` 在任何连接与控制请求之前先执行 `setrlimit(RLIMIT_CORE, 0)` 与 `prctl(PR_SET_DUMPABLE, 0)`，然后连接控制 socket；收到 SIGTERM、SIGINT 或控制连接断开时关闭监听、空闲上游连接与审计上报并退出。
 - 启动前提由 `layout.Users.ValidateVault` 与 `vault.Runtime.Start` 检查：daemon 以 root 运行，存在 `bearbot-vault` 用户与组，`bearbot-vault` 不属于 `bearbot` 组、`bearbot` 不属于 `bearbot-vault` 组，进程 Effective 能力集合包含 `CAP_NET_ADMIN`，`/usr/local/bin/bearbot-vault` 是普通可执行文件，`/bearbot/config/vault.db` 与 `vault-audit.db` 及其伴随文件属于 root 且权限为 0600；`--rootless` 直接拒绝启用。以 `Credential` 启动的子进程经 `bearbotd __spawn` 清空补充组并移除网络与调试能力（第 5.3 节），`bearbot` 与 `bearbot-vault` 的补充组为空。
 - 根 CA 由 `proto.GenerateCA` 在每次 daemon 启动时生成：ECDSA P-256、自签、有效期 10 年；根证书与私钥 PEM 只保存在 daemon 与 vault 进程内存中，不写入挂载卷。根证书写入 `/usr/local/share/ca-certificates/bearbot-vault.crt`（root:root 0644），运行 `update-ca-certificates` 后把 `/etc/ssl/certs/ca-certificates.crt` 复制到 `/run/bearbot/vault-ca/ca-bundle.pem`（root:root 0644）；目录 `/run/bearbot/vault-ca` 为 root:root 0755，vault 私有目录 `/run/bearbot/vault` 为 root:bearbot-vault 0750，控制 socket `/run/bearbot/vault-ctl.sock` 为 root:bearbot-vault 0660。daemon 重启后生成新的根 CA，旧根 CA 随之失效；vault 单独重启时 daemon 把同一个根 CA 重新交给它，信任文件不变化，已经在运行的 agent 不需要更新信任库。
-- `bearbot` 身份的进程在启用时收到以下环境变量（`layout.Paths.vaultEnv`，第 5.3 节）：`SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`、`GIT_SSL_CAINFO`、`PIP_CERT`、`NPM_CONFIG_CAFILE` 指向 `/run/bearbot/vault-ca/ca-bundle.pem`，`NODE_EXTRA_CA_CERTS` 指向 `/usr/local/share/ca-certificates/bearbot-vault.crt`，`UV_NATIVE_TLS=true`。agent、试运行、recovery 与 `bearbotd login` 使用 `AgentEnv`/`RecoveryEnv`；以 `bearbot` 身份执行的工具命令（`ToolEnv`，覆盖 npm、uv、tsc 以及快照恢复后的 npm；`snapshot.Open` 为此接收配置）使用同样的证书变量，`layout.Init` 与 `python rebuild` 在信任文件生成前运行，不设置这些变量。`bearbotd login` 在启用时先检查两个证书文件存在，不存在时报错并提示先启动 daemon（第 5.11 节）。
+- `bearbot` 身份的进程在启用时收到以下环境变量（`layout.Paths.vaultEnv`，第 5.3 节）：`SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`、`GIT_SSL_CAINFO`、`PIP_CERT`、`NPM_CONFIG_CAFILE` 指向 `/run/bearbot/vault-ca/ca-bundle.pem`，`NODE_EXTRA_CA_CERTS` 指向 `/usr/local/share/ca-certificates/bearbot-vault.crt`，`UV_SYSTEM_CERTS=true`。agent、试运行、recovery 与 `bearbotd login` 使用 `AgentEnv`/`RecoveryEnv`；以 `bearbot` 身份执行的工具命令（`ToolEnv`，覆盖 npm、uv、tsc 以及快照恢复后的 npm；`snapshot.Open` 为此接收配置）使用同样的证书变量，`layout.Init` 与 `python rebuild` 在信任文件生成前运行，不设置这些变量。`bearbotd login` 在启用时先检查两个证书文件存在，不存在时报错并提示先启动 daemon（第 5.11 节）。
 - `bearbot-vault` 不打开 SQLite 数据库，也不读取 `bearbot.toml`；它需要的根 CA、私钥与完整凭据快照只通过控制 socket 接收并保存在内存中。
 
 ### 17.2 流量拦截、原始目标与协议分发

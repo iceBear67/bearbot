@@ -92,7 +92,7 @@ daemon 在启动 agent 之前完成以下信任配置：
 3. 为 agent、试运行、recovery、`login` 以及以 `bearbot` 身份运行的工具进程（`ToolEnv`，覆盖 `npm`、`uv`、`tsc`）设置以下环境变量：
    - `SSL_CERT_FILE`、`CURL_CA_BUNDLE`、`REQUESTS_CA_BUNDLE`、`GIT_SSL_CAINFO`、`PIP_CERT`、`NPM_CONFIG_CAFILE` 指向 `/run/bearbot/vault-ca/ca-bundle.pem`；
    - `NODE_EXTRA_CA_CERTS` 指向 `/usr/local/share/ca-certificates/bearbot-vault.crt`；
-   - `UV_NATIVE_TLS=true`，使 `uv` 使用系统与 `SSL_CERT_FILE` 指定的证书包。
+   - `UV_SYSTEM_CERTS=true`，使 `uv` 使用系统与 `SSL_CERT_FILE` 指定的证书包。
 
 `bearbotd login` 作为独立命令执行时，若 `[vault] enabled = true`，启动前检查 `/run/bearbot/vault-ca/ca-bundle.pem` 与根证书文件存在；文件不存在（daemon 未运行）时直接报错退出，提示先启动 daemon。
 

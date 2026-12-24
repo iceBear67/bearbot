@@ -62,7 +62,7 @@ func (p Paths) vaultEnv(cfg *config.Config) []string {
 		"SSL_CERT_FILE=" + p.VaultCABundle, "CURL_CA_BUNDLE=" + p.VaultCABundle,
 		"REQUESTS_CA_BUNDLE=" + p.VaultCABundle, "GIT_SSL_CAINFO=" + p.VaultCABundle,
 		"PIP_CERT=" + p.VaultCABundle, "NPM_CONFIG_CAFILE=" + p.VaultCABundle,
-		"NODE_EXTRA_CA_CERTS=" + p.VaultRootCert, "UV_NATIVE_TLS=true",
+		"NODE_EXTRA_CA_CERTS=" + p.VaultRootCert, "UV_SYSTEM_CERTS=true",
 	}
 }
 
