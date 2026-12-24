@@ -16,11 +16,16 @@ import {
 import { afterEach, describe, expect, test } from "vitest";
 import {
   BEARBOT_CONNECT_EVENT,
+  BEARBOT_WORKFLOW_SUBMIT_EVENT,
+  submitWorkflow,
   type BearbotApi,
   type BearbotConnectRequest,
   type PromptRequest,
   type TurnInfo,
+  type WorkflowSubmitHandle,
+  type WorkflowSubmitRequest,
 } from "../../../sdk/index.ts";
+import { Type } from "typebox";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
 import bearbotWorkflow from "../index.ts";
 import { readWorkflowRecord, workflowStoreDir, writeWorkflowRecord, type WorkflowRecord } from "../src/store.ts";
@@ -56,12 +61,19 @@ interface TestHarness {
   prompts: PromptRequest[];
   diagnostics: { level: "error" | "warning"; message: string; detail?: string }[];
   tools: Map<string, ToolDefinition>;
+  callerPi: ExtensionAPI;
   callTool(name: string, params: Record<string, unknown>, sessionIdOverride?: string): Promise<AgentToolResult<unknown>>;
+  submit(request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
   triggerTurnStart(origin: string): void;
+  emitShutdown(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
-async function createWorkflowHarness(): Promise<TestHarness> {
+async function createWorkflowHarness(options: {
+  trial?: boolean;
+  maxWorkflows?: number;
+  withWorkflowExtension?: boolean;
+} = {}): Promise<TestHarness> {
   const root = makeTempDir("bb-wf-");
   const workspace = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -86,19 +98,21 @@ async function createWorkflowHarness(): Promise<TestHarness> {
 
   setEnv("PI_CODING_AGENT_DIR", agentDir);
   setEnv("BEARBOT_WORKSPACE_DIR", workspace);
-  setEnv("BEARBOT_TRIAL", undefined);
+  setEnv("BEARBOT_TRIAL", options.trial ? "1" : undefined);
+  setEnv("BEARBOT_WORKFLOW_MAX_RUNS", options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows));
   setEnv("BEARBOT_AGENT_SOCKET", "");
 
   const prompts: PromptRequest[] = [];
   const diagnostics: { level: "error" | "warning"; message: string; detail?: string }[] = [];
   const turnStartListeners: ((turn: TurnInfo) => void)[] = [];
   const registeredTools = new Map<string, ToolDefinition>();
+  let callerPi!: ExtensionAPI;
 
   const bearbotHarness: ExtensionFactory = (pi: ExtensionAPI) => {
     const api: BearbotApi = {
       apiVersion: 1,
       workspace: { dir: workspace },
-      trial: false,
+      trial: options.trial === true,
       onMessage: () => () => {},
       onAction: () => () => {},
       onTurnStart: (listener) => {
@@ -131,6 +145,20 @@ async function createWorkflowHarness(): Promise<TestHarness> {
     pi.events.on(BEARBOT_CONNECT_EVENT, (data: unknown) => {
       (data as BearbotConnectRequest).resolve(api);
     });
+    pi.registerTool({
+      name: "host_deferred_ping",
+      label: "延迟加载宿主工具",
+      description: "测试非工具上下文提交工作流时通过 prepareLoadout 捕获 deferred 工具",
+      exposure: "deferred",
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: "text", text: "pong" }], details: undefined };
+      },
+    });
+  };
+
+  const callerHarness: ExtensionFactory = (pi: ExtensionAPI) => {
+    callerPi = pi;
   };
 
   const captureTools = (factory: ExtensionFactory): ExtensionFactory => (pi: ExtensionAPI) => {
@@ -142,14 +170,17 @@ async function createWorkflowHarness(): Promise<TestHarness> {
     return factory(pi);
   };
 
+  const extensionFactories = [
+    { name: "bearbot-harness", factory: bearbotHarness },
+    { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
+    ...(options.withWorkflowExtension === false ? [] : [{ name: "bearbot-workflow", factory: captureTools(bearbotWorkflow) }]),
+    { name: "caller-harness", factory: callerHarness },
+  ];
+
   const loader = new DefaultResourceLoader({
     cwd: workspace,
     agentDir,
-    extensionFactories: [
-      { name: "bearbot-harness", factory: bearbotHarness },
-      { name: "bearbot-subagent", factory: captureTools(bearbotSubagent) },
-      { name: "bearbot-workflow", factory: captureTools(bearbotWorkflow) },
-    ],
+    extensionFactories,
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
@@ -193,15 +224,28 @@ async function createWorkflowHarness(): Promise<TestHarness> {
     return await def.execute("tc-1", params, undefined, undefined, fakeCtx);
   };
 
+  let shutdownEmitted = false;
+  let disposed = false;
+  const emitShutdown = async (): Promise<void> => {
+    if (shutdownEmitted) return;
+    shutdownEmitted = true;
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  };
   return {
     workspace,
     agentDir,
     prompts,
     diagnostics,
     tools: registeredTools,
+    callerPi,
     callTool,
+    submit: (request) => submitWorkflow(callerPi, request),
     triggerTurnStart,
+    emitShutdown,
     shutdown: async () => {
+      if (disposed) return;
+      disposed = true;
+      await emitShutdown();
       session.dispose();
     },
   };
@@ -737,6 +781,160 @@ describe("bearbot-workflow", () => {
       expect(result.followUp.resumable).toBe(true);
       expect(result.followUp.resumeCount).toBe(1);
       expect(result.followUp.summary).toBe("RESUMED_OK:2");
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("submitWorkflow offloads execution without waking main session, does not leak lastOrigin, and sees deferred parent tools via prepareLoadout", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      // 主会话此前活跃在某个聊天线程，但程序化提交未传 origin 时绝不串线继承它。
+      h.triggerTurnStart("telegram:-100888");
+      const handle = await h.submit({
+        name: "offload-review",
+        input: { target: "module-x" },
+        script: `
+          const res = await wf.phase("run", async (p) => {
+            const r = await p.spawn({
+              agent: "worker",
+              label: "offload-worker",
+              task: "[ECHO:" + wf.input.target + "]",
+              extraTools: ["host_deferred_ping"],
+            });
+            return { runId: r.runId, summary: r.summary.trim() };
+          });
+          return res;
+        `,
+      });
+
+      const done = await handle.done;
+      expect(done.workflowId).toBe(handle.workflowId);
+      expect(done.status).toBe("completed");
+      expect(done.resumable).toBe(false);
+      expect(done.subagentCount).toBe(1);
+      expect(done.result).toMatchObject({ summary: "DONE:module-x" });
+      expect(done.artifactPath).toBe(`workflow-out/${handle.workflowId}.md`);
+      expect(existsSync(join(h.workspace, done.artifactPath))).toBe(true);
+
+      const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), handle.workflowId)!;
+      expect(rec.status).toBe("completed");
+      expect(rec.origin).toBe("");
+      expect(h.prompts).toEqual([]);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("submitWorkflow preserves explicit origin, supports cancel via handle, and settles failures without main-session prompt", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      const slow = await h.submit({
+        name: "offload-cancel",
+        origin: "telegram:-100555",
+        script: `
+          return await wf.phase("wait", async (p) => {
+            await p.spawn({ agent: "worker", task: "[DELAY:8000] [ECHO:slow]" });
+            return { ok: true };
+          });
+        `,
+      });
+
+      await waitFor(() => {
+        const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), slow.workflowId);
+        return rec && rec.phases.length === 1;
+      }, "程序化工作流进入阶段");
+
+      const listRes = await h.callTool("workflow_list", {});
+      expect((listRes.content[0] as { text: string }).text).toContain(slow.workflowId);
+
+      slow.cancel("扩展主动取消");
+      const cancelled = await slow.done;
+      expect(cancelled.status).toBe("cancelled");
+      expect(cancelled.resumable).toBe(true);
+      expect(cancelled.error).toContain("扩展主动取消");
+
+      const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), slow.workflowId)!;
+      expect(rec.origin).toBe("telegram:-100555");
+
+      const failing = await h.submit({
+        name: "offload-fail",
+        script: `throw new Error("boom-from-offload");`,
+      });
+      const failed = await failing.done;
+      expect(failed.status).toBe("failed");
+      expect(failed.resumable).toBe(true);
+      expect(failed.error).toContain("boom-from-offload");
+      expect(h.prompts).toEqual([]);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("bearbot-workflow:submit enforces validation, apiVersion, concurrent maxWorkflows reservation, unloaded, trial, and shutdown checks", async () => {
+    // 1. bearbot-workflow 未加载时立即拒绝
+    const unloaded = await createWorkflowHarness({ withWorkflowExtension: false });
+    try {
+      await expect(
+        unloaded.submit({ name: "missing", script: "return 1;" }),
+      ).rejects.toThrow(/bearbot-workflow 未加载/);
+    } finally {
+      await unloaded.shutdown();
+    }
+
+    // 2. 试运行中拒绝提交
+    const trialHarness = await createWorkflowHarness({ trial: true });
+    try {
+      await expect(
+        trialHarness.submit({ name: "in-trial", script: "return 1;" }),
+      ).rejects.toThrow(/试运行中不能启动工作流/);
+    } finally {
+      await trialHarness.shutdown();
+    }
+
+    // 3. 校验错误、版本不匹配、并发配额防竞争与会话关闭收敛
+    const h = await createWorkflowHarness({ maxWorkflows: 2 });
+    try {
+      await expect(h.submit({ name: "   ", script: "return 1;" })).rejects.toThrow(/name 不能为空/);
+      await expect(h.submit({ name: "a".repeat(81), script: "return 1;" })).rejects.toThrow(/长度不能超过 80/);
+      await expect(h.submit({ name: "bad-syntax", script: "const x = ;" })).rejects.toThrow(/语法错误/);
+
+      // 不支持的 apiVersion 通过 accept 拒绝，不抛未捕获异常
+      let versionPromise: Promise<WorkflowSubmitHandle> | undefined;
+      h.callerPi.events.emit(BEARBOT_WORKFLOW_SUBMIT_EVENT, {
+        apiVersion: 2,
+        name: "bad-ver",
+        script: "return 1;",
+        accept: (p: Promise<WorkflowSubmitHandle>) => { versionPromise = p; },
+      });
+      expect(versionPromise).toBeDefined();
+      await expect(versionPromise!).rejects.toThrow(/不支持的 API 版本/);
+
+      // 并发提交 3 个耗时工作流，上限 2 时必须恰好 2 个成功、1 个因上限被拒
+      const slowScript = `await wf.sleep(5000); return { ok: true };`;
+      const settled = await Promise.allSettled([
+        h.submit({ name: "conc-1", script: slowScript }),
+        h.submit({ name: "conc-2", script: slowScript }),
+        h.submit({ name: "conc-3", script: slowScript }),
+      ]);
+      const fulfilled = settled.filter((r): r is PromiseFulfilledResult<WorkflowSubmitHandle> => r.status === "fulfilled");
+      const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      expect(fulfilled).toHaveLength(2);
+      expect(rejected).toHaveLength(1);
+      expect(String(rejected[0].reason)).toContain("已达上限 2");
+
+      // session_shutdown 会中止运行中的工作流并使 done 返回 cancelled，关闭后再提交直接拒绝
+      const donePromises = fulfilled.map((f) => f.value.done);
+      await h.emitShutdown();
+      const afterShutdown = await Promise.all(donePromises);
+      for (const item of afterShutdown) {
+        expect(item.status).toBe("cancelled");
+        expect(item.resumable).toBe(true);
+      }
+      await expect(h.submit({ name: "after-close", script: "return 1;" })).rejects.toThrow(/尚未就绪或会话已关闭/);
+      await h.shutdown();
+      await expect(h.submit({ name: "after-dispose", script: "return 1;" })).rejects.toThrow(/stale/);
+      expect(h.prompts).toEqual([]);
     } finally {
       await h.shutdown();
     }

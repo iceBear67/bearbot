@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { truncateTail, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { truncateTail } from "@earendil-works/pi-coding-agent";
 import type {
   ScopedSubagentController,
   SubagentBridgeCompletion,
   SubagentBridgeDefinition,
   SubagentBridgeHandle,
+  SubagentRuntimeContext,
 } from "../../shared/subagent-bridge.ts";
 import {
   DEFAULT_MEMORY_LIMIT,
@@ -225,10 +226,10 @@ export interface WorkflowRunInit {
   cwd: string;
   workspaceDir: string;
   storeDir: string;
-  ctx: ExtensionToolContext;
+  ctx: SubagentRuntimeContext;
   scopeFactory: (workflowId: string, seedRunIds?: readonly string[]) => ScopedSubagentController;
   reporter: WorkflowReporter;
-  onComplete: (completion: WorkflowCompletion) => void;
+  onComplete?: ((completion: WorkflowCompletion) => void) | null;
   onSettled?: ((workflowId: string) => void) | null;
   timeoutMs: number;
   maxSubagents: number;
@@ -255,10 +256,10 @@ export class WorkflowRun {
   private readonly cwd: string;
   private readonly workspaceDir: string;
   private readonly storeDir: string;
-  private readonly ctx: ExtensionToolContext;
+  private readonly ctx: SubagentRuntimeContext;
   private readonly scope: ScopedSubagentController;
   private readonly reporter: WorkflowReporter;
-  private readonly onComplete: (completion: WorkflowCompletion) => void;
+  private readonly onComplete: ((completion: WorkflowCompletion) => void) | null;
   private readonly onSettled: ((workflowId: string) => void) | null;
   private readonly sandboxOptions: WorkflowRunInit["sandboxOptions"];
   private readonly abortController = new AbortController();
@@ -283,6 +284,7 @@ export class WorkflowRun {
   private disposed = false;
   private result: unknown = undefined;
   private errorMessage: string | undefined = undefined;
+  private finalCompletion: WorkflowCompletion | null = null;
   private donePromise: Promise<WorkflowCompletion> | null = null;
 
   constructor(init: WorkflowRunInit) {
@@ -297,7 +299,7 @@ export class WorkflowRun {
     this.storeDir = init.storeDir;
     this.ctx = init.ctx;
     this.reporter = init.reporter;
-    this.onComplete = init.onComplete;
+    this.onComplete = init.onComplete ?? null;
     this.onSettled = init.onSettled ?? null;
     this.timeoutMs = init.timeoutMs;
     this.maxSubagents = init.maxSubagents;
@@ -1022,23 +1024,8 @@ export class WorkflowRun {
     finalStatus: Exclude<WorkflowStatus, "running">,
     info: { result?: unknown; error?: string; notify?: boolean },
   ): WorkflowCompletion {
-    if (this.completed) {
-      return {
-        workflowId: this.workflowId,
-        name: this.name,
-        origin: this.origin,
-        status: this.status === "running" ? finalStatus : this.status,
-        phases: this.phases,
-        subagentCount: this.subagentCount,
-        turns: this.turns,
-        toolCalls: this.toolCalls,
-        totalTokens: this.totalTokens,
-        resumeCount: this.resumeCount,
-        resumable: finalStatus !== "completed",
-        artifactPath: workflowArtifactRelativePath(this.workflowId),
-        ...(this.result === undefined ? {} : { result: this.result }),
-        ...(this.errorMessage === undefined ? {} : { error: this.errorMessage }),
-      };
+    if (this.completed && this.finalCompletion !== null) {
+      return this.finalCompletion;
     }
     this.completed = true;
     this.clearTimer();
@@ -1094,8 +1081,10 @@ export class WorkflowRun {
       ...(info.error === undefined ? {} : { error: info.error }),
     };
 
+    this.finalCompletion = completion;
+
     if (info.notify !== false && !this.disposed) {
-      this.onComplete(completion);
+      this.onComplete?.(completion);
     }
     return completion;
   }

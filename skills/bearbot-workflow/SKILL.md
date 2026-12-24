@@ -5,7 +5,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 
 # bearbot 多阶段工作流编排
 
-`bearbot-workflow` 是 bearbot 内置扩展，允许主会话通过 `workflow_run` 提交一段 JavaScript 编排脚本，在独立的 QuickJS WASM 沙箱中按阶段调度 `bearbot-subagent` 的后台子代理。
+`bearbot-workflow` 是 bearbot 内置扩展，允许主会话通过 `workflow_run` 提交一段 JavaScript 编排脚本，在独立的 QuickJS WASM 沙箱中按阶段调度 `bearbot-subagent` 的后台子代理；其他扩展也可以通过 `/opt/bearbot/sdk/index.ts` 的 `submitWorkflow(pi, request)`（底层事件 `bearbot-workflow:submit`）程序化提交工作流并直接等待结果句柄，从主会话回路卸载后台编排（用法见技能 `bearbot-extension-dev` 第 7 节）。
 
 ## 1. 适用场景与基本流程
 

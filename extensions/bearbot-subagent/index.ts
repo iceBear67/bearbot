@@ -18,6 +18,7 @@ import {
   type SubagentBridgeHandle,
   type SubagentConnectRequest,
   type SubagentRuntimeApi,
+  type SubagentRuntimeContext,
 } from "../shared/subagent-bridge.ts";
 import { runIdFromSubagentSessionId } from "../shared/subagent-session.ts";
 import { normalizeAttachedFiles } from "./src/attached-files.ts";
@@ -137,6 +138,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   }
   const slotWaiters: SlotWaiter[] = [];
   let lastOrigin: string | null = null;
+  let latestCallableTools: ExtensionToolContext["tools"] = [];
   const seenCompletions = new Set<string>();
   const pendingByOrigin = new Map<string, { items: SubagentCompletion[]; timer: NodeJS.Timeout | null }>();
   let lastDiagnosticAt = 0;
@@ -201,7 +203,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   };
 
   const agentDir = (): string => process.env.PI_CODING_AGENT_DIR ?? "";
-  const workspaceDirOf = (ctx: ExtensionToolContext): string => {
+  const workspaceDirOf = (ctx: SubagentRuntimeContext): string => {
     try {
       return bearbot.workspace.dir;
     } catch {
@@ -271,12 +273,13 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
 
   const resolveToolsFor = (
     def: SubagentDefinition,
-    ctx: ExtensionToolContext,
+    ctx: SubagentRuntimeContext,
     extraTools: readonly string[] = [],
   ): string[] => {
     const active = pi.getActiveTools();
-    // 同一进程内的父会话工具注册表：active 工具加 ctx.tools 可调用工具（含 deferred 的 mcp__* 工具）。
-    const available = [...new Set([...active, ...ctx.tools.map((t) => t.name)])];
+    const callableTools = ctx.tools ?? latestCallableTools;
+    // 同一进程内的父会话工具注册表：active 工具加可调用工具（含 deferred 的 mcp__* 工具）。
+    const available = [...new Set([...active, ...callableTools.map((t) => t.name)])];
     if (def.transport === "acp") {
       const { tools: acpTools, unresolved } = resolveAcpHostToolsDetailed(def, available, extraTools);
       if (unresolved.length > 0) {
@@ -330,7 +333,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   };
 
   const buildDeps = (
-    ctx: ExtensionToolContext,
+    ctx: SubagentRuntimeContext,
     cwd: string,
     classifier?: { api: ClassifierRuntimeApi; context: SubagentClassifierContext },
     resolvedModel?: ExtensionToolContext["model"],
@@ -341,7 +344,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       agentDir: agentDir(),
       workspaceDir: workspaceDirOf(ctx),
       sessionDir,
-      parentTools: ctx.tools,
+      parentTools: ctx.tools ?? latestCallableTools,
       parentToolInfos: pi.getAllTools(),
       model: resolvedModel ?? ctx.model,
       modelRegistry: ctx.modelRegistry,
@@ -550,6 +553,10 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    prepareLoadout(loadout) {
+      latestCallableTools = loadout.callable;
+      return undefined;
+    },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const task = params.task.trim();
       if (task === "") throw new Error("task 不能为空");
@@ -594,6 +601,10 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     promptSnippet: "查看可用子代理定义与可恢复运行（subagent_list）",
     parameters: Type.Object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    prepareLoadout(loadout) {
+      latestCallableTools = loadout.callable;
+      return undefined;
+    },
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const { agents, errors } = loadDefinitions(ctx.cwd, agentDir());
       const sessionDir = sessionDirOf(ctx.cwd);
@@ -1060,6 +1071,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
     running.clear();
     reservedSlots = 0;
+    latestCallableTools = [];
     for (const [origin, entry] of pendingByOrigin) {
       if (entry.timer) clearTimeout(entry.timer);
       pendingByOrigin.delete(origin);

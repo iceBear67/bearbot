@@ -146,6 +146,55 @@ export default function (pi: ExtensionAPI) {
 - 依赖其他扩展的扩展，在 `session_start` 中建立联系，这时所有扩展都已加载完毕。
 - `pi.events.on` 处理函数抛出的同步异常或被拒绝的 Promise 由 pi 捕获，作为 `extension_error`（`event` 为 `events:<事件名>`）上报并进入诊断；处理函数需要可读错误说明时自行捕获并用 `diagnostic()` 补充信息。
 
+### 程序化提交后台工作流（`bearbot-workflow:submit`）
+
+需要把耗时多阶段任务从主会话回路卸载出去时（例如中间件拦截命令后直接后台编排、按钮回调或定时巡检），可从 `/opt/bearbot/sdk/index.ts` 导入 `submitWorkflow(pi, request)`（底层经 `pi.events` 发送 `bearbot-workflow:submit` 事件）：
+
+- `request` 支持 `name`（1–80 字符）、`script`（QuickJS 异步函数体，语法与 `wf`/`p` 接口见技能 `bearbot-workflow`）以及可选的 `input`、`model`、`origin`、`timeoutMs`、`maxSubagents`、`maxConcurrency`。
+- 返回 `Promise<{ workflowId, done, cancel(reason?) }>`：`submitWorkflow` 在试运行、`session_start` 前、`session_shutdown` 后、参数或脚本语法有误或超出并发上限时拒绝；启动成功后 `handle.done` 在进入终态（`completed` / `failed` / `timed_out` / `cancelled`）时返回 `WorkflowSubmitResult`（含 `status`、`result`、`error`、`artifactPath`、`resumable` 与统计信息）。
+- 程序化提交的工作流共享全局并发配额、落盘检查点、生成工作区报告并在 Web UI「工作流」页展示，但**不会**继承主会话的 `lastOrigin`，也**不会**自动调用 `bearbot.prompt()` 唤醒主会话；由调用方等待 `handle.done` 后自行决定通过 `bearbot.post()` 回复或按需调用 `bearbot.prompt()`。
+
+```ts
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { submitWorkflow, useBearbot } from "/opt/bearbot/sdk/index.ts";
+
+export default function (pi: ExtensionAPI) {
+  const bearbot = useBearbot(pi, { name: "offload-cmd" });
+
+  bearbot.use(async (msg, next, ctl) => {
+    if (msg.kind !== "command" || msg.command?.name !== "/audit") return next(msg);
+    await ctl.reply(msg, "已受理审计请求，正在后台执行工作流。");
+    ctl.drop(msg, "已由 offload-cmd 卸载到后台工作流");
+
+    submitWorkflow(pi, {
+      name: "offload-cmd:audit",
+      origin: msg.thread,
+      input: { args: msg.command.args.trim() },
+      script: `
+        return await wf.phase("audit", async (p) => {
+          const r = await p.spawn({ agent: "researcher", task: "执行审计：" + wf.input.args });
+          return { summary: wf.truncate(r.summary, 2000) };
+        });
+      `,
+    })
+      .then((handle) => handle.done)
+      .then((done) => {
+        const markdown = done.status === "completed"
+          ? `审计完成（${done.workflowId}），完整报告：${done.artifactPath}`
+          : `审计未完成（${done.status}）：${done.error ?? "未知错误"}`;
+        return bearbot.post(msg.thread, { markdown });
+      })
+      .catch((error: unknown) => {
+        bearbot.diagnostic({
+          level: "error",
+          message: "offload-cmd 后台工作流失败",
+          detail: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        });
+      });
+  }, { order: 20 });
+}
+```
+
 ## 8. 会让 agent 进程无法启动或退出的写法
 
 ### 启动失败

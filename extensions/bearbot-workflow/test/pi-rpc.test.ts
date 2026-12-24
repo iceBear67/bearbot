@@ -122,4 +122,52 @@ describe("bearbot-workflow in the real pi (trial mode)", () => {
     expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
     expect(proc.stderr).not.toContain("bearbot-workflow");
   });
+
+  test("workspace extension can invoke submitWorkflow via bearbot-workflow:submit in real pi without extension_error", async () => {
+    const sdkPath = join(REPO, "sdk", "index.ts");
+    const submitProbe = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { submitWorkflow } from ${JSON.stringify(sdkPath)};
+
+export default function (pi: ExtensionAPI) {
+  pi.registerCommand("submitprobe", {
+    description: "probe bearbot-workflow:submit from a workspace extension",
+    handler: async (_args, ctx) => {
+      try {
+        await submitWorkflow(pi, { name: "rpc-probe", script: "return 1;" });
+        ctx.ui.notify(JSON.stringify({ ok: true }), "info");
+      } catch (error) {
+        ctx.ui.notify(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }), "info");
+      }
+    },
+  });
+}
+`;
+    const layout = piLayout("bb-workflow-submit-rpc-", { "submit-probe.ts": submitProbe });
+    const env = agentEnv(layout.root, layout.workspace, { BEARBOT_TRIAL: "1" });
+    const proc = new RpcProcess(
+      [
+        "--no-session",
+        "--tools",
+        "+grep,+find,+ls",
+        "-e",
+        IM_EXTENSION_DIR,
+        "-e",
+        SUBAGENT_EXTENSION_DIR,
+        "-e",
+        WORKFLOW_EXTENSION_DIR,
+      ],
+      { cwd: layout.workspace, env },
+    );
+    running.push(proc);
+    const state = await proc.request("boot", { type: "get_state" });
+    expect(state.success).toBe(true);
+    const before = proc.notifications().length;
+    const response = await proc.request("probe", { type: "prompt", message: "/submitprobe" });
+    expect(response.success).toBe(true);
+    const message = await proc.waitFor(() => proc.notifications()[before], "submitprobe 结果");
+    const result = JSON.parse(message) as { ok: boolean; error?: string };
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("试运行中不能启动工作流");
+    expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
+  });
 });

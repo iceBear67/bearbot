@@ -1665,7 +1665,8 @@ gateway 通知 message
 
 - **沙箱执行（`src/sandbox.ts`）**：基于生产依赖 `quickjs-wasi`（3.6.2，预编译共享单个 `WebAssembly.Module`），在独立 WASM 线性内存中执行模型提交的 JavaScript 异步函数体（上限 64 KiB），启动前先同步调用 `vm.compile` 做语法预检查。沙箱内禁用 `eval()` 与 `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction` 构造函数动态求值、无隐式文件/网络/进程访问，内存默认上限 32 MiB、调用帧上限 256 KiB，通过 `interruptHandler` 对每次同步微任务切片施加 2000ms 执行时限以拦截死循环；等待子代理期间挂起在 QuickJS Promise 上不占用 CPU 与宿主事件循环。
 - **阶段与动态派生接口（`src/engine.ts`）**：注入全局只读对象 `wf`（`id`、`name`、`input`、`model`、`agents()`、`phase(name, [options], fn)`、`parseJson(text)`、`truncate(text, maxChars)`、`readArtifact(path, options?)`、`sleep(ms)`、`log(msg, data?)`）及轻量 `console`。禁止阶段嵌套，所有子代理派发均在阶段回调内通过 `p.spawn(spec)`、`p.start(spec)`、`p.spawnAll(specs, { concurrency?, failFast? })`、`p.resume(runId, options?)` 完成，脚本可依据前序阶段产出动态决定新派发或恢复的子代理列表。`workflow_run` 与 `workflow_resume` 支持可选 `model` 参数作为本工作流内 `pi` 子代理的默认模型（启动或恢复前同步调用 `SubagentRuntimeApi.resolveModel` 校验并规范化为 `<provider>/<modelId>`，`workflow_resume` 省略时沿用原记录默认模型，脚本可通过 `wf.model` 读取）；`p.spawn` / `p.start` / `p.spawnAll` 的单项 `spec` 与 `p.resume` 的 `options` 均支持可选 `model` 覆盖单次子代理模型，优先级为 `单次调用 model > 工作流默认 model > 子代理定义 model > 主会话当前模型`。ACP 子代理自动忽略工作流默认 `model`，单次显式传入 `model` 时报错。`wf.readArtifact` 仅允许读取本工作流已产生子代理的 `subagent-out/<runId>.md` 产物文件；注入沙箱的子代理 `summary` 超过 64 KiB 时截断并标注 `summaryTruncated: true`，返回对象与任务句柄同步包含实际使用的 `model`。
-- **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`，工作流编排属于高特权行为（`workflow_run`/`workflow_cancel`/`workflow_resume` 不在 classifier 内置放行名单中），其作用域内派发与恢复的子代理统一以 `admin` 权限运行，写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配）。
+- **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`，工作流编排属于高特权行为（`workflow_run`/`workflow_cancel`/`workflow_resume` 不在 classifier 内置放行名单中），其作用域内派发与恢复的子代理统一以 `admin` 权限运行，写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配，在异步语法校验前通过 `pendingSubmits` 同步预占名额防止并发突破）。`bearbot-subagent` 在 `subagent` 与 `subagent_list` 工具上通过 `prepareLoadout` 缓存父会话当前可调用工具集合，使非工具上下文提交的工作流也能正常解析并继承父会话扩展与 MCP 工具。
+- **程序化提交（`bearbot-workflow:submit`）**：工厂函数在 `pi.events` 上监听 `bearbot-workflow:submit`（常量 `BEARBOT_WORKFLOW_SUBMIT_EVENT`、类型与无状态辅助函数 `submitWorkflow(pi, request)` 导出在 `/opt/bearbot/sdk/index.ts`），供中间件、订阅者、按钮回调与定时任务把多阶段编排从主会话回路卸载到后台执行。监听函数校验 `apiVersion === 1` 后同步调用载荷中的 `accept(promise)` 交回异步提交结果，调用方在 `emit` 返回后即可立即区分未加载与异步校验失败，且不会产生 `extension_error`。程序化提交复用 `session_start` 捕获的 `ExtensionContext`（`session_start` 之前、`session_shutdown` 之后与试运行中均拒绝），与 `workflow_run` 共享 `running` 表与 `maxWorkflows` 配额，返回 `{ workflowId, done, cancel(reason?) }` 句柄；`origin` 仅使用请求显式传入值（省略为空字符串，绝不继承主会话的 `lastOrigin`），终态照常持久化记录、写入工作区产物并上报 Web UI，但**不**自动调用 `bearbot.prompt()` 唤醒主会话，由调用方等待 `handle.done` 后自行通过 `bearbot.post()` 或 `bearbot.prompt()` 处理。
 - **持久化、检查点恢复与产物（`src/store.ts`）**：运行状态原子写入 `<agentDir>/workflow-runs/<workflowId>.json`（0600）；终态将完整阶段报告写入 `<workspace>/workflow-out/<workflowId>.md`（0644，上限 512 KiB），完成、失败或超时时通过 `bearbot.prompt({ role: "member", origin, text })` 唤醒主会话（手动取消与 `session_shutdown` 不发通知）。`workflow_resume` 支持按已完成阶段检查点跳过执行并复用产出、传入修正后的 `script` 或通过 `fromPhase` 指定从某阶段重跑；`session_start` 将崩溃遗留的 `running` 工作流收敛为可恢复的 `cancelled`。
 - **事件上报与 Web UI**：通过 `POST /v1/workflows/event`（`agent.sock`）上报至 daemon `internal/workflow.Store`（保留最近 50 次运行、最多 500 条带递增 `seq` 事件），经 UI Hub 广播 `workflows` 与 `workflow:<id>` 主题，供 `/ctl/v1/workflows`、`/ctl/v1/workflows/{id}` 与 Web UI 「工作流」只读页面展示并与「子代理」页面双向跳转。
 
@@ -1845,7 +1846,45 @@ export interface BearbotConnectRequest {
 
 export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
+export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
+
+export interface WorkflowSubmitRequest {
+  name: string;
+  script: string;
+  input?: unknown;
+  model?: string;
+  origin?: string;
+  timeoutMs?: number;
+  maxSubagents?: number;
+  maxConcurrency?: number;
+}
+
+export interface WorkflowSubmitResult {
+  workflowId: string;
+  status: "completed" | "failed" | "timed_out" | "cancelled";
+  result?: unknown;
+  error?: string;
+  artifactPath: string;
+  resumable: boolean;
+  subagentCount: number;
+  turns: number;
+  toolCalls: number;
+  totalTokens: number;
+}
+
+export interface WorkflowSubmitHandle {
+  readonly workflowId: string;
+  readonly done: Promise<WorkflowSubmitResult>;
+  cancel(reason?: string): void;
+}
+
+export interface WorkflowSubmitEvent extends WorkflowSubmitRequest {
+  apiVersion: 1;
+  accept(result: Promise<WorkflowSubmitHandle>): void;
+}
+
 export function useBearbot(pi: ExtensionAPI, options: { name: string }): BearbotApi;
+export function submitWorkflow(pi: ExtensionAPI, request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
 ```
 
 各方法的行为：

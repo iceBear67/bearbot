@@ -53,8 +53,8 @@ func TestSkillExamplesTypecheck(t *testing.T) {
 	if !slices.Equal(croner, []string{"bearbot-middleware"}) {
 		t.Fatalf("croner examples in %v, want only bearbot-middleware", croner)
 	}
-	if written != 9 {
-		t.Fatalf("%d examples written, want 9", written)
+	if written != 10 {
+		t.Fatalf("%d examples written, want 10", written)
 	}
 	tc, err := f.checker.Typecheck(context.Background(), t.TempDir())
 	if err != nil {

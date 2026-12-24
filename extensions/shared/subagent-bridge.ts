@@ -1,4 +1,13 @@
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+
+export interface SubagentRuntimeContext {
+  readonly cwd: string;
+  readonly sessionManager: ExtensionContext["sessionManager"];
+  readonly model: ExtensionContext["model"];
+  readonly modelRegistry: ExtensionContext["modelRegistry"];
+  readonly thinkingLevel?: ExtensionContext["thinkingLevel"];
+  readonly tools?: ExtensionToolContext["tools"];
+}
 
 /** 进程内子代理运行时服务发现事件名（供内置扩展跨 jiti 实例共享 bearbot-subagent）。 */
 export const SUBAGENT_CONNECT_EVENT = "bearbot-subagent:connect";
@@ -54,7 +63,7 @@ export interface SubagentBridgeSpawnRequest {
   agent: string;
   task: string;
   phase: string;
-  ctx: ExtensionToolContext;
+  ctx: SubagentRuntimeContext;
   /** 本次派发显式指定的模型（高于工作流默认模型与定义模型；ACP 后端显式传入会报错）。 */
   model?: string;
   /** 工作流级默认模型（高于定义模型与主会话模型；ACP 后端忽略）。 */
@@ -68,7 +77,7 @@ export interface SubagentBridgeSpawnRequest {
 export interface SubagentBridgeResumeRequest {
   runId: string;
   phase: string;
-  ctx: ExtensionToolContext;
+  ctx: SubagentRuntimeContext;
   instruction?: string;
   /** 本次恢复显式指定的模型（高于工作流默认模型与定义模型；ACP 后端显式传入会报错）。 */
   model?: string;

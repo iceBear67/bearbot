@@ -149,6 +149,62 @@ export interface BearbotConnectRequest {
 
 export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
+export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
+
+export interface WorkflowSubmitRequest {
+  name: string;
+  script: string;
+  input?: unknown;
+  model?: string;
+  origin?: string;
+  timeoutMs?: number;
+  maxSubagents?: number;
+  maxConcurrency?: number;
+}
+
+export interface WorkflowSubmitResult {
+  workflowId: string;
+  status: "completed" | "failed" | "timed_out" | "cancelled";
+  result?: unknown;
+  error?: string;
+  artifactPath: string;
+  resumable: boolean;
+  subagentCount: number;
+  turns: number;
+  toolCalls: number;
+  totalTokens: number;
+}
+
+export interface WorkflowSubmitHandle {
+  readonly workflowId: string;
+  readonly done: Promise<WorkflowSubmitResult>;
+  cancel(reason?: string): void;
+}
+
+export interface WorkflowSubmitEvent extends WorkflowSubmitRequest {
+  apiVersion: 1;
+  accept(result: Promise<WorkflowSubmitHandle>): void;
+}
+
+export async function submitWorkflow(
+  pi: ExtensionAPI,
+  request: WorkflowSubmitRequest,
+): Promise<WorkflowSubmitHandle> {
+  let accepted: Promise<WorkflowSubmitHandle> | undefined;
+  const event: WorkflowSubmitEvent = {
+    apiVersion: 1,
+    ...request,
+    accept: (result: Promise<WorkflowSubmitHandle>) => {
+      if (accepted === undefined) accepted = result;
+    },
+  };
+  pi.events.emit(BEARBOT_WORKFLOW_SUBMIT_EVENT, event);
+  if (accepted === undefined) {
+    throw new Error("bearbot-workflow 未加载");
+  }
+  return await accepted;
+}
+
 const NOT_LOADED = "bearbot-im 未加载";
 const NOT_CONNECTED = "bearbot-im 尚未连接：除注册类方法外，bearbot API 要在 session_start 之后使用";
 
