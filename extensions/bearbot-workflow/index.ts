@@ -124,7 +124,7 @@ const WORKFLOW_SCRIPT_DOC = [
   "  p.spawn({ agent, task, label?, model?, timeoutMs?, extraTools?, allowFailure? }) 等待单个子代理返回 { ok, runId, agent, label, model, status, summary, summaryTruncated, error, artifactPath, resumable, turns, toolCalls, totalTokens, resumeCount }；",
   "  p.start(spec) 非阻塞启动并返回句柄 { runId, agent, label, model, wait(), steer(msg), stop(reason?) }；",
   "  p.spawnAll(specs, { concurrency?, failFast? }) 按并发度批量派发并等待；",
-  "  p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? }) 恢复本工作流先前未完成的子代理；",
+  "  p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? }) 恢复本工作流先前的子代理（已完成运行需传非空 instruction 基于原上下文继续）；",
   "  p.log(msg, data?)。",
   "模型优先级（pi 后端）：单次 spec/resume 的 model > workflow_run 的默认 model > 子代理定义 model > 主会话当前模型；ACP 子代理忽略工作流默认 model，单次显式传 model 会报错。",
   "工作流结束后将完整报告写入 <workspace>/workflow-out/<workflowId>.md 并通过完成通知唤醒主会话。",

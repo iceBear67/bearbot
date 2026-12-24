@@ -97,11 +97,11 @@ describe("run records and resume lookup", () => {
     expect(findRunRecord(sessionDir, runId, root)).toBeNull();
   });
 
-  test("only failed, timed_out and stopped runs are resumable", () => {
+  test("completed, failed, timed_out and stopped runs are resumable while running is not", () => {
+    expect(isResumableStatus("completed")).toBe(true);
     expect(isResumableStatus("failed")).toBe(true);
     expect(isResumableStatus("timed_out")).toBe(true);
     expect(isResumableStatus("stopped")).toBe(true);
-    expect(isResumableStatus("completed")).toBe(false);
     expect(isResumableStatus("running")).toBe(false);
   });
 
@@ -160,5 +160,31 @@ describe("resume continuation prompt", () => {
     expect(prompt).toContain('fallback="fresh-session"');
     expect(prompt).toContain("上次恢复失败原因：unknown session");
     expect(prompt).toContain("补充要求：继续修复");
+  });
+
+  test("generates follow-up continuation prompts when resuming a completed run", () => {
+    const prompt = buildResumePrompt(
+      { runId: "sa-done", agent: "worker", task: "完成初版实现", status: "completed", attachedFiles: ["src/main.ts"] },
+      "补充边界情况的单元测试",
+    );
+    expect(prompt).toContain('<subagent-resume run-id="sa-done" agent="worker">');
+    expect(prompt).toContain("原任务：完成初版实现");
+    expect(prompt).toContain("上一次任务已经完成");
+    expect(prompt).toContain("后续要求：补充边界情况的单元测试");
+    expect(prompt).toContain("<attached-files>");
+    expect(prompt).toContain("- src/main.ts");
+    expect(prompt).not.toContain("上一次中断运行");
+    expect(prompt).not.toContain("<subagent-task");
+
+    const acpFresh = buildAcpFreshResumePrompt(
+      { runId: "sa-done-acp", agent: "remote", task: "实现接口", status: "completed", artifactPath: "subagent-out/sa-done-acp.md" },
+      "追加鉴权检查",
+      "session expired",
+    );
+    expect(acpFresh).toContain('fallback="fresh-session"');
+    expect(acpFresh).toContain("上一次任务已经完成");
+    expect(acpFresh).toContain("上次运行产物：subagent-out/sa-done-acp.md");
+    expect(acpFresh).toContain("上次恢复失败原因：session expired");
+    expect(acpFresh).toContain("后续要求：追加鉴权检查");
   });
 });

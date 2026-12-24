@@ -687,4 +687,58 @@ describe("bearbot-workflow", () => {
       await h.shutdown();
     }
   });
+
+  test("allows phase.resume to continue a completed subagent with instruction and rejects empty instruction", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100445");
+      const startRes = await h.callTool("workflow_run", {
+        name: "resume-completed-subagent",
+        script: `
+          const first = await wf.phase("draft", async (p) => {
+            const r = await p.spawn({ agent: "worker", task: "[ECHO:initial-draft]" });
+            return { runId: r.runId, resumable: r.resumable, summary: r.summary.trim() };
+          });
+
+          const followUp = await wf.phase("polish", async (p) => {
+            let missingErr = "";
+            try {
+              await p.resume(first.runId);
+            } catch (err) {
+              missingErr = String(err);
+            }
+            const resumed = await p.resume(first.runId, { instruction: "补充细节并收尾" });
+            return {
+              missingErr,
+              runId: resumed.runId,
+              ok: resumed.ok,
+              resumable: resumed.resumable,
+              resumeCount: resumed.resumeCount,
+              summary: resumed.summary.trim(),
+            };
+          });
+
+          return { first, followUp };
+        `,
+      });
+      const { workflowId } = startRes.details as { workflowId: string };
+      const donePrompt = await waitFor(() => h.prompts[0], "已完成子代理继续执行工作流通知");
+      expect(donePrompt.text).toContain("已完成");
+      const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(rec.status).toBe("completed");
+      const result = rec.result as {
+        first: { runId: string; resumable: boolean; summary: string };
+        followUp: { missingErr: string; runId: string; ok: boolean; resumable: boolean; resumeCount: number; summary: string };
+      };
+      expect(result.first.resumable).toBe(true);
+      expect(result.followUp.missingErr).toContain("instruction");
+      expect(result.followUp.runId).toBe(result.first.runId);
+      expect(result.followUp.ok).toBe(true);
+      expect(result.followUp.resumable).toBe(true);
+      expect(result.followUp.resumeCount).toBe(1);
+      expect(result.followUp.summary).toBe("RESUMED_OK:2");
+    } finally {
+      await h.shutdown();
+    }
+  });
 });

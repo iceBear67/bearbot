@@ -19,7 +19,7 @@ import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "
 import { formatAttachedFilesBlock, normalizeAttachedFiles } from "./attached-files.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import { piSubagentBackend } from "./pi-backend.ts";
-import { statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
+import { isResumableStatus, statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
 import type { SubagentEvent, SubagentReporter } from "./report.ts";
 
 export {
@@ -550,7 +550,7 @@ export class SubagentRun {
     const summaryPreview = info.summary === undefined
       ? undefined
       : truncateTail(info.summary, { maxBytes: RESULT_NOTIFY_MAX_BYTES }).content;
-    const resumable = status === "failed" || status === "timed_out" || status === "stopped";
+    const resumable = isResumableStatus(status);
     this.reporter.publish(this.event(status, {
       agent: this.def.name,
       task: this.task,
@@ -608,7 +608,11 @@ export function formatCompletionPrompt(completions: SubagentCompletion[]): strin
     }
     if (c.artifactPath !== "") lines.push(`产物：${c.artifactPath}`);
     if (c.resumable) {
-      lines.push(`可恢复：如需继续，可调用 subagent_resume（runId：${c.runId}）；会保留上下文、工作目录与已完成改动，不重复已完成步骤。`);
+      if (c.status === "completed") {
+        lines.push(`可继续：如需基于此子代理的上下文继续追问或推进后续工作，可调用 subagent_resume（runId：${c.runId}，并传入 instruction）。`);
+      } else {
+        lines.push(`可恢复：如需继续，可调用 subagent_resume（runId：${c.runId}）；会保留上下文、工作目录与已完成改动，不重复已完成步骤。`);
+      }
     }
     return lines.join("\n");
   });

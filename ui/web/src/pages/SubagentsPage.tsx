@@ -81,7 +81,7 @@ function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
     next.status = event.kind;
     next.endedAt = event.ts || Date.now();
     next.currentTool = undefined;
-    next.resumable = event.resumable ?? event.kind !== "completed";
+    next.resumable = event.resumable ?? true;
     if (event.summary !== undefined) next.summary = event.summary;
     if (event.error !== undefined) next.error = event.error;
   }
@@ -185,7 +185,11 @@ const statusLabel: Record<string, string> = {
 };
 
 const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
-  run.resumable === true || run.status === "failed" || run.status === "timed_out" || run.status === "stopped";
+  run.resumable === true
+  || run.status === "completed"
+  || run.status === "failed"
+  || run.status === "timed_out"
+  || run.status === "stopped";
 
 function computeAfterSeq(run: SubagentRun | null, id: string): number | null {
   if (!run || run.id !== id || run.events.length === 0) return null;
@@ -491,8 +495,14 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                         </span>
                       )}
                       {resumableStatus(run) && run.status !== "running" && (
-                        <span className="rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container">
-                          可恢复
+                        <span
+                          className={
+                            run.status === "completed"
+                              ? "rounded-full bg-md-secondary-container px-2 py-0.5 text-md-on-secondary-container"
+                              : "rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container"
+                          }
+                        >
+                          {run.status === "completed" ? "可继续" : "可恢复"}
                         </span>
                       )}
                       {(run.resumeCount ?? 0) > 0 && <span>恢复 {run.resumeCount} 次</span>}
@@ -592,9 +602,25 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
                   </div>
                 )}
                 {resumableStatus(detail) && detail.status !== "running" && (
-                  <div className="rounded-2xl bg-md-warning-container px-4 py-3 text-xs text-md-on-warning-container">
-                    可恢复：会话与上下文已保留，在主会话调用 <span className="font-mono font-semibold">subagent_resume</span>
-                    （runId：<span className="font-mono font-semibold">{detail.id}</span>）即可继续，不会重复已完成的步骤。
+                  <div
+                    className={
+                      detail.status === "completed"
+                        ? "rounded-2xl bg-md-secondary-container px-4 py-3 text-xs text-md-on-secondary-container"
+                        : "rounded-2xl bg-md-warning-container px-4 py-3 text-xs text-md-on-warning-container"
+                    }
+                  >
+                    {detail.status === "completed" ? (
+                      <>
+                        可继续：会话与上下文已保留，在主会话调用 <span className="font-mono font-semibold">subagent_resume</span>
+                        （runId：<span className="font-mono font-semibold">{detail.id}</span>，并传入{" "}
+                        <span className="font-mono font-semibold">instruction</span>）即可继承上下文继续执行。
+                      </>
+                    ) : (
+                      <>
+                        可恢复：会话与上下文已保留，在主会话调用 <span className="font-mono font-semibold">subagent_resume</span>
+                        （runId：<span className="font-mono font-semibold">{detail.id}</span>）即可继续，不会重复已完成的步骤。
+                      </>
+                    )}
                   </div>
                 )}
               </div>

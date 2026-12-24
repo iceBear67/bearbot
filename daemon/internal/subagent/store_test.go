@@ -102,6 +102,19 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 	if !ok || summary.Status != "stopped" || !summary.Resumable || summary.Turns != 3 || summary.ToolCalls != 2 || summary.TotalTokens != 30 {
 		t.Fatalf("stopped summary = %+v ok=%v", summary, ok)
 	}
+	// 已完成的运行同样标记为可恢复，并支持继续恢复后再完成。
+	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "completed", Summary: "阶段一完成", TS: 450, Turns: 4, ToolCalls: 2, TotalTokens: 40})
+	if !ok || summary.Status != "completed" || !summary.Resumable || summary.Result != "阶段一完成" {
+		t.Fatalf("completed summary = %+v ok=%v", summary, ok)
+	}
+	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 2, TS: 460, Turns: 4, ToolCalls: 2, TotalTokens: 40})
+	if !ok || summary.Status != "running" || summary.Resumable || summary.Result != "" || summary.EndedAt != 0 || summary.ResumeCount != 2 {
+		t.Fatalf("resumed from completed summary = %+v ok=%v", summary, ok)
+	}
+	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "completed", Summary: "阶段二完成", TS: 480, Turns: 5, ToolCalls: 3, TotalTokens: 55})
+	if !ok || summary.Status != "completed" || !summary.Resumable || summary.Result != "阶段二完成" || summary.ResumeCount != 2 {
+		t.Fatalf("second completed summary = %+v ok=%v", summary, ok)
+	}
 	// 恢复事件也能在 daemon 重启后为新仓库创建运行记录。
 	fresh := NewStore()
 	summary, _, ok = fresh.Apply(Event{RunID: "sa-r2", Kind: "resumed", Agent: "worker", Task: "继续", Origin: "telegram:1", ResumeCount: 1, TS: 500})

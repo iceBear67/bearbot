@@ -442,8 +442,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (running.has(record.runId)) {
       throw new Error(`子代理 ${record.runId} 正在运行中，不需要恢复`);
     }
-    if (record.status === "completed") {
-      throw new Error(`子代理 ${record.runId} 已完成，无需恢复；如需新任务请重新派发`);
+    if (record.status === "completed" && (!options.instruction || options.instruction.trim() === "")) {
+      throw new Error(`子代理 ${record.runId} 已完成，继续执行必须提供非空 instruction 说明后续要求`);
     }
     if (record.status === "running") {
       // 本进程 running 表里没有它（多进程共享 agentDir 或 session_start 尚未收敛）：按会话重启中断收敛为 stopped。
@@ -531,7 +531,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     promptGuidelines: [
       "subagent 调用会立即返回 runId，后台完成后主会话会收到结果通知；不要等待或轮询它。",
       "子代理不能再派发子代理；需要多阶段子任务编排时在主会话使用 workflow_run 或直接调用 subagent。",
-      "子代理失败、超时或停止后会保留会话与产物；需要继续时用 subagent_resume 传 runId，会基于已有上下文继续而不重复已完成步骤。",
+      "子代理完成、失败、超时或停止后都会保留会话与产物；需要基于已有上下文继续推进后续任务，或在中断后接着执行时，用 subagent_resume 传 runId（已完成运行需传非空 instruction 说明后续要求）。",
       "默认超时 5 小时（18000000ms）；默认不合适时可用 timeoutMs 覆盖，或在该子代理的定义里配置 timeoutMs。",
       "主代理有需要强调的文件时传 attachedFiles（字符串数组）；pi 后端写入任务提示，ACP 后端按逗号 join 到环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES（不进提示词，由 ACP agent 自行处理）。",
       "需要临时增加工具时传 extraTools（在定义允许的工具基础上追加；ACP 后端同样支持，但不会暴露宿主内建读写/shell 工具）；递归派发、恢复/停止与 codemode/tool_search 等编排工具即使传入也不会开放。",
@@ -625,16 +625,16 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_resume",
     label: "恢复子代理",
-    description: "基于保留的子代理会话与运行记录恢复失败、超时或停止的子代理，立即返回并在后台继续执行。保留原上下文、工作目录与已完成改动，不重复已完成步骤；子代理不能恢复其他子代理。pi 后端打开保留的会话文件；ACP 后端重新启动外部 ACP agent，优先使用 session/resume，其次 session/load，agent 不支持或原会话未建立时新建 ACP 会话并在继续提示里重述任务与补充指令（远程上下文丢失但工作区改动保留）。可用 runId、sessionId（subagent-<runId>）或保留的会话 .jsonl 文件路径定位；可使用 subagent_list 查看可恢复的 runId。",
-    promptSnippet: "恢复失败/超时/停止的后台子代理（subagent_resume）",
+    description: "基于保留的子代理会话与运行记录恢复已完成、失败、超时或停止的子代理，立即返回并在后台基于原上下文继续执行。保留原上下文、工作目录与已完成改动，不重复已完成步骤；恢复已完成（completed）的子代理时必须传入非空 instruction 说明后续要求，恢复失败、超时或停止的子代理时 instruction 可选；子代理不能恢复其他子代理。pi 后端打开保留的会话文件；ACP 后端重新启动外部 ACP agent，优先使用 session/resume，其次 session/load，agent 不支持或原会话未建立时新建 ACP 会话并在继续提示里重述原任务与后续/补充要求（远程上下文丢失但工作区改动保留）。可用 runId、sessionId（subagent-<runId>）或保留的会话 .jsonl 文件路径定位；可使用 subagent_list 查看可恢复的 runId。",
+    promptSnippet: "恢复或基于原上下文继续已有后台子代理（subagent_resume）",
     promptGuidelines: [
       "subagent_resume 立即返回，后台恢复后完成后会发通知；不要轮询等待。",
-      "恢复会沿用原 runId 与会话历史，模型根据已有上下文继续，不会重新发送 <subagent-task> 任务块（继续提示里会重述原任务）。",
+      "恢复会沿用原 runId 与会话历史，模型根据已有上下文继续，不会重新发送 <subagent-task> 任务块（继续提示里会重述原任务）；恢复已完成的子代理时必须提供 instruction 说明后续要求。",
       "pi 后端恢复按 参数 model > 定义 model > 当前主会话模型 解析模型，并沿用该定义的工具配置；原工作目录、会话文件与工作区改动都会保留。",
     ],
     parameters: Type.Object({
       runId: Type.String({ minLength: 1, description: "要恢复的 runId（sa-…）、sessionId（subagent-sa-…）或保留的 subagent-*.jsonl 会话路径" }),
-      instruction: Type.Optional(Type.String({ description: "可选补充指令；省略时让子代理从上次停下的位置继续" })),
+      instruction: Type.Optional(Type.String({ description: "后续或补充指令；恢复已完成（completed）的子代理时必填，说明基于原上下文要继续完成的工作；恢复失败/超时/停止的子代理时省略则从上次停下的位置继续" })),
       model: Type.Optional(Type.String({ minLength: 1, description: "可选：指定本次恢复使用的 pi 后端模型（<provider>/<modelId> 或唯一 <modelId>）；ACP 后端不支持" })),
       timeoutMs: Type.Optional(Type.Number({ description: "可选本次恢复的超时（毫秒，正整数）；默认沿用定义/全局配置（5 小时）" })),
     }),
@@ -910,8 +910,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         if (running.has(record.runId)) {
           throw new Error(`子代理 ${record.runId} 正在运行中，不需要恢复`);
         }
-        if (record.status === "completed") {
-          throw new Error(`子代理 ${record.runId} 已完成，无需恢复`);
+        if (record.status === "completed" && (!req.instruction || req.instruction.trim() === "")) {
+          throw new Error(`子代理 ${record.runId} 已完成，继续执行必须提供非空 instruction 说明后续要求`);
         }
         if (record.status === "running") {
           record = staleStoppedRecord(record);

@@ -75,7 +75,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `await p.spawn(spec)` | 派发单个子代理并等待结束，返回 `SubagentResult` |
 | `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
 | `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
-| `await p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? })` | 恢复本工作流先前未完成（`failed`、`timed_out`、`stopped`）的子代理并等待结束，不能操作其他工作流或独立派发的子代理 |
+| `await p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? })` | 恢复本工作流先前的子代理（支持 `completed`、`failed`、`timed_out`、`stopped`；`completed` 状态需传非空 `instruction` 基于原上下文继续）并等待结束，不能操作其他工作流或独立派发的子代理 |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
 
 ### `spec` 与 `SubagentResult` 结构
@@ -110,7 +110,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
   summaryTruncated: false,   // 为 true 时可调用 wf.readArtifact(artifactPath) 读取完整内容
   error: undefined,          // 失败、超时或停止时的错误说明
   artifactPath: "subagent-out/sa-....md",
-  resumable: false,          // 失败、超时或停止时为 true，可交给 p.resume(runId)
+  resumable: true,           // 已完成、失败、超时或停止时均为 true，可交给 p.resume(runId)（completed 需传 instruction）
   turns: 4,
   toolCalls: 12,
   totalTokens: 18500,
@@ -248,6 +248,6 @@ return await wf.phase("explore", async (p) => {
 ## 6. 检查点与恢复写法约定
 
 - **保持阶段产出精简且自包含**：恢复工作流时，已完成阶段不会重新执行回调函数，直接返回上次保存的阶段产出。后续阶段依赖的全部信息应通过前序 `wf.phase(...)` 的返回值传递，避免把关键状态只留在阶段回调函数内部副作用里。
-- **利用 `p.previousRuns` 避免重复劳动**：某个阶段执行到一半失败或被取消，恢复进入该阶段时可通过 `p.previousRuns` 看到上次该阶段已经完成的子代理与可恢复子代理，对 `resumable === true` 的条目可调用 `p.resume(run.runId)` 接续。
+- **利用 `p.previousRuns` 避免重复劳动**：某个阶段执行到一半失败或被取消，恢复进入该阶段时可通过 `p.previousRuns` 看到上次该阶段已经完成的子代理与中断的子代理；对 `status !== "completed"` 的条目可直接调用 `p.resume(run.runId)` 接续中断任务，对 `status === "completed"` 的条目也可按需传入 `instruction` 基于原上下文继续。
 - **修改脚本或指定重跑起点**：如果原脚本逻辑有误，调用 `workflow_resume` 时传入修正后的 `script`；如果某个已完成阶段的产出需要重新生成，同时传入 `fromPhase`（填阶段名或阶段键，例如 `"implement"` 或 `"review#2"`），引擎会清除该阶段及之后的检查点并从此处继续执行。
 - **产物与排查**：完整阶段产出、关联子代理链接、错误与日志统一保存在工作区 `workflow-out/<workflowId>.md`；管理员也可在 Web UI 的「工作流」页面查看实时阶段时间线并跳转到对应子代理详情。

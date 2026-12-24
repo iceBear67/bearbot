@@ -204,7 +204,7 @@ func (s *Store) Apply(ev Event) (Summary, Event, bool) {
 		run.Status = ev.Kind
 		run.EndedAt = ev.TS
 		run.CurrentTool = ""
-		run.Resumable = ev.Kind != "completed"
+		run.Resumable = true
 		if ev.Kind == "completed" && ev.Summary != "" {
 			run.Result = ev.Summary
 		}

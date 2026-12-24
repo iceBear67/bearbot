@@ -46,7 +46,7 @@ const completion = (patch: Partial<SubagentCompletion> = {}): SubagentCompletion
   toolCalls: 3,
   totalTokens: 120,
   resumeCount: 0,
-  resumable: false,
+  resumable: true,
   timeoutMs: DEFAULT_TIMEOUT_MS,
   ...patch,
 });
@@ -204,6 +204,7 @@ describe("completion prompt formatting", () => {
     expect(text).toContain("子代理 worker（sa-1）已完成");
     expect(text).toContain("结果：\n全部通过");
     expect(text).toContain("产物：subagent-out/sa-1.md");
+    expect(text).toContain("可继续：如需基于此子代理的上下文继续追问或推进后续工作，可调用 subagent_resume（runId：sa-1，并传入 instruction）");
     expect(text).toContain("子代理 scout（sa-2）失败");
     expect(text).toContain("错误：网络错误");
     expect(text).toContain("2 轮，3 次工具调用，120 tokens");

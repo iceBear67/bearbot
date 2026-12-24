@@ -727,14 +727,18 @@ describe("ACP subagent runs with mock agent", () => {
 
     const resumed = beginRun(harness, def, record!.task, {
       resume: {
-        record: { ...record!, status: "failed", endedAt: Date.now() },
+        record: record!,
         prompt: buildResumePrompt(record!, "继续"),
+        instruction: "继续",
       },
     });
     await resumed.settled;
     expect(resumed.completion()?.status).toBe("completed");
+    expect(resumed.completion()?.resumable).toBe(true);
     const trace = readTrace(harness.tracePath).filter((entry) => entry.event === "session/prompt");
     expect(trace.at(-1)?.envAttachedFiles).toBe("src/a.ts,docs/b.md,config/c.toml");
+    expect(trace.at(-1)?.text).toContain("上一次任务已经完成");
+    expect(trace.at(-1)?.text).toContain("后续要求：继续");
     expect(trace.at(-1)?.text).not.toContain("src/a.ts");
   });
 

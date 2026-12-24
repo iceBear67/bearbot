@@ -16,7 +16,7 @@ description: 在 bearbot 中编写、管理、派发、引导、恢复与停止�
   2. 如果需要新角色或调整工具、模型、系统提示，在 `<workspace>/.pi/agents/<名称>.md` 创建或修改定义文件（保存后下次调用 `subagent_list` / `subagent` 立即生效，无需重启 agent）。
   3. 调用 `subagent` 异步派发任务。子代理不继承主会话历史，必须在 `task` 中写清完整背景、目标文件路径、约束和期望输出格式。
   4. **不要轮询等待**：`subagent` 会立即返回 `runId`，后台进入完成、失败或超时终态后，完整结果写入工作区 `subagent-out/<runId>.md`，并以 `kind="prompt"`（`role="member"`）回合自动通知主会话（1.5 秒内同来源的多个完成结果会合并成一次通知）。
-  5. 运行中需要补充或调整方向时调用 `subagent_steer`；需要提前中止时调用 `subagent_stop`（手动停止不发完成通知）；失败、超时或停止后需要基于保留上下文继续时调用 `subagent_resume`。
+  5. 运行中需要补充或调整方向时调用 `subagent_steer`；需要提前中止时调用 `subagent_stop`（手动停止不发完成通知）；完成、失败、超时或停止后需要基于保留上下文继续时调用 `subagent_resume`（已完成运行必须传入非空 `instruction` 说明后续要求）。
 
 ## 2. 工具清单与参数
 
@@ -26,10 +26,10 @@ description: 在 bearbot 中编写、管理、派发、引导、恢复与停止�
 | `subagent` | 异步派发后台子代理，立即返回 `runId` | `agent`（必填，定义名）、`task`（必填，完整独立的任务说明）、`model?`（按次覆盖 `pi` 后端模型，格式 `<provider>/<modelId>` 或唯一 `<modelId>`；ACP 后端传入会报错）、`timeoutMs?`（正整数毫秒，覆盖默认超时）、`extraTools?`（字符串数组，仅本次在定义允许工具基础上追加精确名、`*` 通配或 `mcp:` 选择器） |
 | `subagent_steer` | 向运行中的子代理发送实时引导指令，立即返回（`pi` 后端调用会话 `steer()`；ACP 后端取消当前轮次并在同一会话发送新指示继续） | `runId`（`sa-…` 或 `subagent-sa-…`）、`message`（引导指令） |
 | `subagent_stop` | 停止运行中的子代理，保留会话、上下文与工作区改动（不发完成通知） | `runId`（`sa-…` 或 `subagent-sa-…`） |
-| `subagent_resume` | 基于保留的会话与运行记录继续执行 `failed`、`timed_out` 或 `stopped` 的子代理，立即返回 | `runId`（支持 `sa-…`、`subagent-sa-…` 或保留的 `subagent-*.jsonl` 路径）、`instruction?`（可选补充指令）、`model?`（可选覆盖本次 `pi` 后端模型；ACP 后端传入会报错）、`timeoutMs?`（可选本次超时毫秒） |
+| `subagent_resume` | 基于保留的会话与运行记录继续执行 `completed`、`failed`、`timed_out` 或 `stopped` 的子代理，立即返回 | `runId`（支持 `sa-…`、`subagent-sa-…` 或保留的 `subagent-*.jsonl` 路径）、`instruction?`（恢复 `completed` 运行时必填，说明基于原上下文的后续要求；恢复中断运行时可选）、`model?`（可选覆盖本次 `pi` 后端模型；ACP 后端传入会报错）、`timeoutMs?`（可选本次超时毫秒） |
 
 - 单个进程内全局同时运行的子代理默认上限为 `8`（环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，硬上限 `32`）。独立派发或恢复超过上限时直接报错；工作流内派发的子代理则共用同一全局配额并排队等待。
-- `completed` 状态的运行不能恢复；需要执行新任务时重新调用 `subagent`。
+- `completed` 状态的运行支持通过 `subagent_resume` 传入非空 `instruction` 继承原上下文继续推进后续工作；若需要全新隔离上下文执行无关任务，则重新调用 `subagent`。
 
 ## 3. 定义文件位置与格式
 
@@ -171,7 +171,7 @@ timeoutMs: 7200000
 - **产物文件**：每次运行进入终态（成功、失败、超时、停止）后，完整结果、错误与元数据都会写入 `<workspace>/subagent-out/<runId>.md`（超过 512 KiB 时保留并标注截断）。通知消息正文过长时会保留尾部并截断，需要完整内容时直接用 `read` 读取该产物文件。
 - **会话持久化**：会话文件与元数据保存在 `<agentDir>/subagent-sessions/`（`*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`），随 profile 持久化，不进入工作区快照。
 - **恢复语义**：
-  - `pi` 后端恢复直接打开保留的 `.jsonl` 会话文件，保留原有上下文、工作目录与工作区改动，并发送 `<subagent-resume>` 继续指令让子代理从上次停下的位置接续而不重复已完成步骤。
-  - ACP 后端恢复会重新启动外部命令，优先尝试 `session/resume`，失败时尝试 `session/load`；若外部代理不支持或恢复失败，则回退新建会话并在继续指令中重述原任务、失败原因与补充指令（工作区改动保留）。
+  - `pi` 后端恢复直接打开保留的 `.jsonl` 会话文件，保留原有上下文、工作目录与工作区改动，并发送 `<subagent-resume>` 继续指令：中断运行从上次停下的位置接续，已完成运行基于原上下文处理 `instruction` 指定的后续要求，均不重复已完成工作。
+  - ACP 后端恢复会重新启动外部命令，优先尝试 `session/resume`，失败时尝试 `session/load`；若外部代理不支持或恢复失败，则回退新建会话并在继续指令中重述原任务、失败原因与后续/补充要求（已完成运行同时附带上次产物路径，工作区改动保留）。
   - 恢复沿用同一 `runId`、`sessionId` 与原通知来源 `origin`，`resumeCount` 递增；如果原工作目录已删除或同名定义已变更后端类型，恢复会报错。
 - **进程重启收敛**：agent 进程异常退出或重启时，遗留的 `running` 记录会在启动阶段自动收敛为 `stopped`（标记为可恢复），可直接通过 `subagent_list` 查看并用 `subagent_resume` 恢复。

@@ -52,4 +52,20 @@ describe("SubagentsPage buildSteps", () => {
       { kind: "thinking", text: "恢复后的思考" },
     ]);
   });
+
+  it("separates blocks when resuming a completed run", () => {
+    const events: SubagentEvent[] = [
+      { runId: "sa-3", ts: 100, seq: 1, kind: "started" },
+      { runId: "sa-3", ts: 110, seq: 2, kind: "text", text: "首次完成输出" },
+      { runId: "sa-3", ts: 120, seq: 3, kind: "completed", summary: "首次完成输出", resumable: true },
+      { runId: "sa-3", ts: 130, seq: 4, kind: "resumed", resumeCount: 1 },
+      { runId: "sa-3", ts: 140, seq: 5, kind: "text", text: "基于原上下文的续跑输出" },
+      { runId: "sa-3", ts: 150, seq: 6, kind: "completed", summary: "基于原上下文的续跑输出", resumable: true },
+    ];
+
+    expect(buildSteps(events)).toEqual([
+      { kind: "text", text: "首次完成输出" },
+      { kind: "text", text: "基于原上下文的续跑输出" },
+    ]);
+  });
 });

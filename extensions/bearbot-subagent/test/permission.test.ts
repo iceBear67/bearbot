@@ -612,6 +612,21 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     const resumedOff = await h.callTool("subagent_resume", { runId: stoppedAdminId });
     expect((resumedOff.details as { runId: string }).runId).toBe(stoppedAdminId);
 
+    // 4b. 已完成的 admin 记录在 member + classifier on 时同样受跨角色拦截
+    h.setClassifierEnabled(true);
+    const completedAdminId = "sa-completed-admin";
+    writeRunRecord(sessionDir, {
+      ...stoppedAdminRecord,
+      runId: completedAdminId,
+      sessionId: subagentSessionId(completedAdminId),
+      sessionFile: join(sessionDir, `${completedAdminId}.jsonl`),
+      status: "completed",
+      summary: "已完成结果",
+    });
+    h.setTurn("member");
+    await expect(h.callTool("subagent_resume", { runId: completedAdminId, instruction: "基于结果继续" }))
+      .rejects.toThrow(/不能恢复管理员创建的子代理/);
+
     // 5. workflow scope：即便主会话当前处于 member 回合且 classifier 开启，workflow 派发的子代理一律为 admin 权限（允许运行 ACP）
     h.setTurn("member");
     h.setClassifierEnabled(true);

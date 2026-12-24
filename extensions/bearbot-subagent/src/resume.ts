@@ -72,9 +72,9 @@ export const statusLabel = (status: string): string => {
   }
 };
 
-/** 可恢复的状态：失败、超时、停止；stale 的 running（会话重启/崩溃后）由调用方单独处理。 */
+/** 可恢复的状态：已完成、失败、超时、停止；stale 的 running（会话重启/崩溃后）由调用方单独处理。 */
 export const isResumableStatus = (status: SubagentStatus): boolean =>
-  status === "failed" || status === "timed_out" || status === "stopped";
+  status === "completed" || status === "failed" || status === "timed_out" || status === "stopped";
 
 export const subagentSessionDir = (agentDir: string, cwd: string): string =>
   agentDir !== "" ? join(agentDir, SUBAGENT_SESSIONS_DIR) : join(cwd, ".pi", SUBAGENT_SESSIONS_DIR);
@@ -277,11 +277,25 @@ export function reconcileStaleRuns(sessionDir: string, activeRunIds: ReadonlySet
   return reconciled;
 }
 
-/** 恢复时发给同一会话的继续指令：依靠会话历史保留上下文，明确要求不重复已完成步骤。 */
-export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles" | "backend">, instruction?: string): string {
+/** 恢复时发给同一会话的继续指令：依靠会话历史保留上下文，区分已完成续跑与中断续跑。 */
+export function buildResumePrompt(
+  record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles" | "backend"> & { status?: SubagentStatus },
+  instruction?: string,
+): string {
   const extra = instruction?.trim() ?? "";
   // ACP 后端的恢复提示同样不带 attachedFiles，交给环境变量处理
   const attached = record.backend === "acp" ? [] : formatAttachedFilesBlock(record.attachedFiles ?? []);
+  if (record.status === "completed") {
+    return [
+      `<subagent-resume run-id="${record.runId}" agent="${record.agent}">`,
+      `原任务：${record.task}`,
+      "",
+      "上一次任务已经完成，现在基于当前会话已保留的上下文、工作目录与已有改动继续处理后续要求。请直接延续已有上下文完成下面的后续要求，不要重复已经完成的工作，最后给出完整结果。",
+      ...(extra === "" ? [] : ["", `后续要求：${extra}`]),
+      ...(attached.length === 0 ? [] : ["", ...attached]),
+      "</subagent-resume>",
+    ].join("\n");
+  }
   return [
     `<subagent-resume run-id="${record.runId}" agent="${record.agent}">`,
     `原任务：${record.task}`,
@@ -295,12 +309,25 @@ export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "t
 
 /** ACP 无法恢复原会话（agent 不支持 session/load 与 session/resume）时的新会话继续指令。 */
 export function buildAcpFreshResumePrompt(
-  record: Pick<RunRecord, "runId" | "agent" | "task">,
+  record: Pick<RunRecord, "runId" | "agent" | "task"> & { status?: SubagentStatus; artifactPath?: string },
   instruction?: string,
   fallbackReason?: string,
 ): string {
   const extra = instruction?.trim() ?? "";
   const reason = fallbackReason?.trim() ?? "";
+  if (record.status === "completed") {
+    const artifact = record.artifactPath?.trim() ?? "";
+    return [
+      `<subagent-resume run-id="${record.runId}" agent="${record.agent}" fallback="fresh-session">`,
+      `原任务：${record.task}`,
+      "",
+      "上一次任务已经完成，但原 ACP 会话无法恢复（当前 ACP agent 不支持 session/load 或 session/resume、恢复请求失败，或上次运行尚未建立会话），已在同一工作目录新建 ACP 会话。请先检查磁盘上已有的改动与上下文文件，不要重复已经完成的工作；基于已有成果继续完成下面的后续要求并给出完整结果。",
+      ...(artifact === "" ? [] : ["", `上次运行产物：${artifact}`]),
+      ...(reason === "" ? [] : ["", `上次恢复失败原因：${reason}`]),
+      ...(extra === "" ? [] : ["", `后续要求：${extra}`]),
+      "</subagent-resume>",
+    ].join("\n");
+  }
   return [
     `<subagent-resume run-id="${record.runId}" agent="${record.agent}" fallback="fresh-session">`,
     `原任务：${record.task}`,

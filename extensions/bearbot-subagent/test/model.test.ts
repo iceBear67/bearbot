@@ -39,6 +39,7 @@ interface RecordedRequest {
   provider: string;
   model: string;
   userText: string;
+  messages: Array<{ role?: string; content?: unknown }>;
 }
 
 async function startMultiModelServer(options: { failFirst?: boolean } = {}): Promise<{
@@ -91,7 +92,7 @@ async function startMultiModelServer(options: { failFirst?: boolean } = {}): Pro
       const model = parsed.model ?? "";
       const lastUser = [...(parsed.messages ?? [])].reverse().find((m) => m.role === "user");
       const userText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "");
-      requests.push({ provider, model, userText });
+      requests.push({ provider, model, userText, messages: parsed.messages ?? [] });
       if (options.failFirst && !failedOnce) {
         failedOnce = true;
         res.writeHead(400, { "content-type": "application/json" });
@@ -399,5 +400,52 @@ describe("bearbot-subagent model resolution", () => {
     expect(secondDetails.model).toBe("beta/unique-fast");
     const secondPrompt = await waitFor(() => prompts[2], "第二次完成通知");
     expect(secondPrompt.text).toContain("MODEL_REPLY:beta/unique-fast");
+    expect(secondPrompt.text).toContain(`subagent_resume（runId：${secondDetails.runId}`);
+
+    // 5) 已完成的子代理在 subagent_list 中可见；省略 instruction 恢复时直接报错，传入 instruction 时继承完整上下文继续。
+    const listAfterDone = await callTool("subagent_list", {});
+    const listText = listAfterDone.content[0]?.type === "text" ? listAfterDone.content[0].text : "";
+    expect(listText).toContain(secondDetails.runId);
+    expect(listText).toContain("已完成");
+
+    await expect(callTool("subagent_resume", { runId: secondDetails.runId }))
+      .rejects.toThrow(/instruction/);
+    await expect(callTool("subagent_resume", { runId: secondDetails.runId, instruction: "   " }))
+      .rejects.toThrow(/instruction/);
+
+    const continued = await callTool("subagent_resume", {
+      runId: secondDetails.runId,
+      instruction: "基于刚才的结果继续补充验证",
+    });
+    const continuedDetails = continued.details as { runId: string; resumeCount: number; model: string };
+    expect(continuedDetails.runId).toBe(secondDetails.runId);
+    expect(continuedDetails.resumeCount).toBe(1);
+    const continuedPrompt = await waitFor(() => prompts[3], "已完成子代理继续执行完成通知");
+    expect(continuedPrompt.text).toContain("已恢复 1 次");
+    expect(continuedPrompt.text).toContain("MODEL_REPLY:alpha/def-model");
+
+    const reqAfterContinue = server.requests.at(-1)!;
+    const serializedMessages = JSON.stringify(reqAfterContinue.messages);
+    expect(serializedMessages).toContain("第二次任务");
+    expect(serializedMessages).toContain("MODEL_REPLY:beta/unique-fast");
+    expect(serializedMessages).toContain("上一次任务已经完成");
+    expect(serializedMessages).toContain("后续要求：基于刚才的结果继续补充验证");
+
+    const recordAfterContinue = readRunRecord(subagentSessionDir(agentDir, workspace), secondDetails.runId)!;
+    expect(recordAfterContinue.status).toBe("completed");
+    expect(recordAfterContinue.resumeCount).toBe(1);
+
+    // 6) 再次完成后仍可继续接续（第二次恢复）。
+    const continuedAgain = await callTool("subagent_resume", {
+      runId: secondDetails.runId,
+      instruction: "继续做第三步整理",
+    });
+    expect((continuedAgain.details as { resumeCount: number }).resumeCount).toBe(2);
+    const continuedAgainPrompt = await waitFor(() => prompts[4], "第二次接续完成通知");
+    expect(continuedAgainPrompt.text).toContain("已恢复 2 次");
+    const serializedThird = JSON.stringify(server.requests.at(-1)!.messages);
+    expect(serializedThird).toContain("第二次任务");
+    expect(serializedThird).toContain("基于刚才的结果继续补充验证");
+    expect(serializedThird).toContain("继续做第三步整理");
   }, 30_000);
 });
