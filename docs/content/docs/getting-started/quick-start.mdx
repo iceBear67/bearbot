@@ -38,7 +38,7 @@ SLACK_APP_TOKEN=xapp-...
 
 ## 启动容器
 
-`docker-compose.yml` 的内容如下，使用 CI 发布的 `ghcr.io/icebear67/bearbot:latest`，也可以改成 `1.2.3`、`1.2` 这样的版本标签：
+`docker-compose.yml` 的内容如下，使用 CI 发布的 `ghcr.io/icebear67/bearbot:latest`（nightly 构建为 `:latest-nightly`），也可以改成 `1.2.3`、`1.2` 这样的版本标签：
 
 ```yaml
 services:
@@ -102,7 +102,7 @@ docker build -t bearbot .
 | `BEARBOT_VAULT_UID` | `1002` | 凭据库使用的用户 |
 | `BEARBOT_UI_UID` | `1003` | Web 控制台使用的用户 |
 
-推送 `v*` 标签时，GitHub Actions 会在全部检查和镜像检查通过后构建 `linux/amd64` 与 `linux/arm64` 镜像，发布到 `ghcr.io/icebear67/bearbot`，标签为 `1.2.3`、`1.2` 与 `latest`。
+推送 `v*` 标签时，GitHub Actions 会在全部检查和镜像检查通过后构建 `linux/amd64` 与 `linux/arm64` 镜像，发布到 `ghcr.io/icebear67/bearbot`，按语义化版本生成 `1.2.3`、`1.2` 标签；正式版标签（`v<主>.<次>.<修订>`，如 `v1.2.3`）另加 `latest`，nightly 标签（`v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`，如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 且不更新 `latest`，其他预发布标签（如 `v1.2.3-rc.1`）不更新 `latest`。`latest` 供默认生产部署使用，`latest-nightly` 用于跟踪 nightly 构建。
 
 ## 接下来
 

@@ -2369,7 +2369,7 @@ docker-compose.yml 的 `build.args` 固定为 `PI_VERSION: 1.10.0`、`TYPESCRIPT
 
 `/run/bearbot` 由 daemon 在启动时创建并设置属主与权限（第 3 节）；运行时用 `--tmpfs /run/bearbot` 挂载为 tmpfs。
 
-`.github/workflows/ci.yml` 的 `docker` job 只在推送 `v*` 标签时运行，并依赖同一个工作流中的 `test` 与 `image` job 先行通过：调用 `docker/github-builder` 的 `build.yml`，用默认构建参数在原生的 GitHub 运行器上分别构建 `linux/amd64` 与 `linux/arm64`，合并为一个多平台镜像推送到 `ghcr.io/<仓库>`，标签由 `docker/metadata-action` 按语义化版本生成（`{{version}}`、`{{major}}.{{minor}}`，正式版本另加 `latest`），使用 GitHub Actions 缓存，并用 GitHub OIDC 对镜像附带的 SLSA 构建证明签名。`better-sqlite3` 自带 `linux-x64` 与 `linux-arm64` 的预编译文件，所以两个平台都不需要 node-gyp。`build.yml` 从 git 上下文构建，要求 Dockerfile 前端支持 `source.git.checksum`（1.10 及以上），所以 `Dockerfile` 第一行使用 `docker/dockerfile:1`，取 1.x 的最新版本。
+`.github/workflows/ci.yml` 的 `docker` job 只在推送 `v*` 标签时运行，并依赖同一个工作流中的 `test` 与 `image` job 先行通过：调用 `docker/github-builder` 的 `build.yml`，用默认构建参数在原生的 GitHub 运行器上分别构建 `linux/amd64` 与 `linux/arm64`，合并为一个多平台镜像推送到 `ghcr.io/<仓库>`，标签由 `docker/metadata-action` 生成（`{{version}}`、`{{major}}.{{minor}}`；`flavor` 关闭默认 `latest`；正式版标签 `v<主>.<次>.<修订>`（如 `v1.2.3`）另加 `latest`，nightly 标签 `v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`（如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 而不更新 `latest`，其他预发布标签不更新 `latest`；两条附加标签由 `type=match` 的锚定正则显式生成，避免 GitHub 表达式缺少正则匹配时误用宽泛条件），使用 GitHub Actions 缓存，并用 GitHub OIDC 对镜像附带的 SLSA 构建证明签名。`better-sqlite3` 自带 `linux-x64` 与 `linux-arm64` 的预编译文件，所以两个平台都不需要 node-gyp。`build.yml` 从 git 上下文构建，要求 Dockerfile 前端支持 `source.git.checksum`（1.10 及以上），所以 `Dockerfile` 第一行使用 `docker/dockerfile:1`，取 1.x 的最新版本。
 
 运行：
 

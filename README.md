@@ -33,7 +33,7 @@ docker build -t bearbot .
 
 可以用 `--build-arg` 修改 `PI_VERSION`、`TYPESCRIPT_VERSION`、`PYTHON_VERSION`、`BEARBOT_UID`、`BEARBOT_GID`、`BEARBOT_GW_UID`、`BEARBOT_VAULT_UID`、`BEARBOT_UI_UID`，默认值写在 `Dockerfile` 中（`BEARBOT_VAULT_UID` 默认 1002，用于创建 `bearbot-vault` 用户与同名组；`BEARBOT_UI_UID` 默认 1003，用于创建 `bearbot-ui` 用户与同名组）。镜像同时构建并安装 `bearbot-vault` 到 `/usr/local/bin/bearbot-vault`（0755），`bearbot-vault` 用户不加入 `bearbot` 组；`bearbot-ui` 安装到 `/usr/local/bin/bearbot-ui`（0755），不加入 `bearbot` 或 `bearbot-vault` 组；`bearbot-telemetry` 随 `extensions/` 装入 `/opt/bearbot/extensions/`。
 
-推送 `v*` 标签（例如 `v1.2.3`）时，GitHub Actions（`.github/workflows/ci.yml`）先运行全部检查与镜像检查，通过后用默认参数构建 `linux/amd64` 与 `linux/arm64` 镜像，发布为 `ghcr.io/<所有者>/<仓库名>`，标签为 `1.2.3`、`1.2` 与 `latest`（预发布版本不更新 `latest`）。
+推送 `v*` 标签（例如 `v1.2.3`）时，GitHub Actions（`.github/workflows/ci.yml`）先运行全部检查与镜像检查，通过后用默认参数构建 `linux/amd64` 与 `linux/arm64` 镜像，发布为 `ghcr.io/<所有者>/<仓库名>`，按语义化版本生成 `1.2.3`、`1.2` 标签；正式版标签（`v<主>.<次>.<修订>`，如 `v1.2.3`）另加 `latest`，nightly 标签（`v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`，如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 且不更新 `latest`，其他预发布标签（如 `v1.2.3-rc.1`）不更新 `latest`。`latest` 供默认生产部署使用，`latest-nightly` 用于跟踪 nightly 构建。
 
 ## 快速上手（Getting Started）
 
