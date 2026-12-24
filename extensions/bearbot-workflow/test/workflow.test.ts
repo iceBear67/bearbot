@@ -64,7 +64,7 @@ interface TestHarness {
   callerPi: ExtensionAPI;
   callTool(name: string, params: Record<string, unknown>, sessionIdOverride?: string): Promise<AgentToolResult<unknown>>;
   submit(request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
-  triggerTurnStart(origin: string): void;
+  triggerTurnStart(origin: string, role?: "admin" | "member"): void;
   emitShutdown(): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -198,8 +198,8 @@ async function createWorkflowHarness(options: {
   await session.bindExtensions({ onError: (err) => errors.push(err) });
   expect(errors).toEqual([]);
 
-  const triggerTurnStart = (origin: string): void => {
-    const turn: TurnInfo = { origin, role: "admin", senders: [], messages: [] };
+  const triggerTurnStart = (origin: string, role: "admin" | "member" = "admin"): void => {
+    const turn: TurnInfo = { origin, role, senders: [], messages: [] };
     for (const listener of turnStartListeners) listener(turn);
   };
 
@@ -325,13 +325,14 @@ describe("bearbot-workflow", () => {
       const prompt = await waitFor(() => h.prompts[0], "工作流完成通知");
       expect(h.prompts).toHaveLength(1);
       expect(prompt.origin).toBe("telegram:-100999");
-      expect(prompt.role).toBe("member");
+      expect(prompt.role).toBe("admin");
       expect(prompt.text).toContain("dynamic-fanout");
       expect(prompt.text).toContain("已完成");
 
       const statusRes = await h.callTool("workflow_status", { workflowId: details.workflowId });
       const rec = (statusRes.details as { workflow: WorkflowRecord }).workflow;
       expect(rec.status).toBe("completed");
+      expect(rec.role).toBe("admin");
       expect(rec.phases).toHaveLength(2);
       expect(rec.phases[0].name).toBe("plan");
       expect(rec.phases[0].subagents).toHaveLength(1);
@@ -568,6 +569,7 @@ describe("bearbot-workflow", () => {
       cwd: workspace,
       script: "return 1;",
       status: "running",
+      role: "member",
       startedAt: Date.now() - 5000,
       updatedAt: Date.now() - 5000,
       timeoutMs: 60_000,
@@ -732,6 +734,76 @@ describe("bearbot-workflow", () => {
     }
   });
 
+  test("inherits workflow role from starting and resuming turns", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      h.triggerTurnStart("telegram:-100333", "member");
+      const started = await h.callTool("workflow_run", {
+        name: "role-inheritance",
+        script: `throw new Error("member start failure");`,
+      });
+      const { workflowId } = started.details as { workflowId: string };
+      const firstPrompt = await waitFor(() => h.prompts[0], "member 启动失败通知");
+      expect(firstPrompt.role).toBe("member");
+      expect(readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)?.role).toBe("member");
+
+      h.triggerTurnStart("telegram:-100333", "admin");
+      await h.callTool("workflow_resume", {
+        workflowId,
+        script: `throw new Error("admin resume failure");`,
+      });
+      const secondPrompt = await waitFor(() => h.prompts[1], "admin 恢复失败通知");
+      expect(secondPrompt.role).toBe("admin");
+      expect(readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)?.role).toBe("admin");
+
+      h.triggerTurnStart("telegram:-100333", "member");
+      await h.callTool("workflow_resume", {
+        workflowId,
+        script: `return { done: true };`,
+      });
+      const thirdPrompt = await waitFor(() => h.prompts[2], "member 恢复完成通知");
+      expect(thirdPrompt.role).toBe("member");
+      const finalRec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), workflowId)!;
+      expect(finalRec.status).toBe("completed");
+      expect(finalRec.role).toBe("member");
+      expect(finalRec.result).toEqual({ done: true });
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("falls back to member role for legacy or invalid workflow records", () => {
+    const root = makeTempDir("bb-wf-legacy-");
+    const storeDir = workflowStoreDir(join(root, "agent"), join(root, "workspace"));
+    mkdirSync(storeDir, { recursive: true });
+    const base = {
+      workflowId: "wf-legacy-1",
+      name: "legacy",
+      origin: "telegram:1",
+      cwd: "",
+      script: "return 1;",
+      status: "failed",
+      startedAt: 1,
+      updatedAt: 2,
+      timeoutMs: 60_000,
+      maxSubagents: 8,
+      maxConcurrency: 2,
+      resumeCount: 0,
+      subagentCount: 0,
+      turns: 0,
+      toolCalls: 0,
+      totalTokens: 0,
+      phases: [],
+      logs: [],
+    };
+    writeFileSync(join(storeDir, "wf-legacy-1.json"), JSON.stringify(base));
+    expect(readWorkflowRecord(storeDir, "wf-legacy-1")?.role).toBe("member");
+    writeFileSync(join(storeDir, "wf-legacy-1.json"), JSON.stringify({ ...base, role: "system" }));
+    expect(readWorkflowRecord(storeDir, "wf-legacy-1")?.role).toBe("member");
+    writeFileSync(join(storeDir, "wf-legacy-1.json"), JSON.stringify({ ...base, role: "admin" }));
+    expect(readWorkflowRecord(storeDir, "wf-legacy-1")?.role).toBe("admin");
+  });
+
   test("allows phase.resume to continue a completed subagent with instruction and rejects empty instruction", async () => {
     const h = await createWorkflowHarness();
     try {
@@ -820,6 +892,7 @@ describe("bearbot-workflow", () => {
       const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), handle.workflowId)!;
       expect(rec.status).toBe("completed");
       expect(rec.origin).toBe("");
+      expect(rec.role).toBe("member");
       expect(h.prompts).toEqual([]);
     } finally {
       await h.shutdown();

@@ -26,6 +26,7 @@ import {
   WorkflowRun,
   type WorkflowCompletion,
 } from "./src/engine.ts";
+import type { WorkflowRole } from "./src/store.ts";
 import { WorkflowReporter } from "./src/report.ts";
 import { validateWorkflowScript } from "./src/sandbox.ts";
 import {
@@ -166,6 +167,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
   let sessionCtx: ExtensionContext | null = null;
   let sessionClosed = false;
   let lastOrigin: string | null = null;
+  let currentTurnRole: WorkflowRole = "member";
   let lastDiagnosticAt = 0;
 
   pi.on("resources_discover", () => (existsSync(workflowSkillDir) ? { skillPaths: [workflowSkillDir] } : undefined));
@@ -197,6 +199,11 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
 
   bearbot.onTurnStart((turn) => {
     if (turn.origin !== "") lastOrigin = turn.origin;
+    currentTurnRole = turn.role === "admin" ? "admin" : "member";
+  });
+
+  bearbot.onTurnEnd(() => {
+    currentTurnRole = "member";
   });
 
   const notifyCompletion = (completion: WorkflowCompletion): void => {
@@ -209,7 +216,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       return;
     }
     const text = formatWorkflowCompletionPrompt(completion);
-    void bearbot.prompt({ role: "member", origin, text }).catch((error: unknown) => {
+    void bearbot.prompt({ role: completion.role, origin, text }).catch((error: unknown) => {
       reportDiagnostic(
         `工作流完成通知发送失败（workflowId：${completion.workflowId}，产物：${completion.artifactPath || "无"}）`,
         error instanceof Error ? (error.stack ?? error.message) : String(error),
@@ -219,7 +226,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
 
   const launchWorkflow = async (
     params: WorkflowSubmitRequest,
-    opts: { ctx: SubagentRuntimeContext; origin: string; onComplete: ((completion: WorkflowCompletion) => void) | null },
+    opts: { ctx: SubagentRuntimeContext; origin: string; role: WorkflowRole; onComplete: ((completion: WorkflowCompletion) => void) | null },
   ): Promise<{
     run: WorkflowRun;
     done: Promise<WorkflowCompletion>;
@@ -294,6 +301,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         input: cleanInput,
         ...(defaultModel === undefined ? {} : { model: defaultModel }),
         origin: opts.origin,
+        role: opts.role,
         cwd: opts.ctx.cwd,
         workspaceDir: workspaceDirOf(opts.ctx),
         storeDir: storeDirOf(opts.ctx.cwd),
@@ -344,6 +352,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       const launched = await launchWorkflow(ev as WorkflowSubmitRequest, {
         ctx: sessionCtx,
         origin,
+        role: "member",
         onComplete: null,
       });
       return {
@@ -382,6 +391,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       const { run, name, defaultModel, timeoutMs, maxSubagents, maxConcurrency } = await launchWorkflow(params, {
         ctx,
         origin,
+        role: currentTurnRole,
         onComplete: notifyCompletion,
       });
 
@@ -564,6 +574,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
           input: record.input,
           ...(defaultModel === undefined ? {} : { model: defaultModel }),
           origin,
+          role: currentTurnRole,
           cwd,
           workspaceDir: workspaceDirOf(ctx),
           storeDir,

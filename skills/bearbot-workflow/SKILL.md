@@ -14,7 +14,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 - **标准步骤**：
   1. 先调用 `subagent_list` 确认当前可用的子代理定义名称（`agent` 字段必须匹配已加载定义）。
   2. 调用 `workflow_run` 提交编排脚本。调用阶段会同步检查脚本大小与 JavaScript 语法，通过后立即返回 `workflowId` 并在后台执行。
-  3. **不要轮询等待**：不要反复调用 `workflow_status`、`workflow_list` 或 `sleep` 等待结束。工作流进入完成、失败或超时终态时，会把完整报告写入工作区 `workflow-out/<workflowId>.md`，并以 `kind="prompt"`（`role="member"`）回合自动唤醒主会话。
+  3. **不要轮询等待**：不要反复调用 `workflow_status`、`workflow_list` 或 `sleep` 等待结束。工作流进入完成、失败或超时终态时，会把完整报告写入工作区 `workflow-out/<workflowId>.md`，并以 `kind="prompt"` 回合自动唤醒主会话，`role` 继承启动或恢复时的回合角色（`admin` 回合为 `admin`，成员等其余情况与旧记录回落 `member`）。
   4. 中途按需查询进度用 `workflow_status` / `workflow_list`，人工中止用 `workflow_cancel`（取消时同步停止关联子代理且不发送完成通知），中断后继续用 `workflow_resume`。
 
 ## 2. 工具清单与参数
@@ -250,4 +250,5 @@ return await wf.phase("explore", async (p) => {
 - **保持阶段产出精简且自包含**：恢复工作流时，已完成阶段不会重新执行回调函数，直接返回上次保存的阶段产出。后续阶段依赖的全部信息应通过前序 `wf.phase(...)` 的返回值传递，避免把关键状态只留在阶段回调函数内部副作用里。
 - **利用 `p.previousRuns` 避免重复劳动**：某个阶段执行到一半失败或被取消，恢复进入该阶段时可通过 `p.previousRuns` 看到上次该阶段已经完成的子代理与中断的子代理；对 `status !== "completed"` 的条目可直接调用 `p.resume(run.runId)` 接续中断任务，对 `status === "completed"` 的条目也可按需传入 `instruction` 基于原上下文继续。
 - **修改脚本或指定重跑起点**：如果原脚本逻辑有误，调用 `workflow_resume` 时传入修正后的 `script`；如果某个已完成阶段的产出需要重新生成，同时传入 `fromPhase`（填阶段名或阶段键，例如 `"implement"` 或 `"review#2"`），引擎会清除该阶段及之后的检查点并从此处继续执行。
+- **角色与通知**：工作流记录持久化保存启动或恢复时的回合角色 `role`（旧记录缺省按 `member`），`workflow_resume` 以恢复时的当前回合角色更新记录；完成、失败或超时的唤醒回合使用该角色。
 - **产物与排查**：完整阶段产出、关联子代理链接、错误与日志统一保存在工作区 `workflow-out/<workflowId>.md`；管理员也可在 Web UI 的「工作流」页面查看实时阶段时间线并跳转到对应子代理详情。

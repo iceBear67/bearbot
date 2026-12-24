@@ -13,6 +13,7 @@ const ARTIFACT_MAX_BYTES = 512 * 1024;
 export const MAX_STORED_LOGS = 200;
 
 export type WorkflowStatus = "running" | "completed" | "failed" | "timed_out" | "cancelled";
+export type WorkflowRole = "admin" | "member";
 export type PhaseStatus = "running" | "completed" | "failed" | "timed_out" | "cancelled";
 
 export interface PhaseSubagentRef {
@@ -56,6 +57,8 @@ export interface WorkflowRecord {
   workflowId: string;
   name: string;
   origin: string;
+  /** 启动或恢复工作流时的回合角色；旧记录缺失或非法时读取回落为 member。 */
+  role?: WorkflowRole;
   cwd: string;
   script: string;
   input?: unknown;
@@ -196,6 +199,7 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
     workflowId: v.workflowId,
     name: v.name,
     origin: typeof v.origin === "string" ? v.origin : "",
+    role: v.role === "admin" || v.role === "member" ? v.role : "member",
     cwd: typeof v.cwd === "string" ? v.cwd : "",
     script: v.script,
     ...(v.input !== undefined ? { input: v.input } : {}),

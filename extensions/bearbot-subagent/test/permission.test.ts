@@ -17,7 +17,13 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
-import { BEARBOT_CONNECT_EVENT, type BearbotApi, type BearbotConnectRequest, type TurnInfo } from "../../../sdk/index.ts";
+import {
+  BEARBOT_CONNECT_EVENT,
+  type BearbotApi,
+  type BearbotConnectRequest,
+  type PromptRequest,
+  type TurnInfo,
+} from "../../../sdk/index.ts";
 import { AgentClient, type ClassifierDecision } from "../../bearbot-im/src/agent-client.ts";
 import { Classifier } from "../../bearbot-im/src/classifier.ts";
 import { Diagnostics } from "../../bearbot-im/src/diagnostics.ts";
@@ -56,6 +62,17 @@ const setEnv = (key: string, value: string | undefined): void => {
   if (value === undefined) delete process.env[key];
   else process.env[key] = value;
 };
+
+
+async function waitFor<T>(fn: () => T | undefined | null | false, label: string, timeoutMs = 6000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = fn();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`等待超时：${label}`);
+}
 
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) {
@@ -390,6 +407,21 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       "读取助手",
     ].join("\n"));
 
+    const acpToolsPath = join(workspace, ".pi", "agents", "acp-tools.md");
+    writeFileSync(acpToolsPath, [
+      "---",
+      "name: acp-tools",
+      "description: 测试 contact_supervisor 的 ACP 代理",
+      "transport: acp",
+      `command: ${process.execPath}`,
+      `args: [${JSON.stringify(MOCK_ACP_AGENT)}]`,
+      "env:",
+      '  MOCK_ACP_CALL_HOST_TOOLS: "1"',
+      `  MOCK_ACP_STATE_DIR: ${JSON.stringify(join(root, "mock-acp-state"))}`,
+      "---",
+      "ACP 测试",
+    ].join("\n"));
+
     let currentRole: "admin" | "member" = "admin";
     let classifierEnabled = true;
     const sockPath = join(root, "agent.sock");
@@ -409,6 +441,7 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     });
 
     const registeredTools = new Map<string, ToolDefinition>();
+    const prompts: PromptRequest[] = [];
     const turnStartListeners: Array<(turn: TurnInfo) => void> = [];
     let subagentRuntime: SubagentRuntimeApi | undefined;
 
@@ -430,7 +463,9 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
         onBindingsChange: () => () => {},
         use: () => () => {},
         useOutbound: () => () => {},
-        prompt: async () => {},
+        prompt: async (request) => {
+          prompts.push(request);
+        },
         post: async () => ({ ref: "test|1", held: false }),
         edit: async () => {},
         delete: async () => {},
@@ -534,6 +569,7 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
     return {
       workspace,
       agentDir,
+      prompts,
       setTurn,
       setClassifierEnabled: (enabled: boolean) => { classifierEnabled = enabled; },
       callTool,
@@ -544,6 +580,54 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       },
     };
   }
+
+  test("completion notifications inherit run role and are grouped by origin and role", async () => {
+    const h = await createExtensionHarness();
+    h.setTurn("admin");
+    h.setClassifierEnabled(true);
+    await h.callTool("subagent", { agent: "acp-fast", task: "ROLE_ADMIN_TASK" });
+    h.setTurn("member");
+    h.setClassifierEnabled(false);
+    await h.callTool("subagent", { agent: "acp-fast", task: "ROLE_MEMBER_TASK" });
+
+    const notifications = await waitFor(() => {
+      const items = h.prompts.filter(
+        (p) => p.text.includes("ROLE_ADMIN_TASK") || p.text.includes("ROLE_MEMBER_TASK"),
+      );
+      return items.length >= 2 ? items : false;
+    }, "按 origin + role 分组的子代理完成通知");
+    expect(notifications).toHaveLength(2);
+    expect(notifications.map((p) => p.role).sort()).toEqual(["admin", "member"]);
+    const adminNotification = notifications.find((p) => p.role === "admin")!;
+    const memberNotification = notifications.find((p) => p.role === "member")!;
+    expect(adminNotification.text).toContain("ROLE_ADMIN_TASK");
+    expect(adminNotification.text).not.toContain("ROLE_MEMBER_TASK");
+    expect(memberNotification.text).toContain("ROLE_MEMBER_TASK");
+    expect(memberNotification.text).not.toContain("ROLE_ADMIN_TASK");
+  }, 15_000);
+
+  test("contact_supervisor sends prompts with the inherited run role", async () => {
+    const h = await createExtensionHarness();
+    h.setClassifierEnabled(false);
+    h.setTurn("admin");
+    await h.callTool("subagent", { agent: "acp-tools", task: "CONTACT_ADMIN_TASK" });
+    h.setTurn("member");
+    await h.callTool("subagent", { agent: "acp-tools", task: "CONTACT_MEMBER_TASK" });
+
+    const contacts = await waitFor(() => {
+      const items = h.prompts.filter((p) => p.text.includes("contact_supervisor 发来消息"));
+      return items.length >= 2 ? items : false;
+    }, "contact_supervisor 通知");
+    expect(contacts).toHaveLength(2);
+    expect(contacts.map((p) => p.role).sort()).toEqual(["admin", "member"]);
+
+    await waitFor(
+      () => h.prompts.filter(
+        (p) => p.text.includes("CONTACT_ADMIN_TASK") || p.text.includes("CONTACT_MEMBER_TASK"),
+      ).length >= 2,
+      "ACP 子代理完成通知",
+    );
+  }, 15_000);
 
   test("blocks member ACP dispatch and cross-role steer/stop/resume when classifier is on, allows all when classifier is off, and keeps workflow scope admin", async () => {
     const h = await createExtensionHarness();

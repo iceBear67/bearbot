@@ -140,7 +140,12 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   let lastOrigin: string | null = null;
   let latestCallableTools: ExtensionToolContext["tools"] = [];
   const seenCompletions = new Set<string>();
-  const pendingByOrigin = new Map<string, { items: SubagentCompletion[]; timer: NodeJS.Timeout | null }>();
+  const pendingNotifications = new Map<string, {
+    origin: string;
+    role: SubagentRole;
+    items: SubagentCompletion[];
+    timer: NodeJS.Timeout | null;
+  }>();
   let lastDiagnosticAt = 0;
 
   pi.on("resources_discover", () => (existsSync(subagentSkillDir) ? { skillPaths: [subagentSkillDir] } : undefined));
@@ -218,15 +223,15 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (turn.origin !== "") lastOrigin = turn.origin;
   });
 
-  const flushCompletion = (origin: string): void => {
-    const entry = pendingByOrigin.get(origin);
+  const flushCompletion = (key: string): void => {
+    const entry = pendingNotifications.get(key);
     if (!entry) return;
-    pendingByOrigin.delete(origin);
+    pendingNotifications.delete(key);
     if (entry.timer) clearTimeout(entry.timer);
     if (entry.items.length === 0) return;
-    if (origin === "") return;
+    if (entry.origin === "") return;
     const text = formatCompletionPrompt(entry.items);
-    void bearbot.prompt({ role: "member", origin, text }).catch((error: unknown) => {
+    void bearbot.prompt({ role: entry.role, origin: entry.origin, text }).catch((error: unknown) => {
       const retained = entry.items
         .map((item) => `${item.runId}${item.artifactPath === "" ? "" : `（产物：${item.artifactPath}）`}`)
         .join("、");
@@ -254,19 +259,21 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       );
       return;
     }
-    let entry = pendingByOrigin.get(origin);
+    // 同一来源与角色的结果才合并；不同角色不能进入同一个通知回合。
+    const groupKey = `${origin}\u0000${completion.role}`;
+    let entry = pendingNotifications.get(groupKey);
     if (!entry) {
-      entry = { items: [], timer: null };
-      pendingByOrigin.set(origin, entry);
+      entry = { origin, role: completion.role, items: [], timer: null };
+      pendingNotifications.set(groupKey, entry);
     }
     entry.items.push(completion);
     if (entry.items.length >= MAX_COMPLETION_QUEUE) {
-      flushCompletion(origin);
+      flushCompletion(groupKey);
       return;
     }
     if (!entry.timer) {
       // 并行子代理在 1.5s 窗口内完成时合并成一次通知，减少主会话回合数（沿用旧 bridge 的行为）。
-      entry.timer = setTimeout(() => flushCompletion(origin), MERGE_DELAY_MS);
+      entry.timer = setTimeout(() => flushCompletion(groupKey), MERGE_DELAY_MS);
       entry.timer.unref();
     }
   };
@@ -335,8 +342,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   const buildDeps = (
     ctx: SubagentRuntimeContext,
     cwd: string,
-    classifier?: { api: ClassifierRuntimeApi; context: SubagentClassifierContext },
-    resolvedModel?: ExtensionToolContext["model"],
+    classifier: { api: ClassifierRuntimeApi; context: SubagentClassifierContext } | undefined,
+    resolvedModel: ExtensionToolContext["model"] | undefined,
+    role: SubagentRole,
   ): SubagentRunDeps => {
     const sessionDir = sessionDirOf(cwd);
     return {
@@ -357,7 +365,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
           throw new Error(`没有可用的通知来源：请在聊天回合内派发，或在 [agent.env] 配置 ${NOTIFY_ORIGIN_ENV}`);
         }
         await bearbot.prompt({
-          role: "member",
+          role,
           origin,
           text: formatSupervisorContact(info, message),
         });
@@ -393,7 +401,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       throw new Error("member 权限下且 classifier 开启时不能运行外部 ACP 后端子代理，请由管理员发起");
     }
     const timeoutMs = resolveTimeoutMs(def, timeoutOverride);
-    const deps = buildDeps(ctx, ctx.cwd, auth.classifier, resolvedModel);
+    const deps = buildDeps(ctx, ctx.cwd, auth.classifier, resolvedModel, auth.role);
     const toolNames = resolveToolsFor(def, ctx, extraTools);
     const origin = notifyOrigin(undefined, lastOrigin);
     const run = new SubagentRun({
@@ -503,7 +511,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     }
     const timeoutMs = resolveTimeoutMs(def, options.timeoutMs);
     const toolNames = resolveToolsFor(def, ctx);
-    const deps = buildDeps(ctx, cwd, auth.classifier, resolvedModel);
+    const deps = buildDeps(ctx, cwd, auth.classifier, resolvedModel, auth.role);
     const resumeCount = record.resumeCount + 1;
     const run = new SubagentRun({
       def,
@@ -867,7 +875,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
           if (req.signal?.aborted) {
             throw req.signal.reason instanceof Error ? req.signal.reason : new Error("工作流已取消");
           }
-          const deps = buildDeps(req.ctx, req.ctx.cwd, undefined, resolvedModel);
+          const deps = buildDeps(req.ctx, req.ctx.cwd, undefined, resolvedModel, "admin");
           const origin = notifyOrigin(req.origin, lastOrigin);
           run = new SubagentRun({
             def,
@@ -978,7 +986,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
           if (!existsSync(cwd)) {
             throw new Error(`子代理原工作目录不存在，无法恢复：${cwd}`);
           }
-          const deps = buildDeps(req.ctx, cwd, undefined, resolvedModel);
+          const deps = buildDeps(req.ctx, cwd, undefined, resolvedModel, "admin");
           run = new SubagentRun({
             def,
             task: record.task,
@@ -1072,9 +1080,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     running.clear();
     reservedSlots = 0;
     latestCallableTools = [];
-    for (const [origin, entry] of pendingByOrigin) {
+    for (const [key, entry] of pendingNotifications) {
       if (entry.timer) clearTimeout(entry.timer);
-      pendingByOrigin.delete(origin);
+      pendingNotifications.delete(key);
     }
   });
 }

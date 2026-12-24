@@ -374,7 +374,8 @@ describe("bearbot-subagent model resolution", () => {
     const first = await callTool("subagent", { agent: "coder", task: "第一次任务" });
     const firstDetails = first.details as { runId: string; model: string };
     expect(firstDetails.model).toBe("alpha/def-model");
-    await waitFor(() => prompts.length >= 1, "首次失败通知");
+    const firstPrompt = await waitFor(() => prompts[0], "首次失败通知");
+    expect(firstPrompt.role).toBe("admin");
     expect(server.requests[0]).toMatchObject({ provider: "alpha", model: "def-model" });
 
     // 3) subagent_resume 显式覆盖模型为 beta/override/v2。
