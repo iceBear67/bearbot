@@ -171,7 +171,7 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     await pi.request("boot", { type: "get_state" });
     const response = await pi.request("p", { type: "prompt", message: "你好" });
     expect(response).toMatchObject({ success: true, data: { disposition: "handled" } });
-    expect(pi.stderr).toContain("拒绝了不是由 bearbot-im 发起的输入（来源 rpc）");
+    await pi.waitFor(() => (pi.stderr.includes("拒绝了不是由 bearbot-im 发起的输入（来源 rpc）") ? true : undefined), "拒绝非 bearbot-im 输入的诊断");
     expect(pi.records.some((record) => record.type === "agent_start")).toBe(false);
   });
 
