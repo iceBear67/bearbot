@@ -194,6 +194,8 @@ describe("bearbot-task-monitor", () => {
       expect(names).toContain("task_kill");
       expect(session.systemPrompt).toContain("task_run");
       expect(session.systemPrompt).toContain("不要用 bash sleep、task_list、task_output 或 tmux 循环轮询等待结果");
+      expect(session.systemPrompt).toContain("bearbot_apply");
+      expect(session.systemPrompt).toContain("SIGTERM");
 
       const runTool = getTool(session, "task_run");
       await expect(

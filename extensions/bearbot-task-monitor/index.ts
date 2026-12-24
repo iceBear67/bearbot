@@ -279,11 +279,12 @@ export default function bearbotTaskMonitor(pi: ExtensionAPI): void {
     name: "task_run",
     label: "后台任务启动",
     description:
-      "在后台启动一个 shell 命令（通过 bash -c 执行）并立即返回任务 ID。命令结束或超时后，会以发起任务时的回合角色发消息唤醒 agent（admin 回合发起的以 admin 继续，其他或无活动回合回落到 member）并附带状态与末尾输出。可通过 task_list、task_output、task_kill 查看或终止任务。",
+      "在后台启动一个 shell 命令（通过 bash -c 执行）并立即返回任务 ID。命令结束或超时后，会以发起任务时的回合角色发消息唤醒 agent（admin 回合发起的以 admin 继续，其他或无活动回合回落到 member）并附带状态与末尾输出。任务记录保存在 agent 进程内存中；调用 bearbot_apply 或任何导致 agent 进程重启（session_shutdown）的操作都会向全部运行中的 task_run 任务进程组发送 SIGTERM、丢弃任务记录并取消唤醒通知。可通过 task_list、task_output、task_kill 查看或终止任务。",
     promptSnippet: "在后台运行 shell 命令并在结束时唤醒 agent",
     promptGuidelines: [
       "构建、测试、下载或耗时脚本等最终会退出的耗时命令优先使用 task_run 放到后台运行，避免在 bash 中长时间阻塞当前回合。",
       "task_run 会立即返回任务 ID，命令结束或超时后会自动唤醒 agent 并附带状态与末尾输出；唤醒回合继承发起任务时的角色（admin 回合发起的以 admin 继续，其余回落到 member）；不要用 bash sleep、task_list、task_output 或 tmux 循环轮询等待结果。",
+      "task_run 依赖当前 agent 进程存活：调用 bearbot_apply 或重启 agent 进程（session_shutdown）会向所有未结束的 task_run 任务进程组发送 SIGTERM、丢弃内存中的任务记录且不再发送唤醒通知。预计需要跨越重启继续运行的命令请使用 tmux。",
       "只在需要中途查看输出、检查状态或手动取消时调用 task_output、task_list 或 task_kill；常驻服务进程或交互式终端任务再使用 tmux。",
     ],
     parameters: Type.Object({

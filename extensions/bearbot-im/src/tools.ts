@@ -222,7 +222,7 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
 
   add(
     "bearbot_apply", "bearbot 应用",
-    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。summary 写明改了什么、为什么改。",
+    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。重启会终止全部运行中的 task_run 后台任务（发送 SIGTERM、丢弃任务记录且不再唤醒通知）。summary 写明改了什么、为什么改。",
     "应用通过检查的改动（本轮结束后重启）",
     Type.Object({ summary: Type.String({ description: "改了什么、为什么改" }) }),
     async ({ summary }) => {
@@ -233,7 +233,7 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
       const result = await bridge.agent.apply(summary, { thread: turn.origin, requester });
       if (!result.accepted) return text(`检查没有通过，改动没有应用。\n${formatCheckReport(result.report)}`, result);
       bridge.markRestartPending();
-      return text(`已安排，本轮结束后重启（快照 ${result.snapshot}）。请在本轮的最终回复中告诉用户即将重启。`, result);
+      return text(`已安排，本轮结束后重启（快照 ${result.snapshot}）。重启会终止全部运行中的 task_run 后台任务并丢弃其记录，且不会再发送唤醒通知。请在本轮的最终回复中告诉用户即将重启。`, result);
     },
   );
 
