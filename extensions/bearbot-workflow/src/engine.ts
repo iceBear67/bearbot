@@ -319,6 +319,14 @@ export class WorkflowRun {
     this.clearTimer();
   }
 
+  activeInfo(): { workflowId: string; name: string; phase?: string } {
+    return {
+      workflowId: this.workflowId,
+      name: this.record.name,
+      ...(this.activePhase ? { phase: this.activePhase.name } : {}),
+    };
+  }
+
   snapshot(): WorkflowRecord {
     return this.buildRecord();
   }

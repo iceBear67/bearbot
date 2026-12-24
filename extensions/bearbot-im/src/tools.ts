@@ -7,6 +7,7 @@ import type { CheckReport } from "./agent-client.ts";
 import type { Bridge } from "./bridge.ts";
 import type { TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
 import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage, type SenderIdDisplay } from "./render.ts";
+import { emitBeforeApply } from "../../shared/apply-guard.ts";
 import { textToolResult as text } from "../../shared/runtime-utils.ts";
 
 
@@ -220,18 +221,34 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
 
   add(
     "bearbot_apply", "bearbot 应用",
-    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。重启会终止全部运行中的 task_run 后台任务（发送 SIGTERM、丢弃任务记录且不再唤醒通知）。summary 写明改了什么、为什么改。",
+    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。重启会终止全部运行中的 task_run 后台任务（发送 SIGTERM、丢弃任务记录且不再唤醒通知），也会中止正在运行的后台子代理与工作流（保留会话与阶段检查点，不会自动恢复或发完成通知）。后台存在运行中的子代理或工作流且 force 为 false（默认）时拒绝执行，需等待运行结束或管理好重启后的恢复后再传 force: true。summary 写明改了什么、为什么改。",
     "应用通过检查的改动（本轮结束后重启）",
-    Type.Object({ summary: Type.String({ description: "改了什么、为什么改" }) }),
-    async ({ summary }) => {
+    Type.Object({
+      summary: Type.String({ description: "改了什么、为什么改" }),
+      force: Type.Optional(Type.Boolean({
+        description: "后台存在运行中的子代理或工作流时是否强制应用并重启，默认为 false。设为 true 时重启会中止它们，重启后需自行使用 subagent_resume / workflow_resume 恢复",
+      })),
+    }),
+    async ({ summary, force = false }) => {
       const turn = bridge.dispatcher.turn;
       if (!turn) throw new Error("没有进行中的回合");
       if (summary.trim() === "") throw new Error("summary 不能为空");
+      const beforeApply = emitBeforeApply(pi, force);
+      if (!force && beforeApply.rejections.length > 0) {
+        throw new Error([
+          "bearbot_apply 已被拒绝（force 为 false），未提交快照也未安排重启：",
+          ...beforeApply.rejections,
+          "请等待上述后台运行结束后再调用 bearbot_apply；如果确实需要立即重启，请先妥善管理重启后的恢复计划，再传入 force: true 调用 bearbot_apply。",
+        ].join("\n\n"));
+      }
       const requester = turn.kind === "message" ? (turn.messages.at(-1)?.sender.id ?? null) : null;
       const result = await bridge.agent.apply(summary, { thread: turn.origin, requester });
       if (!result.accepted) return text(`检查没有通过，改动没有应用。\n${formatCheckReport(result.report)}`, result);
       bridge.markRestartPending();
-      return text(`已安排，本轮结束后重启（快照 ${result.snapshot}）。重启会终止全部运行中的 task_run 后台任务并丢弃其记录，且不会再发送唤醒通知。请在本轮的最终回复中告诉用户即将重启。`, result);
+      const suffix = beforeApply.warnings.length > 0
+        ? `\n${beforeApply.warnings.join("\n")}\n请在本轮的最终回复中告诉用户即将重启。`
+        : "请在本轮的最终回复中告诉用户即将重启。";
+      return text(`已安排，本轮结束后重启（快照 ${result.snapshot}）。重启会终止全部运行中的 task_run 后台任务并丢弃其记录，且不会再发送唤醒通知。${suffix}`, result);
     },
   );
 

@@ -11,6 +11,7 @@ import {
   type WorkflowSubmitRequest,
   type WorkflowSubmitResult,
 } from "../../sdk/index.ts";
+import { BEARBOT_BEFORE_APPLY_EVENT, type BeforeApplyEvent } from "../shared/apply-guard.ts";
 import {
   createDiagnosticThrottle,
   errorDetail,
@@ -520,6 +521,32 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         toolCalls: rec.toolCalls,
         totalTokens: rec.totalTokens,
       });
+    }
+  });
+
+  pi.events.on(BEARBOT_BEFORE_APPLY_EVENT, (raw: unknown) => {
+    const ev = raw as Partial<BeforeApplyEvent> | null | undefined;
+    if (!ev || ev.apiVersion !== 1 || typeof ev.force !== "boolean" || (running.size === 0 && pendingSubmits === 0)) return;
+    const lines = [
+      ...[...running.values()].map((run) => {
+        const info = run.activeInfo();
+        return `- ${info.workflowId}（${info.name}${info.phase ? `，当前阶段：${info.phase}` : ""}）`;
+      }),
+      ...(pendingSubmits > 0 ? [`- 另有 ${pendingSubmits} 个工作流正在提交启动中`] : []),
+    ];
+    const total = running.size + pendingSubmits;
+    if (!ev.force) {
+      if (typeof ev.reject !== "function") return;
+      ev.reject([
+        `后台仍有 ${total} 个正在运行或启动中的工作流：`,
+        ...lines,
+        "重启会中止这些工作流并标记为 cancelled（保留已完成阶段检查点与子代理会话，不会自动恢复且不会发送完成通知）。请等待它们结束，或先规划好重启后的恢复（如记下 workflowId 或用 workflow_cancel 取消，重启后使用 workflow_resume 恢复）。",
+      ].join("\n"));
+    } else if (typeof ev.warn === "function") {
+      ev.warn([
+        `注意：当前仍有 ${total} 个正在运行或启动中的工作流，重启后会中止并记为 cancelled（保留阶段检查点，不会自动恢复，重启后请按需用 workflow_resume 恢复）：`,
+        ...lines,
+      ].join("\n"));
     }
   });
 

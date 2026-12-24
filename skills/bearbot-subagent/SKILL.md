@@ -174,4 +174,4 @@ timeoutMs: 7200000
   - `pi` 后端恢复直接打开保留的 `.jsonl` 会话文件，保留原有上下文、工作目录与工作区改动，并发送 `<subagent-resume>` 继续指令：中断运行从上次停下的位置接续，已完成运行基于原上下文处理 `instruction` 指定的后续要求，均不重复已完成工作。
   - ACP 后端恢复会重新启动外部命令，优先尝试 `session/resume`，失败时尝试 `session/load`；若外部代理不支持或恢复失败，则回退新建会话并在继续指令中重述原任务、失败原因与后续/补充要求（已完成运行同时附带上次产物路径，工作区改动保留）。
   - 恢复沿用同一 `runId`、`sessionId` 与原通知来源 `origin`，`resumeCount` 递增；如果原工作目录已删除或同名定义已变更后端类型，恢复会报错。
-- **进程重启收敛**：agent 进程异常退出或重启时，遗留的 `running` 记录会在启动阶段自动收敛为 `stopped`（标记为可恢复），可直接通过 `subagent_list` 查看并用 `subagent_resume` 恢复。
+- **进程重启收敛与应用保护**：存在运行中的子代理时，`bearbot_apply` 默认（`force: false`）会拒绝调用并列出运行中的 `runId`，提醒等待运行结束或安排好重启后的恢复再传入 `force: true`。agent 进程关闭或异常退出重启时，运行中的子代理会中止并收敛为 `stopped`（标记为可恢复，不会自动恢复也不发完成通知），重启后可通过 `subagent_list` 查看并用 `subagent_resume` 恢复。

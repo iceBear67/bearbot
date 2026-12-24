@@ -252,3 +252,4 @@ return await wf.phase("explore", async (p) => {
 - **修改脚本或指定重跑起点**：如果原脚本逻辑有误，调用 `workflow_resume` 时传入修正后的 `script`；如果某个已完成阶段的产出需要重新生成，同时传入 `fromPhase`（填阶段名或阶段键，例如 `"implement"` 或 `"review#2"`），引擎会清除该阶段及之后的检查点并从此处继续执行。
 - **角色与通知**：工作流记录持久化保存启动或恢复时的回合角色 `role`（旧记录缺省按 `member`），`workflow_resume` 以恢复时的当前回合角色更新记录；完成、失败或超时的唤醒回合使用该角色。
 - **产物与排查**：完整阶段产出、关联子代理链接、错误与日志统一保存在工作区 `workflow-out/<workflowId>.md`；管理员也可在 Web UI 的「工作流」页面查看实时阶段时间线并跳转到对应子代理详情。
+- **应用重启保护**：存在运行中或正在启动的工作流时，`bearbot_apply` 默认（`force: false`）会拒绝调用并列出运行中的 `workflowId`，提醒等待运行结束或管理好重启后的恢复（重启后通过 `workflow_resume` 从已完成阶段检查点继续）再传入 `force: true`。

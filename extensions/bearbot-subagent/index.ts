@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { useBearbot } from "../../sdk/index.ts";
+import { BEARBOT_BEFORE_APPLY_EVENT, type BeforeApplyEvent } from "../shared/apply-guard.ts";
 import {
   useClassifierRuntime,
   type ClassifierRuntimeApi,
@@ -790,6 +791,31 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       return;
     }
     req.resolve(runtimeApi);
+  });
+
+  pi.events.on(BEARBOT_BEFORE_APPLY_EVENT, (raw: unknown) => {
+    const ev = raw as Partial<BeforeApplyEvent> | null | undefined;
+    if (!ev || ev.apiVersion !== 1 || typeof ev.force !== "boolean" || running.size === 0) return;
+    const lines = [...running.values()].map((run) => {
+      const info = run.activeInfo();
+      const wfPart = info.workflowId
+        ? `，所属工作流：${info.workflowId}${info.workflowPhase ? `（阶段：${info.workflowPhase}）` : ""}`
+        : "";
+      return `- ${info.runId}（${info.agent}，${info.backend}${wfPart}）`;
+    });
+    if (!ev.force) {
+      if (typeof ev.reject !== "function") return;
+      ev.reject([
+        `后台仍有 ${running.size} 个正在运行的子代理：`,
+        ...lines,
+        "重启会中止这些子代理并标记为 stopped（保留会话与工作区改动，不会自动恢复且不会发送完成通知）。请等待它们结束，或先规划好重启后的恢复（如记下 runId 或用 subagent_stop 停止，重启后使用 subagent_resume 恢复）。",
+      ].join("\n"));
+    } else if (typeof ev.warn === "function") {
+      ev.warn([
+        `注意：当前仍有 ${running.size} 个正在运行的子代理，重启后会中止并记为 stopped（保留会话与工作区改动，不会自动恢复，重启后请按需用 subagent_resume 恢复）：`,
+        ...lines,
+      ].join("\n"));
+    }
   });
 
   pi.on("session_shutdown", () => {

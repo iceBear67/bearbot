@@ -385,6 +385,16 @@ export class SubagentRun {
     this.backendHandle?.cancel(reason);
   }
 
+  activeInfo(): { runId: string; agent: string; backend: SubagentDefinition["transport"]; workflowId?: string; workflowPhase?: string } {
+    return {
+      runId: this.runId,
+      agent: this.record.agent,
+      backend: this.backend,
+      ...(this.record.workflowId ? { workflowId: this.record.workflowId } : {}),
+      ...(this.record.workflowPhase ? { workflowPhase: this.record.workflowPhase } : {}),
+    };
+  }
+
   shutdown(): void {
     if (!this.completed) {
       this.requestStop("stopped", "子代理随会话关闭而中止");

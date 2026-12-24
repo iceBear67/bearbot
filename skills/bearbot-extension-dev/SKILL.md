@@ -294,7 +294,7 @@ export default function (pi: ExtensionAPI) {
    - 类型检查：`strict`、`noEmit`、`skipLibCheck`、`allowImportingTsExtensions`、`module: "preserve"`、`moduleResolution: "bundler"`、`target`/`lib` 为 `es2024`、`types: ["node"]`，pi 提供的模块与 bearbot SDK 的类型都已映射。有错误时检查到此结束。任何文件有语法错误时只报告语法错误，修正后再检查才会出现类型错误；
    - 试运行启动：启动失败时报告中有退出码与 stderr；启动期间的 `extension_error` 也算失败；MCP 服务器连接失败只记入 `warnings`。
    报告 `{id, passed, location, typecheck, trial, reportPath}` 中 `passed` 为 `true` 才算通过。不通过时根据位置检查结果、类型错误、启动 stderr 或 `extension_error` 修改，然后再次检查。
-4. **应用**：检查通过后调用 `bearbot_apply {summary}`，`summary` 写明改了什么、为什么改。daemon 重新执行一次完整的检查，通过后提交快照 `apply/<n>`，返回 `{accepted: true, snapshot}`，本轮结束后重启 agent 进程；检查不通过时返回 `{accepted: false, report}`，不做任何改动。只在 bot 正常运行时接受应用。在本轮的最终回复中告诉用户即将重启。
+4. **应用**：检查通过后调用 `bearbot_apply {summary, force?}`，`summary` 写明改了什么、为什么改，`force` 默认为 `false`。后台仍有运行中的子代理或工作流且 `force` 为 `false` 时，调用会被拒绝并列出运行中的任务，需等待运行结束或安排好重启后的恢复（`subagent_resume` / `workflow_resume`）后再传入 `force: true`。放行后 daemon 重新执行一次完整的检查，通过后提交快照 `apply/<n>`，返回 `{accepted: true, snapshot}`，本轮结束后重启 agent 进程；检查不通过时返回 `{accepted: false, report}`，不做任何改动。只在 bot 正常运行时接受应用。在本轮的最终回复中告诉用户即将重启。
 5. **重启**：本轮结束后 daemon 按原来的会话 id 重启 agent 进程，会话继续。
 6. **结果确认**：新进程中 `bearbot-im` 发起一轮 `system` 角色的回合（`<bearbot-turn kind="applied" …>`），列出改动摘要、相对上一个进程新增或移除的工具与命令（没有基线时只给工具数量）与全部中间件。在这一轮中调用新工具、查看 `bearbot_status`，确认新功能按预期工作，再把结果告诉发起的用户。
 7. **观察期**：应用后的观察期内进程意外退出会直接建立故障，由 recovery 修复；recovery 修复后你会收到一轮说明故障原因、修改与经验的回合，确认 recovery 的修改没有去掉用户需要的功能，必要时重新实现。运行期的 `extension_error`、中间件异常等作为诊断出现在后续的回合中，出现时优先处理。
