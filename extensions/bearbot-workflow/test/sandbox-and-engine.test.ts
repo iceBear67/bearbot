@@ -59,7 +59,7 @@ async function createHarness(options: { agentSocket?: string; maxWorkflows?: num
     BEARBOT_WORKSPACE_DIR: workspace,
     BEARBOT_TRIAL: undefined,
     BEARBOT_WORKFLOW_MAX_RUNS: options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows),
-    BEARBOT_AGENT_SOCKET: options.agentSocket ?? "",
+    BEARBOT_AGENT_SOCKET: options.agentSocket,
   });
 
   const tools = new Map<string, ToolDefinition>();

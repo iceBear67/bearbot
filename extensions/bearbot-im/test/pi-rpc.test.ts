@@ -50,6 +50,8 @@ export default function (pi: ExtensionAPI) {
         tools: pi.getAllTools().map((tool) => tool.name),
         active: pi.getActiveTools(),
         trusted: ctx.isProjectTrusted(),
+        agentSocketEnv: process.env.BEARBOT_AGENT_SOCKET ?? null,
+        gatewaySocketEnv: process.env.BEARBOT_GATEWAY_SOCKET ?? null,
       }), "info");
     },
   });
@@ -132,6 +134,8 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     for (const tool of BEARBOT_TOOLS) expect(results.tools).toContain(tool);
     for (const tool of ["read", "write", "edit", "bash", "grep", "find", "ls", ...BEARBOT_TOOLS]) expect(results.active).toContain(tool);
     expect(results.trusted).toBe(true);
+    expect(results.agentSocketEnv).toBeNull();
+    expect(results.gatewaySocketEnv).toBeNull();
   }, 60_000);
 
   test("the SDK works in trial mode: flag set, registrations work, gateway methods throw", async () => {

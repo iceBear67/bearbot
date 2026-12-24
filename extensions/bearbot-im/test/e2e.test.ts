@@ -253,7 +253,7 @@ function turnRecord(body: unknown): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = request(
       {
-        socketPath: process.env.BEARBOT_AGENT_SOCKET,
+        socketPath: ${JSON.stringify(env.agentSock)},
         method: "POST",
         path: "/v1/classifier/turn",
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) },

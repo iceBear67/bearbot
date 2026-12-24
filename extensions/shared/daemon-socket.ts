@@ -1,7 +1,20 @@
 import { request as httpRequest, type IncomingMessage } from "node:http";
 
+const BRIDGE_INSTANCE_KEY = Symbol.for("bearbot-im.bridge");
 const POST_TIMEOUT_MS = 3000;
 const WARN_THROTTLE_MS = 60_000;
+
+/**
+ * 解析当前进程使用的 agent.sock 路径：
+ * bearbot-im 读取并清理环境变量后，由进程级 bridge 配置提供；
+ * 独立加载扩展（例如单元测试）时读取 BEARBOT_AGENT_SOCKET。
+ */
+export function resolveAgentSocket(env: NodeJS.ProcessEnv = process.env): string {
+  const store = globalThis as unknown as Record<symbol, { config?: { agentSocket?: unknown } } | undefined>;
+  const fromBridge = store[BRIDGE_INSTANCE_KEY]?.config?.agentSocket;
+  if (typeof fromBridge === "string" && fromBridge !== "") return fromBridge;
+  return env.BEARBOT_AGENT_SOCKET ?? "";
+}
 
 export async function readResponseBody(res: IncomingMessage): Promise<string> {
   res.setEncoding("utf8");

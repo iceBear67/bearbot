@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, describe, expect, test } from "vitest";
-import { DaemonEventReporter, unixHttpRequest } from "../daemon-socket.ts";
+import { DaemonEventReporter, resolveAgentSocket, unixHttpRequest } from "../daemon-socket.ts";
 import {
   checkRecordSchema,
   isSafeRecordId,
@@ -236,6 +236,24 @@ describe("daemon-socket", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("/v1/one");
   }, 15_000);
+
+  test("resolveAgentSocket 优先读取进程级 bridge 配置并支持环境变量回退", () => {
+    const key = Symbol.for("bearbot-im.bridge");
+    const store = globalThis as unknown as Record<symbol, unknown>;
+    const prev = store[key];
+    scope.addCleanup(() => {
+      if (prev === undefined) delete store[key];
+      else store[key] = prev;
+    });
+
+    delete store[key];
+    expect(resolveAgentSocket({ BEARBOT_AGENT_SOCKET: "/tmp/env-agent.sock" })).toBe("/tmp/env-agent.sock");
+    expect(resolveAgentSocket({})).toBe("");
+
+    store[key] = { config: { agentSocket: "/tmp/bridge-agent.sock" } };
+    expect(resolveAgentSocket({})).toBe("/tmp/bridge-agent.sock");
+    expect(resolveAgentSocket({ BEARBOT_AGENT_SOCKET: "/tmp/env-agent.sock" })).toBe("/tmp/bridge-agent.sock");
+  });
 });
 
 describe("runtime-utils", () => {

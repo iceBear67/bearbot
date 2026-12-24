@@ -663,5 +663,10 @@ const INSTANCE_KEY = Symbol.for("bearbot-im.bridge");
 
 export function getBridge(extensionDir: string): Bridge {
   const store = globalThis as unknown as Record<symbol, Bridge | undefined>;
-  return (store[INSTANCE_KEY] ??= new Bridge(readConfig(process.env, extensionDir)));
+  if (!store[INSTANCE_KEY]) {
+    store[INSTANCE_KEY] = new Bridge(readConfig(process.env, extensionDir));
+    delete process.env.BEARBOT_AGENT_SOCKET;
+    delete process.env.BEARBOT_GATEWAY_SOCKET;
+  }
+  return store[INSTANCE_KEY];
 }

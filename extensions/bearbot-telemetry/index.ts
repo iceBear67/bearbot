@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DaemonEventReporter } from "../shared/daemon-socket.ts";
+import { DaemonEventReporter, resolveAgentSocket } from "../shared/daemon-socket.ts";
 import {
   extractText,
   summarizeArgs,
@@ -52,7 +52,7 @@ function localDateStr(ms: number): string {
 }
 
 export default function bearbotTelemetry(pi: ExtensionAPI): void {
-  const socketPath = process.env.BEARBOT_AGENT_SOCKET ?? "";
+  const socketPath = resolveAgentSocket();
   if (!socketPath || process.env.BEARBOT_TRIAL === "1" || process.env.BEARBOT_TELEMETRY_DISABLED === "1") return;
 
   const reporter = new DaemonEventReporter(socketPath, "bearbot-telemetry");

@@ -70,6 +70,7 @@ describe("bearbot-recovery tools, prompt injection, output truncation, and callD
 			extensionFactories: [{ name: "bearbot-recovery", factory: captureTools(tools, bearbotRecovery) }],
 		});
 		expect(errors).toEqual([]);
+		expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
 		const { callTool } = createToolCaller({ tools, cwd: root, session });
 		return { session, tools, callTool, received };
 	}

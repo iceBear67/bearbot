@@ -74,7 +74,6 @@ async function createWorkflowHarness(options: {
     BEARBOT_WORKSPACE_DIR: workspace,
     BEARBOT_TRIAL: options.trial ? "1" : undefined,
     BEARBOT_WORKFLOW_MAX_RUNS: options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows),
-    BEARBOT_AGENT_SOCKET: "",
   });
 
   const registeredTools = new Map<string, ToolDefinition>();
@@ -487,7 +486,6 @@ describe("bearbot-workflow", () => {
       PI_CODING_AGENT_DIR: agentDir,
       BEARBOT_WORKSPACE_DIR: workspace,
       BEARBOT_TRIAL: undefined,
-      BEARBOT_AGENT_SOCKET: "",
     });
 
     const harness = createBearbotHarness({ workspace });

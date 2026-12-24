@@ -12,6 +12,7 @@ import {
   type SubagentClassifierContext,
   type SubagentRole,
 } from "../shared/classifier-bridge.ts";
+import { resolveAgentSocket } from "../shared/daemon-socket.ts";
 import {
   ConcurrencyLimiter,
   createDiagnosticThrottle,
@@ -117,7 +118,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   const trial = process.env.BEARBOT_TRIAL === "1";
   const bearbot = useBearbot(pi, { name: "bearbot-subagent" });
   const classifierBridge = useClassifierRuntime(pi, { name: "bearbot-subagent" });
-  const reporter = new SubagentReporter(process.env.BEARBOT_AGENT_SOCKET ?? "", trial);
+  const reporter = new SubagentReporter(resolveAgentSocket(), trial);
   const subagentSkillDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "bearbot-subagent");
   const maxConcurrent = resolveMaxRuns();
   const slots = new ConcurrencyLimiter(maxConcurrent, "子代理等待槽位已取消");

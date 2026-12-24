@@ -1344,7 +1344,7 @@ gateway → `bearbot-im` 的请求：
 
 - 通过 `-e /opt/bearbot/extensions/bearbot-im` 加载，是 agent 进程中第一个加载的扩展。`package.json` 中写明 `"pi": {"extensions": ["./index.ts"]}`，pi 只加载 `index.ts`（第 2.1 节）。
 - 配置来自环境变量（第 5.3 节）：`BEARBOT_WORKSPACE_DIR`、`BEARBOT_GATEWAY_SOCKET`、`BEARBOT_AGENT_SOCKET`、`BEARBOT_CLASSIFIER_MODEL`（`<provider>/<model id>`）、`BEARBOT_CLASSIFIER_TIMEOUT`、`BEARBOT_CLASSIFIER_RULES_MAX_BYTES`、`BEARBOT_OBSERVE_LIMIT`、`BEARBOT_QUEUED_SUMMARY_AFTER`、`BEARBOT_HOLD_WARN_AFTER`、`BEARBOT_ERROR_NOTICE`，试运行中同样必须全部存在；`BEARBOT_TRIAL` 只能是 `1` 或不设置。缺少任何一个、格式不对，或者 `prompt/` 中的模板有没有替换的占位符时，工厂函数抛出异常，pi 以退出码 1 退出，表现为启动失败。
-- 进程级状态：gateway 连接、`agent.sock` 客户端、派发队列、中间件与订阅者的注册、诊断都放在一个保存在 `globalThis[Symbol.for("bearbot-im.bridge")]` 中的对象里，进程中只有一个。扩展命令调用 `ctx.newSession()`、`switchSession`、`fork`、`ctx.reload()` 时，pi 重建扩展运行时，工厂函数以新的 `pi` 再执行一次（`ctx.reload()` 还会重新执行模块）；每次执行都取得同一个对象、重新注册事件处理函数与工具，并换用最新的 `pi`。`session_shutdown` 时删除旧运行时中各扩展的注册，旧运行时交出去的 API 对象此后调用任何方法都抛出错误（第 8.1 节）。重复的 `session_start` 只换用最新的 `pi`。
+- 进程级状态：gateway 连接、`agent.sock` 客户端、派发队列、中间件与订阅者的注册、诊断都放在一个保存在 `globalThis[Symbol.for("bearbot-im.bridge")]` 中的对象里，进程中只有一个。首次创建该对象读取配置完成后，立即从 `process.env` 中删除 `BEARBOT_AGENT_SOCKET` 与 `BEARBOT_GATEWAY_SOCKET`，避免代理经终端或后台任务派生的子进程继承内部 socket 环境变量；同进程内的 `bearbot-telemetry`、`bearbot-subagent`、`bearbot-workflow` 通过进程级 bridge 配置读取 `agent.sock` 路径。扩展命令调用 `ctx.newSession()`、`switchSession`、`fork`、`ctx.reload()` 时，pi 重建扩展运行时，工厂函数以新的 `pi` 再执行一次（`ctx.reload()` 还会重新执行模块）；每次执行都取得同一个对象、重新注册事件处理函数与工具，并换用最新的 `pi`。`session_shutdown` 时删除旧运行时中各扩展的注册，旧运行时交出去的 API 对象此后调用任何方法都抛出错误（第 8.1 节）。重复的 `session_start` 只换用最新的 `pi`。
 - `project_trust`：`realpath(cwd)` 等于 `realpath($BEARBOT_WORKSPACE_DIR)` 时返回 `{trusted: "yes", remember: false}`，其余返回 `{trusted: "no"}`。
 - `resources_discover`：返回 `{skillPaths: ["/opt/bearbot/skills/bearbot-extension-dev", "/opt/bearbot/skills/bearbot-middleware"]}`（按扩展目录的位置计算）。`bearbot-recovery` 技能只给 recovery 使用（第 9.1、10.2 节），不交给 agent。
 - 工厂函数中在 `pi.events` 上注册 `bearbot:connect` 处理函数（第 8.1 节）。
@@ -2103,7 +2103,7 @@ PI_CODING_AGENT_DIR=/run/bearbot/recovery/agent \
 
 ### 10.3 recovery 扩展的工具
 
-recovery 扩展位于 `/opt/bearbot/extensions/bearbot-recovery/`，`package.json` 中写明 `"pi": {"extensions": ["./index.ts"]}`。工厂函数读取 `BEARBOT_AGENT_SOCKET` 与 `BEARBOT_INCIDENT_ID`，缺少任何一个时抛出异常，pi 以退出码 1 退出。与 agent 进程相同，内置工具为 `read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`。另外有：
+recovery 扩展位于 `/opt/bearbot/extensions/bearbot-recovery/`，`package.json` 中写明 `"pi": {"extensions": ["./index.ts"]}`。工厂函数读取 `BEARBOT_AGENT_SOCKET` 与 `BEARBOT_INCIDENT_ID`，缺少任何一个时抛出异常，pi 以退出码 1 退出；读取完成后立即从 `process.env` 中删除 `BEARBOT_AGENT_SOCKET`，避免子进程继承该环境变量。与 agent 进程相同，内置工具为 `read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`。另外有：
 
 | 工具 | 说明 |
 |---|---|

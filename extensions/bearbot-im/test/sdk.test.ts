@@ -17,6 +17,7 @@ import {
   type OutboundMiddleware,
   useBearbot,
 } from "../../../sdk/index.ts";
+import { resolveAgentSocket } from "../../shared/daemon-socket.ts";
 import { createTestScope, startExtensionSession, waitFor } from "../../shared/test-helpers.ts";
 import bearbotIm from "../index.ts";
 import { Bridge, getBridge, readConfig } from "../src/bridge.ts";
@@ -147,6 +148,9 @@ describe("useBearbot", () => {
     expect(outcome.bindings).toContain("试运行中不能调用");
 
     const bridge = getBridge(EXTENSION_DIR);
+    expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
+    expect(process.env.BEARBOT_GATEWAY_SOCKET).toBeUndefined();
+    expect(resolveAgentSocket()).toBe(bridge.config.agentSocket);
     expect(bridge.middleware.list().map((entry) => [entry.owner.name, entry.order])).toEqual([["probe", 10], ["probe", 20]]);
     expect(bridge.middleware.list().map((entry) => entry.fn)).toEqual([early, late]);
     expect(bridge.subscribers.list()).toHaveLength(1);

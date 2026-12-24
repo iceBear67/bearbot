@@ -83,7 +83,6 @@ async function createWorkflowModelHarness() {
   scope.setEnvs({
     PI_CODING_AGENT_DIR: agentDir,
     BEARBOT_WORKSPACE_DIR: workspace,
-    BEARBOT_AGENT_SOCKET: "",
     BEARBOT_TRIAL: "0",
   });
 

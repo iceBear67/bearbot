@@ -51,7 +51,9 @@ function limitOutput(text: string, whereComplete?: string): string {
 
 export default function bearbotRecovery(pi: ExtensionAPI): void {
 	const socketPath = requireEnv("BEARBOT_AGENT_SOCKET");
-	const section = `${recoveryRules.trimEnd()}\n\n当前处理的故障：${requireEnv("BEARBOT_INCIDENT_ID")}\n`;
+	const incidentId = requireEnv("BEARBOT_INCIDENT_ID");
+	delete process.env.BEARBOT_AGENT_SOCKET;
+	const section = `${recoveryRules.trimEnd()}\n\n当前处理的故障：${incidentId}\n`;
 	pi.on("before_agent_start", (event) => { event.systemPromptOptions.sections.bearbot_recovery = section; });
 
 	const add = <T extends TSchema>(
