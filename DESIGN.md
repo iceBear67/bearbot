@@ -1468,7 +1468,7 @@ gateway 通知 message
 | `bearbot_status` | 参数 `{}`。daemon 的状态（`GET /v1/status`）、最近修复的故障、daemon 推送的最近状态与是否已安排重启、gateway 连接与机器人用户名、已确认的 `seq`、绑定、管理员、classifier 的开关、模型与管理员规则、已加载的工具与命令、已注册的中间件、订阅者与回合监听函数、处理中与被扣留的消息、当前回合与派发队列、最近丢弃的消息、待处理的诊断、尚未确认的回滚记录 |
 | `bearbot_logs` | 参数 `{source: "stderr" \| "rpc" \| "exits" \| "diagnostics", n?}`，`n` 为 1～2000（默认 50）。前三种经 `GET /v1/logs?source=agent` 读取，`diagnostics` 读取 `bearbot-im` 保存的诊断记录 |
 | `bearbot_check` | 参数 `{}`，调用 `/v1/check`，返回逐项的报告与报告文件的位置 |
-| `bearbot_apply` | 参数 `{summary}`，调用 `/v1/apply`；`origin` 由 `bearbot-im` 填写：`thread` 为本轮的 `origin`，`requester` 为本轮的发送者（`prompt()` 与系统回合为 `null`）。接受后返回“已安排，本轮结束后重启（快照 apply/<n>）”并停止派发新的回合；检查不通过时返回报告 |
+| `bearbot_apply` | 参数 `{summary, force?}`，声明 `executionMode: "sequential"`，与启动类工具同批出现时按顺序执行。先校验进行中的回合与非空 `summary`，再调用 SDK 的 `emitApplyBefore(pi, {summary, origin, requester, force})` 在 `pi.events` 上同步发布 `bearbot:apply-before`（常量 `BEARBOT_APPLY_BEFORE_EVENT`），监听扩展可调用 `event.block(source, message)` 登记阻止原因（内置扩展在有运行中的子代理/工作流时登记）。`force !== true` 且有 blockers 时抛出通用工具错误（说明有扩展登记了阻止原因，逐条列出 `<source>：<message>`，并提示仅在确认可接受相应后果后再传 `force: true`），不调用 `/v1/apply`、也不安排重启；`force: true` 时仍发布事件但继续应用。没有 blockers 或没有扩展监听时行为不变。调用 `/v1/apply`；`origin` 由 `bearbot-im` 填写：`thread` 为本轮的 `origin`，`requester` 为本轮的发送者（`prompt()` 与系统回合为 `null`）。接受后 `markRestartPending()`、通过 `emitApplyScheduled()` 发布 `bearbot:apply-scheduled`（常量 `BEARBOT_APPLY_SCHEDULED_EVENT`），返回“已安排，本轮结束后重启（快照 apply/<n>）”并停止派发新的回合；检查不通过时返回报告 |
 | `bearbot_snapshot` | 参数 `{action: "list" \| "diff" \| "restore", ref?, ref2?, paths?}`。`diff` 只给 `ref` 时与它的父提交比较。`restore` 的 `paths` 为相对快照工作目录 `/bearbot`（工作区的上一级目录）的路径，例如 `workspace/.pi/extensions/foo.ts`，不接受绝对路径，只能是重启生效路径；不给时恢复全部重启生效路径。恢复后需要再次调用 `bearbot_check` 与 `bearbot_apply` 才会生效 |
 
 参数用 typebox 定义，枚举用 pi-ai 的 `StringEnum`。工具调用 gateway 或 `agent.sock` 失败时作为工具错误返回给模型。
@@ -1658,6 +1658,7 @@ gateway 通知 message
   - **合并与路由**：`origin` 在派发时从最近一次 `bearbot.onTurnStart` 捕获并写入运行记录（恢复时沿用），没有来源时只有在 `[agent.env]` 显式配置 `BEARBOT_SUBAGENT_NOTIFY_ORIGIN` 时才使用该通知目标；两者都没有时不发往任何默认个人私聊，结果仍保存在产物与 Web UI（并记一次节流诊断说明缺少通知来源）。通知回合继承该次运行记录的 `role`（`admin` 回合派发或恢复为 `admin`，其余为 `member`；历史无 `role` 的记录按 `member` 处理），`contact_supervisor` 同样使用运行角色。同一来源、同一角色在 1.5s 窗口内完成/失败的多个子代理合并成一次通知（`admin` 与 `member` 分开合并，不进入同一回合），按 `runId:resumeCount` 去重；通知文本附摘要、统计、产物路径与 `subagent_resume` 提示（已完成状态提示传入 `instruction` 基于原上下文继续，失败/超时/停止状态提示从中断位置恢复）。通知发送失败用 `bearbot.diagnostic` 告警并按 60s 节流（吸收旧 bridge 的诊断节流）；上报 daemon 失败也按 60s 节流写 stderr，不影响运行。旧 `subagent-bridge` 的这些能力已全部被新扩展覆盖，部署新扩展后不再需要同时加载旧 bridge 或 pi-subagents。
 - **compaction 语义**：子代理会话由 `src/runner.ts` 使用 `DefaultResourceLoader({ noExtensions: true })` 创建，不加载 `bearbot-im` 等扩展，因此不会注册 `bearbot-im` 的 `session_before_compact` 钩子，压缩直接使用 pi 默认的单一任务提示，不套用 bearbot 的聊天状态快照提示；`extensions/shared/subagent-session.ts` 的 `subagent-` 前缀判定与 `extensions/bearbot-im/src/compaction.ts` 的 `shouldUseBearbotCompaction` 仅作为防御性兜底（若该钩子意外在子代理会话执行则返回 `undefined`），主聊天会话保持原提示。
 - **生命周期与安全**：`session_shutdown` 中止所有运行中的子代理，标记为 `stopped` 并保留会话/元数据供下次启动恢复，清理待发通知；主会话启动时把遗留的 `running` 记录收敛成 `stopped`。上报失败节流写入 stderr 不影响执行。子代理定义、运行元数据与会话文件仅对 agent 用户可读写；Web UI 侧通过既有会话认证、Origin/Cookie/CSRF 校验访问只读接口，不新增公开网络接口。`bearbot-subagent` 同时监听 `pi.events` 上的 `bearbot-subagent:connect`（由 `extensions/shared/subagent-bridge.ts` 定义），向同进程内置扩展暴露带作用域隔离与可取消槽位队列的 `SubagentRuntimeApi`，并将 `workflow_run`、`workflow_list`、`workflow_status`、`workflow_cancel`、`workflow_resume` 列入 `FORBIDDEN_SUBAGENT_TOOLS`。
+- **应用前检查（`bearbot:apply-before`）与启动限制**：工厂函数订阅 SDK 事件 `BEARBOT_APPLY_BEFORE_EVENT`（`bearbot:apply-before`）；收到载荷时防御性校验 `apiVersion === 1` 与 `block` 回调，在 `running.size > 0` 时同步调用 `block("bearbot-subagent", …)` 登记 blocker，说明运行中的子代理数量并附最多 3 个 runId，没有运行中子代理时不登记，也不 import `bearbot-im` 的私有实现。同时订阅 `BEARBOT_APPLY_SCHEDULED_EVENT`（`bearbot:apply-scheduled`）；`subagent`、`subagent_resume` 声明 `executionMode: "sequential"`，apply 已安排重启后拒绝新的派发与恢复，避免同批后续工具在重启前启动任务。
 
 ### 7.13 原生多阶段工作流（`bearbot-workflow` 扩展）
 
@@ -1669,6 +1670,7 @@ gateway 通知 message
 - **程序化提交（`bearbot-workflow:submit`）**：工厂函数在 `pi.events` 上监听 `bearbot-workflow:submit`（常量 `BEARBOT_WORKFLOW_SUBMIT_EVENT`、类型与无状态辅助函数 `submitWorkflow(pi, request)` 导出在 `/opt/bearbot/sdk/index.ts`），供中间件、订阅者、按钮回调与定时任务把多阶段编排从主会话回路卸载到后台执行。监听函数校验 `apiVersion === 1` 后同步调用载荷中的 `accept(promise)` 交回异步提交结果，调用方在 `emit` 返回后即可立即区分未加载与异步校验失败，且不会产生 `extension_error`。程序化提交复用 `session_start` 捕获的 `ExtensionContext`（`session_start` 之前、`session_shutdown` 之后与试运行中均拒绝），与 `workflow_run` 共享 `running` 表与 `maxWorkflows` 配额，返回 `{ workflowId, done, cancel(reason?) }` 句柄；`origin` 仅使用请求显式传入值（省略为空字符串，绝不继承主会话的 `lastOrigin`），记录 `role` 固定为 `member`，终态照常持久化记录、写入工作区产物并上报 Web UI，但**不**自动调用 `bearbot.prompt()` 唤醒主会话，由调用方等待 `handle.done` 后自行通过 `bearbot.post()` 或 `bearbot.prompt()` 处理。
 - **持久化、检查点恢复与产物（`src/store.ts`）**：运行状态原子写入 `<agentDir>/workflow-runs/<workflowId>.json`（0600）；工作流通过 `bearbot.onTurnStart` 记录当前回合角色（`admin` 外均按 `member`），`workflow_run` 用启动时角色、`workflow_resume` 用恢复时角色写入记录 `role`（旧记录缺省或非法时回落 `member`）。终态将完整阶段报告写入 `<workspace>/workflow-out/<workflowId>.md`（0644，上限 512 KiB），完成、失败或超时时通过 `bearbot.prompt({ role: <记录中的 role>, origin, text })` 唤醒主会话（手动取消与 `session_shutdown` 不发通知）。`workflow_resume` 支持按已完成阶段检查点跳过执行并复用产出、传入修正后的 `script` 或通过 `fromPhase` 指定从某阶段重跑；`session_start` 将崩溃遗留的 `running` 工作流收敛为可恢复的 `cancelled`。
 - **事件上报与 Web UI**：通过 `POST /v1/workflows/event`（`agent.sock`）上报至 daemon `internal/workflow.Store`（保留最近 50 次运行、最多 500 条带递增 `seq` 事件），经 UI Hub 广播 `workflows` 与 `workflow:<id>` 主题，供 `/ctl/v1/workflows`、`/ctl/v1/workflows/{id}` 与 Web UI 「工作流」只读页面展示并与「子代理」页面双向跳转。
+- **应用前检查（`bearbot:apply-before`）与启动限制**：工厂函数订阅 SDK 事件 `BEARBOT_APPLY_BEFORE_EVENT`（`bearbot:apply-before`）并防御性校验载荷；在 `running.size > 0` 时同步调用 `block("bearbot-workflow", …)` 登记 blocker，说明运行中的工作流数量并附最多 3 个 workflowId；脚本校验窗口内 `pendingSubmits > 0` 时同样登记 blocker，说明有正在准备或校验中的工作流，两者都没有时不登记。同时订阅 `BEARBOT_APPLY_SCHEDULED_EVENT`（`bearbot:apply-scheduled`）；`workflow_run`、`workflow_resume` 声明 `executionMode: "sequential"`，apply 已安排重启后拒绝新的启动、程序化提交与恢复。
 
 ## 8. 扩展 API
 
@@ -1846,6 +1848,36 @@ export interface BearbotConnectRequest {
 
 export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
+export const BEARBOT_APPLY_BEFORE_EVENT = "bearbot:apply-before";
+
+export interface ApplyBeforeRequest {
+  summary: string;
+  origin: string | null;
+  requester: string | null;
+  force: boolean;
+}
+
+export interface ApplyBlocker {
+  source: string;
+  message: string;
+}
+
+export interface ApplyBeforeEvent extends ApplyBeforeRequest {
+  apiVersion: 1;
+  block(source: string, message: string): void;   // 同步登记 blocker；空 source 或 message 被忽略
+}
+
+export function emitApplyBefore(pi: ExtensionAPI, request: ApplyBeforeRequest): ApplyBlocker[];
+
+export const BEARBOT_APPLY_SCHEDULED_EVENT = "bearbot:apply-scheduled";
+
+export interface ApplyScheduledEvent extends ApplyBeforeRequest {
+  apiVersion: 1;
+}
+
+/** daemon 已接受 apply 并安排本轮结束后重启时同步广播，启动类扩展据此拒绝新任务。 */
+export function emitApplyScheduled(pi: ExtensionAPI, request: ApplyBeforeRequest): void;
+
 export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
 
 export interface WorkflowSubmitRequest {
@@ -1895,6 +1927,7 @@ export function submitWorkflow(pi: ExtensionAPI, request: WorkflowSubmitRequest)
 - `history()` 返回的每条消息的 `meta.direction` 为 `"in"` 或 `"out"`，`limit` 默认 20，`before` 为 `seq`。
 - `user()` 与 `avatar()` 调用 gateway 的 `user`、`avatar`（第 6.8 节），`identity` 不写成 `<平台>:<用户 id>` 或平台没有启用时 Promise 被拒绝。`avatar()` 的图片保存在工作区 `inbox/` 中，`path` 相对工作区目录。
 - `diagnostic()` 的来源记为 `extension:<name>`；`level` 只能是 `error`、`warning`，`message` 不能为空。
+- `emitApplyBefore()` 同步通过 `pi.events.emit` 发布 `bearbot:apply-before`，监听扩展在同步回调中调用 `block(source, message)` 登记 blocker；返回收集到的 `{source, message}[]`（空字符串与首尾空白已去掉，空 source 或 message 被忽略）。监听函数的异常遵循 `pi.events` 既有约定作为 `extension_error` 上报；监听方防御性校验事件对象与 `apiVersion`。`emitApplyScheduled()` 在 daemon 接受 apply 后同步发布 `bearbot:apply-scheduled`，启动类扩展据此拒绝同批后续工具或后续请求再启动新任务。
 - `edit`、`delete`、`react` 直接调用 gateway，不经过出站中间件。
 - 试运行中的行为见第 7.9 节。
 
@@ -2012,7 +2045,7 @@ agent 进程中的技能由 `bearbot-im` 的 `resources_discover`（`bearbot-ext
 1. **接收指令**：管理员在 IM 中提出需求，本轮角色为 `admin`。
 2. **编写**：agent 在对应位置编写或修改扩展，在 `AGENTS.md` 的扩展清单中登记。
 3. **检查**：调用 `bearbot_check`。报告不通过时，agent 根据位置检查结果、类型错误、启动 stderr 或 `extension_error` 修改，然后再次检查。
-4. **应用**：检查通过后调用 `bearbot_apply`，参数中写明改了什么、为什么改。daemon 重新检查并提交快照，工具返回“已安排，本轮结束后重启”。agent 在本轮的最终回复中告诉用户即将重启；`bearbot-im` 从这时起不再派发新的回合，排队的消息在重启后由 gateway 补发。
+4. **应用**：检查通过后调用 `bearbot_apply`，参数中写明改了什么、为什么改。默认会先经 `bearbot:apply-before` 检查运行中的子代理与工作流，有运行中任务时工具阻止应用并提示 `force: true`（强制应用会随重启中止这些任务）。daemon 重新检查并提交快照，工具返回“已安排，本轮结束后重启”。agent 在本轮的最终回复中告诉用户即将重启；`bearbot-im` 从这时起不再派发新的回合，排队的消息在重启后由 gateway 补发。
 5. **重启**：本轮结束后 daemon 重启 agent 进程，会话继续。
 6. **结果确认**：新进程的 `bridge/ready` 带有 `applied`。`bearbot-im` 用 gateway 的 `origin` 方法（参数为 `{requesters: [发起者]，没有发起者时为 null, thread: 发起应用的会话串}`）取得回复目标，然后发起一轮 `system` 角色的回合，内容为：
 

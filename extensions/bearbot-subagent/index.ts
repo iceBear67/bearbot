@@ -4,7 +4,13 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { useBearbot } from "../../sdk/index.ts";
+import {
+  BEARBOT_APPLY_BEFORE_EVENT,
+  BEARBOT_APPLY_SCHEDULED_EVENT,
+  useBearbot,
+  type ApplyBeforeEvent,
+  type ApplyScheduledEvent,
+} from "../../sdk/index.ts";
 import {
   useClassifierRuntime,
   type ClassifierRuntimeApi,
@@ -131,6 +137,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
   const maxConcurrent = resolveMaxRuns();
   const running = new Map<string, SubagentRun>();
   let reservedSlots = 0;
+  let applyScheduled = false;
   interface SlotWaiter {
     resolve: () => void;
     reject: (error: Error) => void;
@@ -221,6 +228,21 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
 
   bearbot.onTurnStart((turn) => {
     if (turn.origin !== "") lastOrigin = turn.origin;
+  });
+
+  pi.events.on(BEARBOT_APPLY_SCHEDULED_EVENT, (raw: unknown) => {
+    const event = raw as Partial<ApplyScheduledEvent> | null | undefined;
+    if (!event || typeof event !== "object" || event.apiVersion !== 1) return;
+    applyScheduled = true;
+  });
+
+  pi.events.on(BEARBOT_APPLY_BEFORE_EVENT, (raw: unknown) => {
+    const event = raw as Partial<ApplyBeforeEvent> | null | undefined;
+    if (!event || typeof event !== "object" || event.apiVersion !== 1 || typeof event.block !== "function") return;
+    if (running.size === 0) return;
+    const sample = [...running.keys()].slice(0, 3);
+    const detail = `：${sample.join("、")}${running.size > sample.length ? " 等" : ""}`;
+    event.block("bearbot-subagent", `有 ${running.size} 个正在运行的子代理${detail}，重启会中止它们`);
   });
 
   const flushCompletion = (key: string): void => {
@@ -386,6 +408,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
       throw new Error("子代理不能再派发子代理；需要多阶段编排请在主会话使用 workflow_run 或直接调用 subagent 工具");
     }
+    if (applyScheduled) {
+      throw new Error("已安排本轮结束后重启，不能再派发新的子代理；请等待重启完成后再试");
+    }
     if (running.size + reservedSlots >= maxConcurrent) {
       throw new Error(`同时运行的子代理已达上限 ${maxConcurrent}，请等待已有子代理完成后再派发`);
     }
@@ -440,6 +465,9 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (trial) throw new Error("试运行中不能恢复子代理");
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
       throw new Error("子代理不能再恢复其他子代理；需要继续任务请在主会话使用 subagent_resume");
+    }
+    if (applyScheduled) {
+      throw new Error("已安排本轮结束后重启，不能再恢复或派发子代理；请等待重启完成后再试");
     }
     if (running.size + reservedSlots >= maxConcurrent) {
       throw new Error(`同时运行的子代理已达上限 ${maxConcurrent}，请等待已有子代理完成后再恢复`);
@@ -561,6 +589,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    executionMode: "sequential",
     prepareLoadout(loadout) {
       latestCallableTools = loadout.callable;
       return undefined;
@@ -658,6 +687,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       timeoutMs: Type.Optional(Type.Number({ description: "可选本次恢复的超时（毫秒，正整数）；默认沿用定义/全局配置（5 小时）" })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    executionMode: "sequential",
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (params.timeoutMs !== undefined && parsePositiveMs(params.timeoutMs) === null) {
         throw new Error("timeoutMs 必须是正整数（毫秒）");

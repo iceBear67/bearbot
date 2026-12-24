@@ -18,7 +18,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  BEARBOT_APPLY_BEFORE_EVENT,
+  BEARBOT_APPLY_SCHEDULED_EVENT,
   BEARBOT_CONNECT_EVENT,
+  emitApplyBefore,
   type BearbotApi,
   type BearbotConnectRequest,
   type PromptRequest,
@@ -496,7 +499,9 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       });
     };
 
+    let callerPi!: ExtensionAPI;
     const captureTools = (factory: ExtensionFactory): ExtensionFactory => (pi: ExtensionAPI) => {
+      callerPi = pi;
       const origRegister = pi.registerTool.bind(pi);
       pi.registerTool = ((def: ToolDefinition) => {
         registeredTools.set(def.name, def);
@@ -570,6 +575,8 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       workspace,
       agentDir,
       prompts,
+      callerPi,
+      tools: registeredTools,
       setTurn,
       setClassifierEnabled: (enabled: boolean) => { classifierEnabled = enabled; },
       callTool,
@@ -580,6 +587,75 @@ describe("bearbot-subagent extension role inheritance, cross-role guards and wor
       },
     };
   }
+
+  test("apply-before listener blocks only while subagents are running", async () => {
+    const h = await createExtensionHarness();
+    h.setTurn("admin");
+    h.setClassifierEnabled(false);
+    const request = { summary: "修改", origin: "telegram:1", requester: "telegram:1", force: false };
+
+    expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+    h.callerPi.events.emit(BEARBOT_APPLY_BEFORE_EVENT, null);
+    h.callerPi.events.emit(BEARBOT_APPLY_BEFORE_EVENT, { apiVersion: 2 });
+    expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+
+    const started = await h.callTool("subagent", { agent: "acp-hold", task: "APPLY_GUARD_RUNNING" });
+    const runId = (started.details as { runId: string }).runId;
+    const blockers = emitApplyBefore(h.callerPi, request);
+    expect(blockers).toHaveLength(1);
+    expect(blockers[0]?.source).toBe("bearbot-subagent");
+    expect(blockers[0]?.message).toContain("1 个正在运行的子代理");
+    expect(blockers[0]?.message).toContain(runId);
+
+    await h.callTool("subagent_stop", { runId });
+    await waitFor(
+      () => (emitApplyBefore(h.callerPi, request).length === 0 ? true : undefined),
+      "停止子代理后不再登记 blocker",
+    );
+  }, 15_000);
+
+  test("subagent launch tools are sequential and reject new work once apply is scheduled", async () => {
+    const h = await createExtensionHarness();
+    h.setTurn("admin");
+    h.setClassifierEnabled(false);
+    expect(h.tools.get("subagent")?.executionMode).toBe("sequential");
+    expect(h.tools.get("subagent_resume")?.executionMode).toBe("sequential");
+
+    const runId = "sa-after-apply";
+    const sessionDir = subagentSessionDir(h.agentDir, h.workspace);
+    writeRunRecord(sessionDir, {
+      runId,
+      sessionId: subagentSessionId(runId),
+      sessionFile: join(sessionDir, `${runId}.jsonl`),
+      agent: "acp-fast",
+      backend: "acp",
+      role: "admin",
+      task: "历史任务",
+      origin: "telegram:1",
+      cwd: h.workspace,
+      status: "stopped",
+      startedAt: 1000,
+      updatedAt: 2000,
+      endedAt: 2000,
+      turns: 1,
+      toolCalls: 0,
+      totalTokens: 0,
+      resumeCount: 0,
+      timeoutMs: 30_000,
+    });
+
+    h.callerPi.events.emit(BEARBOT_APPLY_SCHEDULED_EVENT, {
+      apiVersion: 1,
+      summary: "测试",
+      origin: "telegram:1",
+      requester: "telegram:1",
+      force: false,
+    });
+    await expect(h.callTool("subagent", { agent: "acp-fast", task: "应用安排后不应再派发" }))
+      .rejects.toThrow(/已安排本轮结束后重启/);
+    await expect(h.callTool("subagent_resume", { runId }))
+      .rejects.toThrow(/已安排本轮结束后重启/);
+  });
 
   test("completion notifications inherit run role and are grouped by origin and role", async () => {
     const h = await createExtensionHarness();

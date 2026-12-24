@@ -272,7 +272,7 @@ docker run -d --name bearbot --stop-timeout 120 --tmpfs /run/bearbot \
 - 发送：`“请阅读 docs/ 目录下的开发指南，并为自己编写一个定时天气推送的扩展，放在 .pi/extensions/ 目录下”`
 - Agent 会调用工具编辑 `.pi/extensions/`。
 - 编写完成后，Agent 触发 `bearbot_check` 执行类型检查、位置检查与无害试运行。
-- 检查通过后调用 `bearbot_apply` 提交 Git 快照并平滑重启。
+- 检查通过后调用 `bearbot_apply` 提交 Git 快照并平滑重启（默认阻止在子代理或工作流运行时应用，确认后可传 `force: true` 强制应用并中止它们）。
 - 如果新扩展导致语法错误或崩溃，Bearbot 的独立 Recovery Agent 会接管并自动诊断修复；若修复未达预期，管理员可随时发送 `/bb rollback` 回滚到最近一次稳定快照。
 
 

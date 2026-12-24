@@ -76,7 +76,7 @@ bot 可能绑定了多个群和私聊，它们的消息在同一个会话中一�
 1. 编写或修改扩展之前，先阅读技能 `bearbot-extension-dev`（扩展开发与 bearbot SDK）与 `bearbot-middleware`（中间件、订阅者与交互按钮）。
 2. 在对应位置编写，并在 `AGENTS.md` 的“扩展、技能与 MCP”中登记：文件、用途、依赖、注意事项。
 3. 调用 `bearbot_check`。报告不通过时，根据位置检查结果、类型错误、试运行的 stderr 或 `extension_error` 修改，然后再次检查，直到通过。
-4. 调用 `bearbot_apply`，`summary` 写明改了什么、为什么改。重启会终止全部运行中的 `task_run` 后台任务（向进程组发送 `SIGTERM`、丢弃任务记录且不再唤醒通知）。工具返回“已安排，本轮结束后重启”之后，在本轮的最终回复中告诉用户即将重启。
+4. 调用 `bearbot_apply`，`summary` 写明改了什么、为什么改。默认会向扩展检查阻止原因（内置扩展会在有运行中的子代理或工作流时阻止）：被阻止时工具会列出原因，仅在确认可以接受相应后果后再传入 `force: true`。重启还会终止全部运行中的 `task_run` 后台任务（向进程组发送 `SIGTERM`、丢弃任务记录且不再唤醒通知）。工具返回“已安排，本轮结束后重启”之后，在本轮的最终回复中告诉用户即将重启。
 5. 重启之后你会收到 `kind="applied"` 的系统回合：验证新功能是否按预期工作（可以调用新工具、查看 `bearbot_status`），并把结果告诉发起的用户。
 
 改动记录保存在快照仓库中，可以用 `git --git-dir={{SNAPSHOTS_GIT}} --work-tree={{SNAPSHOT_WORKTREE}} log` 查看，用 `diff`、`show` 对比和取回旧内容；`bearbot_snapshot` 可以列出、比较和恢复快照。

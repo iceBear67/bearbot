@@ -1,10 +1,14 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createAgentSession,
   DefaultResourceLoader,
+  ModelRegistry,
+  ModelRuntime,
   SessionManager,
   type AgentToolResult,
   type ExtensionAPI,
@@ -15,8 +19,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  BEARBOT_APPLY_BEFORE_EVENT,
   BEARBOT_CONNECT_EVENT,
   BEARBOT_WORKFLOW_SUBMIT_EVENT,
+  emitApplyBefore,
+  emitApplyScheduled,
   submitWorkflow,
   type BearbotApi,
   type BearbotConnectRequest,
@@ -64,15 +71,23 @@ interface TestHarness {
   callerPi: ExtensionAPI;
   callTool(name: string, params: Record<string, unknown>, sessionIdOverride?: string): Promise<AgentToolResult<unknown>>;
   submit(request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
+  prompt(text: string): Promise<void>;
   triggerTurnStart(origin: string, role?: "admin" | "member"): void;
   emitShutdown(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
+type SessionModelOptions = Pick<
+  NonNullable<Parameters<typeof createAgentSession>[0]>,
+  "model" | "modelRuntime"
+>;
+
 async function createWorkflowHarness(options: {
   trial?: boolean;
   maxWorkflows?: number;
   withWorkflowExtension?: boolean;
+  withApplyTool?: boolean;
+  agentModel?: SessionModelOptions;
 } = {}): Promise<TestHarness> {
   const root = makeTempDir("bb-wf-");
   const workspace = join(root, "workspace");
@@ -155,6 +170,33 @@ async function createWorkflowHarness(options: {
         return { content: [{ type: "text", text: "pong" }], details: undefined };
       },
     });
+    if (options.withApplyTool) {
+      pi.registerTool({
+        name: "bearbot_apply",
+        label: "测试应用",
+        description: "并行批次测试用的 apply 工具，行为与 bearbot_apply 的阻止/安排重启一致",
+        parameters: Type.Object({ summary: Type.String(), force: Type.Optional(Type.Boolean()) }),
+        executionMode: "sequential",
+        async execute(_id, params) {
+          const request = {
+            summary: params.summary,
+            origin: "telegram:-100123",
+            requester: "telegram:123",
+            force: params.force === true,
+          };
+          const blockers = emitApplyBefore(pi, request);
+          if (!request.force && blockers.length > 0) {
+            throw new Error([
+              "应用被阻止：有扩展登记了阻止原因。",
+              ...blockers.map((blocker) => `- ${blocker.source}：${blocker.message}`),
+              "仅在确认可以接受相应后果后再传入 force: true。",
+            ].join("\n"));
+          }
+          emitApplyScheduled(pi, request);
+          return { content: [{ type: "text", text: "已安排，本轮结束后重启（测试快照）" }], details: { applied: true } };
+        },
+      });
+    }
   };
 
   const callerHarness: ExtensionFactory = (pi: ExtensionAPI) => {
@@ -193,6 +235,7 @@ async function createWorkflowHarness(options: {
     agentDir,
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
+    ...(options.agentModel ?? {}),
   });
   const errors: ExtensionError[] = [];
   await session.bindExtensions({ onError: (err) => errors.push(err) });
@@ -240,6 +283,9 @@ async function createWorkflowHarness(options: {
     callerPi,
     callTool,
     submit: (request) => submitWorkflow(callerPi, request),
+    prompt: async (text: string) => {
+      await session.prompt(text);
+    },
     triggerTurnStart,
     emitShutdown,
     shutdown: async () => {
@@ -259,6 +305,113 @@ async function waitFor<T>(fn: () => T | undefined | null | false, label: string,
     await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`等待超时：${label}`);
+}
+
+async function startScriptedOpenAIServer(plan: {
+  toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+}): Promise<{ baseUrl: string; toolResults: Array<{ toolCallId: string; content: string }>; close: () => Promise<void> }> {
+  let requests = 0;
+  const toolResults: Array<{ toolCallId: string; content: string }> = [];
+  const sendSse = (res: ServerResponse, chunks: unknown[]): void => {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "close",
+    });
+    for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  };
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const bodyChunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => bodyChunks.push(chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as {
+        messages?: Array<{ role?: string; tool_call_id?: string; content?: unknown }>;
+      };
+      requests += 1;
+      const now = Math.floor(Date.now() / 1000);
+      if (requests === 1) {
+        const deltaCalls = plan.toolCalls.map((call, index) => ({
+          index,
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+        }));
+        sendSse(res, [
+          {
+            id: `chatcmpl-${requests}`,
+            object: "chat.completion.chunk",
+            created: now,
+            model: "local-test-model",
+            choices: [{ index: 0, delta: { role: "assistant", tool_calls: deltaCalls }, finish_reason: null }],
+          },
+          {
+            id: `chatcmpl-${requests}`,
+            object: "chat.completion.chunk",
+            created: now,
+            model: "local-test-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          },
+        ]);
+        return;
+      }
+      for (const msg of parsed.messages ?? []) {
+        if (msg.role === "tool" && typeof msg.tool_call_id === "string") {
+          toolResults.push({
+            toolCallId: msg.tool_call_id,
+            content: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+          });
+        }
+      }
+      sendSse(res, [
+        {
+          id: `chatcmpl-${requests}`,
+          object: "chat.completion.chunk",
+          created: now,
+          model: "local-test-model",
+          choices: [{ index: 0, delta: { role: "assistant", content: "DONE" }, finish_reason: null }],
+        },
+        {
+          id: `chatcmpl-${requests}`,
+          object: "chat.completion.chunk",
+          created: now,
+          model: "local-test-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        },
+      ]);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    toolResults,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function createLocalModel(baseUrl: string): Promise<SessionModelOptions> {
+  const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false });
+  modelRuntime.registerProvider("localtest", {
+    baseUrl,
+    apiKey: "test-key",
+    api: "openai-completions",
+    models: [{
+      id: "local-test-model",
+      name: "Local Test Model",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 32_000,
+      maxTokens: 2048,
+    }],
+  });
+  await modelRuntime.refresh({ allowNetwork: false });
+  const modelRegistry = new ModelRegistry(modelRuntime);
+  const model = modelRegistry.find("localtest", "local-test-model");
+  if (!model) throw new Error("未能注册本地测试模型");
+  return { model, modelRuntime } as SessionModelOptions;
 }
 
 describe("bearbot-workflow", () => {
@@ -1012,4 +1165,156 @@ describe("bearbot-workflow", () => {
       await h.shutdown();
     }
   });
+
+  test("apply-before listener blocks only while workflows are running", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      const request = { summary: "修改", origin: "telegram:1", requester: "telegram:1", force: false };
+      expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+      h.callerPi.events.emit(BEARBOT_APPLY_BEFORE_EVENT, null);
+      h.callerPi.events.emit(BEARBOT_APPLY_BEFORE_EVENT, { apiVersion: 2 });
+      expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+
+      const started = await h.callTool("workflow_run", {
+        name: "apply-guard",
+        script: "await wf.sleep(5000); return { ok: true };",
+      });
+      const workflowId = (started.details as { workflowId: string }).workflowId;
+      const blockers = emitApplyBefore(h.callerPi, request);
+      expect(blockers).toHaveLength(1);
+      expect(blockers[0]?.source).toBe("bearbot-workflow");
+      expect(blockers[0]?.message).toContain("1 个正在运行的工作流");
+      expect(blockers[0]?.message).toContain(workflowId);
+
+      await h.callTool("workflow_cancel", { workflowId, reason: "测试结束" });
+      await waitFor(
+        () => (emitApplyBefore(h.callerPi, request).length === 0 ? true : undefined),
+        "取消工作流后不再登记 blocker",
+      );
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("apply-before listener blocks during workflow script validation window", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      const request = { summary: "修改", origin: "telegram:1", requester: "telegram:1", force: false };
+      // 校验尚未完成时 pendingSubmits > 0，running 仍为空，也必须阻止 apply。
+      const pendingRun = h.callTool("workflow_run", { name: "pending-validation", script: "const x = ;" });
+      const pendingBlockers = emitApplyBefore(h.callerPi, request);
+      expect(pendingBlockers).toHaveLength(1);
+      expect(pendingBlockers[0]?.source).toBe("bearbot-workflow");
+      expect(pendingBlockers[0]?.message).toContain("正在准备或校验中的工作流");
+      await expect(pendingRun).rejects.toThrow(/语法错误/);
+      expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+
+      const pendingSubmit = h.submit({ name: "pending-submit-validation", script: "const x = ;" });
+      const submitBlockers = emitApplyBefore(h.callerPi, request);
+      expect(submitBlockers).toHaveLength(1);
+      expect(submitBlockers[0]?.message).toContain("正在准备或校验中的工作流");
+      await expect(pendingSubmit).rejects.toThrow(/语法错误/);
+      expect(emitApplyBefore(h.callerPi, request)).toEqual([]);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("launch tools are sequential and reject new work once apply is scheduled", async () => {
+    const h = await createWorkflowHarness();
+    try {
+      expect(h.tools.get("workflow_run")?.executionMode).toBe("sequential");
+      expect(h.tools.get("workflow_resume")?.executionMode).toBe("sequential");
+      const store = workflowStoreDir(h.agentDir, h.workspace);
+      writeWorkflowRecord(store, {
+        workflowId: "wf-resume-after-apply",
+        name: "resume-after-apply",
+        origin: "",
+        cwd: h.workspace,
+        script: "return 1;",
+        status: "failed",
+        role: "member",
+        startedAt: 1000,
+        updatedAt: 1000,
+        timeoutMs: 60_000,
+        maxSubagents: 8,
+        maxConcurrency: 2,
+        resumeCount: 0,
+        subagentCount: 0,
+        turns: 0,
+        toolCalls: 0,
+        totalTokens: 0,
+        phases: [],
+        logs: [],
+      });
+      h.callerPi.events.emit("bearbot:apply-scheduled", {
+        apiVersion: 1,
+        summary: "测试",
+        origin: "telegram:1",
+        requester: "telegram:1",
+        force: false,
+      });
+      await expect(h.callTool("workflow_run", { name: "after-apply", script: "return 1;" }))
+        .rejects.toThrow(/已安排本轮结束后重启/);
+      await expect(h.submit({ name: "after-apply-submit", script: "return 1;" }))
+        .rejects.toThrow(/已安排本轮结束后重启/);
+      await expect(h.callTool("workflow_resume", { workflowId: "wf-resume-after-apply" }))
+        .rejects.toThrow(/已安排本轮结束后重启/);
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("same-batch apply then workflow_run rejects launch; workflow_run then apply is blocked", async () => {
+    const applyFirstServer = await startScriptedOpenAIServer({
+      toolCalls: [
+        { id: "call-apply", name: "bearbot_apply", arguments: { summary: "批次修改" } },
+        { id: "call-wf", name: "workflow_run", arguments: { name: "blocked-in-batch", script: "return 1;" } },
+      ],
+    });
+    try {
+      const h = await createWorkflowHarness({
+        withApplyTool: true,
+        agentModel: await createLocalModel(applyFirstServer.baseUrl),
+      });
+      try {
+        await h.prompt("apply first");
+        const applyResult = applyFirstServer.toolResults.find((r) => r.toolCallId === "call-apply");
+        const wfResult = applyFirstServer.toolResults.find((r) => r.toolCallId === "call-wf");
+        expect(applyResult?.content).toContain("已安排，本轮结束后重启");
+        expect(wfResult?.content).toContain("已安排本轮结束后重启");
+        const listRes = await h.callTool("workflow_list", {});
+        expect((listRes.details as { workflows: unknown[] }).workflows).toEqual([]);
+      } finally {
+        await h.shutdown();
+      }
+    } finally {
+      await applyFirstServer.close();
+    }
+
+    const launchFirstServer = await startScriptedOpenAIServer({
+      toolCalls: [
+        { id: "call-wf", name: "workflow_run", arguments: { name: "running-in-batch", script: "await wf.sleep(3000); return 1;" } },
+        { id: "call-apply", name: "bearbot_apply", arguments: { summary: "批次修改" } },
+      ],
+    });
+    try {
+      const h = await createWorkflowHarness({
+        withApplyTool: true,
+        agentModel: await createLocalModel(launchFirstServer.baseUrl),
+      });
+      try {
+        await h.prompt("launch first");
+        const wfResult = launchFirstServer.toolResults.find((r) => r.toolCallId === "call-wf");
+        const applyResult = launchFirstServer.toolResults.find((r) => r.toolCallId === "call-apply");
+        expect(wfResult?.content).toContain("已异步启动工作流");
+        expect(applyResult?.content).toContain("应用被阻止");
+        expect(applyResult?.content).toContain("bearbot-workflow");
+      } finally {
+        await h.shutdown();
+      }
+    } finally {
+      await launchFirstServer.close();
+    }
+  }, 30_000);
 });

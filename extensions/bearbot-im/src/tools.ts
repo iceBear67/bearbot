@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
+import { emitApplyBefore, emitApplyScheduled } from "../../../sdk/index.ts";
 import type { CheckReport } from "./agent-client.ts";
 import type { Bridge } from "./bridge.ts";
 import type { TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
@@ -82,7 +83,12 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
   const add = <T extends TSchema>(
     name: string, label: string, description: string, promptSnippet: string, parameters: T,
     execute: (params: Static<T>) => Promise<AgentToolResult<unknown>>,
-  ) => pi.registerTool({ name, label, description, promptSnippet, parameters, execute: (_id, params) => execute(params) });
+    executionMode?: "sequential" | "parallel",
+  ) => pi.registerTool({
+    name, label, description, promptSnippet, parameters,
+    ...(executionMode === undefined ? {} : { executionMode }),
+    execute: (_id, params) => execute(params),
+  });
 
   add(
     "im_send", "IM 发送",
@@ -222,19 +228,34 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
 
   add(
     "bearbot_apply", "bearbot 应用",
-    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。重启会终止全部运行中的 task_run 后台任务（发送 SIGTERM、丢弃任务记录且不再唤醒通知）。summary 写明改了什么、为什么改。",
-    "应用通过检查的改动（本轮结束后重启）",
-    Type.Object({ summary: Type.String({ description: "改了什么、为什么改" }) }),
-    async ({ summary }) => {
+    "应用改动：daemon 重新检查，保存快照，在本轮结束后重启 agent 进程使改动生效。默认先向扩展广播应用前事件检查阻止原因（内置扩展会在有运行中的子代理或工作流时阻止），有阻止原因时阻止应用并返回错误；仅在确认可以接受相应后果后再传入 force: true。重启会终止全部运行中的 task_run 后台任务（发送 SIGTERM、丢弃任务记录且不再唤醒通知），并中止扩展登记的运行中任务。summary 写明改了什么、为什么改。",
+    "应用通过检查的改动（本轮结束后重启；默认检查扩展登记的阻止原因）",
+    Type.Object({
+      summary: Type.String({ description: "改了什么、为什么改" }),
+      force: Type.Optional(Type.Boolean({ description: "可选：为 true 时即使有扩展登记了阻止原因（例如运行中的子代理或工作流）也强制应用；重启会中止相关工作，请仅在确认可接受后果后传入" })),
+    }),
+    async ({ summary, force }) => {
       const turn = bridge.dispatcher.turn;
       if (!turn) throw new Error("没有进行中的回合");
       if (summary.trim() === "") throw new Error("summary 不能为空");
       const requester = turn.kind === "message" ? (turn.messages.at(-1)?.sender.id ?? null) : null;
+      const forced = force === true;
+      const request = { summary, origin: turn.origin, requester, force: forced };
+      const blockers = emitApplyBefore(pi, request);
+      if (!forced && blockers.length > 0) {
+        throw new Error([
+          "应用被阻止：有扩展登记了阻止原因。",
+          ...blockers.map((blocker) => `- ${blocker.source}：${blocker.message}`),
+          "请先确认并处理这些阻止原因；仅在确认可以接受相应后果后再传入 force: true（重启会中止相关运行中的任务或操作）。",
+        ].join("\n"));
+      }
       const result = await bridge.agent.apply(summary, { thread: turn.origin, requester });
       if (!result.accepted) return text(`检查没有通过，改动没有应用。\n${formatCheckReport(result.report)}`, result);
       bridge.markRestartPending();
+      emitApplyScheduled(pi, request);
       return text(`已安排，本轮结束后重启（快照 ${result.snapshot}）。重启会终止全部运行中的 task_run 后台任务并丢弃其记录，且不会再发送唤醒通知。请在本轮的最终回复中告诉用户即将重启。`, result);
     },
+    "sequential",
   );
 
   add(

@@ -149,6 +149,63 @@ export interface BearbotConnectRequest {
 
 export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
+export const BEARBOT_APPLY_BEFORE_EVENT = "bearbot:apply-before";
+
+export interface ApplyBeforeRequest {
+  summary: string;
+  origin: string | null;
+  requester: string | null;
+  force: boolean;
+}
+
+export interface ApplyBlocker {
+  source: string;
+  message: string;
+}
+
+export interface ApplyBeforeEvent extends ApplyBeforeRequest {
+  apiVersion: 1;
+  block(source: string, message: string): void;
+}
+
+/** 在 bearbot_apply 提交 daemon 前同步广播；监听扩展可调用 block 登记阻止原因。 */
+export function emitApplyBefore(pi: ExtensionAPI, request: ApplyBeforeRequest): ApplyBlocker[] {
+  const blockers: ApplyBlocker[] = [];
+  const event: ApplyBeforeEvent = {
+    apiVersion: 1,
+    summary: request.summary,
+    origin: request.origin,
+    requester: request.requester,
+    force: request.force,
+    block(source: string, message: string) {
+      const cleanSource = typeof source === "string" ? source.trim() : "";
+      const cleanMessage = typeof message === "string" ? message.trim() : "";
+      if (cleanSource === "" || cleanMessage === "") return;
+      blockers.push({ source: cleanSource, message: cleanMessage });
+    },
+  };
+  pi.events.emit(BEARBOT_APPLY_BEFORE_EVENT, event);
+  return blockers;
+}
+
+export const BEARBOT_APPLY_SCHEDULED_EVENT = "bearbot:apply-scheduled";
+
+export interface ApplyScheduledEvent extends ApplyBeforeRequest {
+  apiVersion: 1;
+}
+
+/** daemon 已接受 apply 并安排本轮结束后重启时同步广播，启动类扩展据此拒绝新任务。 */
+export function emitApplyScheduled(pi: ExtensionAPI, request: ApplyBeforeRequest): void {
+  const event: ApplyScheduledEvent = {
+    apiVersion: 1,
+    summary: request.summary,
+    origin: request.origin,
+    requester: request.requester,
+    force: request.force,
+  };
+  pi.events.emit(BEARBOT_APPLY_SCHEDULED_EVENT, event);
+}
+
 export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
 
 export interface WorkflowSubmitRequest {
