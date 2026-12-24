@@ -4,9 +4,10 @@ import { describe, expect, test } from "vitest";
 const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 
 describe("main-loop compatibility contract", () => {
-  test("wakes the parent session through bearbot.prompt, never through pi.sendMessage triggerTurn", () => {
+  test("wakes the parent session through bearbot.prompt with inherited role, never through pi.sendMessage triggerTurn", () => {
     expect(source).not.toMatch(/\.sendMessage\s*\(/);
-    expect(source).toContain('bearbot.prompt({ role: "member", origin, text })');
+    expect(source).toContain("bearbot.prompt({ role: entry.role, origin: entry.origin, text })");
+    expect(source).not.toMatch(/bearbot\.prompt\(\{\s*role:\s*"member"/);
   });
 
   test("does not rely on the old subagent-bridge event names", () => {

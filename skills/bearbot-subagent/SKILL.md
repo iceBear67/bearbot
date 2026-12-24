@@ -15,7 +15,7 @@ description: 在 bearbot 中编写、管理、派发、引导、恢复与停止�
   1. 先调用 `subagent_list` 查看当前可用的子代理定义（含后端类型、工具限制、加载错误）以及保留的可恢复运行。
   2. 如果需要新角色或调整工具、模型、系统提示，在 `<workspace>/.pi/agents/<名称>.md` 创建或修改定义文件（保存后下次调用 `subagent_list` / `subagent` 立即生效，无需重启 agent）。
   3. 调用 `subagent` 异步派发任务。子代理不继承主会话历史，必须在 `task` 中写清完整背景、目标文件路径、约束和期望输出格式。
-  4. **不要轮询等待**：`subagent` 会立即返回 `runId`，后台进入完成、失败或超时终态后，完整结果写入工作区 `subagent-out/<runId>.md`，并以 `kind="prompt"`（`role="member"`）回合自动通知主会话（1.5 秒内同来源的多个完成结果会合并成一次通知）。
+  4. **不要轮询等待**：`subagent` 会立即返回 `runId`，后台进入完成、失败或超时终态后，完整结果写入工作区 `subagent-out/<runId>.md`，并以 `kind="prompt"` 回合自动通知主会话，`role` 继承该次运行的角色（派发或恢复时的回合为 `admin` 则为 `admin`，其余与旧记录为 `member`）；1.5 秒内同来源且同角色的多个完成结果会合并成一次通知，不同角色分开通知。
   5. 运行中需要补充或调整方向时调用 `subagent_steer`；需要提前中止时调用 `subagent_stop`（手动停止不发完成通知）；完成、失败、超时或停止后需要基于保留上下文继续时调用 `subagent_resume`（已完成运行必须传入非空 `instruction` 说明后续要求）。
 
 ## 2. 工具清单与参数
@@ -154,12 +154,12 @@ timeoutMs: 7200000
 
 - **进程与环境变量隔离**：`command` 与 `args` 直接按参数数组启动（`shell: false`），不经过 shell 解析；子进程只继承安全基线环境变量（如 `PATH`、`HOME`、`USER`、locale、`TZ`、`TMPDIR`、`TERM`、`XDG_*` 与证书路径）再叠加定义 `env`，不透传主进程的其他变量。
 - **敏感值脱敏**：长度不少于 4 个字符的定义 `env` 值与内部桥接令牌会在 stderr、错误消息、流式事件、摘要、产物与 `contact_supervisor` 消息中自动脱敏；敏感凭据请放在 `env` 或外部代理自身配置里，不要写进 `command` 或 `args`。
-- **`contact_supervisor`**：ACP 子代理可随时调用此宿主工具向主会话发送非阻塞进度或提问消息（以 `role="member"` 回合送达）；主会话收到后可按需汇报管理员，或使用 `subagent_steer`（运行中）/ `subagent_resume`（结束后）回复指示。
+- **`contact_supervisor`**：ACP 子代理可随时调用此宿主工具向主会话发送非阻塞进度或提问消息（使用该运行/父回合的角色送达：`admin` 或 `member`）；主会话收到后可按需汇报管理员，或使用 `subagent_steer`（运行中）/ `subagent_resume`（结束后）回复指示。
 - **后台免交互**：ACP 权限请求在后台自动选择 `allow_once`（其次 `allow_always`）；需要交互式 `authenticate` 的外部代理无法在后台认证，会直接报错。
 
 ## 7. 角色权限与 Classifier 约束
 
-- 独立通过 `subagent` 或 `subagent_resume` 启动的子代理继承当前发起回合的角色（`admin` 或 `member`）并记录在运行元数据中。
+- 独立通过 `subagent` 或 `subagent_resume` 启动的子代理继承当前发起回合的角色（`admin` 或 `member`）并记录在运行元数据中；完成通知与 `contact_supervisor` 消息也使用该运行角色（历史无 `role` 的记录按 `member` 处理）。
 - `admin` 权限子代理不经过 classifier 检查；`member` 权限的 `pi` 后端子代理的所有工具调用都会经过 `bearbot-im` 的 classifier 检查（沿用发起回合上下文与 `CLASSIFIER.md` 规则）。
 - 在 **classifier 开启且当前为 `member` 回合** 时：
   - 禁止派发或恢复外部 ACP 后端子代理；
