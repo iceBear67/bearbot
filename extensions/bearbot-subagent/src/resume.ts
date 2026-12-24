@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join, resolve } from "node:path";
 import type { SubagentRole } from "../../shared/classifier-bridge.ts";
 import { runIdFromSubagentSessionId } from "../../shared/subagent-session.ts";
+import { formatAttachedFilesBlock, normalizeAttachedFiles } from "./attached-files.ts";
 
 /** 子代理会话与运行元数据的保留目录名（位于 agentDir 下，随持久化 profile 保留）。 */
 export const SUBAGENT_SESSIONS_DIR = "subagent-sessions";
@@ -37,6 +38,8 @@ export interface RunRecord {
   role?: SubagentRole;
   /** ACP agent 返回的会话 id，用于 session/load 或 session/resume。 */
   acpSessionId?: string;
+  /** 主代理派发时强调的相关文件路径列表；恢复时保留。 */
+  attachedFiles?: string[];
   /** 实际使用的模型服务商（仅 pi 后端存在）。 */
   provider?: string;
   /** 实际使用的模型 ID（仅 pi 后端存在）。 */
@@ -94,6 +97,7 @@ function parseRecord(raw: unknown): RunRecord | null {
   if (status !== "running" && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "stopped") {
     return null;
   }
+  const attachedFiles = normalizeAttachedFiles(value.attachedFiles);
   return {
     runId: value.runId,
     sessionId,
@@ -117,6 +121,7 @@ function parseRecord(raw: unknown): RunRecord | null {
     ...(value.backend === "pi" || value.backend === "acp" ? { backend: value.backend } : {}),
     ...(value.role === "admin" || value.role === "member" ? { role: value.role } : {}),
     ...(typeof value.acpSessionId === "string" && value.acpSessionId !== "" ? { acpSessionId: value.acpSessionId } : {}),
+    ...(attachedFiles !== null && attachedFiles.length > 0 ? { attachedFiles } : {}),
     ...(typeof value.provider === "string" && value.provider !== "" ? { provider: value.provider } : {}),
     ...(typeof value.model === "string" && value.model !== "" ? { model: value.model } : {}),
     ...(typeof value.workflowId === "string" && value.workflowId !== "" ? { workflowId: value.workflowId } : {}),
@@ -273,14 +278,17 @@ export function reconcileStaleRuns(sessionDir: string, activeRunIds: ReadonlySet
 }
 
 /** 恢复时发给同一会话的继续指令：依靠会话历史保留上下文，明确要求不重复已完成步骤。 */
-export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "task">, instruction?: string): string {
+export function buildResumePrompt(record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles" | "backend">, instruction?: string): string {
   const extra = instruction?.trim() ?? "";
+  // ACP 后端的恢复提示同样不带 attachedFiles，交给环境变量处理
+  const attached = record.backend === "acp" ? [] : formatAttachedFilesBlock(record.attachedFiles ?? []);
   return [
     `<subagent-resume run-id="${record.runId}" agent="${record.agent}">`,
     `原任务：${record.task}`,
     "",
     "这是对上一次中断运行的继续。请先依据会话中已有的消息与工具结果确认已经完成了哪些步骤，保留已有上下文、工作目录与已完成的改动，不要重复已经完成的步骤；直接从上次停下的位置继续完成剩余工作，最后给出完整结果。",
     ...(extra === "" ? [] : ["", `补充要求：${extra}`]),
+    ...(attached.length === 0 ? [] : ["", ...attached]),
     "</subagent-resume>",
   ].join("\n");
 }

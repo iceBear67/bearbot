@@ -16,6 +16,7 @@ import type {
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { acpSubagentBackend } from "./acp-backend.ts";
 import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "./backend.ts";
+import { formatAttachedFilesBlock, normalizeAttachedFiles } from "./attached-files.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import { piSubagentBackend } from "./pi-backend.ts";
 import { statusLabel, writeRunRecord, type RunRecord, type SubagentStatus } from "./resume.ts";
@@ -94,6 +95,8 @@ export interface SubagentRunInit {
   onFinished?: ((completion: SubagentCompletion) => void) | null;
   onSettled?: ((runId: string) => void) | null;
   timeoutMs: number;
+  /** 主代理派发时强调的相关文件路径列表；恢复时从运行记录沿用。 */
+  attachedFiles?: string[];
   /** 继承的权限角色（admin 或 member，默认 member）。 */
   role?: SubagentRole;
   /** 所属工作流上下文（可选，仅由 bearbot-workflow 传入）。 */
@@ -240,13 +243,16 @@ export function writeRunArtifact(
   }
 }
 
-function buildPrompt(def: SubagentDefinition, task: string, runId: string): string {
+function buildPrompt(def: SubagentDefinition, task: string, runId: string, attachedFiles: readonly string[]): string {
+  // ACP 后端不把 attachedFiles 写进提示词，改由环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES 传给外部 agent 自行处理
+  const attached = def.transport === "acp" ? [] : formatAttachedFilesBlock(attachedFiles);
   return [
     `<subagent-task run-id="${runId}" agent="${def.name}">`,
     task,
     "</subagent-task>",
     "",
     "这是独立的后台子代理任务。请直接完成并给出最终结果；不要派发其他子代理。",
+    ...(attached.length === 0 ? [] : ["", ...attached]),
   ].join("\n");
 }
 
@@ -268,6 +274,7 @@ export class SubagentRun {
   private readonly def: SubagentDefinition;
   private readonly task: string;
   private readonly origin: string;
+  private readonly attachedFiles: string[];
   private readonly deps: SubagentRunDeps;
   private readonly reporter: SubagentReporter;
   private readonly onComplete: (completion: SubagentCompletion) => void;
@@ -300,6 +307,7 @@ export class SubagentRun {
     this.role = init.role ?? init.resumeRecord?.role ?? "member";
     this.task = init.task;
     this.origin = init.origin;
+    this.attachedFiles = normalizeAttachedFiles(init.resumeRecord?.attachedFiles ?? init.attachedFiles) ?? [];
     this.deps = init.deps;
     this.reporter = init.reporter;
     this.onComplete = init.onComplete;
@@ -335,7 +343,7 @@ export class SubagentRun {
     if (init.def.transport === "acp") {
       writeAcpSessionPlaceholder(this.sessionFile, init.deps.cwd, this.sessionId, this.startedAt, init.deps.parentSessionFile);
     }
-    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId);
+    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId, this.attachedFiles);
   }
 
   start(toolNames: string[]): void {
@@ -370,6 +378,7 @@ export class SubagentRun {
       role: this.role,
       origin: this.origin,
       deps: this.deps,
+      attachedFiles: this.attachedFiles,
       promptText: this.promptText,
       sessionManager: this.sessionManager,
       resumeRecord: this.resumeRecord,
@@ -481,6 +490,7 @@ export class SubagentRun {
       resumeCount: this.resumeCount,
       timeoutMs: this.timeoutMs,
       artifactPath: artifactRelativePath(this.runId),
+      ...(this.attachedFiles.length > 0 ? { attachedFiles: this.attachedFiles } : {}),
       ...(this.def.transport === "acp" ? { backend: "acp" as const } : {}),
       ...(this.def.transport === "pi" && this.deps.model
         ? { provider: this.deps.model.provider, model: this.deps.model.id }

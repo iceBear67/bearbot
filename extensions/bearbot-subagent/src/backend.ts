@@ -118,6 +118,7 @@ export interface SubagentBackendContext {
   readonly role: SubagentRole;
   readonly origin: string;
   readonly deps: SubagentRunDeps;
+  readonly attachedFiles: readonly string[];
   readonly promptText: string;
   readonly sessionManager: SessionManager | null;
   readonly resumeRecord: RunRecord | null;
