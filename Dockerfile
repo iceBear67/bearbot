@@ -50,7 +50,7 @@ ARG BEARBOT_UI_UID=1003
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git jq ripgrep fd-find procps sudo tini tmux build-essential \
-      fontconfig fonts-noto-cjk fonts-noto-color-emoji unzip \
+      fontconfig fonts-noto-cjk fonts-noto-color-emoji unzip iputils-ping \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/fdfind /usr/local/bin/fd
 
