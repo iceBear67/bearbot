@@ -50,6 +50,8 @@ export interface SubagentCompletion {
   agent: string;
   task: string;
   origin: string;
+  /** 继承自发起/恢复回合的权限角色。 */
+  role: SubagentRole;
   provider?: string;
   model?: string;
   status: Exclude<SubagentStatus, "running">;
@@ -572,6 +574,7 @@ export class SubagentRun {
       agent: this.def.name,
       task: this.task,
       origin: this.origin,
+      role: this.role,
       ...(this.def.transport === "pi" && this.deps.model
         ? { provider: this.deps.model.provider, model: this.deps.model.id }
         : {}),

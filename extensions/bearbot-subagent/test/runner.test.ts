@@ -40,6 +40,7 @@ const completion = (patch: Partial<SubagentCompletion> = {}): SubagentCompletion
   agent: "worker",
   task: "检查代码",
   origin: "telegram:1",
+  role: "member",
   status: "completed",
   summary: "全部通过",
   turns: 2,

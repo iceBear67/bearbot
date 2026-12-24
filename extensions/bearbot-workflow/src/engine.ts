@@ -35,6 +35,7 @@ import {
   type PhaseSubagentRef,
   type WorkflowLogEntry,
   type WorkflowRecord,
+  type WorkflowRole,
   type WorkflowStatus,
 } from "./store.ts";
 
@@ -202,6 +203,7 @@ export interface WorkflowCompletion {
   workflowId: string;
   name: string;
   origin: string;
+  role: WorkflowRole;
   status: Exclude<WorkflowStatus, "running">;
   phases: PhaseRecord[];
   subagentCount: number;
@@ -222,6 +224,8 @@ export interface WorkflowRunInit {
   /** 工作流级默认模型（规范化的 `<provider>/<modelId>`，仅对 pi 子代理生效）。 */
   model?: string;
   origin: string;
+  /** 启动或恢复工作流时的回合角色；省略时沿用恢复记录或回落 member。 */
+  role?: WorkflowRole;
   cwd: string;
   workspaceDir: string;
   storeDir: string;
@@ -246,6 +250,7 @@ export class WorkflowRun {
   readonly workflowId: string;
   readonly name: string;
   readonly origin: string;
+  readonly role: WorkflowRole;
   readonly model: string | undefined;
   readonly timeoutMs: number;
   readonly maxSubagents: number;
@@ -292,6 +297,7 @@ export class WorkflowRun {
     this.input = init.input;
     this.model = init.model;
     this.origin = init.origin;
+    this.role = init.role ?? init.resumeRecord?.role ?? "member";
     this.cwd = init.cwd;
     this.workspaceDir = init.workspaceDir;
     this.storeDir = init.storeDir;
@@ -986,6 +992,7 @@ export class WorkflowRun {
       workflowId: this.workflowId,
       name: this.name,
       origin: this.origin,
+      role: this.role,
       cwd: this.cwd,
       script: this.script,
       ...(this.input === undefined ? {} : { input: this.input }),
@@ -1027,6 +1034,7 @@ export class WorkflowRun {
         workflowId: this.workflowId,
         name: this.name,
         origin: this.origin,
+        role: this.role,
         status: this.status === "running" ? finalStatus : this.status,
         phases: this.phases,
         subagentCount: this.subagentCount,
@@ -1081,6 +1089,7 @@ export class WorkflowRun {
       workflowId: this.workflowId,
       name: this.name,
       origin: this.origin,
+      role: this.role,
       status: finalStatus,
       phases: finalRecord.phases,
       subagentCount: this.subagentCount,
