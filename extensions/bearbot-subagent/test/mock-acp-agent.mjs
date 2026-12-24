@@ -507,6 +507,7 @@ const handleMessage = async (message) => {
           pid: process.pid,
           envHasParentSecret: "BEARBOT_TEST_PARENT_SECRET" in process.env,
           envHasDefinitionSecret: "MOCK_SECRET" in process.env,
+          envAttachedFiles: process.env.BEARBOT_SUBAGENT_ATTACHED_FILES ?? null,
         });
         await executePrompt(session, promptText, id);
         return;

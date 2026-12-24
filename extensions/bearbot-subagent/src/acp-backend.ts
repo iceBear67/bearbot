@@ -6,6 +6,7 @@ import {
   resolveAcpSessionCwd,
   type AcpMcpServerDeclaration,
 } from "./acp.ts";
+import { ATTACHED_FILES_ENV } from "./attached-files.ts";
 import { AcpHostToolset, createAcpHostTools } from "./acp-tools.ts";
 import {
   RESULT_MAX_CHARS,
@@ -79,6 +80,9 @@ export const acpSubagentBackend: SubagentBackend = {
     let toolset: AcpHostToolset | null = null;
     let acpSessionId: string | null = ctx.resumeRecord?.acpSessionId ?? null;
     let redactionEnv: Record<string, string> = { ...(acpConfig?.env ?? {}) };
+    const attachedEnv: Record<string, string> = ctx.attachedFiles.length > 0
+      ? { [ATTACHED_FILES_ENV]: ctx.attachedFiles.join(",") }
+      : {};
     let promptActive = false;
     let steeringTurn = false;
     const pendingSteers: string[] = [];
@@ -235,7 +239,7 @@ export const acpSubagentBackend: SubagentBackend = {
           command: acpConfig.command,
           args: acpConfig.args,
           cwd: sessionCwd,
-          env: acpConfig.env,
+          env: { ...acpConfig.env, ...attachedEnv },
           definitionEnv: redactionEnv,
           onUpdate,
         });
