@@ -488,8 +488,8 @@ func TestServeConnIncludesSniffedHostnameOnError(t *testing.T) {
 	_ = ln.Close()
 
 	client, server := net.Pipe()
+	defer client.Close()
 	go func() {
-		defer client.Close()
 		_, _ = client.Write(buildClientHelloRecords("unreachable.example.test", []string{"http/1.1"}, 0))
 	}()
 
