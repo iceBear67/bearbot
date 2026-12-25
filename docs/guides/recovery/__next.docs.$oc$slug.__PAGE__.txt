@@ -1,0 +1,65 @@
+3:"$Sreact.fragment"
+4:"/bearbot/_next/static/chunks/3x99c40-uburd.js"
+5:"/bearbot/_next/static/chunks/1t9hk1oxbyiax.js"
+6:"/bearbot/_next/static/chunks/1ww7-0v2xku1m.js"
+7:"/bearbot/_next/static/chunks/36qwp-5pksdl5.js"
+8:I[929713,["$4","$5","$6","$7"],"default"]
+9:I[759292,["$4","$5","$6","$7"],"default"]
+e:"/bearbot/_next/static/chunks/3hq66yvagt7k7.js"
+f:"/bearbot/_next/static/chunks/0vum8e6ozs27n.js"
+10:"/bearbot/_next/static/chunks/03rymbmt04gl9.js"
+11:"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js"
+12:"/bearbot/_next/static/chunks/0yvw61r7as5rw.js"
+13:"/bearbot/_next/static/chunks/03preyn71_gc3.js"
+14:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsPage"]
+15:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsTitle"]
+16:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsDescription"]
+17:"MarkdownCopyButton"
+18:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$17"]
+19:"ViewOptionsPopover"
+1a:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$19"]
+1b:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsBody"]
+1c:I[20972,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Heading"]
+2f:"ViewportBoundary"
+30:I[81896,["$4","$5","$6","$7"],"$2f"]
+31:"MetadataBoundary"
+32:I[81896,["$4","$5","$6","$7"],"$31"]
+33:"$Sreact.suspense"
+34:I[404094,["$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$3","c",{"children":[["$","$L14",null,{"toc":[{"depth":2,"url":"#什么时候建立故障","title":"什么时候建立故障"},{"depth":2,"url":"#修复流程","title":"修复流程"},{"depth":2,"url":"#维护状态","title":"维护状态"},{"depth":3,"url":"#管理员如何处理","title":"管理员如何处理"},{"depth":2,"url":"#维护脚本","title":"维护脚本"},{"depth":2,"url":"#观察期","title":"观察期"},{"depth":2,"url":"#gateway-故障","title":"gateway 故障"}],"footer":{"children":["$","p",null,{"className":"text-xs text-fd-muted-foreground","children":[["$","span",null,{"children":["标签 ",["$","code",null,{"children":"v1.0.0-nightly"}]]}],["$","span",null,{"children":" · "}],["$","span",null,{"children":["提交 ",["$","code",null,{"children":"f697a4b658e74255bc952fb861da4112fe3e4485"}]]}]]}]},"children":[["$","$L15",null,{"children":"故障与恢复"}],["$","$L16",null,{"className":"mb-0","children":"什么情况会触发修复流程，recovery 如何修复，以及维护状态下管理员可以做什么。"}],["$","div",null,{"className":"flex flex-row gap-2 items-center border-b pb-6","children":[["$","$L18",null,{"markdownUrl":"/llms.mdx/docs/guides/recovery.md"}],["$","$L1a",null,{"markdownUrl":"/llms.mdx/docs/guides/recovery.md","githubUrl":"https://github.com/iceBear67/bearbot/blob/main/docs/content/docs/guides/recovery.mdx"}]]}],["$","$L1b",null,{"children":[["$","$L1c",null,{"as":"h2","id":"什么时候建立故障","children":"什么时候建立故障"}],"\n",["$","p",null,{"children":"以下情况会触发故障并交给独立的 recovery 进程处理："}],"\n",["$","ul",null,{"children":["\n",["$","li",null,{"children":"agent 启动失败；"}],"\n",["$","li",null,{"children":"应用、修复、管理员回滚或恢复运行后的观察期内进程意外退出；"}],"\n",["$","li",null,{"children":"短时间内进程反复意外退出；"}],"\n",["$","li",null,{"children":"管理员在维护状态下执行修复，或在 agent 运行时强制修复。"}],"\n"]}],"\n",["$","p",null,{"children":"建立故障时，daemon 会保存当时的运行信息与快照，通知管理员，并让 gateway 在修复期间对聊天消息回复维护提示。"}],"\n",["$","$L1c",null,{"as":"h2","id":"修复流程","children":"修复流程"}],"\n",["$","ol",null,{"children":["\n",["$","li",null,{"children":"daemon 启动独立的 recovery 进程，只加载内置的 recovery 扩展，不加载工作区中的扩展。"}],"\n",["$","li",null,{"children":"recovery 读取故障报告、日志与最近的改动，分析原因并修复工作区文件。"}],"\n",["$","li",null,{"children":"recovery 提交修复结果后，daemon 重新检查并尝试启动 agent。"}],"\n",["$","li",null,{"children":"检查或启动失败时，daemon 把问题发回 recovery 继续修复，直到尝试次数用尽。"}],"\n",["$","li",null,{"children":["修复成功后恢复运行并进入观察期。recovery 会把修复摘要与经验交给 agent，要求它确认功能没有丢失并写入 ",["$","code",null,{"children":"AGENTS.md"}],"。"]}],"\n"]}],"\n",["$","p",null,{"children":[["$","code",null,{"children":"[recovery] timeout"}],"（默认 30 分钟）限制每次等待修复报告的时间；",["$","code",null,{"children":"[recovery] attempts"}],"（默认 2）限制一次修复流程接受的修复次数。管理员每次执行修复时重新计数。"]}],"\n",["$","$L1c",null,{"as":"h2","id":"维护状态","children":"维护状态"}],"\n",["$","p",null,{"children":"recovery 也无法修复，或者回滚出错时，bot 进入维护状态："}],"\n",["$","ul",null,{"children":["\n",["$","li",null,{"children":"维护状态在容器重启后保持；"}],"\n",["$","li",null,{"children":["执行 ",["$","code",null,{"children":"[maintenance] on_enter"}]," 中的维护脚本；"]}],"\n",["$","li",null,{"children":"通知全部管理员；"}],"\n",["$","li",null,{"children":["在修复期间对聊天消息回复 ",["$","code",null,{"children":"[gateway] maintenance_notice"}]," 配置的文字，每个频道每次维护只回复一次。"]}],"\n"]}],"\n",["$","$L1c",null,{"as":"h3","id":"管理员如何处理","children":"管理员如何处理"}],"\n",["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"操作"}],["$","th",null,{"children":"聊天命令"}],["$","th",null,{"children":"命令行"}],["$","th",null,{"children":"效果"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":"重新修复"}],["$","td",null,{"children":["$","code",null,{"children":"/bb repair [说明]"}]}],["$","td",null,{"children":["$","code",null,{"children":"bearbotd repair [说明]"}]}],["$","td",null,{"children":"清除维护状态，带着说明重新运行 recovery"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":"强制修复"}],["$","td",null,{"children":["$","code",null,{"children":"/bb repair --force [说明]"}]}],["$","td",null,{"children":["$","code",null,{"children":"bearbotd repair --force [说明]"}]}],["$","td",null,{"children":"agent 运行中也可以使用：中止当前回合、停止 agent 并建立故障修复"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":"恢复运行"}],["$","td",null,{"children":["$","code",null,{"children":"/bb resume"}]}],["$","td",null,{"children":["$","code",null,{"children":"bearbotd resume"}]}],["$","td",null,{"children":"不做改动，保存快照，启动 agent 并进入观察期"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":"回滚"}],["$","td",null,{"children":["$","code",null,{"children":"/bb rollback [快照]"}]}],["$","td",null,{"children":["$","code",null,{"children":"bearbotd rollback [快照]"}]}],["$","td",null,{"children":"恢复到指定快照或最近一次应用之前的状态"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":"查看故障"}],["$","td",null,{"children":[["$","code",null,{"children":"/bb status"}],"、Web 控制台“故障与恢复”"]}],["$","td",null,{"children":["$L1d","、","$L1e"]}],"$L1f"]}]]}]]}]}],"\n","$L20","\n","$L21","\n","$L22","\n","$L23","\n","$L24","\n","$L25","\n","$L26","\n","$L27","\n","$L28","\n","$L29"]}]]}],["$L2a","$L2b","$L2c"],"$L2d"]}],"p":"$@2e","v":null,"s":"$c"}}]]
+2:[["children",{"s":{"n":"slug","t":"oc","k":"guides/recovery","s":[]},"h":64,"d":{"r":["$","$3","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+1:[["children",{"s":"docs","c":"$Q2"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$3","h",{"children":[null,["$","$L30",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L32",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$33",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"故障与恢复 | bearbot 文档"}],["$","meta","1",{"name":"description","content":"什么情况会触发修复流程，recovery 如何修复，以及维护状态下管理员可以做什么。"}],["$","meta","2",{"property":"og:title","content":"故障与恢复 | bearbot 文档"}],["$","meta","3",{"property":"og:description","content":"什么情况会触发修复流程，recovery 如何修复，以及维护状态下管理员可以做什么。"}],["$","meta","4",{"property":"og:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/recovery/image.png"}],["$","meta","5",{"name":"twitter:card","content":"summary_large_image"}],["$","meta","6",{"name":"twitter:title","content":"故障与恢复 | bearbot 文档"}],["$","meta","7",{"name":"twitter:description","content":"什么情况会触发修复流程，recovery 如何修复，以及维护状态下管理员可以做什么。"}],["$","meta","8",{"name":"twitter:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/recovery/image.png"}],["$","link","9",{"rel":"icon","href":"/bearbot/logo.png"}],["$","$L34","10",{}]]}]}],null]}],null]}],"p":"$@35","v":null,"s":"$c"}},"u":"$@36","b":"wlOPdvvgdwthYAM8nY_uP"}
+37:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"CodeBlock"]
+38:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Pre"]
+3a:I[81896,["$4","$5","$6","$7"],"OutletBoundary"]
+1d:["$","code",null,{"children":"bearbotd incident list"}]
+1e:["$","code",null,{"children":"bearbotd incident show <id>"}]
+1f:["$","td",null,{"children":"查看故障详情与修复尝试"}]
+20:["$","p",null,{"children":["故障 id 形如 ",["$","code",null,{"children":"inc-<UTC 时间>"}],"，在通知与日志中用于定位同一次故障。"]}]
+21:["$","p",null,{"children":"修复进行中执行恢复运行，会中断 recovery 并直接恢复运行。"}]
+22:["$","$L1c",null,{"as":"h2","id":"维护脚本","children":"维护脚本"}]
+23:["$","p",null,{"children":[["$","code",null,{"children":"[maintenance]"}]," 中的每一项是一条以 root 身份在 ",["$","code",null,{"children":"/bearbot/config"}]," 下执行的 shell 命令："]}]
+39:T504,<span class="line"><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">[</span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">maintenance</span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">]</span></span>
+<span class="line"><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">on_enter </span><span style="--shiki-dark:#f97583;--shiki-light:#d73a49">= </span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">[</span><span style="--shiki-dark:#9ecbff;--shiki-light:#032f62">&quot;/bearbot/config/hooks/notify.sh&quot;</span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">]</span></span>
+<span class="line"><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">on_exit </span><span style="--shiki-dark:#f97583;--shiki-light:#d73a49">= </span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">[</span><span style="--shiki-dark:#9ecbff;--shiki-light:#032f62">&quot;/bearbot/config/hooks/leave.sh&quot;</span><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">]</span></span>
+<span class="line"><span style="--shiki-dark:#79b8ff;--shiki-light:#005cc5">hook_timeout </span><span style="--shiki-dark:#f97583;--shiki-light:#d73a49">= </span><span style="--shiki-dark:#9ecbff;--shiki-light:#032f62">&quot;30s&quot;</span></span>24:["$","$L37",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L38",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"$39"}}]}]}]
+25:["$","p",null,{"children":["脚本可以通过 ",["$","code",null,{"children":"BEARBOT_EVENT"}]," 区分 ",["$","code",null,{"children":"maintenance_enter"}],"、",["$","code",null,{"children":"maintenance_exit"}]," 与 ",["$","code",null,{"children":"gateway_crash"}],"，通过 ",["$","code",null,{"children":"BEARBOT_INCIDENT_ID"}],"、",["$","code",null,{"children":"BEARBOT_REASON"}]," 与 ",["$","code",null,{"children":"BEARBOT_REPORT"}]," 获得故障信息。单条命令超时或失败只写入日志，后续命令照常执行。"]}]
+26:["$","$L1c",null,{"as":"h2","id":"观察期","children":"观察期"}]
+27:["$","p",null,{"children":["应用、修复、管理员回滚与恢复运行后的启动会进入观察期（",["$","code",null,{"children":"[agent] probation"}],"，默认 10 分钟）。观察期内意外退出会直接建立故障。观察期结束后，当前运行状态记为 ",["$","code",null,{"children":"last-good"}],"。"]}]
+28:["$","$L1c",null,{"as":"h2","id":"gateway-故障","children":"gateway 故障"}]
+29:["$","p",null,{"children":["gateway 意外退出后会按退避间隔自动重启。连续意外退出超过 ",["$","code",null,{"children":"[gateway] crash_limit"}],"（默认 5）时执行一次 ",["$","code",null,{"children":"[maintenance] on_enter"}]," 并通知管理员，之后每 60 秒重试一次。"]}]
+2a:["$","script","script-0",{"src":"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js","async":true}]
+2b:["$","script","script-1",{"src":"/bearbot/_next/static/chunks/0yvw61r7as5rw.js","async":true}]
+2c:["$","script","script-2",{"src":"/bearbot/_next/static/chunks/03preyn71_gc3.js","async":true}]
+2d:["$","$L3a",null,{"children":["$","$33",null,{"name":"Next.MetadataOutlet","children":"$@3b"}]}]
+36:true
+c:300
+3b:null
+c:C
+a:"$undefined"
+35:"$undefined"
+2e:"$undefined"

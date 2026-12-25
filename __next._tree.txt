@@ -1,0 +1,9 @@
+:HL["/bearbot/_next/static/chunks/09xr6lko8c_50.css","style"]
+:HL["/bearbot/logo.png","image"]
+:HL["/bearbot/screenshots/03-overview-desktop-light-today.png","image"]
+:HL["/bearbot/screenshots/04-overview-desktop-dark-today.png","image"]
+:HL["/bearbot/screenshots/08-overview-mobile-light.png","image"]
+:HL["/bearbot/screenshots/10-overview-mobile-dark.png","image"]
+2:[["children",{"s":"__PAGE__","h":160}]]
+1:[["children",{"s":"(home)","h":64,"c":"$Q2"}]]
+0:{"b":"wlOPdvvgdwthYAM8nY_uP","t":{"t":{"s":"","h":16,"c":"$Q1"}}}

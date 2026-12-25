@@ -1,0 +1,68 @@
+3:"$Sreact.fragment"
+4:"/bearbot/_next/static/chunks/3x99c40-uburd.js"
+5:"/bearbot/_next/static/chunks/1t9hk1oxbyiax.js"
+6:"/bearbot/_next/static/chunks/1ww7-0v2xku1m.js"
+7:"/bearbot/_next/static/chunks/36qwp-5pksdl5.js"
+8:I[929713,["$4","$5","$6","$7"],"default"]
+9:I[759292,["$4","$5","$6","$7"],"default"]
+e:"/bearbot/_next/static/chunks/3hq66yvagt7k7.js"
+f:"/bearbot/_next/static/chunks/0vum8e6ozs27n.js"
+10:"/bearbot/_next/static/chunks/03rymbmt04gl9.js"
+11:"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js"
+12:"/bearbot/_next/static/chunks/0yvw61r7as5rw.js"
+13:"/bearbot/_next/static/chunks/03preyn71_gc3.js"
+14:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsPage"]
+15:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsTitle"]
+16:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsDescription"]
+17:"MarkdownCopyButton"
+18:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$17"]
+19:"ViewOptionsPopover"
+1a:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$19"]
+1b:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsBody"]
+1c:I[20972,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Heading"]
+36:"ViewportBoundary"
+37:I[81896,["$4","$5","$6","$7"],"$36"]
+38:"MetadataBoundary"
+39:I[81896,["$4","$5","$6","$7"],"$38"]
+3a:"$Sreact.suspense"
+3b:I[404094,["$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$3","c",{"children":[["$","$L14",null,{"toc":[{"depth":2,"url":"#谁可以使用命令","title":"谁可以使用命令"},{"depth":2,"url":"#bb-命令","title":"/bb 命令"},{"depth":2,"url":"#bb-提问","title":"!bb 提问"},{"depth":2,"url":"#steer-插入当前回合","title":"!steer 插入当前回合"},{"depth":2,"url":"#消息如何组成一轮","title":"消息如何组成一轮"},{"depth":2,"url":"#上下文压缩与记忆","title":"上下文压缩与记忆"},{"depth":2,"url":"#扩展命令","title":"扩展命令"},{"depth":2,"url":"#相关页面","title":"相关页面"}],"footer":{"children":["$","p",null,{"className":"text-xs text-fd-muted-foreground","children":[["$","span",null,{"children":["标签 ",["$","code",null,{"children":"v1.0.0-nightly"}]]}],["$","span",null,{"children":" · "}],["$","span",null,{"children":["提交 ",["$","code",null,{"children":"f697a4b658e74255bc952fb861da4112fe3e4485"}]]}]]}]},"children":[["$","$L15",null,{"children":"聊天与命令"}],["$","$L16",null,{"className":"mb-0","children":"/bb 管理命令、!bb 提问、!steer 插入当前回合，以及消息处理的基本规则。"}],["$","div",null,{"className":"flex flex-row gap-2 items-center border-b pb-6","children":[["$","$L18",null,{"markdownUrl":"/llms.mdx/docs/guides/chat-commands.md"}],["$","$L1a",null,{"markdownUrl":"/llms.mdx/docs/guides/chat-commands.md","githubUrl":"https://github.com/iceBear67/bearbot/blob/main/docs/content/docs/guides/chat-commands.mdx"}]]}],["$","$L1b",null,{"children":[["$","$L1c",null,{"as":"h2","id":"谁可以使用命令","children":"谁可以使用命令"}],"\n",["$","p",null,{"children":["所有 ",["$","code",null,{"children":"/bb"}]," 子命令、",["$","code",null,{"children":"!bb"}]," 与 ",["$","code",null,{"children":"!steer"}]," 只有管理员可以使用。非管理员的命令会被忽略。命令不会出现在 agent 的消息记录中，回复以纯文本发回发起命令的会话。"]}],"\n",["$","p",null,{"children":["管理员包括通过一次性令牌领取或 ",["$","code",null,{"children":"/bb admin add"}]," 添加的聊天身份，以及终端控制台用户和 Web 控制台用户。"]}],"\n",["$","$L1c",null,{"as":"h2","id":"bb-命令","children":"/bb 命令"}],"\n",["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"命令"}],["$","th",null,{"children":"作用"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb help"}]}],["$","td",null,{"children":"命令列表"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb here"}]}],["$","td",null,{"children":"当前频道、绑定设置与 agent 状态"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb attach [--trigger mention|all|prefix] [--prefix <文本>] [--reply final|each] [--interrupt queue|steer]"}]}],["$","td",null,{"children":"绑定当前频道，或修改绑定设置"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb detach [频道ID]"}]}],["$","td",null,{"children":"解除指定频道的绑定，省略 ID 时解除当前频道的绑定"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb new"}]}],["$","td",null,{"children":"开启新会话，所有绑定的频道都改用新会话"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb stop"}]}],["$","td",null,{"children":"中止正在进行的回合，队列中的消息不受影响"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb compact [说明]"}]}],["$","td",null,{"children":"压缩当前会话，可以附带压缩说明"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb restart"}]}],["$","td",null,{"children":"等待当前回合结束后重启 agent 进程"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb status"}]}],["$","td",null,{"children":"组件状态、平台连接状态、绑定的频道、当前故障与维护状态"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb repair [--force] [说明]"}]}],["$","td",null,{"children":["维护状态下重新运行 recovery；加 ",["$","code",null,{"children":"--force"}]," 可以在 agent 运行时中止当前回合并建立故障修复"]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb resume"}]}],["$","td",null,{"children":"维护状态或修复中不做改动直接恢复运行；修复中会先中断 recovery"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb rollback [快照]"}]}],["$","td",null,{"children":"回滚到指定快照，默认为最近一次应用之前的状态"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb snapshot list"}]}],["$","td",null,{"children":"快照列表"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb snapshot diff <引用> [引用]"}]}],["$","td",null,{"children":"两个快照之间的差异；只给一个引用时与它的父提交比较"}]]}],["$","tr",null,{"children":[["$","td",null,{"children":[["$","code",null,{"children":"/bb admin list"}],"、",["$","code",null,{"children":"/bb admin add <身份>"}],"、",["$","code",null,{"children":"/bb admin remove <身份>"}]]}],["$","td",null,{"children":["管理员管理；回复某人的消息发送 ",["$","code",null,{"children":"/bb admin add"}]," 可以直接添加这个人"]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":"$L1d"}],"$L1e"]}],"$L1f"]}]]}]}],"\n","$L20","\n","$L21","\n","$L22","\n","$L23","\n","$L24","\n","$L25","\n","$L26","\n","$L27","\n","$L28","\n","$L29","\n","$L2a","\n","$L2b","\n","$L2c","\n","$L2d","\n","$L2e","\n","$L2f","\n","$L30"]}]]}],["$L31","$L32","$L33"],"$L34"]}],"p":"$@35","v":null,"s":"$c"}}]]
+2:[["children",{"s":{"n":"slug","t":"oc","k":"guides/chat-commands","s":[]},"h":64,"d":{"r":["$","$3","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+1:[["children",{"s":"docs","c":"$Q2"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$3","h",{"children":[null,["$","$L37",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L39",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$3a",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"聊天与命令 | bearbot 文档"}],["$","meta","1",{"name":"description","content":"/bb 管理命令、!bb 提问、!steer 插入当前回合，以及消息处理的基本规则。"}],["$","meta","2",{"property":"og:title","content":"聊天与命令 | bearbot 文档"}],["$","meta","3",{"property":"og:description","content":"/bb 管理命令、!bb 提问、!steer 插入当前回合，以及消息处理的基本规则。"}],["$","meta","4",{"property":"og:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/chat-commands/image.png"}],["$","meta","5",{"name":"twitter:card","content":"summary_large_image"}],["$","meta","6",{"name":"twitter:title","content":"聊天与命令 | bearbot 文档"}],["$","meta","7",{"name":"twitter:description","content":"/bb 管理命令、!bb 提问、!steer 插入当前回合，以及消息处理的基本规则。"}],["$","meta","8",{"name":"twitter:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/chat-commands/image.png"}],["$","link","9",{"rel":"icon","href":"/bearbot/logo.png"}],["$","$L3b","10",{}]]}]}],null]}],null]}],"p":"$@3c","v":null,"s":"$c"}},"u":"$@3d","b":"wlOPdvvgdwthYAM8nY_uP"}
+3e:I[555254,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"default"]
+3f:I[81896,["$4","$5","$6","$7"],"OutletBoundary"]
+1d:["$","code",null,{"children":"/bb classifier status|on|off"}]
+1e:["$","td",null,{"children":"查看开关状态与规则，或者打开、关闭 classifier"}]
+1f:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"/bb classifier allow|deny|clear <工具模式…>"}]}],["$","td",null,{"children":"管理 classifier 的放行与拒绝规则"}]]}]
+20:["$","p",null,{"children":[["$","code",null,{"children":"repair"}]," 的 ",["$","code",null,{"children":"--force"}]," 只有紧跟在 ",["$","code",null,{"children":"repair"}]," 之后的第一个词才生效，写在说明里的 ",["$","code",null,{"children":"--force"}]," 属于说明文字。",["$","code",null,{"children":"/bb stop"}]," 只中止当前回合，不丢弃队列中排队的消息。"]}]
+21:["$","$L1c",null,{"as":"h2","id":"bb-提问","children":"!bb 提问"}]
+22:["$","p",null,{"children":[["$","code",null,{"children":"!bb <问题>"}]," 在不打断 agent 的情况下询问它正在做什么："]}]
+23:["$","ul",null,{"children":["\n",["$","li",null,{"children":"回答依据主会话此刻的内容生成；"}],"\n",["$","li",null,{"children":"主会话不会停下，也看不到这次问答；"}],"\n",["$","li",null,{"children":"只有管理员可以使用；问题为空时回复用法说明；"}],"\n",["$","li",null,{"children":"回答以 markdown 发到发起的会话。"}],"\n"]}]
+24:["$","p",null,{"children":[["$","code",null,{"children":"!bb"}]," 不区分大小写，后面必须是空白或结尾，所以 ",["$","code",null,{"children":"!bbq"}]," 是普通消息。群里发送 ",["$","code",null,{"children":"!bb@<机器人名> <问题>"}]," 同样生效。"]}]
+25:["$","$L1c",null,{"as":"h2","id":"steer-插入当前回合","children":"!steer 插入当前回合"}]
+26:["$","p",null,{"children":[["$","code",null,{"children":"!steer <文本>"}]," 把自己的消息插入正在进行的回合，不受频道 ",["$","code",null,{"children":"interrupt"}]," 设置限制："]}]
+27:["$","ul",null,{"children":["\n",["$","li",null,{"children":"只有管理员可以使用；"}],"\n",["$","li",null,{"children":["只能插入这个管理员自己的、角色为 ",["$","code",null,{"children":"admin"}]," 的回合；"]}],"\n",["$","li",null,{"children":"不能插入时（没有进行中的回合、回合属于其他人、会话不同、扩展发起的回合）按普通消息进入队列；"}],"\n",["$","li",null,{"children":["被编辑的 ",["$","code",null,{"children":"!steer"}]," 消息不会触发插入；"]}],"\n",["$","li",null,{"children":"频道没有绑定时回复“当前频道没有绑定，无法插入当前回合”。"}],"\n"]}]
+28:["$","$L1c",null,{"as":"h2","id":"消息如何组成一轮","children":"消息如何组成一轮"}]
+29:["$","p",null,{"children":"所有绑定频道的触发消息与扩展发起的请求都进入同一个队列，在同一会话中依次处理，同一时间最多一轮。"}]
+2a:["$","ol",null,{"children":["\n",["$","li",null,{"children":[["$","strong",null,{"children":"单发送者"}],"：一轮只包含同一个会话、同一个发送者且角色相同的消息。其他人的消息留在队列中，作为带“（排队中）”标记的旁观消息出现在本轮，之后各自成轮。"]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"旁观缓冲"}],"：每个会话保留最近一批未触发机器人的消息，触发时随消息一起交给模型，然后清空。"]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"触发方式"}],"：",["$","code",null,{"children":"mention"}]," 只处理提及机器人或私聊消息；",["$","code",null,{"children":"all"}]," 处理频道内全部消息；",["$","code",null,{"children":"prefix"}]," 处理匹配前缀的消息并去掉前缀。被编辑的消息不会触发。"]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"回复方式"}],"：",["$","code",null,{"children":"final"}]," 只发送最终回答；",["$","code",null,{"children":"each"}]," 每条包含文本的助手消息都发送。文本为空或等于 ",["$","code",null,{"children":"NO_REPLY"}]," 时不发送。"]}],"\n",["$","li",null,{"children":[["$","strong",null,{"children":"轮次角色"}],"：聊天消息按发送者区分管理员与普通成员；应用结果确认、故障后续与回滚通知属于系统消息。"]}],"\n"]}]
+2b:["$","$L1c",null,{"as":"h2","id":"上下文压缩与记忆","children":"上下文压缩与记忆"}]
+2c:["$","ul",null,{"children":["\n",["$","li",null,{"children":["记忆文件是工作区的 ",["$","code",null,{"children":"AGENTS.md"}],"。新会话开始和上下文压缩后重新读取。"]}],"\n",["$","li",null,{"children":[["$","code",null,{"children":"/bb compact"}]," 压缩当前会话，保留当前活跃事项、环境状态、近期结果与临时约定。"]}],"\n",["$","li",null,{"children":"压缩后如果本轮还会继续，最新记忆会立即送入当前回合。"}],"\n"]}]
+2d:["$","$L1c",null,{"as":"h2","id":"扩展命令","children":"扩展命令"}]
+2e:["$","p",null,{"children":["频道绑定时，其他斜杠命令（例如 ",["$","code",null,{"children":"/weather 上海"}],"）会作为命令消息交给 agent，由扩展处理。"]}]
+2f:["$","$L1c",null,{"as":"h2","id":"相关页面","children":"相关页面"}]
+30:["$","ul",null,{"children":["\n",["$","li",null,{"children":["$","$L3e",null,{"href":"/docs/guides/self-evolution","children":"自我演进与版本回滚"}]}],"\n",["$","li",null,{"children":["$","$L3e",null,{"href":"/docs/guides/recovery","children":"故障与恢复"}]}],"\n",["$","li",null,{"children":["$","$L3e",null,{"href":"/docs/guides/platforms","children":"聊天平台接入"}]}],"\n",["$","li",null,{"children":["$","$L3e",null,{"href":"/docs/guides/web-console","children":"Web 控制台"}]}],"\n"]}]
+31:["$","script","script-0",{"src":"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js","async":true}]
+32:["$","script","script-1",{"src":"/bearbot/_next/static/chunks/0yvw61r7as5rw.js","async":true}]
+33:["$","script","script-2",{"src":"/bearbot/_next/static/chunks/03preyn71_gc3.js","async":true}]
+34:["$","$L3f",null,{"children":["$","$3a",null,{"name":"Next.MetadataOutlet","children":"$@40"}]}]
+3d:true
+c:300
+40:null
+c:C
+a:"$undefined"
+3c:"$undefined"
+35:"$undefined"

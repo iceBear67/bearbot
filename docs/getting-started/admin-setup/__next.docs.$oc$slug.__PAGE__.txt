@@ -1,0 +1,62 @@
+3:"$Sreact.fragment"
+4:"/bearbot/_next/static/chunks/3x99c40-uburd.js"
+5:"/bearbot/_next/static/chunks/1t9hk1oxbyiax.js"
+6:"/bearbot/_next/static/chunks/1ww7-0v2xku1m.js"
+7:"/bearbot/_next/static/chunks/36qwp-5pksdl5.js"
+8:I[929713,["$4","$5","$6","$7"],"default"]
+9:I[759292,["$4","$5","$6","$7"],"default"]
+e:"/bearbot/_next/static/chunks/3hq66yvagt7k7.js"
+f:"/bearbot/_next/static/chunks/0vum8e6ozs27n.js"
+10:"/bearbot/_next/static/chunks/03rymbmt04gl9.js"
+11:"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js"
+12:"/bearbot/_next/static/chunks/0yvw61r7as5rw.js"
+13:"/bearbot/_next/static/chunks/03preyn71_gc3.js"
+14:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsPage"]
+15:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsTitle"]
+16:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsDescription"]
+17:"MarkdownCopyButton"
+18:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$17"]
+19:"ViewOptionsPopover"
+1a:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$19"]
+1b:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsBody"]
+1c:I[20972,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Heading"]
+1d:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"CodeBlock"]
+1e:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Pre"]
+2e:"ViewportBoundary"
+2f:I[81896,["$4","$5","$6","$7"],"$2e"]
+30:"MetadataBoundary"
+31:I[81896,["$4","$5","$6","$7"],"$30"]
+32:"$Sreact.suspense"
+33:I[404094,["$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$3","c",{"children":[["$","$L14",null,{"toc":[{"depth":2,"url":"#领取管理员身份","title":"领取管理员身份"},{"depth":2,"url":"#绑定频道","title":"绑定频道"},{"depth":2,"url":"#平台注意事项","title":"平台注意事项"},{"depth":2,"url":"#开始对话","title":"开始对话"},{"depth":2,"url":"#推荐阅读","title":"推荐阅读"}],"footer":{"children":["$","p",null,{"className":"text-xs text-fd-muted-foreground","children":[["$","span",null,{"children":["标签 ",["$","code",null,{"children":"v1.0.0-nightly"}]]}],["$","span",null,{"children":" · "}],["$","span",null,{"children":["提交 ",["$","code",null,{"children":"f697a4b658e74255bc952fb861da4112fe3e4485"}]]}]]}]},"children":[["$","$L15",null,{"children":"成为管理员并绑定频道"}],["$","$L16",null,{"className":"mb-0","children":"用一次性令牌取得管理员身份，并把群聊或私聊绑定给 bot。"}],["$","div",null,{"className":"flex flex-row gap-2 items-center border-b pb-6","children":[["$","$L18",null,{"markdownUrl":"/llms.mdx/docs/getting-started/admin-setup.md"}],["$","$L1a",null,{"markdownUrl":"/llms.mdx/docs/getting-started/admin-setup.md","githubUrl":"https://github.com/iceBear67/bearbot/blob/main/docs/content/docs/getting-started/admin-setup.mdx"}]]}],["$","$L1b",null,{"children":[["$","p",null,{"children":"bearbot 使用一次性管理员令牌授权管理员，并通过显式绑定决定处理哪些频道的消息。"}],"\n",["$","$L1c",null,{"as":"h2","id":"领取管理员身份","children":"领取管理员身份"}],"\n",["$","ol",null,{"children":["\n",["$","li",null,{"children":["\n",["$","p",null,{"children":"在宿主机生成一次性管理员令牌："}],"\n",["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"m 4,4 a 1,1 0 0 0 -0.7070312,0.2929687 1,1 0 0 0 0,1.4140625 L 8.5859375,11 3.2929688,16.292969 a 1,1 0 0 0 0,1.414062 1,1 0 0 0 1.4140624,0 l 5.9999998,-6 a 1.0001,1.0001 0 0 0 0,-1.414062 L 4.7070312,4.2929687 A 1,1 0 0 0 4,4 Z m 8,14 a 1,1 0 0 0 -1,1 1,1 0 0 0 1,1 h 8 a 1,1 0 0 0 1,-1 1,1 0 0 0 -1,-1 z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#b392f0;--shiki-light:#6f42c1\">docker </span><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">exec bearbot bearbotd admin token</span></span>"}}]}]}],"\n",["$","p",null,{"children":"令牌默认 10 分钟内有效。"}],"\n"]}],"\n",["$","li",null,{"children":["\n",["$","p",null,{"children":"在 Telegram、QQ 或 Slack 中把令牌整段发送给机器人。"}],"\n"]}],"\n",["$","li",null,{"children":["\n",["$","p",null,{"children":["机器人核销成功后会回复 ",["$","code",null,{"children":"已成为 bearbot 管理员"}],"。之后的故障报告、修复通知与回滚提醒都会发到该聊天。"]}],"\n"]}],"\n"]}],"\n",["$","p",null,{"children":"控制台用户免令牌即可使用，在控制台中输入令牌会提示不需要领取令牌。"}],"\n",["$","p",null,{"children":["管理员可以在聊天中使用 ",["$","code",null,{"children":"/bb admin add <身份>"}]," 添加其他人，也可以通过 Web 控制台“诊断与快照 → IM 管理员”生成绑定令牌。通过 ",["$","code",null,{"children":"/bb admin add"}]," 添加且尚未领取令牌的管理员没有通知会话串，收不到系统通知。"]}],"\n",["$","$L1c",null,{"as":"h2","id":"绑定频道","children":"绑定频道"}],"\n",["$","p",null,{"children":"把机器人拉入群聊，或在私聊中发送："}],"\n",["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">/bb attach</span></span>"}}]}]}],"\n",["$","p",null,{"children":"绑定参数："}],"\n",["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":"$L1f"}],"\n","$L20","\n","$L21","\n","$L22","\n","$L23","\n","$L24","\n","$L25","\n","$L26","\n","$L27","\n","$L28"]}]]}],["$L29","$L2a","$L2b"],"$L2c"]}],"p":"$@2d","v":null,"s":"$c"}}]]
+2:[["children",{"s":{"n":"slug","t":"oc","k":"getting-started/admin-setup","s":[]},"h":64,"d":{"r":["$","$3","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+1:[["children",{"s":"docs","c":"$Q2"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$3","h",{"children":[null,["$","$L2f",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L31",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$32",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"成为管理员并绑定频道 | bearbot 文档"}],["$","meta","1",{"name":"description","content":"用一次性令牌取得管理员身份，并把群聊或私聊绑定给 bot。"}],["$","meta","2",{"property":"og:title","content":"成为管理员并绑定频道 | bearbot 文档"}],["$","meta","3",{"property":"og:description","content":"用一次性令牌取得管理员身份，并把群聊或私聊绑定给 bot。"}],["$","meta","4",{"property":"og:image","content":"https://icebear67.github.io/bearbot/og/docs/getting-started/admin-setup/image.png"}],["$","meta","5",{"name":"twitter:card","content":"summary_large_image"}],["$","meta","6",{"name":"twitter:title","content":"成为管理员并绑定频道 | bearbot 文档"}],["$","meta","7",{"name":"twitter:description","content":"用一次性令牌取得管理员身份，并把群聊或私聊绑定给 bot。"}],["$","meta","8",{"name":"twitter:image","content":"https://icebear67.github.io/bearbot/og/docs/getting-started/admin-setup/image.png"}],["$","link","9",{"rel":"icon","href":"/bearbot/logo.png"}],["$","$L33","10",{}]]}]}],null]}],null]}],"p":"$@34","v":null,"s":"$c"}},"u":"$@35","b":"wlOPdvvgdwthYAM8nY_uP"}
+36:I[546250,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Accordions"]
+37:I[546250,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Accordion"]
+38:I[555254,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"default"]
+39:I[81896,["$4","$5","$6","$7"],"OutletBoundary"]
+1f:["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"参数"}],["$","th",null,{"children":"取值"}],["$","th",null,{"children":"说明"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"--trigger"}]}],["$","td",null,{"children":[["$","code",null,{"children":"mention"}]," / ",["$","code",null,{"children":"all"}]," / ",["$","code",null,{"children":"prefix"}]]}],["$","td",null,{"children":["触发方式。群聊默认 ",["$","code",null,{"children":"mention"}],"，私聊默认 ",["$","code",null,{"children":"all"}]]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"--prefix"}]}],["$","td",null,{"children":"文本"}],["$","td",null,{"children":[["$","code",null,{"children":"--trigger prefix"}]," 时必填，消息去掉开头空白后以该前缀开头才触发，正文会去掉前缀"]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"--reply"}]}],["$","td",null,{"children":[["$","code",null,{"children":"final"}]," / ",["$","code",null,{"children":"each"}]]}],["$","td",null,{"children":[["$","code",null,{"children":"final"}]," 只发送最终结果；",["$","code",null,{"children":"each"}]," 每条包含文本的助手消息都发送"]}]]}],["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"--interrupt"}]}],["$","td",null,{"children":[["$","code",null,{"children":"queue"}]," / ",["$","code",null,{"children":"steer"}]]}],["$","td",null,{"children":"频道内消息在当前回合进行中的处理方式：排队，或者由同一发送者插入自己的回合"}]]}]]}]]}]
+20:["$","p",null,{"children":[["$","code",null,{"children":"/bb attach"}]," 已绑定频道时只修改给出的参数。",["$","code",null,{"children":"/bb here"}]," 可以查看当前频道、会话串、绑定设置与 agent 状态；",["$","code",null,{"children":"/bb detach [频道ID]"}]," 解除绑定。"]}]
+21:["$","$L1c",null,{"as":"h2","id":"平台注意事项","children":"平台注意事项"}]
+22:["$","$L36",null,{"children":[["$","$L37",null,{"title":"Telegram","children":["$","p",null,{"children":["机器人需要能在群中收到非 ",["$","code",null,{"children":"/"}]," 开头的消息，否则只能收到命令和回复它的消息。在 ",["$","$L38",null,{"href":"https://t.me/BotFather","children":"@BotFather"}]," 中把 Privacy Mode 设为 Disable，或者把机器人提升为群管理员。"]}]}],["$","$L37",null,{"title":"QQ","children":["$","p",null,{"children":["QQ 群聊与 QQ 单聊属于两个身份。需要在两处都成为管理员时，可以分别领取令牌，或在已认证的管理端通过 ",["$","code",null,{"children":"/bb admin add <身份ID>"}]," 添加。被动回复存在时间窗口，超过窗口的长任务回复可能发送失败。"]}]}],["$","$L37",null,{"title":"Slack","children":["$","p",null,{"children":["不需要公网地址。应用的 Event Subscriptions 需要订阅 ",["$","code",null,{"children":"app_mention"}],"、",["$","code",null,{"children":"message.channels"}],"、",["$","code",null,{"children":"message.groups"}],"、",["$","code",null,{"children":"message.im"}],"、",["$","code",null,{"children":"message.mpim"}],"、",["$","code",null,{"children":"reaction_added"}],"、",["$","code",null,{"children":"reaction_removed"}],"，并开启 Interactivity。斜杠命令可以不注册，",["$","code",null,{"children":"/bb"}]," 与 ",["$","code",null,{"children":"!bb"}]," 直接作为普通消息发送。频道里要收到普通消息，机器人需要被加入该频道。"]}]}]]}]
+23:["$","$L1c",null,{"as":"h2","id":"开始对话","children":"开始对话"}]
+24:["$","p",null,{"children":"绑定频道后，在聊天中直接发言即可。例如："}]
+25:["$","ul",null,{"children":["\n",["$","li",null,{"children":"“帮我写一个每天定时发送天气的扩展”"}],"\n",["$","li",null,{"children":"“把当前群聊里的资料总结一下”"}],"\n",["$","li",null,{"children":[["$","code",null,{"children":"/bb status"}]," 查看 daemon、agent、平台与绑定状态"]}],"\n"]}]
+26:["$","p",null,{"children":["Agent 编写完扩展后会检查改动、保存快照并重启自身。详见 ",["$","$L38",null,{"href":"/docs/guides/self-evolution","children":"自我演进与版本回滚"}],"。"]}]
+27:["$","$L1c",null,{"as":"h2","id":"推荐阅读","children":"推荐阅读"}]
+28:["$","ul",null,{"children":["\n",["$","li",null,{"children":[["$","$L38",null,{"href":"/docs/guides/web-console","children":"Web 控制台"}],"：在浏览器中查看运行状态、对话、子代理、日志与故障，并执行修复、恢复和回滚。"]}],"\n",["$","li",null,{"children":[["$","$L38",null,{"href":"/docs/guides/credential-vault","children":"凭据库"}],"：让 agent 使用外部服务凭据，同时在它的文件、环境变量和日志中只保留占位令牌。"]}],"\n"]}]
+29:["$","script","script-0",{"src":"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js","async":true}]
+2a:["$","script","script-1",{"src":"/bearbot/_next/static/chunks/0yvw61r7as5rw.js","async":true}]
+2b:["$","script","script-2",{"src":"/bearbot/_next/static/chunks/03preyn71_gc3.js","async":true}]
+2c:["$","$L39",null,{"children":["$","$32",null,{"name":"Next.MetadataOutlet","children":"$@3a"}]}]
+35:true
+c:300
+3a:null
+c:C
+a:"$undefined"
+34:"$undefined"
+2d:"$undefined"

@@ -1,0 +1,93 @@
+3:"$Sreact.fragment"
+4:"/bearbot/_next/static/chunks/3x99c40-uburd.js"
+5:"/bearbot/_next/static/chunks/1t9hk1oxbyiax.js"
+6:"/bearbot/_next/static/chunks/1ww7-0v2xku1m.js"
+7:"/bearbot/_next/static/chunks/36qwp-5pksdl5.js"
+8:I[929713,["$4","$5","$6","$7"],"default"]
+9:I[759292,["$4","$5","$6","$7"],"default"]
+e:"/bearbot/_next/static/chunks/3hq66yvagt7k7.js"
+f:"/bearbot/_next/static/chunks/0vum8e6ozs27n.js"
+10:"/bearbot/_next/static/chunks/03rymbmt04gl9.js"
+11:"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js"
+12:"/bearbot/_next/static/chunks/0yvw61r7as5rw.js"
+13:"/bearbot/_next/static/chunks/03preyn71_gc3.js"
+14:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsPage"]
+15:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsTitle"]
+16:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsDescription"]
+17:"MarkdownCopyButton"
+18:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$17"]
+19:"ViewOptionsPopover"
+1a:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$19"]
+1b:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsBody"]
+1c:I[20972,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Heading"]
+1d:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"CodeBlock"]
+1e:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Pre"]
+3e:"ViewportBoundary"
+3f:I[81896,["$4","$5","$6","$7"],"$3e"]
+40:"MetadataBoundary"
+41:I[81896,["$4","$5","$6","$7"],"$40"]
+42:"$Sreact.suspense"
+43:I[404094,["$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+1f:T4c5,<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">name: worker</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">description: 处理代码或资料任务的后台子代理</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">tools: read, grep, find, ls, bash, edit, write, mcp:chrome</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">denyTools: subagent, subagent_list, codemode, tool_search</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">inheritTools: false</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">agentsMd: true</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">timeoutMs: 18000000</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">你是代码子代理，按任务说明直接完成并给出结果。</span></span>d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$3","c",{"children":[["$","$L14",null,{"toc":[{"depth":2,"url":"#编写子代理定义","title":"编写子代理定义"},{"depth":2,"url":"#派发与恢复","title":"派发与恢复"},{"depth":2,"url":"#外部-acp-agent-子代理","title":"外部 ACP Agent 子代理"}],"footer":{"children":["$","p",null,{"className":"text-xs text-fd-muted-foreground","children":[["$","span",null,{"children":["标签 ",["$","code",null,{"children":"v1.0.0-nightly"}]]}],["$","span",null,{"children":" · "}],["$","span",null,{"children":["提交 ",["$","code",null,{"children":"f697a4b658e74255bc952fb861da4112fe3e4485"}]]}]]}]},"children":[["$","$L15",null,{"children":"后台子代理"}],["$","$L16",null,{"className":"mb-0","children":"用 markdown 定义后台子代理，异步派发任务，并支持基于保留上下文恢复或继续执行。"}],["$","div",null,{"className":"flex flex-row gap-2 items-center border-b pb-6","children":[["$","$L18",null,{"markdownUrl":"/llms.mdx/docs/guides/subagents.md"}],["$","$L1a",null,{"markdownUrl":"/llms.mdx/docs/guides/subagents.md","githubUrl":"https://github.com/iceBear67/bearbot/blob/main/docs/content/docs/guides/subagents.mdx"}]]}],["$","$L1b",null,{"children":[["$","p",null,{"children":"bearbot 预装了后台子代理扩展。主会话可以把任务派发给后台子代理，调用立即返回，不阻塞当前对话；子代理在独立会话中运行，完成后把结果发回主会话。子代理不能再派发子代理。"}],"\n",["$","$L1c",null,{"as":"h2","id":"编写子代理定义","children":"编写子代理定义"}],"\n",["$","p",null,{"children":["定义文件放在 ",["$","code",null,{"children":"<workspace>/.pi/agents/*.md"}],"。格式为 YAML frontmatter 加系统提示正文："]}],"\n",["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"$1f"}}]}]}],"\n",["$","div",null,{"className":"relative overflow-auto prose-no-margin my-6","tabIndex":0,"children":["$","table",null,{"children":[["$","thead",null,{"children":["$","tr",null,{"children":[["$","th",null,{"children":"字段"}],["$","th",null,{"children":"默认值"}],["$","th",null,{"children":"说明"}]]}]}],["$","tbody",null,{"children":[["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"name"}]}],["$","td",null,{"children":"文件名"}],["$","td",null,{"children":["必须匹配 ","$L20"]}]]}],"$L21","$L22","$L23","$L24","$L25","$L26","$L27","$L28","$L29","$L2a","$L2b","$L2c"]}]]}]}],"\n","$L2d","\n","$L2e","\n","$L2f","\n","$L30","\n","$L31","\n","$L32","\n","$L33","\n","$L34","\n","$L35","\n","$L36","\n","$L37","\n","$L38"]}]]}],["$L39","$L3a","$L3b"],"$L3c"]}],"p":"$@3d","v":null,"s":"$c"}}]]
+2:[["children",{"s":{"n":"slug","t":"oc","k":"guides/subagents","s":[]},"h":64,"d":{"r":["$","$3","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+1:[["children",{"s":"docs","c":"$Q2"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$3","h",{"children":[null,["$","$L3f",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L41",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$42",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"后台子代理 | bearbot 文档"}],["$","meta","1",{"name":"description","content":"用 markdown 定义后台子代理，异步派发任务，并支持基于保留上下文恢复或继续执行。"}],["$","meta","2",{"property":"og:title","content":"后台子代理 | bearbot 文档"}],["$","meta","3",{"property":"og:description","content":"用 markdown 定义后台子代理，异步派发任务，并支持基于保留上下文恢复或继续执行。"}],["$","meta","4",{"property":"og:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/subagents/image.png"}],["$","meta","5",{"name":"twitter:card","content":"summary_large_image"}],["$","meta","6",{"name":"twitter:title","content":"后台子代理 | bearbot 文档"}],["$","meta","7",{"name":"twitter:description","content":"用 markdown 定义后台子代理，异步派发任务，并支持基于保留上下文恢复或继续执行。"}],["$","meta","8",{"name":"twitter:image","content":"https://icebear67.github.io/bearbot/og/docs/guides/subagents/image.png"}],["$","link","9",{"rel":"icon","href":"/bearbot/logo.png"}],["$","$L43","10",{}]]}]}],null]}],null]}],"p":"$@44","v":null,"s":"$c"}},"u":"$@45","b":"wlOPdvvgdwthYAM8nY_uP"}
+47:I[81896,["$4","$5","$6","$7"],"OutletBoundary"]
+20:["$","code",null,{"children":"^[a-z0-9][a-z0-9_-]{0,63}$"}]
+21:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"description"}]}],["$","td",null,{"children":"必填"}],["$","td",null,{"children":"非空字符串"}]]}]
+22:["$","tr",null,{"children":[["$","td",null,{"children":[["$","code",null,{"children":"tools"}]," / ",["$","code",null,{"children":"denyTools"}]]}],["$","td",null,{"children":"无"}],["$","td",null,{"children":["逗号分隔字符串或数组；支持精确工具名、",["$","code",null,{"children":"*"}]," 通配和 ",["$","code",null,{"children":"mcp:<服务器>"}]," / ",["$","code",null,{"children":"mcp:<服务器>/<工具>"}]," 选择器"]}]]}]
+23:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"inheritTools"}]}],["$","td",null,{"children":["$","code",null,{"children":"false"}]}],["$","td",null,{"children":["为 ",["$","code",null,{"children":"true"}]," 时继承主会话当前工具，可用 ",["$","code",null,{"children":"tools"}]," 与 ",["$","code",null,{"children":"denyTools"}]," 进一步限制"]}]]}]
+24:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"agentsMd"}]}],["$","td",null,{"children":["$","code",null,{"children":"true"}]}],["$","td",null,{"children":["是否把工作区 ",["$","code",null,{"children":"AGENTS.md"}]," 注入系统提示"]}]]}]
+25:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"skills"}]}],["$","td",null,{"children":"无"}],["$","td",null,{"children":"注入指定技能"}]]}]
+26:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"model"}]}],["$","td",null,{"children":"沿用上层或主会话"}],["$","td",null,{"children":["覆盖 ",["$","code",null,{"children":"pi"}]," 后端默认模型（",["$","code",null,{"children":"<provider>/<modelId>"}]," 或唯一 ",["$","code",null,{"children":"<modelId>"}],"）；",["$","code",null,{"children":"acp"}]," 后端配置会报错"]}]]}]
+27:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"thinking"}]}],["$","td",null,{"children":"沿用主会话"}],["$","td",null,{"children":["覆盖思考等级（",["$","code",null,{"children":"off"}],"、",["$","code",null,{"children":"minimal"}],"、",["$","code",null,{"children":"low"}],"、",["$","code",null,{"children":"medium"}],"、",["$","code",null,{"children":"high"}],"、",["$","code",null,{"children":"xhigh"}],"、",["$","code",null,{"children":"max"}],"）"]}]]}]
+28:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"systemPromptMode"}]}],["$","td",null,{"children":["$","code",null,{"children":"append"}]}],["$","td",null,{"children":[["$","code",null,{"children":"append"}]," 追加在默认系统提示后；",["$","code",null,{"children":"replace"}]," 用定义正文替换默认系统提示"]}]]}]
+29:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"inheritSkills"}]}],["$","td",null,{"children":["$","code",null,{"children":"false"}]}],["$","td",null,{"children":["为 ",["$","code",null,{"children":"true"}]," 时继承主会话可用技能"]}]]}]
+2a:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"timeoutMs"}]}],["$","td",null,{"children":[["$","code",null,{"children":"18000000"}],"（5 小时）"]}],["$","td",null,{"children":"单次运行超时（毫秒）"}]]}]
+2b:["$","tr",null,{"children":[["$","td",null,{"children":["$","code",null,{"children":"transport"}]}],["$","td",null,{"children":["$","code",null,{"children":"pi"}]}],["$","td",null,{"children":[["$","code",null,{"children":"pi"}]," 为同进程 pi 会话；",["$","code",null,{"children":"acp"}]," 为外部 ACP agent"]}]]}]
+2c:["$","tr",null,{"children":[["$","td",null,{"children":[["$","code",null,{"children":"command"}]," / ",["$","code",null,{"children":"args"}]," / ",["$","code",null,{"children":"cwd"}]," / ",["$","code",null,{"children":"env"}]]}],["$","td",null,{"children":"无"}],["$","td",null,{"children":["仅 ",["$","code",null,{"children":"transport: acp"}]," 读取"]}]]}]
+2d:["$","p",null,{"children":["未指定 ",["$","code",null,{"children":"tools"}]," 且不继承时，子代理默认只读 ",["$","code",null,{"children":"read"}],"、",["$","code",null,{"children":"grep"}],"、",["$","code",null,{"children":"find"}],"、",["$","code",null,{"children":"ls"}],"。子代理不能再派发子代理，也不能停止或恢复其他子代理。"]}]
+2e:["$","$L1c",null,{"as":"h2","id":"派发与恢复","children":"派发与恢复"}]
+2f:["$","p",null,{"children":["子代理派发时传入定义名称和完整的任务说明，也可按次传入 ",["$","code",null,{"children":"model"}]," 覆盖 ",["$","code",null,{"children":"pi"}]," 后端模型（在多阶段工作流中还可在 ",["$","code",null,{"children":"workflow_run"}]," / ",["$","code",null,{"children":"workflow_resume"}]," 设置默认模型，或在单次子代理调用中覆盖）。子代理没有主会话历史，任务说明需要写清背景与要求。主会话可以用 ",["$","code",null,{"children":"attachedFiles"}],"（字符串数组）标记需要强调的相关文件：这些路径会写入 pi 后端的子代理任务提示，ACP 后端不写进提示词、改为按逗号 join 到环境变量 ",["$","code",null,{"children":"BEARBOT_SUBAGENT_ATTACHED_FILES"}],"，恢复时沿用原列表。"]}]
+30:["$","p",null,{"children":"主会话可以列出子代理定义、向运行中的子代理追加指示、停止子代理，或者在子代理完成、失败、超时或停止后恢复运行，沿用原来的上下文继续执行。恢复已完成的子代理时需提供后续指令，说明基于已有上下文要继续完成的工作。"}]
+31:["$","p",null,{"children":["在多阶段工作流中，",["$","code",null,{"children":"workflow_run"}]," 的 ",["$","code",null,{"children":"maxConcurrency"}]," 限制同一工作流同时运行的子代理数量（默认 4，不超过全局上限）。新任务、批量任务和恢复的任务共用这些名额。达到上限时，",["$","code",null,{"children":"p.start"}]," 和 ",["$","code",null,{"children":"p.startResume"}]," 也会排队，直到子代理启动后才返回任务句柄。阶段结束时，工作流会取消该阶段仍在排队的请求，并停止仍在运行的子代理。"]}]
+32:["$","p",null,{"children":"结果与状态："}]
+33:["$","ul",null,{"children":["\n",["$","li",null,{"children":["每次结束把完整结果或错误写入工作区的 ",["$","code",null,{"children":"subagent-out/<runId>.md"}],"，通知与 Web 控制台都会给出路径；"]}],"\n",["$","li",null,{"children":"完成通知发回主会话并继承派发或恢复时的回合角色（管理员回合为管理员权限，其余为成员）；同来源同角色的多个结果在短时间内合并，不同角色分开通知；"}],"\n",["$","li",null,{"children":["单次运行超时默认 5 小时，可以在定义、派发或恢复时覆盖。子代理和工作流的超时（含阶段和提问）范围均为 ",["$","code",null,{"children":"1"}]," 至 ",["$","code",null,{"children":"2147483647"}]," 毫秒。",["$","code",null,{"children":"[agent.env]"}]," 中生效的 ",["$","code",null,{"children":"BEARBOT_SUBAGENT_TIMEOUT_MS"}]," 和 ",["$","code",null,{"children":"BEARBOT_WORKFLOW_TIMEOUT_MS"}]," 超限时也会立即报错。恢复旧工作流时，如果原超时超限，请在 ",["$","code",null,{"children":"workflow_resume"}]," 中指定有效的 ",["$","code",null,{"children":"timeoutMs"}],"；"]}],"\n",["$","li",null,{"children":"子代理的运行记录、状态、恢复次数与流式步骤显示在 Web 控制台的“子代理”页面。"}],"\n"]}]
+34:["$","$L1c",null,{"as":"h2","id":"外部-acp-agent-子代理","children":"外部 ACP Agent 子代理"}]
+35:["$","p",null,{"children":["在定义中写 ",["$","code",null,{"children":"transport: acp"}]," 时，派发通过外部命令启动一个 ACP agent，例如远程服务器上的开发代理。远程 agent 自带文件与 shell 工具。"]}]
+46:T552,<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">name: remote-dev</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">description: 远程服务器上的 ACP 开发代理</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">transport: acp</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">command: ssh</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">args: [&quot;dev@example.com&quot;, &quot;env&quot;, &quot;ACP_AGENT_MODE=edit&quot;, &quot;/usr/local/bin/acp-agent&quot;, &quot;--stdio&quot;]</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">cwd: /srv/app</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">tools: deepseek_search, mcp:gitea</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">timeoutMs: 7200000</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">---</span></span>
+<span class="line"><span style="--shiki-dark:#e1e4e8;--shiki-light:#24292e">你在远程服务器 /srv/app 上完成开发交付。</span></span>36:["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"$46"}}]}]}]
+37:["$","p",null,{"children":"要点："}]
+38:["$","ul",null,{"children":["\n",["$","li",null,{"children":[["$","code",null,{"children":"command"}]," 与 ",["$","code",null,{"children":"args"}]," 按参数列表启动子进程，不经过 shell；",["$","code",null,{"children":"env"}]," 只作用于本地启动的命令，不会自动转发给 ssh 远端命令。"]}],"\n",["$","li",null,{"children":["远程 agent 可以使用定义中 ",["$","code",null,{"children":"tools"}]," 声明的宿主侧工具，以及用于向主会话汇报的 ",["$","code",null,{"children":"contact_supervisor"}],"；在多阶段工作流中启动的子代理（含 ",["$","code",null,{"children":"pi"}]," 与 ",["$","code",null,{"children":"acp"}]," 后端）还会自动获得工作流共享记忆读写工具与用于在异常时中止整个工作流的 ",["$","code",null,{"children":"workflow_abort"}],"。"]}],"\n",["$","li",null,{"children":["定义 ",["$","code",null,{"children":"env"}]," 中的敏感值会自动在输出、错误与通知中隐藏。不要把密钥写进 ",["$","code",null,{"children":"command"}]," 或 ",["$","code",null,{"children":"args"}],"。"]}],"\n",["$","li",null,{"children":"超时或停止会取消远程会话并关闭子进程；恢复运行会优先续用原来的远程会话，远程 agent 不支持时重新建立会话并重述原任务。"}],"\n"]}]
+39:["$","script","script-0",{"src":"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js","async":true}]
+3a:["$","script","script-1",{"src":"/bearbot/_next/static/chunks/0yvw61r7as5rw.js","async":true}]
+3b:["$","script","script-2",{"src":"/bearbot/_next/static/chunks/03preyn71_gc3.js","async":true}]
+3c:["$","$L47",null,{"children":["$","$42",null,{"name":"Next.MetadataOutlet","children":"$@48"}]}]
+45:true
+c:300
+48:null
+c:C
+a:"$undefined"
+44:"$undefined"
+3d:"$undefined"

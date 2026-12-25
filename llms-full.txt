@@ -1,0 +1,1535 @@
+# bearbot 文档 (/bearbot/docs)
+
+<Cards>
+<Card title="快速开始" href="/docs/getting-started/quick-start" description="准备挂载目录与配置，启动第一个 bearbot 容器。" />
+
+<Card title="聊天与命令" href="/docs/guides/chat-commands" description="管理员令牌、频道绑定、/bb 命令以及 !bb 和 !steer。" />
+
+<Card title="Web 控制台" href="/docs/guides/web-console" description="运行总览、讨论串、主会话、子代理、凭据库、日志、故障恢复与诊断页面。" />
+
+<Card title="凭据库" href="/docs/guides/credential-vault" description="用占位令牌隔离真实凭据，按主机、路径与请求位置替换。" />
+
+<Card title="配置参考" href="/docs/reference/config" description="bearbot.toml 全部配置项与取值规则。" />
+
+<Card title="命令行参考" href="/docs/reference/cli" description="bearbotd 子命令与日志查看方式。" />
+</Cards>
+
+## 文档结构 [#文档结构]
+
+| 部分 | 内容 |
+|---|---|
+| [快速开始](/docs/getting-started) | 了解整体结构与进程划分、准备环境、配置模型、领取管理员身份并绑定频道 |
+| [使用指南](/docs/guides) | 各聊天平台接入、聊天命令、自我扩展流程、故障恢复、Web 控制台、子代理与凭据库 |
+| [参考手册](/docs/reference) | `bearbot.toml`、命令行、目录布局、子代理定义字段与常见问题 |
+| [运维](/docs/operations) | 常见故障排查与挂载目录迁移 |
+
+## 组成 [#组成]
+
+| 组件 | 作用 |
+|---|---|
+| `bearbotd` | Go 编写的容器入口。启动并监视其余进程，管理检查、应用、回滚、故障恢复、快照、凭据库运行时，并提供 `bearbotd` 命令行 |
+| gateway | Node 进程。连接各 IM 平台与控制台，处理管理员令牌与 `/bb` 命令，保存管理员、绑定与消息记录 |
+| `bearbot-vault` | 可选的凭据代理进程。拦截 `bearbot` 用户的 HTTP/HTTPS 请求，替换占位令牌并清洗响应 |
+| `bearbot-ui` | 可选的 Web 控制台进程。提供 `/ui` 页面、Passkey 与命令行令牌认证以及 WebSocket 实时事件 |
+| agent 进程 | `pi --mode rpc`。加载 `bearbot-im`、`bearbot-subagent`、`bearbot-telemetry` 与 `bearbot-task-monitor` 等预装扩展，也加载工作区中的自有扩展 |
+| recovery | 独立的 pi 进程。在 agent 进程启动失败或反复退出时诊断并修复工作区 |
+
+## 下一步 [#下一步]
+
+- 首次部署从 [准备环境与启动容器](/docs/getting-started/quick-start) 开始。
+- 已经有运行中的容器时，直接查看 [聊天与命令](/docs/guides/chat-commands) 或 [Web 控制台](/docs/guides/web-console)。
+- 需要让 agent 访问外部服务且不希望它看到真实凭据时，阅读 [凭据库](/docs/guides/credential-vault)。
+
+# 了解 bearbot (/bearbot/docs/getting-started)
+
+bearbot 把 agent 放在一个容器里运行。一个容器运行一个 agent 和一个工作区；需要多个互相独立的 bot 时，使用不同的容器名和挂载目录运行多个容器。
+
+| 组件 | 作用 |
+|---|---|
+| `bearbotd` | 容器入口，管理其余进程的生命周期、快照、故障恢复与凭据库 |
+| gateway | 连接聊天平台与终端控制台，处理管理员令牌、绑定与消息记录 |
+| agent | 在工作区中运行 pi agent，执行管理员的请求 |
+| `bearbot-vault` | 可选的凭据代理，按规则替换占位令牌并清洗响应 |
+| `bearbot-ui` | 可选的 Web 控制台 |
+
+<Mermaid chart="flowchart TB\n  bearbotd[\"bearbotd（容器入口）\"]\n  gateway[\"gateway\"]\n  agent[\"agent\"]\n  vault[\"bearbot-vault（可选）\"]\n  ui[\"bearbot-ui（可选）\"]\n\n  bearbotd --> gateway\n  bearbotd --> agent\n  bearbotd --> vault\n  bearbotd --> ui\n  gateway <--> agent\n  agent --> vault" />
+
+## 三个挂载点 [#三个挂载点]
+
+容器有三个持久化目录，启动前必须已经存在：
+
+| 挂载点 | 内容 |
+|---|---|
+| `/bearbot/profile` | 模型凭据、设置与模型定义，会话记录，agent 安装的持久化程序与 Python 环境，日志和快照 |
+| `/bearbot/workspace` | agent 的工作目录：记忆 `AGENTS.md`、classifier 补充规则 `CLASSIFIER.md`、扩展配置 `.pi/`、资料 `docs/`、收到的文件 `inbox/` 与子代理结果 `subagent-out/` |
+| `/bearbot/config` | 配置文件 `bearbot.toml`、可选的 recovery 配置、维护脚本，以及凭据库与 Web 控制台的数据文件 |
+
+挂载目录必须提前创建。容器启动时会创建缺失的子目录；挂载目录本身不存在或不是目录时，daemon 打印原因并退出。
+
+## agent 的自我演进 [#agent-的自我演进]
+
+管理员可以在聊天中直接要求 agent 增加功能。agent 把扩展、技能、提示模板、MCP 配置和自定义模型服务写到工作区，经过检查和应用后重启生效。新进程启动后，agent 会验证改动并向发起者汇报。
+
+应用、修复、回滚与恢复运行之后都有一段观察期。观察期内进程意外退出会建立故障，由独立的 recovery 进程处理；修复成功后同样进入观察期，失败则进入维护状态并通知管理员。
+
+详细流程见 [自我演进与版本回滚](/docs/guides/self-evolution) 和 [故障与恢复](/docs/guides/recovery)。
+
+## 消息流程 [#消息流程]
+
+聊天平台与控制台的消息由 gateway 接入，管理员命令由 gateway 直接处理，其他触发消息交给 agent。agent 的回复发回原来的对话。
+
+所有绑定的频道共用同一个会话，消息按顺序排队，同一时间只处理一轮。详细规则见 [聊天与命令](/docs/guides/chat-commands)。
+
+# 准备环境与启动容器 (/bearbot/docs/getting-started/quick-start)
+
+## 需要的软件 [#需要的软件]
+
+- Docker 与 Docker Compose 插件
+- 镜像由 GitHub Actions 发布到 `ghcr.io/icebear67/bearbot`，不需要本地安装 Go 或 Node.js
+
+## 准备挂载目录 [#准备挂载目录]
+
+仓库已经提供了 `docker-compose.yml` 与 `local-test/` 示例目录。先建立三个挂载目录并复制示例配置：
+
+```sh
+mkdir -p local-test/profile local-test/workspace local-test/config
+cp config/bearbot.example.toml local-test/config/bearbot.toml
+cp .env.example .env
+```
+
+生产环境可以改用 `/srv/bearbot/profile`、`/srv/bearbot/workspace`、`/srv/bearbot/config` 这样的目录，并同步修改 `docker-compose.yml` 中的挂载路径。
+
+## 配置环境变量 [#配置环境变量]
+
+`.env` 中按需填写聊天平台凭据。配置文件中通过 `${变量名}` 引用容器环境变量；变量不存在时 daemon 启动失败，未启用平台的配置节不展开。
+
+```dotenv
+# 聊天平台凭据
+TELEGRAM_BOT_TOKEN=1234567890:ABCdef...
+QQ_BOT_APP_ID=102030405
+QQ_BOT_CLIENT_SECRET=abcdef...
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_APP_TOKEN=xapp-...
+```
+
+模型服务凭据在容器启动后通过交互式登录配置，见 [配置模型服务](/docs/getting-started/configuration)。示例配置 `config/bearbot.example.toml` 的 `[agent.env]` 与 `[recovery.env]` 引用了模型服务凭据的环境变量；`.env` 中没有定义这些变量时，在 `local-test/config/bearbot.toml` 中删除这两个变量，否则 daemon 会因变量不存在而启动失败。
+
+## 启动容器 [#启动容器]
+
+`docker-compose.yml` 的内容如下，使用 CI 发布的 `ghcr.io/icebear67/bearbot:latest`（nightly 构建为 `:latest-nightly`），也可以改成 `1.2.3`、`1.2` 这样的版本标签：
+
+```yaml
+services:
+  bearbot:
+    image: ghcr.io/icebear67/bearbot:latest
+    restart: unless-stopped
+    stop_grace_period: 120s
+    tty: true
+    stdin_open: true
+    tmpfs:
+      - /run/bearbot
+    volumes:
+      - ./local-test/profile:/bearbot/profile
+      - ./local-test/workspace:/bearbot/workspace
+      - ./local-test/config:/bearbot/config
+    env_file: .env
+    cap_add:
+      - NET_ADMIN
+```
+
+```sh
+docker compose up -d
+```
+
+<Callout type="warn" title="两个必需的容器配置">
+`tmpfs: /run/bearbot` 存放运行期间的临时文件。`stop_grace_period` 需要大于 `[daemon] shutdown_grace`（默认 90 秒），以便等待 agent 当前回合正常结束。
+</Callout>
+
+启用凭据库时还需要保留 `cap_add: NET_ADMIN`，见 [凭据库](/docs/guides/credential-vault)。启用 Web 控制台时还需要映射控制台监听端口，见 [Web 控制台](/docs/guides/web-console)。
+
+## 检查运行状态 [#检查运行状态]
+
+```sh
+docker exec bearbot bearbotd status
+docker exec bearbot bearbotd logs daemon -n 50
+docker exec bearbot bearbotd logs gateway -f
+docker exec bearbot bearbotd logs agent -f
+```
+
+`daemon.log` 中依次出现 `gateway ready` 与 `agent ready` 表示网关与 agent 已就绪。
+
+## 自行构建镜像 [#自行构建镜像]
+
+需要用本地代码构建镜像时，在仓库根目录执行：
+
+```sh
+docker build -t bearbot .
+```
+
+自行构建的镜像可以在 `docker-compose.yml` 中使用 `image: bearbot`，或者为服务添加 `build: .`。
+
+可以用 `--build-arg` 调整镜像中的版本和用户 ID：
+
+| 参数 | 默认值 | 作用 |
+|---|---|---|
+| `PI_VERSION` | `1.10.0` | `@earendil-works/pi-coding-agent` 版本 |
+| `TYPESCRIPT_VERSION` | `7.1.2` | 类型检查使用的 TypeScript 版本 |
+| `PYTHON_VERSION` | `3.14.10` | 给 agent 使用的 CPython 版本 |
+| `BEARBOT_UID` / `BEARBOT_GID` | `1000` | 运行 agent 的用户与组 |
+| `BEARBOT_GW_UID` | `1001` | gateway 使用的用户 |
+| `BEARBOT_VAULT_UID` | `1002` | 凭据库使用的用户 |
+| `BEARBOT_UI_UID` | `1003` | Web 控制台使用的用户 |
+
+推送 `v*` 标签时，GitHub Actions 会在全部检查和镜像检查通过后构建 `linux/amd64` 与 `linux/arm64` 镜像，发布到 `ghcr.io/icebear67/bearbot`，按语义化版本生成 `1.2.3`、`1.2` 标签；正式版标签（`v<主>.<次>.<修订>`，如 `v1.2.3`）另加 `latest`，nightly 标签（`v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`，如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 且不更新 `latest`，其他预发布标签（如 `v1.2.3-rc.1`）不更新 `latest`。`latest` 供默认生产部署使用，`latest-nightly` 用于跟踪 nightly 构建。
+
+## 接下来 [#接下来]
+
+- [配置模型服务](/docs/getting-started/configuration)
+- [成为管理员并绑定聊天频道](/docs/getting-started/admin-setup)
+
+# 配置模型服务 (/bearbot/docs/getting-started/configuration)
+
+bearbot 由三部分依赖模型的能力组成：**Agent 主体**、**Classifier（检查成员回合的工具调用）** 和 **Recovery（故障修复 Agent）**。三者可以共用同一套模型服务，也可以分别配置。
+
+## 交互式登录 [#交互式登录]
+
+推荐先启动容器，再在容器中交互式登录模型服务：
+
+```sh
+docker exec -it bearbot bearbotd login
+```
+
+命令会在容器中启动交互式 pi，在其中执行 `/login`，选择模型服务并完成登录。登录成功后凭据保存到 `profile/agent/auth.json`，Agent 与 Classifier 共用这份凭据。
+
+在 `workspace/.pi/settings.json` 中指定 Agent 的默认模型：
+
+```json
+{
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-chat"
+}
+```
+
+Classifier 的模型写成 `<服务ID>/<模型ID>`：
+
+```toml
+[classifier]
+enabled = true
+model = "deepseek/deepseek-chat"
+```
+
+注意： `config/bearbot.example.toml` 的 `[agent.env]` 与 `[recovery.env]` 引用了模型服务凭据的环境变量。使用交互式登录时删除这两个变量，或者先在 `.env` 中提供对应变量；变量不存在时 daemon 启动失败。
+
+## 手动配置 pi 的模型提供商 [#手动配置-pi-的模型提供商]
+
+自定义模型服务写在挂载目录的 `profile/agent/models.json` 中，支持 `openai-completions` 接口：
+
+```json
+{
+  "providers": {
+    "deepseek": {
+      "name": "DeepSeek API",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "api": "openai-completions",
+      "apiKey": "sk-your-key-here",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "name": "DeepSeek-V3",
+          "contextWindow": 65536,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}
+```
+
+## Recovery 的模型凭据 [#recovery-的模型凭据]
+
+Recovery 使用独立的模型配置，不读取 `profile/agent/auth.json`。在 `config/recovery/` 下放置 `settings.json`，并在 `models.json` 或 `auth.json` 中提供服务凭据，或者在 `bearbot.toml` 的 `[recovery.env]` 中提供凭据环境变量。
+
+`settings.json` 需要写明 `defaultProvider` 并确保对应的服务有可用凭据；否则 recovery 无法运行，bot 会直接进入维护状态。
+
+完整字段说明见 [配置参考](/docs/reference/config)，目录结构见 [文件与目录布局](/docs/reference/files)。
+
+# 成为管理员并绑定频道 (/bearbot/docs/getting-started/admin-setup)
+
+bearbot 使用一次性管理员令牌授权管理员，并通过显式绑定决定处理哪些频道的消息。
+
+## 领取管理员身份 [#领取管理员身份]
+
+1. 在宿主机生成一次性管理员令牌：
+
+   ```sh
+   docker exec bearbot bearbotd admin token
+   ```
+
+   令牌默认 10 分钟内有效。
+
+2. 在 Telegram、QQ 或 Slack 中把令牌整段发送给机器人。
+
+3. 机器人核销成功后会回复 `已成为 bearbot 管理员`。之后的故障报告、修复通知与回滚提醒都会发到该聊天。
+
+控制台用户免令牌即可使用，在控制台中输入令牌会提示不需要领取令牌。
+
+管理员可以在聊天中使用 `/bb admin add <身份>` 添加其他人，也可以通过 Web 控制台“诊断与快照 → IM 管理员”生成绑定令牌。通过 `/bb admin add` 添加且尚未领取令牌的管理员没有通知会话串，收不到系统通知。
+
+## 绑定频道 [#绑定频道]
+
+把机器人拉入群聊，或在私聊中发送：
+
+```text
+/bb attach
+```
+
+绑定参数：
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| `--trigger` | `mention` / `all` / `prefix` | 触发方式。群聊默认 `mention`，私聊默认 `all` |
+| `--prefix` | 文本 | `--trigger prefix` 时必填，消息去掉开头空白后以该前缀开头才触发，正文会去掉前缀 |
+| `--reply` | `final` / `each` | `final` 只发送最终结果；`each` 每条包含文本的助手消息都发送 |
+| `--interrupt` | `queue` / `steer` | 频道内消息在当前回合进行中的处理方式：排队，或者由同一发送者插入自己的回合 |
+
+`/bb attach` 已绑定频道时只修改给出的参数。`/bb here` 可以查看当前频道、会话串、绑定设置与 agent 状态；`/bb detach [频道ID]` 解除绑定。
+
+## 平台注意事项 [#平台注意事项]
+
+<Accordions>
+<Accordion title="Telegram">
+机器人需要能在群中收到非 `/` 开头的消息，否则只能收到命令和回复它的消息。在 [@BotFather](https://t.me/BotFather) 中把 Privacy Mode 设为 Disable，或者把机器人提升为群管理员。
+</Accordion>
+
+<Accordion title="QQ">
+QQ 群聊与 QQ 单聊属于两个身份。需要在两处都成为管理员时，可以分别领取令牌，或在已认证的管理端通过 `/bb admin add <身份ID>` 添加。被动回复存在时间窗口，超过窗口的长任务回复可能发送失败。
+</Accordion>
+
+<Accordion title="Slack">
+不需要公网地址。应用的 Event Subscriptions 需要订阅 `app_mention`、`message.channels`、`message.groups`、`message.im`、`message.mpim`、`reaction_added`、`reaction_removed`，并开启 Interactivity。斜杠命令可以不注册，`/bb` 与 `!bb` 直接作为普通消息发送。频道里要收到普通消息，机器人需要被加入该频道。
+</Accordion>
+</Accordions>
+
+## 开始对话 [#开始对话]
+
+绑定频道后，在聊天中直接发言即可。例如：
+
+- “帮我写一个每天定时发送天气的扩展”
+- “把当前群聊里的资料总结一下”
+- `/bb status` 查看 daemon、agent、平台与绑定状态
+
+Agent 编写完扩展后会检查改动、保存快照并重启自身。详见 [自我演进与版本回滚](/docs/guides/self-evolution)。
+
+## 推荐阅读 [#推荐阅读]
+
+- [Web 控制台](/docs/guides/web-console)：在浏览器中查看运行状态、对话、子代理、日志与故障，并执行修复、恢复和回滚。
+- [凭据库](/docs/guides/credential-vault)：让 agent 使用外部服务凭据，同时在它的文件、环境变量和日志中只保留占位令牌。
+
+# 使用指南 (/bearbot/docs/guides)
+
+这一部分面向已经启动 bearbot 的管理员，按使用场景组织：
+
+| 页面 | 内容 |
+|---|---|
+| [聊天平台接入](/docs/guides/platforms) | Telegram、QQ 与 Slack 的配置要点 |
+| [聊天与命令](/docs/guides/chat-commands) | `/bb` 命令、`!bb` 提问、`!steer` 插入当前回合与消息处理规则 |
+| [终端控制台](/docs/guides/console) | 用 `docker attach` 在终端直接与 agent 对话 |
+| [自我演进与版本回滚](/docs/guides/self-evolution) | agent 如何编写扩展、检查、应用、观察与回滚 |
+| [故障与恢复](/docs/guides/recovery) | 故障、Recovery、维护状态与管理员的处理选项 |
+| [Web 控制台](/docs/guides/web-console) | 启用方式、认证与八个页面的功能 |
+| [后台子代理](/docs/guides/subagents) | 原生子代理定义、派发、恢复与外部 ACP 代理 |
+| [凭据库](/docs/guides/credential-vault) | 占位令牌、凭据匹配条件、主机审计与安全前提 |
+
+# 聊天平台接入 (/bearbot/docs/guides/platforms)
+
+在 `bearbot.toml` 中启用需要的平台，并把凭据通过容器环境变量传入：
+
+```toml
+[platforms.telegram]
+enabled = true
+bot_token = "${TELEGRAM_BOT_TOKEN}"
+
+[platforms.qq]
+enabled = false
+app_id = "${QQ_BOT_APP_ID}"
+client_secret = "${QQ_BOT_CLIENT_SECRET}"
+sandbox = false
+markdown = true
+
+[platforms.slack]
+enabled = false
+bot_token = "${SLACK_BOT_TOKEN}"
+app_token = "${SLACK_APP_TOKEN}"
+
+[platforms.console]
+enabled = true
+```
+
+未启用平台的配置节不会展开环境变量，所以示例中未启用平台的 `${...}` 变量不需要存在。
+
+## Telegram [#telegram]
+
+- 群组中要收到非 `/` 开头的普通消息，需要在 [@BotFather](https://t.me/BotFather) 中关闭隐私模式，或者把机器人设为群管理员。
+- 编辑消息后，编辑后的内容会再次送达，不触发 agent。
+
+## QQ [#qq]
+
+- QQ 单聊限制较多，建议使用群聊。
+- QQ 开放平台限制被动回复时间窗口和主动消息数量，长任务回复可能失败，失败时会通知管理员。
+- 引用回复通过 QQ 的引用消息显示。
+
+## Slack [#slack]
+
+- 应用需要订阅以下事件并开启 Interactivity：
+
+  | 事件 | 用途 |
+  |---|---|
+  | `app_mention` | 群里 @机器人 |
+  | `message.channels`、`message.groups`、`message.im`、`message.mpim` | 频道消息与私聊消息 |
+  | `reaction_added`、`reaction_removed` | 表情事件 |
+
+- app token（`xapp-...`）需要 `connections:write` 权限；机器人 token（`xoxb-...`）需要 `message.*`、`app_mentions:read`、`reactions:read`/`reactions:write`、`users:read`、`files:read` 等权限；需要读取邮箱时再加 `users:read.email`。
+- `/bb`、`!bb`、`!steer` 作为普通消息发送，斜杠命令可以不注册。
+- 发送到 Slack 的长消息会自动分段。
+
+## 控制台 [#控制台]
+
+`[platforms.console] enabled = true` 时，终端控制台可用。详见 [终端控制台](/docs/guides/console)。
+
+## 平台连接状态 [#平台连接状态]
+
+`/bb status`、`bearbotd status` 与 Web 控制台的“运行总览”都会显示每个启用平台的状态、最近断开与重连时间以及最近错误。平台首次连接失败后会在后台重试，不影响其他平台。
+
+# 聊天与命令 (/bearbot/docs/guides/chat-commands)
+
+## 谁可以使用命令 [#谁可以使用命令]
+
+所有 `/bb` 子命令、`!bb` 与 `!steer` 只有管理员可以使用。非管理员的命令会被忽略。命令不会出现在 agent 的消息记录中，回复以纯文本发回发起命令的会话。
+
+管理员包括通过一次性令牌领取或 `/bb admin add` 添加的聊天身份，以及终端控制台用户和 Web 控制台用户。
+
+## /bb 命令 [#bb-命令]
+
+| 命令 | 作用 |
+|---|---|
+| `/bb help` | 命令列表 |
+| `/bb here` | 当前频道、绑定设置与 agent 状态 |
+| `/bb attach [--trigger mention\|all\|prefix] [--prefix <文本>] [--reply final\|each] [--interrupt queue\|steer]` | 绑定当前频道，或修改绑定设置 |
+| `/bb detach [频道ID]` | 解除指定频道的绑定，省略 ID 时解除当前频道的绑定 |
+| `/bb new` | 开启新会话，所有绑定的频道都改用新会话 |
+| `/bb stop` | 中止正在进行的回合，队列中的消息不受影响 |
+| `/bb compact [说明]` | 压缩当前会话，可以附带压缩说明 |
+| `/bb restart` | 等待当前回合结束后重启 agent 进程 |
+| `/bb status` | 组件状态、平台连接状态、绑定的频道、当前故障与维护状态 |
+| `/bb repair [--force] [说明]` | 维护状态下重新运行 recovery；加 `--force` 可以在 agent 运行时中止当前回合并建立故障修复 |
+| `/bb resume` | 维护状态或修复中不做改动直接恢复运行；修复中会先中断 recovery |
+| `/bb rollback [快照]` | 回滚到指定快照，默认为最近一次应用之前的状态 |
+| `/bb snapshot list` | 快照列表 |
+| `/bb snapshot diff <引用> [引用]` | 两个快照之间的差异；只给一个引用时与它的父提交比较 |
+| `/bb admin list`、`/bb admin add <身份>`、`/bb admin remove <身份>` | 管理员管理；回复某人的消息发送 `/bb admin add` 可以直接添加这个人 |
+| `/bb classifier status\|on\|off` | 查看开关状态与规则，或者打开、关闭 classifier |
+| `/bb classifier allow\|deny\|clear <工具模式…>` | 管理 classifier 的放行与拒绝规则 |
+
+`repair` 的 `--force` 只有紧跟在 `repair` 之后的第一个词才生效，写在说明里的 `--force` 属于说明文字。`/bb stop` 只中止当前回合，不丢弃队列中排队的消息。
+
+## !bb 提问 [#bb-提问]
+
+`!bb <问题>` 在不打断 agent 的情况下询问它正在做什么：
+
+- 回答依据主会话此刻的内容生成；
+- 主会话不会停下，也看不到这次问答；
+- 只有管理员可以使用；问题为空时回复用法说明；
+- 回答以 markdown 发到发起的会话。
+
+`!bb` 不区分大小写，后面必须是空白或结尾，所以 `!bbq` 是普通消息。群里发送 `!bb@<机器人名> <问题>` 同样生效。
+
+## !steer 插入当前回合 [#steer-插入当前回合]
+
+`!steer <文本>` 把自己的消息插入正在进行的回合，不受频道 `interrupt` 设置限制：
+
+- 只有管理员可以使用；
+- 只能插入这个管理员自己的、角色为 `admin` 的回合；
+- 不能插入时（没有进行中的回合、回合属于其他人、会话不同、扩展发起的回合）按普通消息进入队列；
+- 被编辑的 `!steer` 消息不会触发插入；
+- 频道没有绑定时回复“当前频道没有绑定，无法插入当前回合”。
+
+## 消息如何组成一轮 [#消息如何组成一轮]
+
+所有绑定频道的触发消息与扩展发起的请求都进入同一个队列，在同一会话中依次处理，同一时间最多一轮。
+
+1. **单发送者**：一轮只包含同一个会话、同一个发送者且角色相同的消息。其他人的消息留在队列中，作为带“（排队中）”标记的旁观消息出现在本轮，之后各自成轮。
+2. **旁观缓冲**：每个会话保留最近一批未触发机器人的消息，触发时随消息一起交给模型，然后清空。
+3. **触发方式**：`mention` 只处理提及机器人或私聊消息；`all` 处理频道内全部消息；`prefix` 处理匹配前缀的消息并去掉前缀。被编辑的消息不会触发。
+4. **回复方式**：`final` 只发送最终回答；`each` 每条包含文本的助手消息都发送。文本为空或等于 `NO_REPLY` 时不发送。
+5. **轮次角色**：聊天消息按发送者区分管理员与普通成员；应用结果确认、故障后续与回滚通知属于系统消息。
+
+## 上下文压缩与记忆 [#上下文压缩与记忆]
+
+- 记忆文件是工作区的 `AGENTS.md`。新会话开始和上下文压缩后重新读取。
+- `/bb compact` 压缩当前会话，保留当前活跃事项、环境状态、近期结果与临时约定。
+- 压缩后如果本轮还会继续，最新记忆会立即送入当前回合。
+
+## 扩展命令 [#扩展命令]
+
+频道绑定时，其他斜杠命令（例如 `/weather 上海`）会作为命令消息交给 agent，由扩展处理。
+
+## 相关页面 [#相关页面]
+
+- [自我演进与版本回滚](/docs/guides/self-evolution)
+- [故障与恢复](/docs/guides/recovery)
+- [聊天平台接入](/docs/guides/platforms)
+- [Web 控制台](/docs/guides/web-console)
+
+# 终端控制台 (/bearbot/docs/guides/console)
+
+终端控制台适合在没有聊天平台账号或排查问题时使用。
+
+## 启用条件 [#启用条件]
+
+```toml
+[platforms.console]
+enabled = true
+```
+
+还需要在 Compose 配置中启用 `stdin_open` 和 `tty`，仓库提供的 `docker-compose.yml` 已经包含这两项。
+
+## 连接控制台 [#连接控制台]
+
+后台运行容器时：
+
+```sh
+docker attach bearbot
+```
+
+连接后按一下回车显示提示符 `> `。按 `Ctrl-P` 然后 `Ctrl-Q` 断开，容器继续运行。
+
+## 本地命令与输入 [#本地命令与输入]
+
+| 输入 | 行为 |
+|---|---|
+| 直接输入文字 | 作为消息发送给 agent |
+| `/bb ...` 等以 `/` 开头的输入 | 作为命令处理，`/bb help` 查看管理命令 |
+| `:help` | 显示本地命令列表 |
+| `:file <路径> [附带文字]` | 把文件作为附件发送，路径为绝对路径或相对工作区目录的路径，附带文字作为消息正文 |
+| `::<文字>` | 发送以 `:` 开头的普通消息 |
+| 行尾的 `\` | 继续输入下一行，合并为一条消息 |
+| `Ctrl-C` | 清除正在输入的内容 |
+| 粘贴多行文本 | 作为一条消息 |
+
+图片和文件以附件形式交给模型。`Ctrl-P` / `Ctrl-Q` 由 Docker 客户端处理，不会传入容器。
+
+# 自我演进与版本回滚 (/bearbot/docs/guides/self-evolution)
+
+bearbot 可以在运行中扩展自己的功能。管理员在聊天或控制台里提出需求，agent 把扩展、技能、提示模板、MCP 配置和自定义模型服务写入工作区，然后让改动经过检查和应用后生效。
+
+除工作区外，agent 还可以用 `sudo apt install <包名>` 安装容器内的工具。容器重建后这些安装会丢失，长期依赖需要写入扩展依赖或 profile 目录。
+
+## 检查与应用流程 [#检查与应用流程]
+
+1. **编写**：agent 在对应位置编写或修改扩展，并登记到 `AGENTS.md`。
+2. **检查**：agent 检查改动的位置、类型和试运行结果。试运行中不会发送消息、启动服务或安排定时任务。
+3. **应用**：检查通过后保存快照并安排重启。如果检查不通过，agent 会修改后重新检查；如果后台仍有正在运行的子代理或工作流，应用默认会拒绝并提醒等待结束或先安排重启后的恢复，确认后再强制应用。
+4. **重启**：当前回合结束后，agent 进程重启并沿用同一个会话。
+5. **结果确认**：新进程启动后，agent 验证新功能并把结果告诉发起者。
+6. **观察期**：应用后的观察期内，进程意外退出会直接建立故障。
+
+## 工具的读写权限与 Classifier [#工具的读写权限与-classifier]
+
+成员发送的消息中，工具调用在每次执行前由 classifier 判断是否允许；管理员与会话系统发起的回合直接放行。
+
+- 管理员可以通过 `/bb classifier allow|deny|clear` 设置允许或拒绝的工具规则；
+- 内置规则允许聊天相关工具、后台任务与工作流的只读查询工具以及继承当前回合权限的后台子代理派发与管理操作（不含实时引导），允许读取工作区内的文件，拒绝写入文件与管理 bearbot 的工具，其他工具由模型判断；
+- `CLASSIFIER.md` 中可以用自然语言补充允许的场景，classifier 会读取这个文件辅助判断。
+
+`/bb classifier status` 查看开关状态与规则，`/bb classifier off` 关闭判断。
+
+## 快照与回滚 [#快照与回滚]
+
+每次应用、故障修复、回滚和恢复运行都会保存快照，可以查看差异并回到之前的状态。
+
+| 引用 | 含义 |
+|---|---|
+| `init` | 快照仓库创建时的状态 |
+| `apply/<n>` | 第 n 次应用时的状态；`apply/<n>^` 是这次应用之前的状态 |
+| `incident/<id>/before`、`incident/<id>/attempt-<n>` | 故障发生时与每次修复后的状态 |
+| `rollback/<n>/before`、`rollback/<n>/after` | 管理员回滚之前与之后的状态 |
+| `resume/<n>` | 管理员恢复运行时的状态 |
+| `last-good` | 最近一次度过观察期的状态 |
+
+### 查看与回滚 [#查看与回滚]
+
+```text
+/bb snapshot list
+/bb snapshot diff apply/12
+/bb rollback
+/bb rollback apply/12^
+```
+
+命令行等价操作：
+
+```sh
+docker exec bearbot bearbotd snapshot list
+docker exec bearbot bearbotd snapshot diff apply/12 apply/11
+docker exec bearbot bearbotd rollback
+```
+
+- 回滚默认目标是最近一次应用之前的快照（`apply/<n>^`）。没有任何应用记录时必须指定快照。
+- 回滚不经过 agent 进程，即使 agent 被自己编写的扩展卡住也能执行。
+- 回滚恢复扩展、技能、MCP 配置、提示模板与模型配置；`AGENTS.md` 与 `CLASSIFIER.md` 保持当前内容，回复中会列出它们与目标快照的差异。
+- 需要安装依赖的扩展在回滚后会自动重新安装依赖。
+- 回滚后 agent 会收到通知，把回滚写入记忆并暂停相关任务，直到管理员发起新的一轮对话。
+
+回滚回复与管理员通知包含发起者、目标快照、被撤销的应用、恢复的文件、`AGENTS.md` 与 `CLASSIFIER.md` 的差异，以及 agent 是否已经启动。
+
+# 故障与恢复 (/bearbot/docs/guides/recovery)
+
+## 什么时候建立故障 [#什么时候建立故障]
+
+以下情况会触发故障并交给独立的 recovery 进程处理：
+
+- agent 启动失败；
+- 应用、修复、管理员回滚或恢复运行后的观察期内进程意外退出；
+- 短时间内进程反复意外退出；
+- 管理员在维护状态下执行修复，或在 agent 运行时强制修复。
+
+建立故障时，daemon 会保存当时的运行信息与快照，通知管理员，并让 gateway 在修复期间对聊天消息回复维护提示。
+
+## 修复流程 [#修复流程]
+
+1. daemon 启动独立的 recovery 进程，只加载内置的 recovery 扩展，不加载工作区中的扩展。
+2. recovery 读取故障报告、日志与最近的改动，分析原因并修复工作区文件。
+3. recovery 提交修复结果后，daemon 重新检查并尝试启动 agent。
+4. 检查或启动失败时，daemon 把问题发回 recovery 继续修复，直到尝试次数用尽。
+5. 修复成功后恢复运行并进入观察期。recovery 会把修复摘要与经验交给 agent，要求它确认功能没有丢失并写入 `AGENTS.md`。
+
+`[recovery] timeout`（默认 30 分钟）限制每次等待修复报告的时间；`[recovery] attempts`（默认 2）限制一次修复流程接受的修复次数。管理员每次执行修复时重新计数。
+
+## 维护状态 [#维护状态]
+
+recovery 也无法修复，或者回滚出错时，bot 进入维护状态：
+
+- 维护状态在容器重启后保持；
+- 执行 `[maintenance] on_enter` 中的维护脚本；
+- 通知全部管理员；
+- 在修复期间对聊天消息回复 `[gateway] maintenance_notice` 配置的文字，每个频道每次维护只回复一次。
+
+### 管理员如何处理 [#管理员如何处理]
+
+| 操作 | 聊天命令 | 命令行 | 效果 |
+|---|---|---|---|
+| 重新修复 | `/bb repair [说明]` | `bearbotd repair [说明]` | 清除维护状态，带着说明重新运行 recovery |
+| 强制修复 | `/bb repair --force [说明]` | `bearbotd repair --force [说明]` | agent 运行中也可以使用：中止当前回合、停止 agent 并建立故障修复 |
+| 恢复运行 | `/bb resume` | `bearbotd resume` | 不做改动，保存快照，启动 agent 并进入观察期 |
+| 回滚 | `/bb rollback [快照]` | `bearbotd rollback [快照]` | 恢复到指定快照或最近一次应用之前的状态 |
+| 查看故障 | `/bb status`、Web 控制台“故障与恢复” | `bearbotd incident list`、`bearbotd incident show <id>` | 查看故障详情与修复尝试 |
+
+故障 id 形如 `inc-<UTC 时间>`，在通知与日志中用于定位同一次故障。
+
+修复进行中执行恢复运行，会中断 recovery 并直接恢复运行。
+
+## 维护脚本 [#维护脚本]
+
+`[maintenance]` 中的每一项是一条以 root 身份在 `/bearbot/config` 下执行的 shell 命令：
+
+```toml
+[maintenance]
+on_enter = ["/bearbot/config/hooks/notify.sh"]
+on_exit = ["/bearbot/config/hooks/leave.sh"]
+hook_timeout = "30s"
+```
+
+脚本可以通过 `BEARBOT_EVENT` 区分 `maintenance_enter`、`maintenance_exit` 与 `gateway_crash`，通过 `BEARBOT_INCIDENT_ID`、`BEARBOT_REASON` 与 `BEARBOT_REPORT` 获得故障信息。单条命令超时或失败只写入日志，后续命令照常执行。
+
+## 观察期 [#观察期]
+
+应用、修复、管理员回滚与恢复运行后的启动会进入观察期（`[agent] probation`，默认 10 分钟）。观察期内意外退出会直接建立故障。观察期结束后，当前运行状态记为 `last-good`。
+
+## gateway 故障 [#gateway-故障]
+
+gateway 意外退出后会按退避间隔自动重启。连续意外退出超过 `[gateway] crash_limit`（默认 5）时执行一次 `[maintenance] on_enter` 并通知管理员，之后每 60 秒重试一次。
+
+# Web 控制台 (/bearbot/docs/guides/web-console)
+
+Web 控制台默认关闭。启用后可以在浏览器中查看运行状态、对话、子代理、日志与故障，并执行修复、恢复和回滚操作。
+
+## 启用配置 [#启用配置]
+
+```toml
+[ui]
+enabled = true
+listen = "127.0.0.1:18080"           # HTTP 与 WebSocket 监听地址
+base_url = "http://localhost:18080"  # 浏览器访问的对外基准地址
+passkey = true                       # 是否启用 Passkey 认证
+rp_id = ""                           # 留空时取 base_url 的主机名
+rp_name = "bearbot"
+session_ttl = "12h"                  # 浏览器会话有效期（1m～30d）
+login_token_ttl = "5m"               # 一次性令牌有效期（30s～30m）
+```
+
+配置注意事项：
+
+- `listen` 使用的端口不能是 15001；
+- `base_url` 只写协议、主机名和端口，不要带路径、查询参数；
+- `passkey = true` 时 `base_url` 必须是 `https://`，或者主机名为 `localhost` / `*.localhost`；外网访问应在反向代理终止 TLS 并使用 `https://`；
+- `rp_id` 非空时必须是合法域名，并与 `base_url` 的主机名匹配。
+
+Compose 需要把控制台端口映射到宿主机，例如在服务中添加 `ports: - "18080:18080"`。之后访问 `http://<地址>/ui`。
+
+## 认证方式 [#认证方式]
+
+### Passkey 模式（passkey = true） [#passkey-模式passkey--true]
+
+1. **已注册设备**：登录页点击“使用 Passkey 登录”，通过系统生物识别或安全密钥完成验证后进入控制台。
+2. **注册新设备**：登录页切换到“注册新设备”，填写设备名称并点击“生成注册审批令牌”，页面显示 `bbui-...` 令牌与审批命令。在终端执行：
+
+   ```sh
+   docker exec bearbot bearbotd ui approve bbui-...
+   ```
+
+   页面收到批准后显示“创建 Passkey”按钮，点击并完成注册后进入控制台。
+
+### CLI 一次性令牌模式（passkey = false） [#cli-一次性令牌模式passkey--false]
+
+每次登录都在页面生成 `bbui-...` 令牌并等待命令行审批。执行 `bearbotd ui approve <令牌>` 后自动进入控制台。会话过期或登出后需要重新审批。
+
+### 设备管理 [#设备管理]
+
+```sh
+docker exec bearbot bearbotd ui passkey list
+docker exec bearbot bearbotd ui passkey revoke <key-id>
+```
+
+也可以在“诊断与快照 → Passkey 设备”中撤销。撤销任意 Passkey 后，该设备关联的活跃浏览器会话会立即断开。
+
+## 页面总览 [#页面总览]
+
+| 页面 | 内容 |
+|---|---|
+| 运行总览 | Token 与费用、用量趋势、Token 构成、响应耗时分布、服务器资源与进程、平台状态 |
+| 讨论串对话 | 讨论串列表、实时对话流、搜索、历史加载与频道重命名 |
+| Pi 主会话 | 会话仪表条、实时活动、工具调用时间线与会话控制 |
+| 子代理 | 后台子代理列表（按状态排序、按时间排序、按工作流合并）与聊天式详情 |
+| 工作流 | 多阶段工作流列表与阶段时间线只读详情 |
+| 凭据库 | 凭据管理、规则编辑与主机审计（分组视图、分页时间明细） |
+| 日志 | 各组件实时滚动日志与关键字过滤 |
+| 故障与恢复 | 故障列表、修复尝试、Recovery Session 回放与修复/恢复/回滚控制 |
+| 诊断与快照 | 快照差异、分类器决策、检查报告（分页列表）、IM 管理员与 Passkey 设备 |
+
+### 检查报告 [#检查报告]
+
+在“诊断与快照 → 检查报告”中点击“立即运行检查”。单份报告或历史列表的响应超过 32 MiB 时，控制台会显示超限提示。检查报告仍保存在 `/bearbot/profile/bearbot/checks/<检查编号>/report.json`，可以在容器中直接查看。
+
+### 运行总览 [#运行总览]
+
+<Screenshot src="/screenshots/03-overview-desktop-light-today.png" alt="运行总览" width={1440} height={960} caption="运行总览：所选时段的 Token 与费用、累计用量、用量趋势与 Token 构成" />
+
+## 界面语言与主题 [#界面语言与主题]
+
+控制台支持简体中文与英文两种界面语言，首次访问时按浏览器语言自动选择（无法识别时默认简体中文），并会在浏览器中记住你的选择。登录页右上角和控制台左侧导航栏（手机端位于导航抽屉底部）均提供语言切换按钮；右上角同时提供浅色、深色与跟随系统主题切换。
+
+## 实时更新 [#实时更新]
+
+浏览器会在连接断开后自动重连并刷新当前页面的数据。控制台自身的日志用 `bearbotd logs ui` 查看。
+
+# 后台子代理 (/bearbot/docs/guides/subagents)
+
+bearbot 预装了后台子代理扩展。主会话可以把任务派发给后台子代理，调用立即返回，不阻塞当前对话；子代理在独立会话中运行，完成后把结果发回主会话。子代理不能再派发子代理。
+
+## 编写子代理定义 [#编写子代理定义]
+
+定义文件放在 `<workspace>/.pi/agents/*.md`。格式为 YAML frontmatter 加系统提示正文：
+
+```markdown
+---
+name: worker
+description: 处理代码或资料任务的后台子代理
+tools: read, grep, find, ls, bash, edit, write, mcp:chrome
+denyTools: subagent, subagent_list, codemode, tool_search
+inheritTools: false
+agentsMd: true
+timeoutMs: 18000000
+---
+你是代码子代理，按任务说明直接完成并给出结果。
+```
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `name` | 文件名 | 必须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$` |
+| `description` | 必填 | 非空字符串 |
+| `tools` / `denyTools` | 无 | 逗号分隔字符串或数组；支持精确工具名、`*` 通配和 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 选择器 |
+| `inheritTools` | `false` | 为 `true` 时继承主会话当前工具，可用 `tools` 与 `denyTools` 进一步限制 |
+| `agentsMd` | `true` | 是否把工作区 `AGENTS.md` 注入系统提示 |
+| `skills` | 无 | 注入指定技能 |
+| `model` | 沿用上层或主会话 | 覆盖 `pi` 后端默认模型（`<provider>/<modelId>` 或唯一 `<modelId>`）；`acp` 后端配置会报错 |
+| `thinking` | 沿用主会话 | 覆盖思考等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`） |
+| `systemPromptMode` | `append` | `append` 追加在默认系统提示后；`replace` 用定义正文替换默认系统提示 |
+| `inheritSkills` | `false` | 为 `true` 时继承主会话可用技能 |
+| `timeoutMs` | `18000000`（5 小时） | 单次运行超时（毫秒） |
+| `transport` | `pi` | `pi` 为同进程 pi 会话；`acp` 为外部 ACP agent |
+| `command` / `args` / `cwd` / `env` | 无 | 仅 `transport: acp` 读取 |
+
+未指定 `tools` 且不继承时，子代理默认只读 `read`、`grep`、`find`、`ls`。子代理不能再派发子代理，也不能停止或恢复其他子代理。
+
+## 派发与恢复 [#派发与恢复]
+
+子代理派发时传入定义名称和完整的任务说明，也可按次传入 `model` 覆盖 `pi` 后端模型（在多阶段工作流中还可在 `workflow_run` / `workflow_resume` 设置默认模型，或在单次子代理调用中覆盖）。子代理没有主会话历史，任务说明需要写清背景与要求。主会话可以用 `attachedFiles`（字符串数组）标记需要强调的相关文件：这些路径会写入 pi 后端的子代理任务提示，ACP 后端不写进提示词、改为按逗号 join 到环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`，恢复时沿用原列表。
+
+主会话可以列出子代理定义、向运行中的子代理追加指示、停止子代理，或者在子代理完成、失败、超时或停止后恢复运行，沿用原来的上下文继续执行。恢复已完成的子代理时需提供后续指令，说明基于已有上下文要继续完成的工作。
+
+在多阶段工作流中，`workflow_run` 的 `maxConcurrency` 限制同一工作流同时运行的子代理数量（默认 4，不超过全局上限）。新任务、批量任务和恢复的任务共用这些名额。达到上限时，`p.start` 和 `p.startResume` 也会排队，直到子代理启动后才返回任务句柄。阶段结束时，工作流会取消该阶段仍在排队的请求，并停止仍在运行的子代理。
+
+结果与状态：
+
+- 每次结束把完整结果或错误写入工作区的 `subagent-out/<runId>.md`，通知与 Web 控制台都会给出路径；
+- 完成通知发回主会话并继承派发或恢复时的回合角色（管理员回合为管理员权限，其余为成员）；同来源同角色的多个结果在短时间内合并，不同角色分开通知；
+- 单次运行超时默认 5 小时，可以在定义、派发或恢复时覆盖。子代理和工作流的超时（含阶段和提问）范围均为 `1` 至 `2147483647` 毫秒。`[agent.env]` 中生效的 `BEARBOT_SUBAGENT_TIMEOUT_MS` 和 `BEARBOT_WORKFLOW_TIMEOUT_MS` 超限时也会立即报错。恢复旧工作流时，如果原超时超限，请在 `workflow_resume` 中指定有效的 `timeoutMs`；
+- 子代理的运行记录、状态、恢复次数与流式步骤显示在 Web 控制台的“子代理”页面。
+
+## 外部 ACP Agent 子代理 [#外部-acp-agent-子代理]
+
+在定义中写 `transport: acp` 时，派发通过外部命令启动一个 ACP agent，例如远程服务器上的开发代理。远程 agent 自带文件与 shell 工具。
+
+```markdown
+---
+name: remote-dev
+description: 远程服务器上的 ACP 开发代理
+transport: acp
+command: ssh
+args: ["dev@example.com", "env", "ACP_AGENT_MODE=edit", "/usr/local/bin/acp-agent", "--stdio"]
+cwd: /srv/app
+tools: deepseek_search, mcp:gitea
+timeoutMs: 7200000
+---
+你在远程服务器 /srv/app 上完成开发交付。
+```
+
+要点：
+
+- `command` 与 `args` 按参数列表启动子进程，不经过 shell；`env` 只作用于本地启动的命令，不会自动转发给 ssh 远端命令。
+- 远程 agent 可以使用定义中 `tools` 声明的宿主侧工具，以及用于向主会话汇报的 `contact_supervisor`；在多阶段工作流中启动的子代理（含 `pi` 与 `acp` 后端）还会自动获得工作流共享记忆读写工具与用于在异常时中止整个工作流的 `workflow_abort`。
+- 定义 `env` 中的敏感值会自动在输出、错误与通知中隐藏。不要把密钥写进 `command` 或 `args`。
+- 超时或停止会取消远程会话并关闭子进程；恢复运行会优先续用原来的远程会话，远程 agent 不支持时重新建立会话并重述原任务。
+
+# 凭据库 (/bearbot/docs/guides/credential-vault)
+
+凭据库让 agent 使用外部服务，同时让真实凭据远离 agent。agent 在配置文件、环境变量、扩展代码和日志中只能看到占位令牌；真实凭据保存在只有管理员和独立的 `bearbot-vault` 进程可以访问的位置。
+
+## 工作原理 [#工作原理]
+
+agent 可以编写扩展、执行命令并读取工作区里的文件，所以直接把真实凭据写进配置、环境变量或 `.env` 会让 agent 和其他扩展拿到真实凭据。凭据库把凭据拆成两部分：
+
+- **真实凭据**：管理员输入的真实 API Key、令牌或密码，保存在凭据库中，agent 无法读取。
+- **占位令牌**：形如 `bbv1_...` 的随机字符串，交给 agent 使用。它本身不能访问外部服务，只有经过 `bearbot-vault` 代理时才会被替换。
+
+管理员添加凭据时，可以同时限定允许替换的目标主机、路径和请求位置。例如只为 `github.com` 的请求替换 `Authorization` 请求头，或只允许在某个 API 路径下替换正文中的令牌。没有限定的条件表示允许用于对应范围内的全部请求。
+
+一次请求的过程如下：
+
+<Mermaid chart="sequenceDiagram\n  participant admin as 管理员\n  participant store as 凭据库\n  participant agent as agent 与扩展\n  participant proxy as bearbot-vault 代理\n  participant service as 外部服务\n\n  admin->>store: 添加真实凭据与允许条件\n  store-->>proxy: 同步凭据与规则\n  admin->>agent: 把占位令牌交给 agent\n  agent->>proxy: 携带占位令牌的请求\n  alt 允许替换\n    proxy->>service: 替换为真实凭据\n    service-->>proxy: 返回响应\n    proxy-->>agent: 换回占位令牌\n  else 不匹配\n    proxy->>service: 原样转发\n    service-->>proxy: 返回响应\n    proxy-->>agent: 原样返回\n  end" />
+
+1. 管理员添加凭据后，把对应的占位令牌写入 agent 使用的扩展配置、环境变量或 MCP 配置。
+2. agent 像使用普通凭据一样，把占位令牌放进请求头、查询参数、路径或请求正文，向目标服务发起 HTTP 或 HTTPS 请求。
+3. 启用凭据库时，以 `bearbot` 身份运行的进程发往约定端口的 HTTP/HTTPS 请求会被透明地交给 `bearbot-vault`。代理检查目标主机、路径和占位令牌所在的请求位置：条件满足时把占位令牌替换为真实凭据，再发给外部服务；条件不满足时按原样转发，占位令牌不会被替换。
+4. 外部服务返回响应后，代理会把响应中出现的真实凭据（包括 Base64 等编码形式）替换回占位令牌，再把响应交给 agent。
+5. agent 收到的响应和它自己的文件、日志中都只包含占位令牌。真实凭据始终保存在凭据库和代理进程的内存中。
+
+默认只在 HTTPS 连接中替换：代理会校验外部服务的证书，并使用容器内的临时根证书与 agent 完成 TLS 通信，agent 仍然按正常方式验证 HTTPS。需要访问只提供明文 HTTP 的服务时，才显式打开 `--apply-to-http`；明文 HTTP 无法验证上游身份，应只对可信目标开启。
+
+凭据库只处理以 `bearbot` 身份运行的进程，包括 agent 编写的扩展、命令和 MCP 服务器。没有匹配凭据或不支持代理的流量按普通网络流量转发；agent 发往 `udp/443` 的 QUIC 流量会被拒绝，让客户端改用 TCP。
+
+## 启用与配置 [#启用与配置]
+
+凭据库默认关闭。启用时在 `bearbot.toml` 中设置：
+
+```toml
+[vault]
+enabled = true
+intercept_tcp_ports = [80, 443]   # 拦截的 TCP 目标端口，不能包含代理端口 15001
+block_udp_ports = [443]           # 拒绝的 UDP 目标端口（QUIC 使用的 443）
+upstream_proxy = ""               # 可选：所有上游连接的 HTTP 代理
+```
+
+容器启动时需要 `--cap-add NET_ADMIN`，只授予这一个能力。运行环境或凭据数据库权限不满足要求时，容器会直接退出。
+
+`intercept_tcp_ports` 决定哪些 TCP 端口进入代理，默认只处理 HTTP 与 HTTPS 常用的 80 和 443 端口。`block_udp_ports` 默认拒绝 QUIC 使用的 UDP 443 端口，促使客户端改用 TCP。`upstream_proxy` 非空时，代理发往外部服务的连接会先通过该 HTTP 代理建立隧道；仅支持 `http://[用户:密码@]主机[:端口]`，不支持 `https://` 代理、SOCKS、路径或查询，代理失败时直接失败，不回退直连。
+
+## 管理凭据 [#管理凭据]
+
+建议使用 [WebUI](./web-console.mdx) 管理凭据库。
+
+```sh
+docker exec -it bearbot bearbotd vault add github --host github.com --path / \
+  --placement header:Authorization --placement body
+docker exec bearbot bearbotd vault list
+docker exec bearbot bearbotd vault get github
+docker exec bearbot bearbotd vault get github --reveal
+docker exec bearbot bearbotd vault update github --host api.github.com \
+  --clear-paths --clear-placements --apply-to-http=false
+docker exec bearbot bearbotd vault rotate github
+docker exec bearbot bearbotd vault status
+docker exec bearbot bearbotd vault hosts
+docker exec bearbot bearbotd vault hosts clear
+docker exec bearbot bearbotd vault remove github
+```
+
+- `vault add` 与 `vault rotate` 从终端无回显读取真实凭据；标准输入不是终端时从标准输入读取并去掉末尾一个换行：`printf '%s' "$SECRET" | docker exec -i bearbot bearbotd vault add github`。真实凭据不会出现在进程参数中。
+- `vault update` 只修改给出的选项；`--clear-hosts`、`--clear-paths`、`--clear-placements` 清空对应列表；`--apply-to-http=true|false` 设置是否允许明文 HTTP。
+- `vault get` 默认不输出真实凭据，只有加 `--reveal` 才输出。
+- `vault rotate` 只替换真实凭据，占位令牌保持不变；`vault remove` 删除凭据，之后该占位令牌不再被替换。
+- `[vault] enabled = false` 时所有 `vault` 命令都返回“凭据库未启用”。
+
+## 匹配条件 [#匹配条件]
+
+每个凭据可以限定以下条件，省略表示适用于全部范围：
+
+| 选项 | 说明 |
+|---|---|
+| `--host <后缀>` | 按域名标签匹配。`example.com` 匹配 `example.com` 与 `a.example.com` |
+| `--path <前缀>` | URL 路径前缀 |
+| `--placement <位置>` | `header:<名称>`、`header:*`、`authorization:basic`、`authorization:bearer`、`query:<名称>`、`query:*`、`path`、`body` |
+| `--apply-to-http` | 默认关闭，只允许 HTTPS 替换 |
+
+建议先用较窄的条件，再通过 `bearbotd vault hosts` 查看实际访问的主机名后逐步放开。
+
+## 证书与运行状态 [#证书与运行状态]
+
+- daemon 每次启动生成新的临时根证书；`bearbot-vault` 单独重启时继续使用同一个根证书。
+- daemon 会为 agent、试运行、recovery、`bearbotd login`、MCP 服务器与以 `bearbot` 身份运行的工具设置系统证书环境变量，不需要手工配置。
+- daemon 会自动启动并在需要时重启 `bearbot-vault`；daemon 正常退出时清理代理规则与临时证书。
+
+## 主机审计 [#主机审计]
+
+`bearbotd vault hosts` 列出经过代理的流量实际使用的主机名（不记录路径、请求头、凭据名称或真实凭据）。记录保留最近 24 小时，上限 50,000 条。`bearbotd vault hosts clear` 清空记录。
+
+## 安全前提 [#安全前提]
+
+- 凭据库防护的是以 `bearbot` 身份运行的进程，包括 agent 编写的扩展、命令与 MCP 服务器。
+- agent 无法修改代理规则、路由或系统证书；容器不要添加其他不必要的 capability，也不要放宽 sudoers 与软件包安装限制。
+- 真实凭据一旦按允许的条件发往上游就无法撤回，响应清洗只对经过代理的响应生效。不要把真实凭据通过 `vault get --reveal` 或手工写入文件放到 agent 可以读取的位置。
+- `bearbotd vault ...` 由管理员在容器内以 root 执行。
+
+# 参考手册 (/bearbot/docs/reference)
+
+| 页面 | 内容 |
+|---|---|
+| [配置参考](/docs/reference/config) | `bearbot.toml` 的全部配置段与校验规则 |
+| [命令行参考](/docs/reference/cli) | `bearbotd` 子命令与日志查看 |
+| [文件与目录布局](/docs/reference/files) | 容器内挂载点、用户与只读目录 |
+| [子代理定义字段](/docs/reference/subagent-definitions) | 子代理 markdown frontmatter、工具选择器与 ACP 字段 |
+| [常见问题](/docs/reference/faq) | 常见问题与排查方法 |
+
+# 配置参考 (/bearbot/docs/reference/config)
+
+配置文件默认位于 `/bearbot/config/bearbot.toml`。除 `[agent.env]`、`[gateway.env]` 与 `[recovery.env]` 外，每一项的值都等于不写这一项时的默认值。未知配置项会导致启动失败。
+
+## 通用规则 [#通用规则]
+
+- `${变量名}` 替换为容器环境变量，变量不存在时报错；不是 `${变量名}` 形式的 `${` 也是错误。
+- 未启用的平台配置节不展开环境变量。
+- 时长使用 Go `time.ParseDuration`，支持 `d` 后缀；所有时长必须大于 0。
+- 数值项（如 `crash_limit`、`rules_max_bytes`、`image_max_bytes`）与端口、域名、路径等格式的取值校验见各表。
+
+## daemon [#daemon]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `log_level` | `"info"` | `debug`、`info`、`warn`、`error` |
+| `shutdown_grace` | `"90s"` | 收到 SIGTERM 或 SIGINT 后等待 agent 当前回合结束的最长时间；建议 `docker run --stop-timeout 120` |
+| `term_grace` | `"10s"` | 停止进程时，关闭 stdin 后、发送 SIGTERM 后各自等待的时长 |
+
+## agent [#agent]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `start_timeout` | `"2m"` | 启动后等待 `get_state` 响应的最长时间，超过记为启动失败 |
+| `ready_timeout` | `"30s"` | 等待 `bearbot-im` 连接 gateway 并调用 `bridge/ready` 的最长时间 |
+| `heartbeat_interval` | `"30s"` | 心跳 `get_state` 的间隔 |
+| `rpc_timeout` | `"30s"` | 每个 RPC 请求等待响应的最长时间 |
+| `crash_limit` | `3` | `crash_window` 内意外退出达到该次数即建立故障，不小于 1 |
+| `crash_window` | `"10m"` | 意外退出计数窗口 |
+| `probation` | `"10m"` | 应用、修复、回滚、恢复运行后的观察期 |
+| `drain_timeout` | `"30m"` | 应用或重启时等待当前回合结束的最长时间 |
+
+### [agent.env] [#agentenv]
+
+agent 进程、试运行与 `bearbotd login` 的环境变量。变量名必须是合法的环境变量名，按名称排序传入。
+
+## gateway [#gateway]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `user_name` | `"bearbot"` | bot 名称，也用于控制台输出，不能为空 |
+| `crash_limit` | `5` | gateway 连续意外退出超过该次数时执行 `on_enter`，之后每 60 秒重启一次 |
+| `token_ttl` | `"10m"` | 管理员令牌默认有效期 |
+| `replay_window` | `"10m"` | 补发时早于该时长的消息只作为旁观上下文 |
+| `message_retention` | `"30d"` | 消息记录与控制台文件的保留时长 |
+| `attachment_timeout` | `"60s"` | 下载一个附件的最长时间 |
+| `image_max_bytes` | `5242880` | 不超过该大小的图片同时以 base64 交给模型 |
+| `maintenance_notice` | `"bearbot 正在修复，暂时无法回复。"` | 故障、修复、回滚、维护期间对触发消息的回复，每个频道每次维护期间只回复一次 |
+
+### [gateway.env] [#gatewayenv]
+
+gateway 进程环境变量，默认为空；例如 `HTTP_PROXY = "${HTTP_PROXY}"`。
+
+## 平台配置 [#平台配置]
+
+### [platforms.telegram] [#platformstelegram]
+
+| 配置项 | 说明 |
+|---|---|
+| `enabled` | 是否启用 |
+| `bot_token` | BotFather 给出的令牌，启用时不能为空 |
+
+### [platforms.qq] [#platformsqq]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 是否启用 |
+| `app_id` | | QQ 开放平台的机器人 AppID |
+| `client_secret` | | QQ 开放平台的机器人 Client Secret |
+| `sandbox` | `false` | 使用 QQ 沙箱环境 |
+| `markdown` | `true` | 文本以 QQ 的 markdown 消息发送；`false` 时以纯文本发送 |
+
+### [platforms.slack] [#platformsslack]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 是否启用 |
+| `bot_token` | | 机器人令牌（`xoxb-...`） |
+| `app_token` | | Socket Mode 应用级令牌（`xapp-...`），需要 `connections:write` |
+
+### [platforms.wecom] [#platformswecom]
+
+| 配置项 | 说明 |
+|---|---|
+| `enabled` | 企业微信适配器尚未实现，设为 `true` 时配置校验失败 |
+| `bot_id` / `secret` | 预留 |
+
+### [platforms.console] [#platformsconsole]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 标准输入是终端、管道或普通文件时启用控制台 |
+
+## ui [#ui]
+
+Web 控制台，默认关闭。校验在 `enabled = false` 时同样执行。
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 是否启用 |
+| `listen` | `"127.0.0.1:18080"` | HTTP 与 WebSocket 监听地址，端口不能是 15001 |
+| `base_url` | `"http://localhost:18080"` | 浏览器访问的对外基准地址，协议 + 主机名 + 可选端口，不含路径；启用时不能为空 |
+| `passkey` | `true` | 是否启用 Passkey；启用且 `passkey = true` 时 `base_url` 必须是 `https://` 或 `localhost` / `*.localhost` |
+| `rp_id` | `""` | WebAuthn Relying Party ID，留空时取 `base_url` 的主机名 |
+| `rp_name` | `"bearbot"` | WebAuthn 站点显示名称，不能为空 |
+| `session_ttl` | `"12h"` | 浏览器会话有效期，1m～30d |
+| `login_token_ttl` | `"5m"` | 一次性令牌有效期，30s～30m |
+
+## vault [#vault]
+
+凭据库，默认关闭。校验在 `enabled = false` 时同样执行。
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 是否启用；启用需要 root 身份、`CAP_NET_ADMIN` 与 `bearbot-vault` 用户 |
+| `intercept_tcp_ports` | `[80, 443]` | 被重定向到凭证代理的 TCP 目标端口，每项 1～65535，不重复，不能包含 15001 |
+| `block_udp_ports` | `[443]` | 被拒绝的 UDP 目标端口 |
+| `upstream_proxy` | `""` | 可选 HTTP 代理地址，格式 `http://[用户:密码@]主机[:端口]`，不支持路径、查询或片段 |
+
+## bridge [#bridge]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `observe_limit` | `30` | 每个会话串保留的旁观消息条数，不小于 0 |
+| `queued_summary_after` | `10` | 同一会话串中其他人排队消息超过该条数时由模型压缩为摘要 |
+| `hold_warn_after` | `"10m"` | 消息被中间件扣留超过该时长时产生诊断 |
+| `error_notice` | `"处理时出现错误，已通知管理员。"` | `member` 回合出错时回复给用户的文字，不能为空 |
+
+## classifier [#classifier]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 数据库中没有开关设置时的值 |
+| `model` | `"anthropic/claude-haiku-4-5-20251001"` | 判断成员回合工具调用的模型，写成 `<服务>/<模型 id>` |
+| `timeout` | `"15s"` | 一次判断的最长时间，超时的调用被拒绝 |
+| `rules_max_bytes` | `32768` | `CLASSIFIER.md` 大小上限，不小于 1 |
+
+## recovery [#recovery]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `timeout` | `"30m"` | 每次向 recovery 发出提示后等待修复报告的最长时间 |
+| `attempts` | `2` | 一次修复流程中最多接受几次 `fixed` 报告，管理员每次 `repair` 重新计数 |
+
+### [recovery.env] [#recoveryenv]
+
+recovery 进程环境变量，默认为空。`/bearbot/config/recovery/` 中存在的 `settings.json`、`models.json`、`auth.json` 替换 recovery profile 模板中的同名文件；替换用的 `settings.json` 必须保留 `defaultProvider`。
+
+## maintenance [#maintenance]
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `on_enter` | `[]` | 进入维护状态与 `gateway_crash` 时执行的命令列表 |
+| `on_exit` | `[]` | 退出维护状态时执行的命令列表 |
+| `hook_timeout` | `"30s"` | 每条命令的最长执行时间 |
+
+每一项是一条 shell 命令行，按顺序以 root 身份用 `/bin/sh -c` 执行，工作目录为 `/bearbot/config`，PATH 固定为 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`。传给命令的环境变量见 [故障与恢复](/docs/guides/recovery)。
+
+# 命令行参考 (/bearbot/docs/reference/cli)
+
+在运行中的容器里执行：
+
+```sh
+docker exec bearbot bearbotd <命令>
+```
+
+命令通过 `/run/bearbot/admin.sock` 交给 daemon，输出按行返回。daemon 不可达或命令失败时，把 `bearbotd：<错误>` 打印到标准错误，退出码为 1。
+
+## 全局参数 [#全局参数]
+
+两个参数只用于本地测试与调试：
+
+| 参数 | 说明 |
+|---|---|
+| `--root <目录>` | 所有路径的根目录前缀，默认为 `/`；命令行据此找到 `admin.sock`，`run` 的配置文件默认为 `<目录>/bearbot/config/bearbot.toml` |
+| `--rootless` | 以普通用户运行，所有子进程以 daemon 自己的用户运行，不切换用户、不修改属主 |
+
+## 子命令 [#子命令]
+
+| 命令 | 作用 |
+|---|---|
+| `run [--config <路径>]` | 启动 daemon（容器入口） |
+| `status` | 全部进程、平台、会话、快照、故障与维护状态；末尾包含凭据库状态与 Web 控制台状态 |
+| `logs <daemon\|gateway\|agent\|vault\|ui\|recovery:<故障id>> [-n 行数] [-f]` | 查看日志；`-n` 默认 100，最多 10000，`-f` 持续跟随 |
+| `admin token [--ttl 10m]` | 生成一次性管理员令牌并打印令牌、有效期与过期时间 |
+| `admin list`、`admin revoke <身份>` | 管理员管理；控制台的内置管理员不能撤销 |
+| `login [--config <路径>]` | 交互式登录模型服务，需要 `docker exec -it`；凭据写入 `profile/agent/auth.json` |
+| `restart` | 重启 agent 进程（等待当前回合结束），只在运行中可以执行 |
+| `incident list`、`incident show <id>` | 故障记录与故障详情 |
+| `repair [--force] [说明]`、`resume` | 维护状态下的修复或恢复；`repair --force` 也可以中止运行中的 agent 并建立故障 |
+| `rollback [快照]` | 管理员回滚，默认为最近一次应用之前的状态 |
+| `snapshot list`、`snapshot diff <引用> [引用]` | 快照列表与差异；只给一个引用时与它的父提交比较 |
+| `vault ...` | 凭据库管理，需要 `[vault] enabled = true` |
+| `ui approve <令牌>` | 批准浏览器生成的一次性登录令牌或新设备 Passkey 注册令牌（`bbui-...`） |
+| `ui passkey list`、`ui passkey revoke <key-id>` | 查看与撤销已注册的 Passkey 设备 |
+| `python rebuild` | 镜像更换 Python 版本后重建虚拟环境；在 daemon 没有运行时用 `docker run --rm` 执行 |
+
+## 日志 [#日志]
+
+可用日志源：
+
+| 目标 | 文件或内容 |
+|---|---|
+| `daemon` | `logs/daemon.log` |
+| `gateway` | `logs/gateway.log` |
+| `agent` | `logs/agent/stderr.log` |
+| `vault` | `logs/vault.log`，凭据库未启用时返回错误 |
+| `ui` | `logs/ui.log`，Web 控制台未启用时返回错误 |
+| `recovery:<故障id>` | 该故障修复期间 recovery 的输出 |
+
+```sh
+docker exec bearbot bearbotd logs daemon -n 50
+docker exec bearbot bearbotd logs agent -n 200
+docker exec bearbot bearbotd logs gateway -f
+```
+
+日志文件超过 50 MB 时轮转，保留 5 个旧文件。
+
+## 凭据库子命令 [#凭据库子命令]
+
+```sh
+bearbotd vault add <名称> [--host <主机后缀>]... [--path <路径前缀>]... [--placement <替换位置>]... [--apply-to-http]
+bearbotd vault update <名称> [--host ...|--clear-hosts] [--path ...|--clear-paths] [--placement ...|--clear-placements] [--apply-to-http=true|false]
+bearbotd vault rotate <名称>
+bearbotd vault get <名称> [--reveal]
+bearbotd vault list
+bearbotd vault remove <名称>
+bearbotd vault status
+bearbotd vault hosts
+bearbotd vault hosts clear
+```
+
+`vault add` 与 `vault rotate` 从终端无回显读取真实凭据；输入不是终端时从标准输入读取并去掉末尾一个 `\r\n` 或 `\n`。真实凭据不会出现在进程参数、日志或默认输出中。`vault get` 默认不输出真实凭据，加 `--reveal` 才输出。
+
+完整说明见 [凭据库](/docs/guides/credential-vault)。
+
+# 文件与目录布局 (/bearbot/docs/reference/files)
+
+## 用户 [#用户]
+
+| 用户 | 运行的进程 | 说明 |
+|---|---|---|
+| `root` | `bearbotd`、维护脚本 | 持有配置、快照、故障记录、凭据数据库、主机审计数据库、nftables 规则与 CA 信任文件 |
+| `bearbot` | agent 进程、试运行、recovery，以及处理 agent 文件的辅助命令 | agent 的全部操作都以这个身份进行；启用凭据库时出站 HTTP/HTTPS 请求被重定向到代理 |
+| `bearbot-gw` | gateway | 附加组为 `bearbot`，没有家目录 |
+| `bearbot-vault` | `bearbot-vault` | 只运行凭据代理，不加入 `bearbot` 组，没有家目录 |
+| `bearbot-ui` | `bearbot-ui` | 只运行 Web 控制台，不加入 `bearbot` 或 `bearbot-vault` 组，没有家目录 |
+
+`bearbotd run` 启动时把 umask 设为 `0002`，agent 产生的文件对 `bearbot` 组可读写，gateway 可以读取 agent 要发送的文件并向 `inbox/` 写入收到的文件。
+
+## /bearbot/profile [#bearbotprofile]
+
+```
+/bearbot/profile/                       root 0755
+├── agent/                              bearbot 0775   PI_CODING_AGENT_DIR
+│   ├── auth.json                       模型服务凭据
+│   ├── settings.json                   首次启动时写入默认值
+│   ├── models.json                     可选：自定义模型服务
+│   └── sessions/--bearbot-workspace--/ agent 的会话文件
+├── bin/                                bearbot 0775   agent 安装的持久化可执行文件，位于 PATH 最前
+├── python/                             bearbot 0775   agent 使用的 Python 虚拟环境
+└── bearbot/                            root 0755
+    ├── daemon/                         root 0700      state.json、classifier 回合记录
+    ├── gateway/                        bearbot-gw 0700 gateway.db、控制台文件
+    ├── ui/                             bearbot-ui 0700 启用 Web UI 时创建，保存 telemetry.db（0600）
+    ├── logs/                           root 0755      daemon.log、gateway.log、vault.log、ui.log
+    │   ├── agent/                      root 0755      stderr.log、rpc-events.jsonl、classifier.jsonl、exits.jsonl
+    │   └── recovery/                   root 0755      <故障id>.log
+    ├── incidents/<故障id>/              root 0755      incident.json、report.md、attempts/<n>.md
+    ├── recovery-sessions/              bearbot 0700   recovery 的 pi 会话文件
+    ├── checks/<检查id>/                 root 0755      tsconfig.json、tsc.out、trial-stderr.log、report.json
+    └── snapshots.git/                  root 0755      快照仓库
+```
+
+`agent/` 中不能使用 `extensions/`、`skills/`、`prompts/`、`mcp.json`、`AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md` 等位置，位置检查发现它们时检查失败。
+
+首次启动写入的 `agent/settings.json`：
+
+```json
+{
+  "quietStartup": true,
+  "defaultProjectTrust": "never"
+}
+```
+
+## /bearbot/workspace [#bearbotworkspace]
+
+```
+/bearbot/workspace/                     bearbot:bearbot 2770
+├── AGENTS.md                           记忆
+├── CLASSIFIER.md                       classifier 补充规则
+├── .pi/
+│   ├── settings.json                   可选：defaultModel 等
+│   ├── mcp.json                        MCP 服务器
+│   ├── skills/  prompts/
+│   ├── SYSTEM.md  APPEND_SYSTEM.md     可选：替换或追加系统提示
+│   ├── agents/                         后台子代理定义
+│   └── extensions/                     agent 编写的扩展
+├── .bearbot/                           diagnostics.jsonl（诊断记录）
+├── docs/                               资料目录
+├── inbox/<日期>/                        聊天中收到的文件
+└── subagent-out/<runId>.md             子代理完整结果与元数据
+```
+
+工作区为空时，daemon 会写入 `AGENTS.md` 与 `CLASSIFIER.md` 模板。
+
+## /bearbot/config [#bearbotconfig]
+
+```
+/bearbot/config/                        root 0700
+├── bearbot.toml
+├── vault.db                             root 0600  凭据数据库（启用凭据库时创建）
+├── vault-audit.db                       root 0600  主机审计数据库（WAL）
+├── ui-auth.db                           root 0600  Passkey 认证数据库（启用 Web UI 时创建）
+├── recovery/                            可选：覆盖 recovery profile 模板
+│   ├── settings.json                   必须保留 defaultProvider
+│   ├── models.json
+│   └── auth.json
+└── hooks/                               维护脚本（可选）
+```
+
+## 镜像内的只读部分 [#镜像内的只读部分]
+
+```
+/opt/bearbot/                           root，bearbot 与 bearbot-gw 只能读取
+├── node_modules/                       gateway 与预装扩展共用的运行时依赖
+├── gateway/                            gateway 编译产物与数据库迁移文件
+├── extensions/                         bearbot-im、bearbot-recovery、bearbot-subagent、bearbot-telemetry、bearbot-task-monitor
+├── sdk/index.ts                        bearbot SDK
+├── skills/                             自带技能
+├── recovery-profile/settings.json      recovery profile 模板
+├── toolchain/                          类型检查工具
+└── python/                             uv 安装的 CPython
+/usr/local/bin/bearbotd
+/usr/local/bin/bearbot-vault
+/usr/local/bin/bearbot-ui
+/usr/local/bin/python3.14
+/usr/local/bin/pi
+/usr/local/bin/apt  /usr/local/bin/apt-get  软件包安装包装脚本
+/etc/sudoers.d/bearbot                 只允许 bearbot 免密运行 apt 与 apt-get 包装脚本
+```
+
+启用凭据库时，运行时还包含：
+
+```
+/usr/local/share/ca-certificates/bearbot-vault.crt   root:root 0644  临时根证书
+/run/bearbot/vault-ca/                               root:root 0755  公开证书目录
+/run/bearbot/vault-ca/ca-bundle.pem                  root:root 0644  系统证书包副本
+/run/bearbot/vault/                                  root:bearbot-vault 0750
+/run/bearbot/vault-ctl.sock                          root:bearbot-vault 0660
+```
+
+## 给 agent 使用的 Python [#给-agent-使用的-python]
+
+镜像用 uv 安装 CPython 到 `/opt/bearbot/python`，并建立 `/usr/local/bin/python3.14`。持久虚拟环境位于 `/bearbot/profile/python`，由 daemon 在不存在时执行 `uv venv --seed` 创建。
+
+agent 进程、试运行、recovery 的环境变量中设置 `VIRTUAL_ENV=/bearbot/profile/python` 与 `UV_LINK_MODE=copy`，`PATH` 中 `/bearbot/profile/python/bin` 排在 `/usr/local/bin` 之前。`python`、`python3`、`pip` 都是虚拟环境中的程序，`uv pip install` 与 `pip install` 安装的包写入 profile 挂载点。
+
+每次启动都比较虚拟环境与镜像解释器的版本，不一致或执行失败时 daemon 报错退出并提示重建命令：
+
+```sh
+docker run --rm <挂载参数> bearbot python rebuild
+```
+
+# 子代理定义字段 (/bearbot/docs/reference/subagent-definitions)
+
+子代理定义文件位于 `<workspace>/.pi/agents/*.md`。同名定义工作区覆盖全局的 `<agentDir>/agents/*.md`。定义加载错误按文件收集到 `subagent_list` 的输出，不影响其他定义；未知 frontmatter 字段被忽略。
+
+## Frontmatter 字段 [#frontmatter-字段]
+
+| 字段 | 类型 | 默认值 | 适用后端 | 说明 |
+|---|---|---|---|---|
+| `name` | 字符串 | 文件名 | pi / acp | 必须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$` |
+| `description` | 字符串 | 必填 | pi / acp | 非空 |
+| `tools` | 字符串或数组 | 无 | pi / acp | 工具 allowlist；逗号分隔字符串或字符串数组 |
+| `denyTools` | 字符串或数组 | 无 | pi / acp | 永远剔除的工具模式 |
+| `inheritTools` | 布尔 | `false` | pi | 为 `true` 时以主会话当前工具为候选；`acp` 下设为 `true` 会报错 |
+| `agentsMd` | 布尔 | `true` | pi | 未声明 `inheritProjectContext` 时是否注入工作区 `AGENTS.md` |
+| `skills` / `skill` | 字符串或数组 | 无 | pi | 加载对应技能并注入名称、描述与 `SKILL.md` 路径；找不到时告警继续 |
+| `model` | 字符串 | 沿用上层或主会话 | pi | 默认模型（`<provider>/<modelId>` 或唯一 `<modelId>`）；`acp` 下声明会报错 |
+| `thinking` | 枚举或 `false` | 沿用主会话 | pi | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`false` 等价 `off` |
+| `systemPromptMode` | `append` / `replace` | `append` | pi / acp | `append` 追加到默认系统提示后；`replace` 用正文替换 |
+| `inheritProjectContext` | 布尔 | 沿用 `agentsMd` | pi | 显式决定是否继承标准项目上下文文件 |
+| `inheritSkills` | 布尔 | `false` | pi | 为 `true` 时继承主会话可用技能 |
+| `defaultContext` | `fresh` | `fresh` | pi | 只支持 `fresh`；`fork` 会报错拒绝 |
+| `timeoutMs` | 正整数 | `18000000` | pi / acp | 单次运行超时（毫秒） |
+| `transport` | `pi` / `acp` | `pi` | | 同进程 pi 会话，或者外部 ACP agent |
+| `command` | 字符串 | 必填（acp） | acp | 外部命令路径或名称，按 argv 传给 `spawn`，不经过 shell |
+| `args` | 字符串数组 | `[]` | acp | 传给外部命令的参数 |
+| `cwd` | 字符串 | 派发目录 | acp | ACP 会话工作目录；本地存在该目录时也作为子进程 cwd |
+| `env` | 字符串键值映射 | `{}` | acp | 追加到本地命令环境的安全基线上；变量名须符合 POSIX 规则 |
+
+正文是系统提示正文，可为空。
+
+## 派发参数 [#派发参数]
+
+`subagent` 的 `attachedFiles` 是主代理强调的相关文件路径字符串数组（去掉首尾空白，拒绝空项与 NUL/换行）。列表会写入 pi 后端的任务提示；`transport: acp` 时不写进提示词，改为按逗号 join 到环境变量 `BEARBOT_SUBAGENT_ATTACHED_FILES`（覆盖定义同名变量），并保存在运行记录中供恢复沿用。
+
+## 工具选择器 [#工具选择器]
+
+`tools`、`denyTools` 与每次派发的 `extraTools` 支持三种写法：
+
+| 写法 | 展开 |
+|---|---|
+| 精确工具名 | 必须存在，例如 `bash`、`im_send` |
+| `*` 通配 | 匹配任意字符，例如 `bearbot_*` |
+| `mcp:<服务器>` 或 `mcp:<服务器>/<工具>` | 按父会话工具注册表展开为实际 MCP 工具 |
+
+未匹配的精确名称、通配或 `mcp:` 选择器在派发时报错并提示可用形式。
+
+永远不可用的工具包括 `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`subagent_steer`、`codemode` 与 `tool_search`，无论是否继承或通过 `extraTools` 追加。
+
+ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`bash`、`grep`、`find`、`ls`、`edit`、`powershell`。`contact_supervisor` 始终追加。
+
+## 模型优先级（`pi` 后端） [#模型优先级pi-后端]
+
+1. 单次调用参数 `model`（`subagent`、`subagent_resume`、工作流内 `p.spawn` / `p.start` / `p.spawnAll` / `p.resume` / `p.startResume`）
+2. 工作流默认 `model`（`workflow_run` / `workflow_resume` 的 `model` 参数）
+3. 子代理定义 frontmatter 的 `model`
+4. 主会话当前选择的模型
+
+外部 ACP 子代理由外部命令自行管理模型：自动忽略工作流默认 `model`，单次显式传入 `model` 或在定义文件中填写 `model` 均会报错。
+
+## 超时优先级 [#超时优先级]
+
+超时必须是 `1` 至 `2147483647` 之间的整数（毫秒）。定义超限时该文件加载失败；调用参数或生效的环境变量超限时，派发或恢复会立即报错。
+
+1. 派发或恢复时传入的 `timeoutMs`（包括工作流中的子代理）
+2. 定义 `timeoutMs`
+3. `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（缺失或不符合正整数格式时使用默认值）
+4. 默认 `18000000` ms（5 小时）
+
+超时或停止后保留会话与改动，并通知主会话可以恢复。
+
+## 产物与通知 [#产物与通知]
+
+- 产物文件：`<workspace>/subagent-out/<runId>.md`，超过 512 KB 时保留并标注截断。
+- 会话文件与元数据：`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`。
+- 完成通知通过 `bearbot.prompt()` 继承该次运行的角色发起回合（管理员回合派发或恢复为 `admin`，成员回合为 `member`；旧记录缺省按 `member`），按 `runId:resumeCount` 去重，1.5 秒内同来源且同角色的完成或失败合并成一次（不同角色分开）；`contact_supervisor` 消息同样使用运行角色。
+- 单独派发或恢复的子代理继承当前回合的角色权限：管理员回合创建的子代理不受 classifier 限制；成员回合创建的子代理受与主会话相同的 classifier 约束（classifier 开启时不允许运行外部 ACP 子代理，也不允许成员回合恢复、引导或停止管理员创建的子代理；关闭 classifier 时全部放行）。通过工作流启动的子代理均以管理员权限运行；工作流完成通知则继承启动或恢复工作流时的回合角色。
+
+# 常见问题 (/bearbot/docs/reference/faq)
+
+## 容器启动了但没有任何反应 [#容器启动了但没有任何反应]
+
+先看组件日志：
+
+```sh
+docker exec bearbot bearbotd logs gateway -n 50
+docker exec bearbot bearbotd logs daemon -n 100
+```
+
+如果 gateway 日志中有 `SQLITE_READONLY`、`EACCES`，并且 daemon 日志反复出现 `gateway exited unexpectedly`，原因是挂载目录中文件的属主不正确。常见于把挂载目录从另一台机器复制过来、用 root 解压但没有使用 `--numeric-owner`，或者宿主机的 Docker 开启了 rootless 或 userns-remap，导致文件属主与容器内的 `bearbot`（UID 1000）、`bearbot-gw`（UID 1001）不一致。
+
+在仓库根目录执行 `./CLEAN.sh` 可以恢复挂载目录中文件的属主与权限并重启容器。处理方式见 [挂载目录迁移](/docs/operations/migrate-volumes)。
+
+## Telegram 群里机器人只回复命令和 @ 它的消息 [#telegram-群里机器人只回复命令和--它的消息]
+
+在 [@BotFather](https://t.me/BotFather) 中把 Privacy Mode 设为 Disable，或者把机器人设为群管理员。
+
+## bot 回复“bearbot 正在修复，暂时无法回复。” [#bot-回复bearbot-正在修复暂时无法回复]
+
+bot 处于故障、修复、回滚或维护状态。使用 `/bb status` 或 `bearbotd status` 查看当前状态与原因：
+
+- 正在修复：等待修复完成，或使用 `/bb resume` 中断修复并恢复运行；
+- 已进入维护状态：使用 `/bb repair [说明]` 重新修复、`/bb rollback` 回滚，或 `/bb resume` 恢复运行。
+
+## 改了扩展后 agent 启动失败 [#改了扩展后-agent-启动失败]
+
+agent 进程启动前会检查扩展；启动失败会建立故障并由 recovery 诊断修复。管理员也可以直接回滚：
+
+```text
+/bb rollback
+```
+
+回滚不经过 agent 进程，即使 agent 被自己写的扩展锁住也可以执行。
+
+## 如何更新模型凭据 [#如何更新模型凭据]
+
+有两种方式：编辑 `bearbot.toml` 的 `[agent.env]` 后重启容器；或者执行 `docker exec -it bearbot bearbotd login` 交互式登录，凭据写入 `profile/agent/auth.json`。
+
+## 凭据库启用了，但 agent 的请求失败 [#凭据库启用了但-agent-的请求失败]
+
+检查 `docker exec bearbot bearbotd vault status`：确认 vault 进程在线、凭据版本与 vault 确认版本一致、最近同步错误与主机审计状态。如果是上游代理配置错误，vault 会直接失败而不会回退直连，错误中会说明原因。
+
+## Web 控制台打不开或无法登录 [#web-控制台打不开或无法登录]
+
+检查 `[ui] enabled`、`listen` 与 `base_url` 配置，以及 `bearbotd logs ui`。Passkey 模式要求 `base_url` 为 `https://` 或 `localhost` 域名；新设备注册需要在终端执行 `bearbotd ui approve <令牌>`。
+
+## 企业微信为什么没有启用选项 [#企业微信为什么没有启用选项]
+
+企业微信适配器尚未实现。`[platforms.wecom] enabled = true` 会被配置校验拒绝，daemon 拒绝启动。
+
+# 运维 (/bearbot/docs/operations)
+
+| 页面 | 内容 |
+|---|---|
+| [挂载目录迁移](/docs/operations/migrate-volumes) | 从另一台机器复制挂载目录后权限不一致的处理方式 |
+| [故障排查](/docs/operations/troubleshooting) | 日志位置、组件状态查看与常见原因定位 |
+
+# 挂载目录迁移 (/bearbot/docs/operations/migrate-volumes)
+
+把三个挂载目录迁移到另一台机器后，容器启动了却没有任何反应，通常是因为挂载目录中文件的属主不正确。
+
+## 现象 [#现象]
+
+```sh
+docker exec bearbot bearbotd logs gateway -n 50
+docker exec bearbot bearbotd logs daemon -n 100
+```
+
+- gateway 日志出现 `SQLITE_READONLY`、`EACCES` 等错误；
+- daemon 日志反复出现 `gateway exited unexpectedly`；
+- `docker compose logs` 中看不到 daemon 的输出，因为 daemon 只写 `profile/bearbot/logs/daemon.log`。
+
+原因是挂载目录中文件的数字属主与容器内的 `bearbot`（UID 1000）、`bearbot-gw`（UID 1001）不一致。常见来源：
+
+- 用普通用户解压；
+- 用 root 解压但没有加 `--numeric-owner`；
+- 宿主机的 Docker 使用 rootless 模式或 userns-remap。
+
+daemon 启动时只修正各个目录本身的属主与权限，目录中的文件保持原样。gateway 无法写入 `gateway.db` 而不断退出，daemon 一直等待 gateway 连接，不会启动 agent。
+
+## 修复 [#修复]
+
+容器运行时，在仓库根目录执行 `CLEAN.sh`：
+
+```sh
+./CLEAN.sh
+```
+
+它进入名为 `bearbot` 的容器，对三个挂载点中的全部文件恢复属主（不跟随符号链接），为工作区恢复 `bearbot` 组的读写权限与目录的 setgid 位，然后重启容器：
+
+- `profile/` 中文件的权限保持不变，`auth.json` 等凭据文件仍然只有 `bearbot` 可以读取；
+- 启用凭据库时 `/bearbot/config/vault.db` 与 `/bearbot/config/vault-audit.db` 的属主保持 root（0600），`CLEAN.sh` 不会把它们交给其他用户。
+
+重启后 `bearbotd logs daemon` 中出现 `gateway ready` 与 `agent ready` 即恢复正常。
+
+## 复制挂载目录时的建议 [#复制挂载目录时的建议]
+
+- 使用 `tar` 并带 `--numeric-owner` 保留数字属主；
+- 在目标机器上检查 `/srv/bearbot/profile/agent/auth.json`、`/srv/bearbot/profile/bearbot/` 与 `/srv/bearbot/config/` 的属主；
+- 不需要复制 `/run/bearbot`，它由容器启动时以 tmpfs 挂载并自动初始化。
+
+# 故障排查 (/bearbot/docs/operations/troubleshooting)
+
+## 查看状态 [#查看状态]
+
+```sh
+docker exec bearbot bearbotd status
+```
+
+`status` 输出包括：
+
+- gateway 进程与连接状态、各平台连接状态；
+- agent 状态与原因、PID、运行时长、重启次数、窗口内意外退出次数；
+- 当前会话、观察期、`runningSnapshot` 与 `last-good`；
+- 待应用项、当前故障、维护状态、未确认的回滚记录；
+- 控制台是否启用；
+- 凭据库状态（未启用，或 vault 进程、版本同步、审计状态）；
+- Web 控制台状态。
+
+## 日志位置 [#日志位置]
+
+| 对象 | 查看方式 |
+|---|---|
+| daemon | `bearbotd logs daemon`，文件 `profile/bearbot/logs/daemon.log` |
+| gateway | `bearbotd logs gateway`，文件 `profile/bearbot/logs/gateway.log` |
+| agent stderr | `bearbotd logs agent`，文件 `profile/bearbot/logs/agent/stderr.log` |
+| agent RPC 事件 | `profile/bearbot/logs/agent/rpc-events.jsonl`，记录 `extension_error`、`agent_start`、`agent_settled`、出错回合 |
+| agent 退出记录 | `profile/bearbot/logs/agent/exits.jsonl`，每次退出一行，含退出码、信号、是否预期与 stderr 末尾 |
+| classifier 判断 | `profile/bearbot/logs/agent/classifier.jsonl` |
+| recovery | `bearbotd logs recovery:<故障id>`，文件 `profile/bearbot/logs/recovery/<故障id>.log` |
+| 凭据库 | `bearbotd logs vault` |
+| Web 控制台 | `bearbotd logs ui` |
+
+日志文件超过 50 MB 时轮转，保留 5 个旧文件。
+
+## 从状态判断问题 [#从状态判断问题]
+
+| 现象 | 可能原因 | 处理 |
+|---|---|---|
+| agent 状态停在 `starting` | 扩展加载失败、`ready_timeout` 内没有完成 `bridge/ready`、gateway 未连接 | 查看 `agent` 的 stderr 与 daemon 日志；`/bb status` |
+| agent 反复重启 | 启动后很快退出，或心跳超时说明事件循环被阻塞 | 查看 `exits.jsonl` 与 stderr；达到 `crash_limit` 后自动建立故障 |
+| 进入 `incident` 或 `repairing` | recovery 正在修复 | 等待修复完成；`/bb status` 或 Web 控制台“故障与恢复”查看进度 |
+| 进入 `maintenance` | recovery 无法修复、尝试次数用尽、recovery 无法运行，或回滚出错 | `/bb repair [说明]`、`/bb rollback [快照]`、`/bb resume` |
+| 消息没有回复 | 频道未绑定、触发方式不匹配、队列中等待、agent 维护中 | `/bb here` 检查绑定与状态；`/bb status` 查看队列与当前回合 |
+| 扩展工具在成员回合被拒绝 | classifier 拒绝了调用 | 查看 classifier 决策记录；必要时 `/bb classifier allow` 或调整 `CLASSIFIER.md` |
+| 凭据库请求失败 | vault 离线、代理同步未完成、上游代理配置错误 | `bearbotd vault status`、`bearbotd logs vault` |
+| Web 控制台无法登录 | `base_url` 不满足 WebAuthn 要求、令牌未审批、Passkey 已撤销 | 查看 `bearbotd logs ui`，执行 `bearbotd ui approve` 或重新注册 |
+
+## 修改配置后不生效 [#修改配置后不生效]
+
+配置文件在 daemon 启动时读取。修改 `bearbot.toml`、环境变量或 `profile/agent/models.json` 后，需要重启容器：
+
+```sh
+docker compose up -d --force-recreate
+```
+
+只修改工作区中的 `.pi/`、`AGENTS.md`、`CLASSIFIER.md` 时，让 agent 调用 `bearbot_apply` 或者重启 agent（`/bb restart` / `bearbotd restart`）。
+
+## 复核全部检查 [#复核全部检查]
+
+镜像更新后，或者在宿主机上排查问题时，可以在仓库根目录运行完整测试：
+
+| 命令 | 内容 |
+|---|---|
+| `npm run build -w gateway` | 编译 gateway |
+| `npm run typecheck -w gateway` | gateway 类型检查 |
+| `npm test -w gateway` | gateway 测试 |
+| `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI |
+| `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 测试 |
+| `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | 扩展类型检查 |
+| `node_modules/.bin/vitest run extensions` | 扩展测试 |
+| `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` | Go 单元测试与端到端测试 |

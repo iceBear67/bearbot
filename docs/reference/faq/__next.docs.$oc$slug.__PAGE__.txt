@@ -1,0 +1,64 @@
+3:"$Sreact.fragment"
+4:"/bearbot/_next/static/chunks/3x99c40-uburd.js"
+5:"/bearbot/_next/static/chunks/1t9hk1oxbyiax.js"
+6:"/bearbot/_next/static/chunks/1ww7-0v2xku1m.js"
+7:"/bearbot/_next/static/chunks/36qwp-5pksdl5.js"
+8:I[929713,["$4","$5","$6","$7"],"default"]
+9:I[759292,["$4","$5","$6","$7"],"default"]
+e:"/bearbot/_next/static/chunks/3hq66yvagt7k7.js"
+f:"/bearbot/_next/static/chunks/0vum8e6ozs27n.js"
+10:"/bearbot/_next/static/chunks/03rymbmt04gl9.js"
+11:"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js"
+12:"/bearbot/_next/static/chunks/0yvw61r7as5rw.js"
+13:"/bearbot/_next/static/chunks/03preyn71_gc3.js"
+14:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsPage"]
+15:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsTitle"]
+16:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsDescription"]
+17:"MarkdownCopyButton"
+18:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$17"]
+19:"ViewOptionsPopover"
+1a:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"$19"]
+1b:I[451565,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"DocsBody"]
+1c:I[20972,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Heading"]
+1d:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"CodeBlock"]
+1e:I[729584,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"Pre"]
+1f:I[555254,["$4","$5","$6","$7","$e","$f","$10","$11","$12","$13"],"default"]
+33:"ViewportBoundary"
+34:I[81896,["$4","$5","$6","$7"],"$33"]
+35:"MetadataBoundary"
+36:I[81896,["$4","$5","$6","$7"],"$35"]
+37:"$Sreact.suspense"
+38:I[404094,["$4","$5","$6","$7"],"IconMark"]
+b:X
+b:C
+c:X
+d:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$3","c",{"children":[["$","$L14",null,{"toc":[{"depth":2,"url":"#容器启动了但没有任何反应","title":"容器启动了但没有任何反应"},{"depth":2,"url":"#telegram-群里机器人只回复命令和--它的消息","title":"Telegram 群里机器人只回复命令和 @ 它的消息"},{"depth":2,"url":"#bot-回复bearbot-正在修复暂时无法回复","title":"bot 回复“bearbot 正在修复，暂时无法回复。”"},{"depth":2,"url":"#改了扩展后-agent-启动失败","title":"改了扩展后 agent 启动失败"},{"depth":2,"url":"#如何更新模型凭据","title":"如何更新模型凭据"},{"depth":2,"url":"#凭据库启用了但-agent-的请求失败","title":"凭据库启用了，但 agent 的请求失败"},{"depth":2,"url":"#web-控制台打不开或无法登录","title":"Web 控制台打不开或无法登录"},{"depth":2,"url":"#企业微信为什么没有启用选项","title":"企业微信为什么没有启用选项"}],"footer":{"children":["$","p",null,{"className":"text-xs text-fd-muted-foreground","children":[["$","span",null,{"children":["标签 ",["$","code",null,{"children":"v1.0.0-nightly"}]]}],["$","span",null,{"children":" · "}],["$","span",null,{"children":["提交 ",["$","code",null,{"children":"f697a4b658e74255bc952fb861da4112fe3e4485"}]]}]]}]},"children":[["$","$L15",null,{"children":"常见问题"}],["$","$L16",null,{"className":"mb-0","children":"常见问题的定位与处理。"}],["$","div",null,{"className":"flex flex-row gap-2 items-center border-b pb-6","children":[["$","$L18",null,{"markdownUrl":"/llms.mdx/docs/reference/faq.md"}],["$","$L1a",null,{"markdownUrl":"/llms.mdx/docs/reference/faq.md","githubUrl":"https://github.com/iceBear67/bearbot/blob/main/docs/content/docs/reference/faq.mdx"}]]}],["$","$L1b",null,{"children":[["$","$L1c",null,{"as":"h2","id":"容器启动了但没有任何反应","children":"容器启动了但没有任何反应"}],"\n",["$","p",null,{"children":"先看组件日志："}],"\n",["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"m 4,4 a 1,1 0 0 0 -0.7070312,0.2929687 1,1 0 0 0 0,1.4140625 L 8.5859375,11 3.2929688,16.292969 a 1,1 0 0 0 0,1.414062 1,1 0 0 0 1.4140624,0 l 5.9999998,-6 a 1.0001,1.0001 0 0 0 0,-1.414062 L 4.7070312,4.2929687 A 1,1 0 0 0 4,4 Z m 8,14 a 1,1 0 0 0 -1,1 1,1 0 0 0 1,1 h 8 a 1,1 0 0 0 1,-1 1,1 0 0 0 -1,-1 z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#b392f0;--shiki-light:#6f42c1\">docker </span><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">exec bearbot bearbotd logs gateway -n </span><span style=\"--shiki-dark:#79b8ff;--shiki-light:#005cc5\">50</span></span>\n<span class=\"line\"><span style=\"--shiki-dark:#b392f0;--shiki-light:#6f42c1\">docker </span><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">exec bearbot bearbotd logs daemon -n </span><span style=\"--shiki-dark:#79b8ff;--shiki-light:#005cc5\">100</span></span>"}}]}]}],"\n",["$","p",null,{"children":["如果 gateway 日志中有 ",["$","code",null,{"children":"SQLITE_READONLY"}],"、",["$","code",null,{"children":"EACCES"}],"，并且 daemon 日志反复出现 ",["$","code",null,{"children":"gateway exited unexpectedly"}],"，原因是挂载目录中文件的属主不正确。常见于把挂载目录从另一台机器复制过来、用 root 解压但没有使用 ",["$","code",null,{"children":"--numeric-owner"}],"，或者宿主机的 Docker 开启了 rootless 或 userns-remap，导致文件属主与容器内的 ",["$","code",null,{"children":"bearbot"}],"（UID 1000）、",["$","code",null,{"children":"bearbot-gw"}],"（UID 1001）不一致。"]}],"\n",["$","p",null,{"children":["在仓库根目录执行 ",["$","code",null,{"children":"./CLEAN.sh"}]," 可以恢复挂载目录中文件的属主与权限并重启容器。处理方式见 ",["$","$L1f",null,{"href":"/docs/operations/migrate-volumes","children":"挂载目录迁移"}],"。"]}],"\n",["$","$L1c",null,{"as":"h2","id":"telegram-群里机器人只回复命令和--它的消息","children":"Telegram 群里机器人只回复命令和 @ 它的消息"}],"\n",["$","p",null,{"children":["在 ",["$","$L1f",null,{"href":"https://t.me/BotFather","children":"@BotFather"}]," 中把 Privacy Mode 设为 Disable，或者把机器人设为群管理员。"]}],"\n",["$","$L1c",null,{"as":"h2","id":"bot-回复bearbot-正在修复暂时无法回复","children":"bot 回复“bearbot 正在修复，暂时无法回复。”"}],"\n",["$","p",null,{"children":["bot 处于故障、修复、回滚或维护状态。使用 ",["$","code",null,{"children":"/bb status"}]," 或 ",["$","code",null,{"children":"bearbotd status"}]," 查看当前状态与原因："]}],"\n",["$","ul",null,{"children":["\n","$L20","\n","$L21","\n"]}],"\n","$L22","\n","$L23","\n","$L24","\n","$L25","\n","$L26","\n","$L27","\n","$L28","\n","$L29","\n","$L2a","\n","$L2b","\n","$L2c","\n","$L2d"]}]]}],["$L2e","$L2f","$L30"],"$L31"]}],"p":"$@32","v":null,"s":"$c"}}]]
+2:[["children",{"s":{"n":"slug","t":"oc","k":"reference/faq","s":[]},"h":64,"d":{"r":["$","$3","c",{"children":[null,["$","$L8",null,{"parallelRouterKey":"children","template":["$","$L9",null,{}]}]]}],"p":"$@a","v":"$b","s":"$c"},"c":"$Qd"}]]
+1:[["children",{"s":"docs","c":"$Q2"}]]
+0:{"t":{"t":{"s":"","h":16,"c":"$Q1"},"h":{"r":["$","$3","h",{"children":[null,["$","$L34",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],["$","$L36",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$37",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"常见问题 | bearbot 文档"}],["$","meta","1",{"name":"description","content":"常见问题的定位与处理。"}],["$","meta","2",{"property":"og:title","content":"常见问题 | bearbot 文档"}],["$","meta","3",{"property":"og:description","content":"常见问题的定位与处理。"}],["$","meta","4",{"property":"og:image","content":"https://icebear67.github.io/bearbot/og/docs/reference/faq/image.png"}],["$","meta","5",{"name":"twitter:card","content":"summary_large_image"}],["$","meta","6",{"name":"twitter:title","content":"常见问题 | bearbot 文档"}],["$","meta","7",{"name":"twitter:description","content":"常见问题的定位与处理。"}],["$","meta","8",{"name":"twitter:image","content":"https://icebear67.github.io/bearbot/og/docs/reference/faq/image.png"}],["$","link","9",{"rel":"icon","href":"/bearbot/logo.png"}],["$","$L38","10",{}]]}]}],null]}],null]}],"p":"$@39","v":null,"s":"$c"}},"u":"$@3a","b":"wlOPdvvgdwthYAM8nY_uP"}
+3b:I[81896,["$4","$5","$6","$7"],"OutletBoundary"]
+20:["$","li",null,{"children":["正在修复：等待修复完成，或使用 ",["$","code",null,{"children":"/bb resume"}]," 中断修复并恢复运行；"]}]
+21:["$","li",null,{"children":["已进入维护状态：使用 ",["$","code",null,{"children":"/bb repair [说明]"}]," 重新修复、",["$","code",null,{"children":"/bb rollback"}]," 回滚，或 ",["$","code",null,{"children":"/bb resume"}]," 恢复运行。"]}]
+22:["$","$L1c",null,{"as":"h2","id":"改了扩展后-agent-启动失败","children":"改了扩展后 agent 启动失败"}]
+23:["$","p",null,{"children":"agent 进程启动前会检查扩展；启动失败会建立故障并由 recovery 诊断修复。管理员也可以直接回滚："}]
+24:["$","$L1d",null,{"className":"shiki shiki-themes github-light github-dark","style":{"--shiki-dark":"#e1e4e8","--shiki-light":"#24292e","--shiki-dark-bg":"#24292e","--shiki-light-bg":"#ffffff"},"tabIndex":"0","icon":"<svg viewBox=\"0 0 24 24\"><path d=\"M 6,1 C 4.354992,1 3,2.354992 3,4 v 16 c 0,1.645008 1.354992,3 3,3 h 12 c 1.645008,0 3,-1.354992 3,-3 V 8 7 A 1.0001,1.0001 0 0 0 20.707031,6.2929687 l -5,-5 A 1.0001,1.0001 0 0 0 15,1 h -1 z m 0,2 h 7 v 3 c 0,1.645008 1.354992,3 3,3 h 3 v 11 c 0,0.564129 -0.435871,1 -1,1 H 6 C 5.4358712,21 5,20.564129 5,20 V 4 C 5,3.4358712 5.4358712,3 6,3 Z M 15,3.4140625 18.585937,7 H 16 C 15.435871,7 15,6.5641288 15,6 Z\" fill=\"currentColor\" /></svg>","children":["$","$L1e",null,{"children":["$","code",null,{"dangerouslySetInnerHTML":{"__html":"<span class=\"line\"><span style=\"--shiki-dark:#e1e4e8;--shiki-light:#24292e\">/bb rollback</span></span>"}}]}]}]
+25:["$","p",null,{"children":"回滚不经过 agent 进程，即使 agent 被自己写的扩展锁住也可以执行。"}]
+26:["$","$L1c",null,{"as":"h2","id":"如何更新模型凭据","children":"如何更新模型凭据"}]
+27:["$","p",null,{"children":["有两种方式：编辑 ",["$","code",null,{"children":"bearbot.toml"}]," 的 ",["$","code",null,{"children":"[agent.env]"}]," 后重启容器；或者执行 ",["$","code",null,{"children":"docker exec -it bearbot bearbotd login"}]," 交互式登录，凭据写入 ",["$","code",null,{"children":"profile/agent/auth.json"}],"。"]}]
+28:["$","$L1c",null,{"as":"h2","id":"凭据库启用了但-agent-的请求失败","children":"凭据库启用了，但 agent 的请求失败"}]
+29:["$","p",null,{"children":["检查 ",["$","code",null,{"children":"docker exec bearbot bearbotd vault status"}],"：确认 vault 进程在线、凭据版本与 vault 确认版本一致、最近同步错误与主机审计状态。如果是上游代理配置错误，vault 会直接失败而不会回退直连，错误中会说明原因。"]}]
+2a:["$","$L1c",null,{"as":"h2","id":"web-控制台打不开或无法登录","children":"Web 控制台打不开或无法登录"}]
+2b:["$","p",null,{"children":["检查 ",["$","code",null,{"children":"[ui] enabled"}],"、",["$","code",null,{"children":"listen"}]," 与 ",["$","code",null,{"children":"base_url"}]," 配置，以及 ",["$","code",null,{"children":"bearbotd logs ui"}],"。Passkey 模式要求 ",["$","code",null,{"children":"base_url"}]," 为 ",["$","code",null,{"children":"https://"}]," 或 ",["$","code",null,{"children":"localhost"}]," 域名；新设备注册需要在终端执行 ",["$","code",null,{"children":"bearbotd ui approve <令牌>"}],"。"]}]
+2c:["$","$L1c",null,{"as":"h2","id":"企业微信为什么没有启用选项","children":"企业微信为什么没有启用选项"}]
+2d:["$","p",null,{"children":["企业微信适配器尚未实现。",["$","code",null,{"children":"[platforms.wecom] enabled = true"}]," 会被配置校验拒绝，daemon 拒绝启动。"]}]
+2e:["$","script","script-0",{"src":"/bearbot/_next/static/chunks/2j-e3_8ivxh3q.js","async":true}]
+2f:["$","script","script-1",{"src":"/bearbot/_next/static/chunks/0yvw61r7as5rw.js","async":true}]
+30:["$","script","script-2",{"src":"/bearbot/_next/static/chunks/03preyn71_gc3.js","async":true}]
+31:["$","$L3b",null,{"children":["$","$37",null,{"name":"Next.MetadataOutlet","children":"$@3c"}]}]
+3a:true
+c:300
+3c:null
+c:C
+a:"$undefined"
+39:"$undefined"
+32:"$undefined"

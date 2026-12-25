@@ -1,0 +1,29 @@
+# 文档
+
+- [bearbot 文档](/bearbot/llms.mdx/docs.md): 部署、配置和使用能自我演进的 Personal Agent。
+- 快速开始
+  - [了解 bearbot](/bearbot/llms.mdx/docs/getting-started.md): 进程结构、挂载目录与运行方式的整体认识。
+  - [准备环境与启动容器](/bearbot/llms.mdx/docs/getting-started/quick-start.md): 用 Docker Compose 启动 CI 发布的 ghcr.io 镜像，建立挂载目录并配置环境变量。
+  - [配置模型服务](/bearbot/llms.mdx/docs/getting-started/configuration.md): 配置 Agent、Classifier 与 Recovery 使用的模型，以及 bearbot.toml 中的相关配置项。
+  - [成为管理员并绑定频道](/bearbot/llms.mdx/docs/getting-started/admin-setup.md): 用一次性令牌取得管理员身份，并把群聊或私聊绑定给 bot。
+- 使用指南
+  - [使用指南](/bearbot/llms.mdx/docs/guides.md): 接入各聊天平台，掌握聊天命令、自我扩展流程、Web 控制台与凭据库。
+  - [聊天平台接入](/bearbot/llms.mdx/docs/guides/platforms.md): Telegram、QQ、Slack 与控制台的启用方式与平台注意事项。
+  - [聊天与命令](/bearbot/llms.mdx/docs/guides/chat-commands.md): /bb 管理命令、!bb 提问、!steer 插入当前回合，以及消息处理的基本规则。
+  - [终端控制台](/bearbot/llms.mdx/docs/guides/console.md): 用终端直接与 agent 对话。
+  - [自我演进与版本回滚](/bearbot/llms.mdx/docs/guides/self-evolution.md): agent 如何编写扩展、检查、应用和确认，管理员如何查看快照与回滚。
+  - [故障与恢复](/bearbot/llms.mdx/docs/guides/recovery.md): 什么情况会触发修复流程，recovery 如何修复，以及维护状态下管理员可以做什么。
+  - [Web 控制台](/bearbot/llms.mdx/docs/guides/web-console.md): 启用 /ui 控制台，完成认证并了解各个页面的功能。
+  - [后台子代理](/bearbot/llms.mdx/docs/guides/subagents.md): 用 markdown 定义后台子代理，异步派发任务，并支持基于保留上下文恢复或继续执行。
+  - [凭据库](/bearbot/llms.mdx/docs/guides/credential-vault.md): 让 agent 只接触占位令牌，由独立进程按规则替换真实凭据并清洗响应。
+- 参考手册
+  - [参考手册](/bearbot/llms.mdx/docs/reference.md): 配置项、命令行、目录布局、子代理定义字段与常见问题。
+  - [配置参考](/bearbot/llms.mdx/docs/reference/config.md): bearbot.toml 全部配置项、默认值与校验规则。
+  - [命令行参考](/bearbot/llms.mdx/docs/reference/cli.md): 在运行中的容器内执行 bearbotd 子命令。
+  - [文件与目录布局](/bearbot/llms.mdx/docs/reference/files.md): 容器内挂载点内容、用户权限与只读镜像目录。
+  - [子代理定义字段](/bearbot/llms.mdx/docs/reference/subagent-definitions.md): 子代理 markdown 定义的全部 frontmatter 字段与工具选择器规则。
+  - [常见问题](/bearbot/llms.mdx/docs/reference/faq.md): 常见问题的定位与处理。
+- 运维
+  - [运维](/bearbot/llms.mdx/docs/operations.md): 挂载目录迁移、权限修复与常见故障排查。
+  - [挂载目录迁移](/bearbot/llms.mdx/docs/operations/migrate-volumes.md): 挂载目录迁移到另一台机器后权限不正确时的现象与处理方法。
+  - [故障排查](/bearbot/llms.mdx/docs/operations/troubleshooting.md): 日志位置、状态查看与常见问题的定位顺序。
