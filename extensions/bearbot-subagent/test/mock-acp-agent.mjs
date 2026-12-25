@@ -14,12 +14,14 @@ const flags = {
   resume: process.env.MOCK_ACP_RESUME === "1",
   httpMcp: process.env.MOCK_ACP_HTTP_MCP === "1",
   systemPrompt: process.env.MOCK_ACP_SYSTEM_PROMPT === "1",
+  systemPromptNoOverride: process.env.MOCK_ACP_SYSTEM_PROMPT_NO_OVERRIDE === "1",
   callHostTools: process.env.MOCK_ACP_CALL_HOST_TOOLS === "1",
   stdoutOverflow: process.env.MOCK_ACP_STDOUT_OVERFLOW === "1",
   stdoutOverflowNewline: process.env.MOCK_ACP_STDOUT_OVERFLOW_NEWLINE === "1",
   resumeFail: process.env.MOCK_ACP_RESUME_FAIL === "1",
   ignoreSigterm: process.env.MOCK_ACP_IGNORE_SIGTERM === "1",
   ignoreCancel: process.env.MOCK_ACP_IGNORE_CANCEL === "1",
+  permOnCancel: process.env.MOCK_ACP_PERM_ON_CANCEL === "1",
 };
 const holdMs = Number.parseInt(process.env.MOCK_ACP_HOLD_MS ?? "0", 10) || 0;
 const protocolVersionOverride = process.env.MOCK_ACP_PROTOCOL_VERSION !== undefined
@@ -49,6 +51,14 @@ const send = (message) => {
 const requestClient = (method, params) => new Promise((resolve, reject) => {
   const id = `mock-${process.pid}-${++nextId}`;
   pending.set(id, { resolve, reject });
+  send({ jsonrpc: "2.0", id, method, params });
+});
+const requestClientRaw = (method, params) => new Promise((resolve) => {
+  const id = `mock-${process.pid}-${++nextId}`;
+  pending.set(id, {
+    resolve: (msg) => resolve(msg),
+    reject: (err) => resolve({ error: { code: err?.code ?? -32603, message: err?.message ?? String(err) } }),
+  });
   send({ jsonrpc: "2.0", id, method, params });
 });
 const respond = (id, result) => send({ jsonrpc: "2.0", id, result });
@@ -317,6 +327,49 @@ const executePrompt = async (session, promptText, requestId) => {
       return;
     }
   }
+  if (promptText.includes("TEST_CLIENT_REQUESTS")) {
+    const allowOnce = await requestClientRaw("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: { toolCallId: "perm-once" },
+      options: [
+        { optionId: "deny-1", name: "Deny", kind: "reject_once" },
+        { optionId: "once-1", name: "Allow Once", kind: "allow_once" },
+        { optionId: "always-1", name: "Allow Always", kind: "allow_always" },
+      ],
+    });
+    const allowAlways = await requestClientRaw("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: { toolCallId: "perm-always" },
+      options: [
+        { optionId: "deny-2", name: "Deny", kind: "reject_once" },
+        { optionId: "always-2", name: "Allow Always", kind: "allow_always" },
+      ],
+    });
+    const noAllow = await requestClientRaw("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: { toolCallId: "perm-none" },
+      options: [
+        { optionId: "deny-3", name: "Deny", kind: "reject_once" },
+      ],
+    });
+    const unknownMethod = await requestClientRaw("client/unknown_method", { foo: "bar" });
+    const summary = JSON.stringify({
+      allowOnce: allowOnce.result?.outcome,
+      allowAlways: allowAlways.result?.outcome,
+      noAllow: noAllow.result?.outcome,
+      unknownErrorCode: unknownMethod.error?.code,
+    });
+    notifyClient("session/update", {
+      sessionId: session.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "perm-msg",
+        content: { type: "text", text: summary },
+      },
+    });
+    respond(requestId, { stopReason: "end_turn" });
+    return;
+  }
   if (promptText.includes("HANG") && !promptText.includes("<subagent-resume")) {
     activePrompts.set(session.sessionId, { requestId, session });
     session.history.push({ prompt: promptText, response: "REPLAY_SHOULD_BE_IGNORED" });
@@ -407,8 +460,13 @@ const handleMessage = async (message) => {
     const pendingRequest = pending.get(id);
     if (pendingRequest) {
       pending.delete(id);
-      if (message.error) pendingRequest.reject(new Error(message.error.message ?? "client error"));
-      else pendingRequest.resolve(message);
+      if (message.error) {
+        const err = new Error(message.error.message ?? "client error");
+        err.code = message.error.code;
+        pendingRequest.reject(err);
+      } else {
+        pendingRequest.resolve(message);
+      }
     }
     return;
   }
@@ -423,6 +481,14 @@ const handleMessage = async (message) => {
       if (active) {
         activePrompts.delete(params.sessionId);
         active.onCancel?.();
+        if (flags.permOnCancel) {
+          const permAfterCancel = await requestClientRaw("session/request_permission", {
+            sessionId: params.sessionId,
+            toolCall: { toolCallId: "perm-after-cancel" },
+            options: [{ optionId: "once-cancel", name: "Allow Once", kind: "allow_once" }],
+          });
+          trace({ event: "perm-after-cancel", outcome: permAfterCancel.result?.outcome ?? null });
+        }
         trace({ event: "cancelled", sessionId: params.sessionId });
         respond(active.requestId, { stopReason: "cancelled" });
       }
@@ -446,7 +512,13 @@ const handleMessage = async (message) => {
             mcpCapabilities: flags.httpMcp ? { http: true } : {},
             sessionCapabilities: {
               ...(flags.resume ? { resume: {} } : {}),
-              ...(flags.systemPrompt ? { systemPrompt: { mode: { append: {}, override: {} } } } : {}),
+              ...(flags.systemPrompt
+                ? {
+                    systemPrompt: {
+                      mode: flags.systemPromptNoOverride ? { append: {} } : { append: {}, override: {} },
+                    },
+                  }
+                : {}),
             },
           },
           agentInfo: { name: "mock-acp", title: "Mock ACP Agent", version: "1.0.0" },

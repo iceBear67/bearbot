@@ -284,9 +284,3 @@ export function buildAcpFreshResumePrompt(
   const appendix = promptAppendix?.trim() ?? "";
   return appendix === "" ? base : `${base}\n\n${appendix}`;
 }
-
-/** 用于测试：验证文件头是否属于子代理会话。 */
-export function isSubagentSessionFile(path: string): boolean {
-  const header = readSessionHeader(path);
-  return header !== null && runIdFromSubagentSessionId(header.id) !== null;
-}

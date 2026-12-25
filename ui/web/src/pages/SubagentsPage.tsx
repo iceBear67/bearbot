@@ -73,7 +73,7 @@ const STATUS_RANK: Record<string, number> = {
   cancelled: 2,
 };
 
-export function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sortDir: SortDir): number {
+function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sortDir: SortDir): number {
   if (sortBy === "status") {
     const rankA = STATUS_RANK[a.status] ?? 3;
     const rankB = STATUS_RANK[b.status] ?? 3;
@@ -110,7 +110,7 @@ const SUBAGENT_META_KEYS = [
   "workflowId", "workflowPhase", "turns", "toolCalls", "totalTokens",
 ] as const;
 
-export function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
+function mergeEventList(events: SubagentEvent[], event: SubagentEvent): SubagentEvent[] {
   if (event.seq !== undefined) {
     const existing = events.findIndex((item) => item.seq === event.seq);
     if (existing >= 0) {
@@ -128,7 +128,7 @@ export function mergeEventList(events: SubagentEvent[], event: SubagentEvent): S
   return [...events.slice(-499), event];
 }
 
-export function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
+function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun {
   const events = mergeEventList(run.events, event);
   const next: SubagentRun = { ...run, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
   if (event.kind === "started" || event.kind === "resumed") {
@@ -152,7 +152,7 @@ export function applyEvent(run: SubagentRun, event: SubagentEvent): SubagentRun 
   return next;
 }
 
-export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
+function buildSteps(events: SubagentEvent[]): AssistantStep[] {
   const steps: AssistantStep[] = [];
   let lastStreamKind: "thinking" | "text" | null = null;
   let lastStreamSeq: number | undefined;
@@ -223,14 +223,14 @@ export function buildSteps(events: SubagentEvent[]): AssistantStep[] {
   return steps;
 }
 
-export const formatTimeoutLabel = (ms: number): string => {
+const formatTimeoutLabel = (ms: number): string => {
   if (ms % 3600000 === 0) return tCurrent("subagent.timeout.hours", { count: ms / 3600000 });
   if (ms % 60000 === 0) return tCurrent("subagent.timeout.minutes", { count: ms / 60000 });
   if (ms % 1000 === 0) return tCurrent("subagent.timeout.seconds", { count: ms / 1000 });
   return `${ms} ms`;
 };
 
-export const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
+const resumableStatus = (run: Pick<SubagentSummary, "status" | "resumable">): boolean =>
   run.resumable === true
   || run.status === "completed"
   || run.status === "failed"

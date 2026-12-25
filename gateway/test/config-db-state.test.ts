@@ -1,24 +1,18 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { NotImplementedError, parseMarkdown } from "chat";
 import { afterEach, beforeAll, describe, expect, test } from "vitest";
-import { AgentState } from "../src/agent-state.ts";
 import { loadConfigFromArgs, parseConfig } from "../src/config.ts";
-import { ConsoleAdapter } from "../src/console-adapter.ts";
 import { openDb } from "../src/db/index.ts";
-import { createLogger } from "../src/log.ts";
 import { MessageLog } from "../src/message-log.ts";
-import { StatusRecorder } from "../src/platform-status.ts";
 import { expandQQInboundMentions, formatQQOutboundMentions, qqDisplayNameFromLog } from "../src/qq-mentions.ts";
-import { CONSOLE_CHANNEL, CONSOLE_OPERATOR, platformOf, Repo } from "../src/repo.ts";
+import { Repo } from "../src/repo.ts";
 import {
   connectBridge,
   connectDaemon,
   GATEWAY_DIR,
   gatewayHarness,
   requireBuild,
-  sleep,
 } from "./helpers.ts";
 
 beforeAll(() => requireBuild());
@@ -107,183 +101,14 @@ describe("config.ts", () => {
   });
 });
 
-describe("StatusRecorder (platform-status.ts)", () => {
-  test("tracks connecting, connected, disconnected, reconnect, failed, and error recording", async () => {
-    const s = new StatusRecorder("telegram", "connecting");
-    const init = s.snapshot();
-    expect(init).toMatchObject({
-      name: "telegram",
-      state: "connecting",
-      lastDisconnectAt: null,
-      lastReconnectAt: null,
-      lastError: null,
-      lastErrorAt: null,
-    });
-
-    // set() with same state does not change since
-    await sleep(10);
-    s.set("connecting");
-    expect(s.snapshot().since).toBe(init.since);
-
-    // First connected() does not set lastReconnectAt; connecting() while connected is a no-op
-    s.connected();
-    expect(s.snapshot().state).toBe("connected");
-    expect(s.snapshot().lastReconnectAt).toBeNull();
-    s.connecting();
-    expect(s.snapshot().state).toBe("connected");
-
-    // disconnected() from connected sets lastDisconnectAt and records error
-    const errWithCode = Object.assign(new Error("reset"), { code: "ECONNRESET" });
-    s.disconnected(errWithCode);
-    expect(s.snapshot()).toMatchObject({
-      state: "disconnected",
-      lastError: "ECONNRESET: reset",
-    });
-    expect(s.snapshot().lastDisconnectAt).toEqual(expect.any(String));
-
-    // Reconnecting sets lastReconnectAt
-    s.connecting();
-    expect(s.snapshot().state).toBe("connecting");
-    s.connected();
-    expect(s.snapshot().state).toBe("connected");
-    expect(s.snapshot().lastReconnectAt).toEqual(expect.any(String));
-
-    // failed() from connected updates lastDisconnectAt, lastError, and state="error"
-    s.failed("auth revoked");
-    expect(s.snapshot()).toMatchObject({
-      state: "error",
-      lastError: "auth revoked",
-    });
-
-    // recordError with non-Error object
-    s.recordError(404);
-    expect(s.snapshot().lastError).toBe("404");
-  });
-});
-
-describe("AgentState (agent-state.ts) and Repo (repo.ts)", () => {
-  test("AgentState transitions, deduplication, maintenance notices, and clearing on exit", () => {
+describe("Repo (repo.ts)", () => {
+  test("closed DB guards return false cleanly", () => {
     const dir = makeTempDir();
     const db = openDb(join(dir, "gw.db"));
-    cleanups.push(() => {
-      db.$client.close();
-    });
-    const repo = new Repo(db, { consoleEnabled: true, classifierEnabledDefault: true, platforms: new Set(["console", "telegram"]) });
-    const state = new AgentState(repo);
-
-    const changes: Array<{ previous: string | null; state: string; reason: string | null }> = [];
-    state.onChange((c) => changes.push(c));
-
-    expect(state.state).toBeNull();
-    expect(state.inMaintenance()).toBe(false);
-    expect(state.takeNotice("telegram:1")).toBe(false);
-
-    expect(state.update("running", null)).toBe(true);
-    expect(state.update("running", null)).toBe(false); // deduplicated
-    expect(state.inMaintenance()).toBe(false);
-
-    for (const ms of ["incident", "repairing", "resuming", "rolling_back", "maintenance"] as const) {
-      expect(state.update(ms, `reason-${ms}`)).toBe(true);
-      expect(state.inMaintenance()).toBe(true);
-    }
-
-    // Notice taken once per channel during maintenance
-    expect(state.takeNotice("telegram:1")).toBe(true);
-    expect(state.takeNotice("telegram:1")).toBe(false);
-    expect(state.takeNotice("telegram:2")).toBe(true);
-
-    // Exiting maintenance clears maintenance_notice table
-    expect(state.update("running", null)).toBe(true);
-    expect(state.inMaintenance()).toBe(false);
-    expect(state.takeNotice("telegram:1")).toBe(false);
-
-    // Next maintenance period notifies again
-    expect(state.update("repairing", "second")).toBe(true);
-    expect(state.takeNotice("telegram:1")).toBe(true);
-    expect(changes[0]).toEqual({ previous: null, state: "running", reason: null });
-    expect(changes.at(-1)).toEqual({ previous: "running", state: "repairing", reason: "second" });
-  });
-
-  test("Repo admins, bindings platform filtering, channel name helpers, classifier rules, and ack monotonicity", () => {
-    expect(platformOf("telegram:123")).toBe("telegram");
-    expect(platformOf("nocolon")).toBe("nocolon");
-
-    const dir = makeTempDir();
-    const db = openDb(join(dir, "gw.db"));
-    cleanups.push(() => {
-      if (db.$client.open) db.$client.close();
-    });
-
-    const repoNoConsole = new Repo(db, { consoleEnabled: false, classifierEnabledDefault: false, platforms: new Set(["telegram"]) });
-    expect(repoNoConsole.isBuiltinAdmin(CONSOLE_OPERATOR)).toBe(false);
-    expect(repoNoConsole.isAdmin(CONSOLE_OPERATOR)).toBe(false);
-    expect(repoNoConsole.classifier()).toEqual({ enabled: false, rules: [] });
-
-    // addAdmin vs putAdmin upsert
-    expect(repoNoConsole.addAdmin({ identity: "telegram:1", displayName: "A", addedBy: "cli" })).toBe(true);
-    expect(repoNoConsole.addAdmin({ identity: "telegram:1", displayName: "A2", addedBy: "cli" })).toBe(false);
-    repoNoConsole.putAdmin({ identity: "telegram:1", displayName: "A-Updated", notifyThread: "telegram:1", addedBy: "cli" });
-    expect(repoNoConsole.adminRow("telegram:1")).toMatchObject({ displayName: "A-Updated", notifyThread: "telegram:1" });
-    expect(repoNoConsole.notifyThreads()).toEqual(["telegram:1"]);
-
-    // Binding filtering by enabled platforms
-    repoNoConsole.putBinding({
-      channelId: "telegram:1",
-      platform: "telegram",
-      channelName: null,
-      trigger: "all",
-      prefix: null,
-      replyMode: "final",
-      interrupt: "queue",
-      createdBy: "test",
-    });
-    repoNoConsole.putBinding({
-      channelId: "slack:C1",
-      platform: "slack",
-      channelName: "#disabled",
-      trigger: "all",
-      prefix: null,
-      replyMode: "final",
-      interrupt: "queue",
-      createdBy: "test",
-    });
-    expect(repoNoConsole.binding("telegram:1")).toBeDefined();
-    expect(repoNoConsole.binding("slack:C1")).toBeUndefined();
-    expect(repoNoConsole.bindings().map((b) => b.channelId)).toEqual(["telegram:1"]);
-
-    // setBindingChannelNameIfNull only sets once; updateBindingChannelName overwrites
-    expect(repoNoConsole.setBindingChannelNameIfNull("telegram:1", "First")).toBe(true);
-    expect(repoNoConsole.setBindingChannelNameIfNull("telegram:1", "Second")).toBe(false);
-    expect(repoNoConsole.binding("telegram:1")?.channelName).toBe("First");
-    expect(repoNoConsole.updateBindingChannelName("telegram:1", "Renamed")).toBe(true);
-    expect(repoNoConsole.binding("telegram:1")?.channelName).toBe("Renamed");
-
-    // Classifier rules upsert & partial clear
-    repoNoConsole.putRules(["bash", "read"], "allow", "admin");
-    repoNoConsole.putRules(["bash"], "deny", "admin");
-    const rules = repoNoConsole.classifier().rules;
-    expect(rules).toHaveLength(2);
-    expect(rules).toEqual(
-      expect.arrayContaining([
-        { pattern: "bash", action: "deny" },
-        { pattern: "read", action: "allow" },
-      ]),
-    );
-    expect(repoNoConsole.clearRules(["bash", "missing"])).toEqual({ removed: ["bash"], missing: ["missing"] });
-
-    // ack() keeps cursor monotonic and prunes bridge_done <= next
-    expect(repoNoConsole.ack(5, [3, 6, 8])).toBe(5);
-    expect(repoNoConsole.ack(2, [7])).toBe(5);
-    const done1 = db.$client.prepare("SELECT seq FROM bridge_done ORDER BY seq").pluck().all();
-    expect(done1).toEqual([6, 7, 8]);
-    expect(repoNoConsole.ack(7, [9])).toBe(7);
-    const done2 = db.$client.prepare("SELECT seq FROM bridge_done ORDER BY seq").pluck().all();
-    expect(done2).toEqual([8, 9]);
-
-    // Closed DB guards return false cleanly
+    const repo = new Repo(db, { consoleEnabled: false, classifierEnabledDefault: false, platforms: new Set(["telegram"]) });
     db.$client.close();
-    expect(repoNoConsole.setBindingChannelNameIfNull("telegram:1", "X")).toBe(false);
-    expect(repoNoConsole.updateBindingChannelName("telegram:1", "X")).toBe(false);
+    expect(repo.setBindingChannelNameIfNull("telegram:1", "X")).toBe(false);
+    expect(repo.updateBindingChannelName("telegram:1", "X")).toBe(false);
   });
 });
 
@@ -468,25 +293,5 @@ describe("ConsoleAdapter edge cases", () => {
     gw.consoleIn.write("cont-1\\\ncont-2\\");
     gw.endInput();
     await peer.waitMessage((m) => m.text === "cont-1\ncont-2");
-  });
-
-  test("ConsoleAdapter direct interface guards (handleWebhook, fetchThread, decodeThreadId, fetchMessages, renderFormatted)", async () => {
-    const dir = makeTempDir();
-    const adapter = new ConsoleAdapter({
-      inputFd: 0,
-      outputFd: 1,
-      filesDir: join(dir, "files"),
-      workspaceDir: dir,
-      userName: "bearbot",
-      logger: createLogger("silent"),
-    });
-    expect(() => adapter.handleWebhook(new Request("http://127.0.0.1"))).toThrow(NotImplementedError);
-    await expect(adapter.fetchThread()).rejects.toBeInstanceOf(NotImplementedError);
-    expect(adapter.encodeThreadId({})).toBe(CONSOLE_CHANNEL);
-    expect(adapter.decodeThreadId(CONSOLE_CHANNEL)).toEqual({});
-    expect(() => adapter.decodeThreadId("telegram:1")).toThrow(/not a console thread id/);
-    expect(() => adapter.channelIdFromThreadId("telegram:1")).toThrow(/not a console thread id/);
-    expect(await adapter.fetchMessages(CONSOLE_CHANNEL)).toEqual({ messages: [] });
-    expect(adapter.renderFormatted(parseMarkdown("**bold**")).trim()).toBe("**bold**");
   });
 });

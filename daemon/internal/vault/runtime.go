@@ -41,7 +41,6 @@ type RuntimeOptions struct {
 	Config     *config.Config
 	Logger     *slog.Logger
 	GenerateCA func() (certPEM, keyPEM []byte, err error)
-	Manager    *Manager
 }
 
 type RuntimeInfo struct {
@@ -102,7 +101,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	return &Runtime{
 		paths: opts.Paths, users: opts.Users, cfg: opts.Config, log: opts.Logger, genCA: opts.GenerateCA,
 		vlog:     proc.NewLogWriter(opts.Paths.VaultLog, vaultLogRingLines),
-		manager:  opts.Manager,
 		ctx:      ctx,
 		cancel:   cancel,
 		pushSem:  make(chan struct{}, 1),
@@ -240,14 +238,11 @@ func (r *Runtime) Start(ctx context.Context) (retErr error) {
 		return r.CleanupDisabled()
 	}
 	r.mu.Lock()
-	if r.stopped || r.startCalled || r.manager != nil {
-		stopped, hasManager := r.stopped, r.manager != nil
+	if r.stopped || r.startCalled {
+		stopped := r.stopped
 		r.mu.Unlock()
 		if stopped {
 			return errors.New("凭据库运行时已经停止")
-		}
-		if hasManager {
-			return errors.New("凭据管理器已经初始化")
 		}
 		return errors.New("凭据库运行时已经启动过")
 	}

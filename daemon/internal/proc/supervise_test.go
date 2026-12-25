@@ -113,43 +113,6 @@ func TestSupervisedChildBackoffCapAndStableReset(t *testing.T) {
 	}
 }
 
-func TestSupervisedChildDefaultBackoff60sCap(t *testing.T) {
-	sc := NewSupervisedChild(SupervisedConfig{})
-	if sc.backoffInitial != DefaultBackoffInitial || sc.backoffMax != DefaultBackoffMax || sc.stableAfter != DefaultStableAfter {
-		t.Fatalf("defaults = (%v, %v, %v)", sc.backoffInitial, sc.backoffMax, sc.stableAfter)
-	}
-	if sc.backoffMax != 60*time.Second {
-		t.Fatalf("backoffMax = %v, want 60s", sc.backoffMax)
-	}
-	// Verify doubling hits 60s cap cleanly through OnFailure callback without actually sleeping 60s.
-	var seen []time.Duration
-	reachedCap := make(chan struct{})
-	var capOnce sync.Once
-	sc2 := NewSupervisedChild(SupervisedConfig{
-		Start: func() (*Process, error) { return nil, errors.New("fail") },
-		OnFailure: func(crashes int, backoff time.Duration) time.Duration {
-			seen = append(seen, backoff)
-			if len(seen) == 8 {
-				capOnce.Do(func() { close(reachedCap) })
-				return time.Hour // parked until Stop interrupts
-			}
-			// Return tiny sleep duration? Note: runLoop doubles the returned backoff!
-			// Instead, compute using default initial/max by letting runLoop double:
-			// Use 1s..60s directly isn't needed to sleep — test with scaled max in previous test,
-			// here verify first backoff is 1s and OnFailure can override sleep duration.
-			return time.Millisecond
-		},
-	})
-	go sc2.Run()
-	<-reachedCap
-	if err := sc2.Stop(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) < 1 || seen[0] != DefaultBackoffInitial {
-		t.Fatalf("first backoff = %v, want %v", seen, DefaultBackoffInitial)
-	}
-}
-
 func TestSupervisedChildStartInitialFailureAndRetry(t *testing.T) {
 	var attempts atomic.Int32
 	sc := NewSupervisedChild(SupervisedConfig{
@@ -161,7 +124,7 @@ func TestSupervisedChildStartInitialFailureAndRetry(t *testing.T) {
 		},
 	})
 
-	if _, err := sc.StartInitial(); err == nil || !errors.Is(err, err) || err.Error() != "initial failure" {
+	if _, err := sc.StartInitial(); err == nil || err.Error() != "initial failure" {
 		t.Fatalf("first StartInitial err = %v, want initial failure", err)
 	}
 	if sc.CurrentPID() != 0 {

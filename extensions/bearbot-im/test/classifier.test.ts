@@ -11,17 +11,23 @@ import {
   type ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import {
+  BEARBOT_CLASSIFIER_CONNECT_EVENT,
+  type ClassifierRuntimeApi,
+} from "../../shared/classifier-bridge.ts";
 import { extractText } from "../../shared/stream-utils.ts";
 import {
   createTestModelRegistry,
   createTestScope,
   startDecisionSocket,
+  startExtensionSession,
   startJsonHttpServer,
   waitFor,
   writeOpenAISse,
   writeOpenAITextSse,
 } from "../../shared/test-helpers.ts";
 import { AgentClient, type ClassifierDecision } from "../src/agent-client.ts";
+import { Bridge, readConfig } from "../src/bridge.ts";
 import {
   adminRuleDecision,
   buildClassifierRequest,
@@ -40,7 +46,7 @@ import {
 } from "../src/classifier.ts";
 import { Diagnostics } from "../src/diagnostics.ts";
 import type { ClassifierSettings } from "../src/gateway-client.ts";
-import { piToolInfos, removeTempDirs, tempDir } from "./helpers.ts";
+import { agentEnv, EXTENSION_DIR, piToolInfos, removeTempDirs, tempDir } from "./helpers.ts";
 
 const scope = createTestScope();
 afterEach(() => scope.cleanup());
@@ -635,5 +641,148 @@ describe("judgeWithModel & Classifier.onToolCall with real local OpenAI SSE serv
     ]);
     expect(phaseEvents).toHaveLength(4);
     expect(phaseEvents.every((p) => p.turnId === "turn-live-1")).toBe(true);
+  }, 20_000);
+});
+
+describe("Bridge.connectClassifier runtime API", () => {
+  test("provides isEnabled, captureCurrentContext, checkSubagentToolCall, diagnostics on bad requests, and stale generation guard", async () => {
+    const root = scope.tempDir("bbim-cls-connect-", true);
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(workspace, "AGENTS.md"), "# 记忆\n");
+
+    const srv = await startJsonHttpServer((_req, res) => {
+      writeDecideToolSse(res, "sub-1", "cls-model", JSON.stringify({ decision: "deny", reason: "子代理不可删除" }));
+    }, scope);
+    const registry = await createTestModelRegistry({
+      local: { baseUrl: srv.baseUrl, models: ["cls-model"] },
+    });
+
+    const sockPath = join(root, "decision.sock");
+    const { recorded } = await startDecisionSocket<ClassifierDecision>(sockPath, scope);
+    const bridge = new Bridge(readConfig(agentEnv(root, workspace, {
+      BEARBOT_AGENT_SOCKET: sockPath,
+      BEARBOT_CLASSIFIER_MODEL: "local/cls-model",
+    }), EXTENSION_DIR));
+    scope.addCleanup(() => bridge.close());
+    const gen = bridge.attach();
+
+    let api: ClassifierRuntimeApi | undefined;
+    const { session, errors } = await startExtensionSession({
+      cwd: workspace,
+      agentDir,
+      scope,
+      extensionFactories: [
+        {
+          name: "bridge-host",
+          factory: (pi) => {
+            pi.events.on(BEARBOT_CLASSIFIER_CONNECT_EVENT, (data) => bridge.connectClassifier(gen, data));
+            pi.on("session_start", (_e, ctx) => {
+              bridge.onSessionStart(gen, pi, ctx);
+              bridge.gateway.close();
+            });
+            pi.on("session_shutdown", (e) => bridge.onSessionShutdown(gen, e));
+          },
+        },
+        {
+          name: "classifier-consumer",
+          factory: (pi) => {
+            pi.on("session_start", () => {
+              pi.events.emit(BEARBOT_CLASSIFIER_CONNECT_EVENT, {
+                apiVersion: 1,
+                name: "classifier-consumer",
+                resolve: (resolved: ClassifierRuntimeApi) => { api = resolved; },
+              });
+            });
+          },
+        },
+      ],
+    });
+    expect(errors).toEqual([]);
+    expect(api).toBeDefined();
+
+    // Bad format and unsupported apiVersion record diagnostics without resolving
+    let badResolved = false;
+    bridge.connectClassifier(gen, null);
+    bridge.connectClassifier(gen, { apiVersion: 2, name: "future-ext", resolve: () => { badResolved = true; } });
+    expect(badResolved).toBe(false);
+    expect(bridge.diagnostics.tail(10).some((d) => d.source === "sdk" && d.message.includes(BEARBOT_CLASSIFIER_CONNECT_EVENT))).toBe(true);
+    expect(bridge.diagnostics.tail(10).some((d) => d.source === "extension:future-ext" && d.message.includes("不受支持"))).toBe(true);
+
+    // isEnabled reflects classifier settings (default enabled, updated on gateway classifier event)
+    expect(api!.isEnabled()).toBe(true);
+    bridge.gateway.emit("classifier", { enabled: false, rules: [] });
+    expect(api!.isEnabled()).toBe(false);
+    bridge.gateway.emit("classifier", { enabled: true, rules: [] });
+    expect(api!.isEnabled()).toBe(true);
+
+    // captureCurrentContext returns member fallback when idle
+    expect(api!.captureCurrentContext()).toEqual({
+      role: "member",
+      sourceTurnId: null,
+      messages: [],
+      rules: { kind: "none" },
+    });
+
+    // checkSubagentToolCall evaluates against real Classifier (admin allows, member denies via model)
+    const makeReq = (overrides: {
+      runId: string;
+      context: { role: "admin" | "member"; sourceTurnId: string | null; messages: Array<{ from: string; role: string; text: string }>; rules: { kind: "none" } };
+      toolName: string;
+      input: Record<string, unknown>;
+    }) => ({
+      agent: "worker",
+      task: "检查任务",
+      cwd: workspace,
+      tool: piTools.find((entry) => entry.name === overrides.toolName),
+      nested: false,
+      modelRegistry: registry,
+      cache: new Map(),
+      rulesWarned: { value: false },
+      ...overrides,
+    });
+
+    const adminDecision = await api!.checkSubagentToolCall(makeReq({
+      runId: "sa-admin",
+      context: { role: "admin", sourceTurnId: "t-1", messages: [], rules: { kind: "none" } },
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/x" },
+    }));
+    expect(adminDecision).toBeUndefined();
+
+    const memberRead = await api!.checkSubagentToolCall(makeReq({
+      runId: "sa-read",
+      context: { role: "member", sourceTurnId: "t-2", messages: [{ from: "Bob", role: "member", text: "读文件" }], rules: { kind: "none" } },
+      toolName: "read",
+      input: { path: join(workspace, "AGENTS.md") },
+    }));
+    expect(memberRead).toBeUndefined();
+
+    const memberDeny = await api!.checkSubagentToolCall(makeReq({
+      runId: "sa-deny",
+      context: { role: "member", sourceTurnId: "t-2", messages: [{ from: "Bob", role: "member", text: "删除" }], rules: { kind: "none" } },
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/x" },
+    }));
+    expect(memberDeny?.block).toBe(true);
+    expect(memberDeny?.reason).toContain("子代理不可删除");
+    await waitFor(() => recorded.length === 2, "member subagent decisions recorded");
+    expect(recorded.map((d) => ({ decision: d.decision, basis: d.basis, tool: d.tool }))).toEqual([
+      { decision: "allow", basis: "builtin", tool: "read" },
+      { decision: "deny", basis: "model", tool: "bash" },
+    ]);
+
+    // Stale generation guard: after session_shutdown, every API method throws
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+    expect(() => api!.isEnabled()).toThrow("classifier API 已经失效");
+    expect(() => api!.captureCurrentContext()).toThrow("classifier API 已经失效");
+    expect(() => api!.checkSubagentToolCall(makeReq({
+      runId: "sa-stale",
+      context: { role: "member", sourceTurnId: null, messages: [], rules: { kind: "none" } },
+      toolName: "bash",
+      input: { command: "ls" },
+    }))).toThrow("classifier API 已经失效");
   }, 20_000);
 });

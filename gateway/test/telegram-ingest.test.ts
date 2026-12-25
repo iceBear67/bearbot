@@ -6,7 +6,7 @@ import { encodeCallbackData } from "@chat-adapter/shared";
 import type { TelegramMessage, TelegramUpdate, TelegramUser } from "@chat-adapter/telegram";
 import type { WebhookOptions } from "chat";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
-import { createInProcessGateway, PNG, putBinding, sleep, waitFor, type InProcessGateway } from "./helpers.ts";
+import { createInProcessGateway, PNG, putBinding, RpcPeer, sleep, waitFor, type InProcessGateway } from "./helpers.ts";
 
 type UpdateFeed = { processUpdate(update: TelegramUpdate, options?: WebhookOptions): Promise<void>[] | void };
 type SentTelegramMessage = { chat_id: string | number; text: string; reply_to_message_id?: number; parse_mode?: string };
@@ -18,7 +18,7 @@ let messageId = 1;
 let sentMsgSeq = 1;
 let prevApiBaseUrl: string | undefined;
 const sentMessages: SentTelegramMessage[] = [];
-const fileResponses = new Map<string, { status: number; body: Buffer }>();
+const fileResponses = new Map<string, { status: number; body: Buffer } | ((res: ServerResponse) => void)>();
 const pendingPollResponses = new Set<ServerResponse>();
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -40,6 +40,10 @@ beforeAll(async () => {
     if (url.includes("/file/bot")) {
       const key = url.split("/").at(-1) ?? "";
       const file = fileResponses.get(key);
+      if (typeof file === "function") {
+        file(res);
+        return;
+      }
       if (file) {
         res.writeHead(file.status, { "content-length": file.body.length });
         res.end(file.body);
@@ -86,11 +90,11 @@ beforeAll(async () => {
       json({ ok: true, result: { file_id: fileId, file_unique_id: `u-${fileId}`, file_path: `docs/${fileId}` } });
       return;
     }
-    if (method === "answerCallbackQuery") {
+    if (method === "answerCallbackQuery" || method === "deleteWebhook" || method === "sendChatAction") {
       json({ ok: true, result: true });
       return;
     }
-    json({ ok: true, result: true });
+    json({ ok: false, error_code: 404, description: `Not Found: ${method} not found` }, 404);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -120,12 +124,19 @@ afterAll(async () => {
   }
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  await gw.outbound.whenIdle();
+  await gw.peer!.request("targets", {});
   for (const identity of gw.repo.adminIdentities()) gw.repo.removeAdmin(identity);
   gw.repo.setClassifierEnabled(true, "test");
+  gw.db.$client.exec(
+    "DELETE FROM binding; DELETE FROM message_log; DELETE FROM maintenance_notice; DELETE FROM admin_token; DELETE FROM classifier_rule; DELETE FROM bridge_done; DELETE FROM sdk_kv; DELETE FROM sdk_lists; DELETE FROM sdk_locks; DELETE FROM sdk_queues; DELETE FROM sdk_subscriptions;",
+  );
+  gw.agentState.update("running", null);
   sentMessages.length = 0;
   fileResponses.clear();
   gw.peer!.notifications.length = 0;
+  gw.peer!.requests.length = 0;
 });
 
 async function feedUpdate(update: Omit<TelegramUpdate, "update_id">): Promise<void> {
@@ -195,6 +206,37 @@ test("!bb from a non-admin and !bb for another bot reach neither bearbot-im nor 
     .filter((r) => r.payload.channel.id === "telegram:-100333")
     .map((r) => r.payload.text);
   expect(texts).toEqual(["普通消息"]);
+});
+
+test("edited /bb and !bb follow DESIGN 6.5: admin edits run without entering message_log, non-admin edits are ignored", async () => {
+  const group = { id: -100334, type: "supergroup" as const, title: "edited-cmds" };
+  const editDate = Math.floor(Date.now() / 1000);
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+
+  // Non-admin edited /bb and !bb are ignored and do not bind or enter message_log.
+  await feed({ chat: group, from: BOB, text: "/bb attach", edit_date: editDate });
+  await feed({ chat: group, from: BOB, text: "!bb 状态如何", edit_date: editDate });
+  expect(gw.repo.binding("telegram:-100334")).toBeUndefined();
+
+  // Admin edited /bb attach executes per DESIGN 6.5 ("被编辑的命令") without entering message_log.
+  await feed({ chat: group, from: ALICE, text: "/bb attach", edit_date: editDate });
+  await waitFor("edited /bb attach binds channel", () => gw.repo.binding("telegram:-100334"));
+
+  // Admin edited !bb dispatches btw to bearbot-im and posts the reply without entering message_log.
+  await feed({ chat: group, from: ALICE, text: "!bb 你在做什么", edit_date: editDate });
+  const btwReq = await gw.peer!.waitRequestEntry("btw", 0);
+  expect(btwReq.params).toMatchObject({
+    question: "你在做什么",
+    thread: "telegram:-100334",
+    sender: { identity: "telegram:111", name: "Alice" },
+  });
+  gw.peer!.respond(btwReq.id, { result: { answer: "正在处理编辑后的提问" } });
+  await waitFor("edited !bb reply", () =>
+    sentMessages.find((m) => String(m.chat_id) === String(group.id) && m.text.includes("正在处理编辑后的提问")),
+  );
+
+  const logged = gw.log.inboundAfter(0, 100).filter((r) => r.payload.channel.id === "telegram:-100334");
+  expect(logged).toEqual([]);
 });
 
 test("!steer of an admin triggers without a mention and keeps entities as markdown; edited, formatted, non-admin and unbound notices", async () => {
@@ -459,4 +501,166 @@ test("Telegram edited_message, caption commands, reactions, tokens, and attachme
   sentMessages.length = 0;
   await feed({ chat: dm, from: ALICE, text: valid.token });
   await waitFor("reused token notice", () => sentMessages.find((m) => m.text.includes("令牌无效、已经使用或已经过期")));
+});
+
+test("attachment-only !steer triggers with empty text and delivers the downloaded attachment", async () => {
+  const group = { id: -100701, type: "supergroup" as const, title: "steer-att" };
+  putBinding(gw.repo, "telegram:-100701", { channelName: "steer-att", trigger: "mention" });
+  gw.repo.putAdmin({ identity: "telegram:111", displayName: "Alice", notifyThread: "telegram:111", addedBy: "test" });
+  fileResponses.set("steer_only_doc", { status: 200, body: PNG });
+
+  await feed({
+    chat: group,
+    from: ALICE,
+    caption: "!steer",
+    document: { file_id: "steer_only_doc", file_unique_id: "u_so", file_name: "only.png", mime_type: "image/png", file_size: PNG.length },
+  });
+
+  const delivered = await gw.peer!.waitMessage((m) => m.steer === true && m.attachments.length === 1);
+  expect(delivered).toMatchObject({
+    text: "",
+    trigger: true,
+    steer: true,
+    sender: { id: "telegram:111", role: "admin" },
+  });
+  expect(delivered.attachments[0]).toMatchObject({ type: "file", name: "only.png", mimeType: "image/png", size: PNG.length });
+  expect(readFileSync(join(gw.root, "ws", delivered.attachments[0].path)).equals(PNG)).toBe(true);
+  expect(sentMessages.some((m) => m.text.includes("用法：!steer <文本>"))).toBe(false);
+});
+
+test("slow non-console attachment download keeps pending: true and head-of-line blocks bridge.pump() until settled", async () => {
+  const group = { id: -100702, type: "supergroup" as const, title: "hol-group" };
+  putBinding(gw.repo, "telegram:-100702", { channelName: "hol-group", trigger: "all" });
+
+  let downloadStarted = false;
+  let heldRes: ServerResponse | null = null;
+  fileResponses.set("slow_hol", (res) => {
+    downloadStarted = true;
+    heldRes = res;
+  });
+
+  try {
+    await feed({
+      chat: group,
+      from: ALICE,
+      caption: "慢附件消息",
+      document: { file_id: "slow_hol", file_unique_id: "u_hol", file_name: "slow.png", mime_type: "image/png", file_size: PNG.length },
+    });
+    await waitFor("slow attachment download in-flight", () => (downloadStarted ? true : undefined));
+
+    // Second fast text message arrives while first is still pending
+    await feed({ chat: group, from: BOB, text: "后续快消息" });
+
+    // Both rows are in message_log (first still pending), yet neither has been pumped to bearbot-im
+    const logged = gw.log.inboundAfter(0, 100);
+    expect(logged).toHaveLength(2);
+    expect(logged[0]!.payload.pending).toBe(true);
+    expect(logged[1]!.payload.pending).toBeUndefined();
+    await gw.peer!.request("targets", {});
+    expect(gw.peer!.messages()).toEqual([]);
+
+    // Release the held attachment download -> both messages flush in exact seq order
+    heldRes!.writeHead(200, { "content-length": PNG.length });
+    heldRes!.end(PNG);
+
+    await gw.peer!.waitMessage((m) => m.text === "后续快消息");
+    const delivered = gw.peer!.messages();
+    expect(delivered.map((m) => m.text)).toEqual(["慢附件消息", "后续快消息"]);
+    expect(delivered[0]!.seq[0]).toBe(logged[0]!.seq);
+    expect(delivered[1]!.seq[0]).toBe(logged[1]!.seq);
+    expect(delivered[0]!.seq[0]).toBeLessThan(delivered[1]!.seq[0]);
+    expect(delivered[0]!.attachments[0]).toMatchObject({ type: "file", name: "slow.png", size: PNG.length });
+    expect(readFileSync(join(gw.root, "ws", delivered[0]!.attachments[0].path)).equals(PNG)).toBe(true);
+  } finally {
+    if (heldRes !== null && !(heldRes as ServerResponse).writableEnded) (heldRes as ServerResponse).destroy();
+  }
+});
+
+test("maintenance notice is suppressed on unbound channels and non-triggering messages, sent once on bound triggering channels", async () => {
+  const unbound = { id: -100703, type: "supergroup" as const, title: "unbound-maint" };
+  const bound = { id: -100704, type: "supergroup" as const, title: "bound-maint" };
+  putBinding(gw.repo, "telegram:-100704", { channelName: "bound-maint", trigger: "mention" });
+
+  gw.agentState.update("repairing", "正在修复");
+
+  // Unbound channel: dropped silently without maintenance notice
+  await feed({ chat: unbound, from: BOB, text: "@bearbot 你好" });
+  // Bound channel, non-triggering message: recorded without maintenance notice
+  await feed({ chat: bound, from: BOB, text: "普通闲聊" });
+  await sleep(50);
+  expect(sentMessages).toEqual([]);
+
+  // Bound channel, triggering message: sends maintenance notice once
+  await feed({ chat: bound, from: BOB, text: "@bearbot 帮我看下" });
+  await waitFor("bound maintenance notice", () =>
+    sentMessages.find((m) => String(m.chat_id) === String(bound.id) && m.text === gw.cfg.maintenanceNotice),
+  );
+
+  // Second triggering message on the same bound channel does not send a duplicate notice
+  await feed({ chat: bound, from: BOB, text: "@bearbot 再问一次" });
+  await sleep(50);
+  expect(sentMessages.filter((m) => m.text === gw.cfg.maintenanceNotice)).toHaveLength(1);
+  expect(sentMessages.some((m) => String(m.chat_id) === String(unbound.id))).toBe(false);
+});
+
+test("Ingest.action drops actions in repairing/maintenance states and when bridge is disconnected without queueing or replaying", async () => {
+  const group = { id: -100705, type: "supergroup" as const, title: "action-states" };
+  putBinding(gw.repo, "telegram:-100705", { channelName: "action-states" });
+
+  const fireCallback = async (targetGw: InProcessGateway, actionId: string, msgId: number) => {
+    const tasks = (targetGw.platforms.telegram as unknown as UpdateFeed).processUpdate(
+      {
+        update_id: updateId++,
+        callback_query: {
+          id: `cb-state-${updateId}`,
+          from: BOB,
+          chat_instance: "inst",
+          data: encodeCallbackData(actionId, "v"),
+          message: { message_id: msgId, date: Math.floor(Date.now() / 1000), chat: group, text: "card" },
+        },
+      },
+      { deduplicate: false },
+    );
+    await Promise.all(tasks ?? []);
+  };
+
+  // Non-running states: repairing & maintenance
+  gw.agentState.update("repairing", "fixing");
+  await fireCallback(gw, "act_repairing", 10);
+  gw.agentState.update("maintenance", "halted");
+  await fireCallback(gw, "act_maintenance", 11);
+  gw.agentState.update("running", null);
+  await gw.peer!.request("targets", {});
+  expect(gw.peer!.notifications.filter((n) => n.method === "action")).toEqual([]);
+  expect(gw.log.inboundAfter(0, 100)).toEqual([]);
+
+  // Disconnected bridge while running
+  const sub = await createInProcessGateway({
+    prefix: "/tmp/bbtg-act",
+    name: "tg-action-disconnected",
+    config: { platforms: { telegram: { botToken: "123456:offline-test-token" } } },
+    listenBridge: true,
+  });
+  let reconnected: RpcPeer | null = null;
+  try {
+    putBinding(sub.repo, "telegram:-100705", { channelName: "action-states" });
+    await sub.peer!.close();
+    await waitFor("bridge peer closed", () => (sub.peer!.closed ? true : undefined));
+
+    await fireCallback(sub, "act_disconnected", 12);
+    expect(sub.log.inboundAfter(0, 100)).toEqual([]);
+
+    reconnected = await RpcPeer.connect(sub.cfg.gatewaySocket);
+    await reconnected.request("hello", {});
+    await reconnected.request("targets", {});
+    expect(reconnected.notifications.filter((n) => n.method === "action")).toEqual([]);
+
+    // Once reconnected and running, subsequent actions are delivered normally
+    await fireCallback(sub, "act_after_reconnect", 13);
+    const delivered = await reconnected.waitNotification("action", (a) => a.actionId === "act_after_reconnect");
+    expect(delivered).toMatchObject({ platform: "telegram", thread: "telegram:-100705", actionId: "act_after_reconnect", value: "v" });
+  } finally {
+    await reconnected?.close();
+    await sub.close();
+  }
 });

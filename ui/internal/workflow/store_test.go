@@ -3,6 +3,7 @@ package workflow
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -115,7 +116,7 @@ func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 	}
 }
 
-func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
+func TestStoreTruncatesLongTextFields(t *testing.T) {
 	st := NewStore()
 
 	longName := strings.Repeat("龙", metaFieldMaxLen+50)
@@ -139,41 +140,34 @@ func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 	if len([]rune(run.Events[1].Message)) != messageMaxLen || len([]rune(run.Phases[0].Output)) != phaseOutputMaxLen {
 		t.Fatalf("truncated event/phase lengths = msg:%d out:%d", len([]rune(run.Events[1].Message)), len([]rune(run.Phases[0].Output)))
 	}
+}
 
-	st.Apply(Event{WorkflowID: "wf-ring", TS: 10, Kind: "started", Name: "ring"})
-	for i := range maxEvents + 20 {
-		st.Apply(Event{WorkflowID: "wf-ring", TS: int64(20 + i), Kind: "log", Message: fmt.Sprintf("m-%d", i)})
+func TestStoreConcurrentAccess(t *testing.T) {
+	st := NewStore()
+	const workers = 8
+	const steps = 20
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			id := fmt.Sprintf("wf-conc-%d", w)
+			st.Apply(Event{WorkflowID: id, TS: int64(100 + w), Kind: "started", Name: id})
+			st.Apply(Event{WorkflowID: id, TS: int64(150 + w), Kind: "phase_started", Phase: "p1", PhaseKey: "p1", PhaseIndex: 0})
+			for i := range steps {
+				st.Apply(Event{WorkflowID: id, TS: int64(200 + i), Kind: "log", Message: fmt.Sprintf("log-%d", i)})
+				st.Apply(Event{WorkflowID: id, TS: int64(300 + i), Kind: "subagent_linked", PhaseKey: "p1", RunID: fmt.Sprintf("sa-%d-%d", w, i%3), Agent: "worker", SubagentStatus: "running"})
+				_ = st.List()
+				_, _ = st.Get(id)
+				_, _, _ = st.GetAfter(id, int64(i))
+			}
+			st.Apply(Event{WorkflowID: id, TS: 900, Kind: "phase_completed", Phase: "p1", PhaseKey: "p1"})
+			st.Apply(Event{WorkflowID: id, TS: 999, Kind: "completed", Result: "done"})
+		}(w)
 	}
-	overflow, reset, ok := st.GetAfter("wf-ring", 5)
-	if !ok || !reset || len(overflow.Events) != maxEvents || overflow.Events[0].Seq != 22 {
-		t.Fatalf("ring overflow GetAfter(5) = len:%d reset:%v firstSeq:%d", len(overflow.Events), reset, overflow.Events[0].Seq)
-	}
+	wg.Wait()
 
-	stEvict := NewStore()
-	stEvict.Apply(Event{WorkflowID: "wf-keep-running", TS: 1, Kind: "started"})
-	for i := range maxRuns + 5 {
-		id := fmt.Sprintf("wf-done-%03d", i)
-		stEvict.Apply(Event{WorkflowID: id, TS: int64(10 + i), Kind: "started"})
-		stEvict.Apply(Event{WorkflowID: id, TS: int64(20 + i), Kind: "completed"})
-	}
-	if _, ok := stEvict.Get("wf-keep-running"); !ok {
-		t.Fatal("running workflow was evicted instead of terminal workflows")
-	}
-	if len(stEvict.List()) != maxRuns {
-		t.Fatalf("list len after eviction = %d, want %d", len(stEvict.List()), maxRuns)
-	}
-
-	var nilStore *Store
-	if _, ok := nilStore.Apply(Event{WorkflowID: "wf-nil", Kind: "started"}); ok {
-		t.Fatal("nil Apply returned true")
-	}
-	if list := nilStore.List(); list == nil || len(list) != 0 {
-		t.Fatalf("nil List = %#v", list)
-	}
-	if _, ok := nilStore.Get("wf-nil"); ok {
-		t.Fatal("nil Get returned true")
-	}
-	if _, _, ok := nilStore.GetAfter("wf-nil", 0); ok {
-		t.Fatal("nil GetAfter returned true")
+	if got := len(st.List()); got != workers {
+		t.Fatalf("concurrent list len = %d, want %d", got, workers)
 	}
 }

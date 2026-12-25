@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -22,7 +23,11 @@ import (
 )
 
 func TestLocalHostsSuffixPathPrefixesAndPlacements(t *testing.T) {
-	secret, dummy := "scope-secret", mustDummy(t)
+	secret, dummy := "a/b?c=d&e=%20", mustDummy(t)
+	pathEsc, queryEsc := url.PathEscape(secret), url.QueryEscape(secret)
+	if pathEsc == queryEsc {
+		t.Fatalf("test secret must produce distinct path/query encodings: %q", pathEsc)
+	}
 	type seenReq struct{ uri, header, body string }
 	var mu sync.Mutex
 	var seen []seenReq
@@ -39,13 +44,13 @@ func TestLocalHostsSuffixPathPrefixesAndPlacements(t *testing.T) {
 	})
 
 	cases := []struct {
-		host, path string
-		allow      bool
+		host, path, wantURI string
+		allow               bool
 	}{
-		{"api.example.test", "/api/" + dummy + "?q=" + dummy + "&x=1", true},
-		{"example.test", "/api/item?q=" + dummy, true},
-		{"api.example.test", "/other/" + dummy + "?q=" + dummy, false},
-		{"badexample.test", "/api/" + dummy + "?q=" + dummy, false},
+		{"api.example.test", "/api/" + dummy + "?q=" + dummy + "&x=1", "/api/" + pathEsc + "?q=" + queryEsc + "&x=1", true},
+		{"example.test", "/api/item?q=" + dummy, "/api/item?q=" + queryEsc, true},
+		{"api.example.test", "/other/" + dummy + "?q=" + dummy, "/other/" + dummy + "?q=" + dummy, false},
+		{"badexample.test", "/api/" + dummy + "?q=" + dummy, "/api/" + dummy + "?q=" + dummy, false},
 	}
 	for _, tc := range cases {
 		body := "body=" + dummy
@@ -59,10 +64,10 @@ func TestLocalHostsSuffixPathPrefixesAndPlacements(t *testing.T) {
 		last := seen[len(seen)-1]
 		mu.Unlock()
 		if tc.allow {
-			if !strings.Contains(last.uri, url.PathEscape(secret)) || last.header != secret || last.body != "body="+secret {
-				t.Fatalf("允许的请求未替换：%+v", last)
+			if last.uri != tc.wantURI || last.header != secret || last.body != "body="+secret {
+				t.Fatalf("允许的请求未按预期替换：got=%+v wantURI=%q", last, tc.wantURI)
 			}
-		} else if last.header != dummy || last.body != "body="+dummy || strings.Contains(last.uri, secret) || !strings.Contains(last.uri, dummy) {
+		} else if last.uri != tc.wantURI || last.header != dummy || last.body != "body="+dummy || strings.Contains(last.uri, secret) || !strings.Contains(last.uri, dummy) {
 			t.Fatalf("拒绝的请求发生替换：%+v", last)
 		}
 	}
@@ -202,13 +207,21 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 	checkHuge := func(conn net.Conn, req string) {
 		t.Helper()
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		go func() { _, _ = io.WriteString(conn, req) }()
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			_, _ = io.WriteString(conn, req)
+		}()
 		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "GET"})
 		if err != nil {
+			_ = conn.Close()
+			<-writeDone
 			t.Fatalf("超大请求未返回错误响应：%v", err)
 		}
 		body, rerr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		_ = conn.Close()
+		<-writeDone
 		if rerr != nil {
 			t.Fatalf("读取超大请求错误响应正文失败：%v", rerr)
 		}
@@ -219,13 +232,14 @@ func TestLocalInvalidRequestsRejected(t *testing.T) {
 	checkHuge(dialProxyPlain(t, env.proxyAddr), "GET / HTTP/1.1\r\nHost: plain.example.test\r\nX-Huge: "+huge+"\r\nConnection: close\r\n\r\n")
 
 	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
+	serveDone := make(chan struct{})
 	go func() {
+		defer close(serveDone)
 		_ = env.srv.serveH1(context.Background(), c2, c2, Addr{}, connParams{scheme: vault.SchemeHTTP})
 		_ = c2.Close()
 	}()
 	checkHuge(c1, "GET /"+huge+" HTTP/1.1\r\nHost: plain.example.test\r\nConnection: close\r\n\r\n")
+	<-serveDone
 	if upstreamHits.Load() != 1 {
 		t.Fatalf("超大请求不应发往上游，命中数 = %d", upstreamHits.Load())
 	}
@@ -500,6 +514,82 @@ func TestLocalUpstreamTLSVerificationFailure(t *testing.T) {
 				"GET / HTTP/1.1\r\nHost: verify.example.test\r\nX-Token: "+dummy+"\r\nConnection: close\r\n\r\n")
 			if resp.StatusCode != 502 || len(body) != 0 || bytes.Contains(body, []byte(secret)) || !resp.Close || hits.Load() != 0 {
 				t.Fatalf("%s 应返回空正文 502：status=%d body=%q close=%v hits=%d", tc.name, resp.StatusCode, body, resp.Close, hits.Load())
+			}
+		})
+	}
+}
+
+func TestLocalHeaderWildcardCombinedWithBasicAuth(t *testing.T) {
+	secBoth, dumBoth := "both-header-basic-secret", mustDummy(t)
+	secHdrOnly, dumHdrOnly := "header-only-secret", mustDummy(t)
+	var mu sync.Mutex
+	var gotAuth, gotCustom, gotHdrOnlyAuth string
+	env := newHTTPProxyEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotCustom = r.Header.Get("X-Custom")
+		gotHdrOnlyAuth = r.Header.Get("X-HdrOnly")
+		mu.Unlock()
+		_, _ = io.WriteString(w, "echo:"+r.Header.Get("Authorization")+"|"+r.Header.Get("X-Custom")+"|"+r.Header.Get("X-HdrOnly"))
+	}),
+		vault.Credential{
+			Name: "both", Secret: secBoth, Dummy: dumBoth,
+			Hosts: []string{"combo.example.test"}, Placements: []string{"header:*", "authorization:basic"},
+			ApplyToHTTP: true, CleanResponse: true,
+		},
+		vault.Credential{
+			Name: "hdronly", Secret: secHdrOnly, Dummy: dumHdrOnly,
+			Hosts: []string{"combo.example.test"}, Placements: []string{"header:*"},
+			ApplyToHTTP: true, CleanResponse: true,
+		},
+	)
+
+	// 1. Credential with both header:* and authorization:basic replaces in X-Custom and inside Basic base64,
+	// while header:*-only credential is replaced in raw header but NOT inside Basic base64.
+	basicIn := base64.StdEncoding.EncodeToString([]byte(dumHdrOnly + ":" + dumBoth))
+	wantBasicSent := base64.StdEncoding.EncodeToString([]byte(dumHdrOnly + ":" + secBoth))
+	resp, body := sendPlainReq(t, env.proxyAddr, "GET", fmt.Sprintf(
+		"GET / HTTP/1.1\r\nHost: combo.example.test\r\nAuthorization: Basic %s\r\nX-Custom: %s\r\nX-HdrOnly: %s\r\nConnection: close\r\n\r\n",
+		basicIn, dumBoth, dumHdrOnly))
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d body = %q", resp.StatusCode, body)
+	}
+	mu.Lock()
+	auth, custom, hdrOnly := gotAuth, gotCustom, gotHdrOnlyAuth
+	mu.Unlock()
+	if auth != "Basic "+wantBasicSent || custom != secBoth || hdrOnly != secHdrOnly {
+		t.Fatalf("upstream headers mismatch: auth=%q (want %q) custom=%q hdrOnly=%q", auth, "Basic "+wantBasicSent, custom, hdrOnly)
+	}
+	if bytes.Contains(body, []byte(secBoth)) || bytes.Contains(body, []byte(secHdrOnly)) || bytes.Contains(body, []byte(wantBasicSent)) {
+		t.Fatalf("response leaked secret or sent Basic payload: %q", body)
+	}
+	if string(body) != "echo:Basic "+dumBoth+"|"+dumBoth+"|"+dumHdrOnly {
+		t.Fatalf("cleaned response body = %q", body)
+	}
+}
+
+func TestWriteSortedHeadersRejectsResponseCRLF(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"crlf injection", "ok\r\nX-Injected: evil"},
+		{"lf injection", "ok\nX-Injected: evil"},
+		{"cr injection", "ok\rX-Injected: evil"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			bw := bufio.NewWriter(&buf)
+			err := writeH1ResponseHead(bw, http.StatusOK, http.Header{
+				"X-Safe": {"good"},
+				"X-Test": {tc.value},
+			})
+			if err == nil || !strings.Contains(err.Error(), "非法换行") {
+				t.Fatalf("writeH1ResponseHead(%q) = %v, want CRLF error", tc.value, err)
+			}
+			_ = bw.Flush()
+			if strings.Contains(buf.String(), "X-Injected") {
+				t.Fatalf("injected header written despite CRLF rejection: %q", buf.String())
 			}
 		})
 	}

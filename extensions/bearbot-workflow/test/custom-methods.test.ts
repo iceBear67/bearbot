@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentToolResult, BuildSystemPromptOptions, ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type AgentToolResult, type BuildSystemPromptOptions, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT,
@@ -14,6 +14,7 @@ import {
   type WorkflowSubmitRequest,
 } from "../../../sdk/index.ts";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import { subagentSessionDir } from "../../bearbot-subagent/src/resume.ts";
 import {
   captureTools,
   createBearbotHarness,
@@ -39,7 +40,7 @@ interface CustomMethodsHarness {
   submit(request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
   register(def: WorkflowSandboxMethodDefinition): Unsubscribe;
   triggerTurnStart(origin: string, role?: "admin" | "member"): void;
-  emitBeforeAgentStart(sessionIdOverride?: string): Promise<Record<string, string>>;
+  emitBeforeAgentStart(): Promise<Record<string, string>>;
   emitShutdown(): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -47,6 +48,7 @@ interface CustomMethodsHarness {
 async function createHarness(options: {
   trial?: boolean;
   withWorkflowExtension?: boolean;
+  sessionId?: string;
 } = {}): Promise<CustomMethodsHarness> {
   const root = scope.tempDir("bb-wf-custom-");
   const workspace = join(root, "workspace");
@@ -80,9 +82,14 @@ async function createHarness(options: {
   let callerPi!: ExtensionAPI;
   const harness = createBearbotHarness({ workspace, trial: options.trial });
 
+  const sessionManager = options.sessionId
+    ? SessionManager.create(workspace, subagentSessionDir(agentDir, workspace), { id: options.sessionId })
+    : undefined;
+
   const { session, errors } = await startExtensionSession({
     cwd: workspace,
     agentDir,
+    ...(sessionManager ? { sessionManager } : {}),
     extensionFactories: [
       { name: "bearbot-harness", factory: harness.factory },
       { name: "bearbot-subagent", factory: captureTools(registeredTools, bearbotSubagent) },
@@ -111,22 +118,12 @@ async function createHarness(options: {
     submit: (request) => submitWorkflow(callerPi, request),
     register: (def) => registerWorkflowMethod(callerPi, def),
     triggerTurnStart: (origin, role = "admin") => harness.triggerTurnStart({ origin, role, senders: [], messages: [] }),
-    emitBeforeAgentStart: async (sessionIdOverride?: string) => {
-      const origGetSessionId = session.sessionManager.getSessionId.bind(session.sessionManager);
-      if (sessionIdOverride !== undefined) {
-        session.sessionManager.getSessionId = () => sessionIdOverride;
-      }
-      try {
-        const result = await session.extensionRunner.emitBeforeAgentStart(
-          { messageType: "user", prompt: "test" },
-          { sections: {}, contextFiles: [] } as unknown as BuildSystemPromptOptions,
-        );
-        return result.systemPromptOptions.sections;
-      } finally {
-        if (sessionIdOverride !== undefined) {
-          session.sessionManager.getSessionId = origGetSessionId;
-        }
-      }
+    emitBeforeAgentStart: async () => {
+      const result = await session.extensionRunner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "test" },
+        { sections: {}, contextFiles: [] } as unknown as BuildSystemPromptOptions,
+      );
+      return result.systemPromptOptions.sections;
     },
     emitShutdown,
     shutdown: async () => {
@@ -195,6 +192,15 @@ describe("bearbot-workflow custom sandbox methods", () => {
       });
 
       h.register({
+        extension: "kv-ext",
+        namespace: "kv",
+        name: "asyncNoop",
+        async execute() {
+          return undefined;
+        },
+      });
+
+      h.register({
         extension: "phase-ext",
         name: "tagPhase",
         scope: "phase",
@@ -220,6 +226,7 @@ describe("bearbot-workflow custom sandbox methods", () => {
           const topSum = wf.add(2, 3);
           const topEcho = await wf.kv.echo({ k: "v" });
           const noopVal = wf.kv.noop();
+          const asyncNoopVal = await wf.kv.asyncNoop();
           const hasPhaseOnlyOnWf = typeof wf.tagPhase;
           const topWhere = wf.dual.where();
 
@@ -245,6 +252,7 @@ describe("bearbot-workflow custom sandbox methods", () => {
             topSum,
             topEcho,
             noopIsUndefined: noopVal === undefined,
+            asyncNoopIsUndefined: asyncNoopVal === undefined,
             hasPhaseOnlyOnWf,
             topWhere,
             phaseResult,
@@ -259,6 +267,7 @@ describe("bearbot-workflow custom sandbox methods", () => {
         topSum: 5,
         topEcho: { echoed: { k: "v" }, wf: "custom-methods-run", phase: null },
         noopIsUndefined: true,
+        asyncNoopIsUndefined: true,
         hasPhaseOnlyOnWf: "undefined",
         topWhere: "root",
         phaseResult: {
@@ -370,15 +379,40 @@ describe("bearbot-workflow custom sandbox methods", () => {
       expect(res.circSyncErr).toContain("必须可 JSON 序列化");
       expect(res.circAsyncErr).toContain("必须可 JSON 序列化");
 
+      let afterStopExecuted = false;
+      h.register({
+        extension: "err-ext",
+        name: "afterStop",
+        execute() {
+          afterStopExecuted = true;
+          return "should-not-run";
+        },
+      });
+
       const cancelHandle = await h.submit({
         name: "cancel-signal",
-        script: `return await wf.waitForCancel();`,
+        script: `
+          try {
+            return await wf.waitForCancel();
+          } catch (_e) {
+            try {
+              wf.afterStop();
+            } catch (err) {
+              wf.log("POST_STOP:" + (err.message || String(err)));
+            }
+            throw _e;
+          }
+        `,
       });
       await waitFor(() => startedWait, "waitForCancel 已启动");
       cancelHandle.cancel("手动取消测试");
       const cancelDone = await cancelHandle.done;
       expect(cancelDone.status).toBe("cancelled");
       expect(signalAborted).toBe(true);
+      expect(afterStopExecuted).toBe(false);
+      const rec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), cancelHandle.workflowId);
+      expect(rec?.status).toBe("cancelled");
+      expect(rec?.logs.some((l) => l.message.includes("POST_STOP:手动取消测试"))).toBe(true);
     } finally {
       await h.shutdown();
     }
@@ -390,6 +424,18 @@ describe("bearbot-workflow custom sandbox methods", () => {
       expect(() =>
         h.register({ extension: "", name: "ok", execute: () => 1 }),
       ).toThrow(/extension/);
+      expect(() =>
+        h.register({ extension: "e".repeat(65), name: "ok", execute: () => 1 }),
+      ).toThrow(/extension 名称长度不能超过 64/);
+      expect(() =>
+        h.register({ extension: "ext", name: "a".repeat(65), execute: () => 1 }),
+      ).toThrow(/合法的 JavaScript 标识符/);
+      expect(() =>
+        h.register({ extension: "ext", name: "ok", description: "d".repeat(501), execute: () => 1 }),
+      ).toThrow(/description 长度不能超过 500/);
+      expect(() =>
+        h.register({ extension: "ext", name: "ok", signature: "s".repeat(201), execute: () => 1 }),
+      ).toThrow(/signature 长度不能超过 200/);
       expect(() =>
         h.register({ extension: "ext", name: "bad-name", execute: () => 1 }),
       ).toThrow(/合法的 JavaScript 标识符/);
@@ -500,10 +546,6 @@ describe("bearbot-workflow custom sandbox methods", () => {
       expect(mainSections.workflow_custom_methods).toContain("检查发布目标状态");
       expect(mainSections.workflow_custom_methods).toContain("deploy-ext");
 
-      // 子代理会话不注入工作流自定义方法提示段落。
-      const subagentSections = await h.emitBeforeAgentStart("subagent-run-123");
-      expect(subagentSections.workflow_custom_methods).toBeUndefined();
-
       // workflow_run 继承 admin 角色，首次失败后用 workflow_resume 复用第一阶段检查点并在第二阶段再次调用自定义方法成功。
       h.triggerTurnStart("telegram:admin-1", "admin");
       const runRes = await h.callTool("workflow_run", {
@@ -542,6 +584,22 @@ describe("bearbot-workflow custom sandbox methods", () => {
       expect((await h.emitBeforeAgentStart()).workflow_custom_methods).toBeUndefined();
     } finally {
       await h.shutdown();
+    }
+  });
+
+  test("skips injecting system prompt section for real subagent sessions", async () => {
+    const subagentHarness = await createHarness({ sessionId: "subagent-sa-real123" });
+    try {
+      subagentHarness.register({
+        extension: "deploy-ext",
+        namespace: "deploy",
+        name: "check",
+        execute: () => "ok",
+      });
+      const subagentSections = await subagentHarness.emitBeforeAgentStart();
+      expect(subagentSections.workflow_custom_methods).toBeUndefined();
+    } finally {
+      await subagentHarness.shutdown();
     }
   });
 });

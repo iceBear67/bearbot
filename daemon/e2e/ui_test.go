@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -666,13 +667,118 @@ func TestWebUITokenOnlyMode(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
 
-	// Passkey endpoints must return 403
-	code, _, _ := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/login/begin", []byte("{}"))
+	// Security headers on public auth config endpoint.
+	code, _, hdr := uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/config", nil)
+	if code != http.StatusOK {
+		t.Fatalf("auth/config = %d, want 200", code)
+	}
+	assertSecurityHeaders(t, hdr)
+
+	// CSRF rejection: missing X-Bearbot-UI header and wrong Origin must both return 403.
+	reqNoHdr, _ := http.NewRequest(http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", bytes.NewReader([]byte("{}")))
+	reqNoHdr.Header.Set("Origin", baseURL)
+	reqNoHdr.Header.Set("Content-Type", "application/json")
+	respNoHdr, err := client.Do(reqNoHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoHdr.Body.Close()
+	if respNoHdr.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST without X-Bearbot-UI = %d, want 403", respNoHdr.StatusCode)
+	}
+	assertSecurityHeaders(t, respNoHdr.Header)
+
+	code, _, _ = uiDo(t, client, "http://evil.example", http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", []byte("{}"))
+	if code != http.StatusForbidden {
+		t.Fatalf("POST with evil Origin = %d, want 403", code)
+	}
+
+	// Passkey endpoints must return 403.
+	code, _, _ = uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/passkey/login/begin", []byte("{}"))
 	if code != http.StatusForbidden {
 		t.Fatalf("passkey login in token mode = %d, want 403", code)
 	}
 
-	// Create token challenge -> CLI approve -> wait gets session
+	// Create token challenge -> CLI approve -> wait gets session cookie with strict attributes.
+	code, body, chHdr := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", []byte("{}"))
+	if code != http.StatusOK {
+		t.Fatalf("token challenge = %d %s", code, body)
+	}
+	var challengeCookie *http.Cookie
+	for _, c := range (&http.Response{Header: chHdr}).Cookies() {
+		if c.Name == "bbui_challenge" {
+			challengeCookie = c
+		}
+	}
+	if challengeCookie == nil || challengeCookie.Value == "" {
+		t.Fatalf("missing bbui_challenge Set-Cookie header: %v", chHdr.Values("Set-Cookie"))
+	}
+	var ch struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &ch); err != nil || ch.ID == "" || !strings.HasPrefix(ch.Token, "bbui-") {
+		t.Fatalf("unexpected token challenge: %s (%v)", body, err)
+	}
+
+	_, _, exitCode := b.cli("ui", "approve", ch.Token)
+	if exitCode != 0 {
+		t.Fatalf("ui approve failed: %d", exitCode)
+	}
+
+	code, body, hdr = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"authenticated":true`) {
+		t.Fatalf("token wait = %d %s", code, body)
+	}
+	assertSecurityHeaders(t, hdr)
+	assertSessionCookieAttributes(t, hdr)
+
+	// Token replay rejection:
+	// 1) Re-approving the same token via CLI fails.
+	if _, _, replayExit := b.cli("ui", "approve", ch.Token); replayExit == 0 {
+		t.Fatal("re-approving consumed token unexpectedly succeeded")
+	}
+	// 2) Re-polling with the same client fails with 403 because consumption cleared bbui_challenge.
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("replay wait after cookie clear = %d %s, want 403", code, body)
+	}
+	// 3) Replaying the captured bbui_challenge cookie on a fresh client returns consumed without issuing a session.
+	replayReq, err := http.NewRequest(http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayReq.AddCookie(challengeCookie)
+	freshClient := &http.Client{Timeout: 30 * time.Second}
+	replayResp, err := freshClient.Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayBody, _ := io.ReadAll(replayResp.Body)
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusOK || strings.Contains(string(replayBody), `"authenticated":true`) || !strings.Contains(string(replayBody), `"consumed"`) {
+		t.Fatalf("replayed challenge cookie wait = %d %s, want 200 consumed without authenticated:true", replayResp.StatusCode, replayBody)
+	}
+	for _, c := range replayResp.Cookies() {
+		if c.Name == "bbui_session" && c.Value != "" {
+			t.Fatalf("replay wait unexpectedly issued bbui_session cookie: %+v", c)
+		}
+	}
+	// 4) Unbound client without challenge cookie is rejected with 403.
+	code, body, _ = uiDo(t, freshClient, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("unbound client replay wait = %d %s, want 403", code, body)
+	}
+
+	code, _, hdr = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
+	if code != http.StatusOK {
+		t.Fatalf("authenticated overview in token mode = %d", code)
+	}
+	assertSecurityHeaders(t, hdr)
+}
+
+func loginTokenOnly(t *testing.T, b *bed, client *http.Client, baseURL string) {
+	t.Helper()
 	code, body, _ := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", []byte("{}"))
 	if code != http.StatusOK {
 		t.Fatalf("token challenge = %d %s", code, body)
@@ -681,21 +787,15 @@ func TestWebUITokenOnlyMode(t *testing.T) {
 		ID    string `json:"id"`
 		Token string `json:"token"`
 	}
-	_ = json.Unmarshal(body, &ch)
-
-	_, _, exitCode := b.cli("ui", "approve", ch.Token)
-	if exitCode != 0 {
-		t.Fatalf("ui approve failed: %d", exitCode)
+	if err := json.Unmarshal(body, &ch); err != nil || ch.ID == "" || ch.Token == "" {
+		t.Fatalf("decode token challenge: %s (%v)", body, err)
 	}
-
+	if out, errOut, exitCode := b.cli("ui", "approve", ch.Token); exitCode != 0 {
+		t.Fatalf("ui approve failed: exit=%d out=%q err=%q", exitCode, out, errOut)
+	}
 	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), `"authenticated":true`) {
 		t.Fatalf("token wait = %d %s", code, body)
-	}
-
-	code, _, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
-	if code != http.StatusOK {
-		t.Fatalf("authenticated overview in token mode = %d", code)
 	}
 }
 
@@ -709,12 +809,18 @@ func TestWebUILegacyTelemetryMigration(t *testing.T) {
 		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		legacyPath = filepath.Join(e.Paths.DaemonDir, "telemetry.db")
-		db, err := sql.Open("sqlite", legacyPath)
+		// Seed a real SQLite WAL-mode database in a staging dir with uncheckpointed -wal/-shm
+		// containing rows across both usage_events and turn_metrics, then copy all three files
+		// before closing the staging connection so real WAL frames are migrated.
+		stagingDir := t.TempDir()
+		stagingDB := filepath.Join(stagingDir, "telemetry.db")
+		db, err := sql.Open("sqlite", stagingDB)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, err = db.Exec(`
+			PRAGMA journal_mode=WAL;
+			PRAGMA wal_autocheckpoint=0;
 			CREATE TABLE usage_events (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				ts INTEGER NOT NULL,
@@ -730,20 +836,56 @@ func TestWebUILegacyTelemetryMigration(t *testing.T) {
 				cost_usd REAL NOT NULL,
 				thread_id TEXT NOT NULL
 			);
+			CREATE TABLE turn_metrics (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				ts INTEGER NOT NULL,
+				thread_id TEXT NOT NULL,
+				channel_id TEXT NOT NULL,
+				total_ms INTEGER NOT NULL,
+				model_ms INTEGER NOT NULL,
+				tool_ms INTEGER NOT NULL,
+				queue_wait_ms INTEGER NOT NULL,
+				classifier_ms INTEGER NOT NULL,
+				settle_ms INTEGER NOT NULL,
+				send_ms INTEGER NOT NULL,
+				tool_calls INTEGER NOT NULL,
+				status TEXT NOT NULL
+			);
 			INSERT INTO usage_events (ts, date_local, provider, model, thinking_level, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, thread_id)
 			VALUES (?, ?, 'anthropic', 'claude-legacy', 'high', 700, 300, 0, 0, 1000, 0.02, 'console:main');
-		`, nowMs, today)
+			INSERT INTO turn_metrics (ts, thread_id, channel_id, total_ms, model_ms, tool_ms, queue_wait_ms, classifier_ms, settle_ms, send_ms, tool_calls, status)
+			VALUES (?, 'console:main', 'console:main', 1234, 800, 200, 10, 5, 19, 200, 2, 'completed');
+		`, nowMs, today, nowMs)
 		if err != nil {
 			db.Close()
 			t.Fatal(err)
+		}
+
+		legacyPath = filepath.Join(e.Paths.DaemonDir, "telemetry.db")
+		for _, sfx := range []string{"", "-wal", "-shm"} {
+			data, rerr := os.ReadFile(stagingDB + sfx)
+			if rerr != nil {
+				db.Close()
+				t.Fatalf("read staging telemetry%s: %v", sfx, rerr)
+			}
+			if sfx == "-wal" && len(data) == 0 {
+				db.Close()
+				t.Fatal("expected non-empty staging -wal file")
+			}
+			if werr := os.WriteFile(legacyPath+sfx, data, 0o600); werr != nil {
+				db.Close()
+				t.Fatal(werr)
+			}
 		}
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
 	})
 
-	if _, err := os.Lstat(legacyPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy telemetry.db still present at %s: %v", legacyPath, err)
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		if _, err := os.Lstat(legacyPath + sfx); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy telemetry.db%s still present at %s: %v", sfx, legacyPath+sfx, err)
+		}
 	}
 	if _, err := os.Lstat(b.env.Paths.TelemetryDB); err != nil {
 		t.Fatalf("migrated telemetry.db missing at %s: %v", b.env.Paths.TelemetryDB, err)
@@ -751,24 +893,142 @@ func TestWebUILegacyTelemetryMigration(t *testing.T) {
 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
-	code, body, _ := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", []byte("{}"))
-	if code != http.StatusOK {
-		t.Fatalf("token challenge = %d %s", code, body)
+	loginTokenOnly(t, b, client, baseURL)
+
+	type telemetrySummary struct {
+		Total struct {
+			TotalTokens int64 `json:"totalTokens"`
+		} `json:"total"`
+		Latencies struct {
+			SampleCount int `json:"sampleCount"`
+		} `json:"latencies"`
+		RecentTurns []struct {
+			TotalMs int64 `json:"totalMs"`
+		} `json:"recentTurns"`
 	}
-	var ch struct {
-		ID    string `json:"id"`
-		Token string `json:"token"`
+
+	code, body, _ := uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/telemetry/summary", nil)
+	var sum telemetrySummary
+	if code != http.StatusOK || json.Unmarshal(body, &sum) != nil {
+		t.Fatalf("migrated telemetry summary = %d %s", code, body)
 	}
-	_ = json.Unmarshal(body, &ch)
-	if _, _, exitCode := b.cli("ui", "approve", ch.Token); exitCode != 0 {
-		t.Fatalf("ui approve failed: %d", exitCode)
+	if sum.Total.TotalTokens != 1000 || sum.Latencies.SampleCount != 1 || len(sum.RecentTurns) != 1 || sum.RecentTurns[0].TotalMs != 1234 {
+		t.Fatalf("unexpected migrated telemetry summary: %+v (%s)", sum, body)
 	}
-	if code, body, _ := uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil); code != http.StatusOK {
-		t.Fatalf("token wait = %d %s", code, body)
+
+	// Post-migration writes through ingest.sock must succeed and persist alongside migrated rows.
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/telemetry/usage", map[string]any{
+		"provider": "anthropic", "model": "claude-new", "thinkingLevel": "medium",
+		"inputTokens": 200, "outputTokens": 50, "cacheReadTokens": 0, "cacheWriteTokens": 0,
+		"costUsd": 0.005, "threadId": "console:main",
+	}); code != http.StatusOK {
+		t.Fatalf("post-migration ingest usage = %d", code)
+	}
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/telemetry/turn", map[string]any{
+		"threadId": "console:main", "channelId": "console:main",
+		"totalMs": 555, "modelMs": 300, "toolMs": 100, "queueWaitMs": 5, "classifierMs": 5, "settleMs": 10, "sendMs": 15,
+		"toolCalls": 1, "status": "completed",
+	}); code != http.StatusOK {
+		t.Fatalf("post-migration ingest turn = %d", code)
 	}
 
 	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/telemetry/summary", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), `"totalTokens":1000`) {
-		t.Fatalf("migrated telemetry summary = %d %s", code, body)
+	var sumAfter telemetrySummary
+	if code != http.StatusOK || json.Unmarshal(body, &sumAfter) != nil {
+		t.Fatalf("post-migration telemetry summary = %d %s", code, body)
+	}
+	if sumAfter.Total.TotalTokens != 1250 || sumAfter.Latencies.SampleCount != 2 || len(sumAfter.RecentTurns) != 2 {
+		t.Fatalf("unexpected post-migration telemetry summary: %+v (%s)", sumAfter, body)
+	}
+}
+
+func TestWebUICrashRestartAndPeerCredSwitchover(t *testing.T) {
+	t.Parallel()
+	b, baseURL, port := startUIBed(t, "127.0.0.1", false)
+
+	jar1, _ := cookiejar.New(nil)
+	client1 := &http.Client{Jar: jar1, Timeout: 30 * time.Second}
+	loginTokenOnly(t, b, client1, baseURL)
+
+	type overviewUI struct {
+		UI struct {
+			Running  bool `json:"running"`
+			PID      int  `json:"pid"`
+			Starts   int  `json:"starts"`
+			Restarts int  `json:"restarts"`
+		} `json:"ui"`
+	}
+
+	code, body, _ := uiDo(t, client1, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
+	var before overviewUI
+	if code != http.StatusOK || json.Unmarshal(body, &before) != nil {
+		t.Fatalf("initial overview = %d %s", code, body)
+	}
+	if !before.UI.Running || before.UI.PID <= 0 || before.UI.Restarts != 0 {
+		t.Fatalf("unexpected initial UI info: %+v (%s)", before.UI, body)
+	}
+	oldPID := before.UI.PID
+
+	// Crash bearbot-ui with SIGKILL and wait for SupervisedChild to restart it with a new PID.
+	if err := syscall.Kill(oldPID, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL bearbot-ui pid %d: %v", oldPID, err)
+	}
+	b.waitFor("bearbot-ui restarted with new PID", 30*time.Second, func() bool {
+		out, _, exitCode := b.cli("status")
+		if exitCode != 0 || !strings.Contains(out, "Web UI：已启用") {
+			return false
+		}
+		if strings.Contains(out, fmt.Sprintf("PID %d", oldPID)) {
+			return false
+		}
+		return strings.Contains(out, "进程：运行中（PID ")
+	})
+	if err := waitUIReady(baseURL, b.env.Paths.UILog); err != nil {
+		t.Fatalf("bearbot-ui did not recover after SIGKILL: %v", err)
+	}
+
+	// Authenticate against the restarted bearbot-ui (proves ui-ctl.sock SO_PEERCRED accepts the new PID).
+	jar2, _ := cookiejar.New(nil)
+	client2 := &http.Client{Jar: jar2, Timeout: 30 * time.Second}
+	loginTokenOnly(t, b, client2, baseURL)
+
+	code, body, _ = uiDo(t, client2, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
+	var after overviewUI
+	if code != http.StatusOK || json.Unmarshal(body, &after) != nil {
+		t.Fatalf("post-restart overview = %d %s", code, body)
+	}
+	if !after.UI.Running || after.UI.PID <= 0 || after.UI.PID == oldPID || after.UI.Restarts < 1 {
+		t.Fatalf("unexpected post-restart UI info: before=%+v after=%+v", before.UI, after.UI)
+	}
+
+	// Unauthorized peer must still be rejected on ui-ctl.sock after PID switchover.
+	assertPeerCredRejected(t, b.env.Paths.UICtlSock)
+
+	// WebSocket and daemon event stream must recover after crash-restart.
+	wsCfg, err := websocket.NewConfig(fmt.Sprintf("ws://127.0.0.1:%d/ui/api/v1/ws", port), baseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := http.NewRequest(http.MethodGet, baseURL+"/ui", nil)
+	var cookiePairs []string
+	for _, c := range jar2.Cookies(u.URL) {
+		cookiePairs = append(cookiePairs, c.Name+"="+c.Value)
+	}
+	wsCfg.Header.Set("Cookie", strings.Join(cookiePairs, "; "))
+	wsConn, err := websocket.DialConfig(wsCfg)
+	if err != nil {
+		t.Fatalf("post-restart ws dial: %v", err)
+	}
+	defer wsConn.Close()
+	if err := websocket.Message.Send(wsConn, `{"type":"subscribe","topics":["overview"]}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var wsMsg string
+	if err := websocket.Message.Receive(wsConn, &wsMsg); err != nil {
+		t.Fatalf("post-restart ws receive overview event: %v", err)
+	}
+	if !strings.Contains(wsMsg, `"topic":"overview"`) {
+		t.Fatalf("unexpected post-restart ws message: %s", wsMsg)
 	}
 }

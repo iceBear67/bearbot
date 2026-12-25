@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,6 +22,7 @@ import {
   createTestModelRegistry,
   createTestScope,
   createToolCaller,
+  listenServer,
   startExtensionSession,
   startJsonHttpServer,
   waitFor,
@@ -29,7 +31,7 @@ import {
 } from "../../shared/test-helpers.ts";
 import bearbotSubagent from "../index.ts";
 import type { SubagentDefinition } from "../src/definitions.ts";
-import { SubagentReporter } from "../src/report.ts";
+import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
 import { buildResumePrompt, readRunRecord, subagentSessionDir, writeRunRecord, type RunRecord } from "../src/resume.ts";
 import { SubagentRun, type SubagentCompletion } from "../src/runner.ts";
 
@@ -274,6 +276,8 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
   async function setupExtension(options: {
     trial?: boolean;
     maxConcurrent?: number;
+    uiIngestSocket?: string;
+    beforeStart?: (ctx: { workspace: string; agentDir: string; sessionDir: string }) => void;
   } = {}) {
     const root = scope.tempDir("bb-subagent-idx-", true);
     const workspace = join(root, "workspace");
@@ -282,13 +286,17 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
     const holdTrace = join(root, "hold-trace.jsonl");
     mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
     mkdirSync(agentDir, { recursive: true });
+    const sessionDir = subagentSessionDir(agentDir, workspace);
 
     scope.setEnvs({
       PI_CODING_AGENT_DIR: agentDir,
       BEARBOT_WORKSPACE_DIR: workspace,
       BEARBOT_TRIAL: options.trial ? "1" : undefined,
+      BEARBOT_UI_INGEST_SOCKET: options.uiIngestSocket,
       BEARBOT_SUBAGENT_MAX_CONCURRENT: options.maxConcurrent !== undefined ? String(options.maxConcurrent) : undefined,
     });
+
+    options.beforeStart?.({ workspace, agentDir, sessionDir });
 
     writeFileSync(
       join(workspace, ".pi", "agents", "acp-hold.md"),
@@ -370,7 +378,18 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
     });
     expect(errors).toEqual([]);
     const { toolCtx, callTool } = createToolCaller({ tools, cwd: workspace, session, model, modelRegistry: registry });
-    return { root, workspace, agentDir, holdTrace, sessionDir: subagentSessionDir(agentDir, workspace), callTool, toolCtx, runtimeApi: runtimeApi! };
+    return {
+      root,
+      workspace,
+      agentDir,
+      holdTrace,
+      sessionDir,
+      session,
+      prompts: harness.prompts,
+      callTool,
+      toolCtx,
+      runtimeApi: runtimeApi!,
+    };
   }
 
   test("rejects all mutating subagent tools in trial mode and from inside a subagent session", async () => {
@@ -469,7 +488,7 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
 
     // Queue a waiter in scopeB (blocked on maxConcurrent=1), then cancel it via scopeB.stopAll()
     const queuedB = scopeB.spawn({ agent: "acp-fast", task: "B 等待槽位", phase: "p1", ctx: h.toolCtx() });
-    await new Promise((r) => setTimeout(r, 40));
+    await Promise.resolve();
     scopeB.stopAll("取消 B");
     await expect(queuedB).rejects.toThrow("取消 B");
 
@@ -481,5 +500,104 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
     expect(scopeB.owns(resumedByB.runId)).toBe(true);
     scopeB.stopAll("结束恢复");
     await resumedByB.done;
+  }, 30_000);
+
+  test("subagent tool rejects invalid attachedFiles and unmatched extraTools for pi and ACP", async () => {
+    const h = await setupExtension();
+
+    const invalidAttached: unknown[] = [
+      "src/a.ts",
+      [123],
+      [""],
+      ["   "],
+      ["a\nb"],
+      ["a\0b"],
+    ];
+    for (const attachedFiles of invalidAttached) {
+      await expect(
+        h.callTool("subagent", { agent: "acp-fast", task: "检查文件", attachedFiles }),
+      ).rejects.toThrow("attachedFiles 必须是非空字符串数组");
+    }
+
+    await expect(
+      h.callTool("subagent", { agent: "pi-only", task: "工具检查", extraTools: ["not-a-tool"] }),
+    ).rejects.toThrow("没有匹配到父会话工具注册表：not-a-tool");
+
+    await expect(
+      h.callTool("subagent", { agent: "acp-fast", task: "宿主工具检查", extraTools: ["mcp:missing"] }),
+    ).rejects.toThrow("没有匹配到父会话工具注册表：mcp:missing");
+  }, 20_000);
+
+  test("session_start reconciles stale running records to stopped and publishes stopped event, and session_shutdown cleans up active runs and queued waiters", async () => {
+    const sockDir = scope.tempDir("bb-subagent-sock-");
+    const sockPath = join(sockDir, "ingest.sock");
+    const events: SubagentEvent[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/v1/subagents/event") {
+          events.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as SubagentEvent);
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await listenServer(server, sockPath);
+    scope.addCleanup(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        }),
+    );
+
+    const h = await setupExtension({
+      maxConcurrent: 1,
+      uiIngestSocket: sockPath,
+      beforeStart: ({ workspace, sessionDir }) => {
+        writeRunRecord(sessionDir, {
+          runId: "sa-stale-boot",
+          sessionId: subagentSessionId("sa-stale-boot"),
+          sessionFile: join(sessionDir, "stale.jsonl"),
+          agent: "acp-fast",
+          backend: "acp",
+          role: "admin",
+          task: "上次进程残留任务",
+          origin: "telegram:1",
+          cwd: workspace,
+          status: "running",
+          startedAt: 1000,
+          updatedAt: 2000,
+          turns: 1,
+          toolCalls: 0,
+          totalTokens: 0,
+          resumeCount: 0,
+          timeoutMs: 10_000,
+        });
+      },
+    });
+
+    // session_start reconciled the stale record on disk and published a stopped event
+    expect(readRunRecord(h.sessionDir, "sa-stale-boot")?.status).toBe("stopped");
+    await waitFor(
+      () => events.some((e) => e.runId === "sa-stale-boot" && e.kind === "stopped"),
+      "stale reconcile stopped event published",
+    );
+
+    // Start an active run and queue a waiter, then emit session_shutdown
+    const wfScope = h.runtimeApi.createScope("wf-shutdown");
+    const activeHandle = await wfScope.spawn({ agent: "acp-hold", task: "等待关闭", phase: "p1", ctx: h.toolCtx() });
+    await waitFor(() => existsSync(h.holdTrace), "acp-hold started before shutdown");
+    const queuedWaiter = wfScope.spawn({ agent: "acp-fast", task: "排队等待", phase: "p1", ctx: h.toolCtx() });
+    await Promise.resolve();
+
+    await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+
+    await expect(queuedWaiter).rejects.toThrow("会话关闭，取消等待中的子代理");
+    const finished = await activeHandle.done;
+    expect(finished.status).toBe("stopped");
+    expect(readRunRecord(h.sessionDir, activeHandle.runId)?.status).toBe("stopped");
+    expect(h.prompts).toEqual([]);
   }, 30_000);
 });

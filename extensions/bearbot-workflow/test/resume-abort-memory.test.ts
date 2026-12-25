@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import { submitWorkflow, type PromptRequest, type WorkflowSubmitHandle, type WorkflowSubmitRequest } from "../../../sdk/index.ts";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import { readRunRecord, subagentSessionDir } from "../../bearbot-subagent/src/resume.ts";
 import {
   captureTools,
   createBearbotHarness,
@@ -18,7 +19,7 @@ import {
   writeOpenAITextSse,
 } from "../../shared/test-helpers.ts";
 import bearbotWorkflow from "../index.ts";
-import { MAX_MEMORY_STORE_BYTES } from "../src/memory.ts";
+import { MAX_MEMORY_STORE_BYTES, WorkflowMemoryManager, workflowMemoryDir } from "../src/memory.ts";
 import { readWorkflowRecord, workflowStoreDir, type WorkflowRecord } from "../src/store.ts";
 
 const ACP_WORKER = fileURLToPath(new URL("./test-acp-worker.mjs", import.meta.url));
@@ -579,4 +580,136 @@ describe("workflow shared memory (default store, isolation, persistence, and pi 
     expect(abortRec.abortedBy?.agent).toBe("pi-worker");
     expect(abortRec.abortedBy?.reason).toBe("pi 子代理发现阻塞问题");
   }, 30_000);
+
+  test("supports memory.clear(), replace/invalid/oversized workflow_memory_write, parallel p.spawnAll writes, and duplicate workflow_abort", async () => {
+    const h = await createHarness({
+      withPiModel: true,
+      onPiRequest: (body) => {
+        const messages = body.messages ?? [];
+        const hasToolResult = messages.some((m) => m.role === "tool");
+        const firstUser = messages.find((m) => m.role === "user");
+        const promptText = typeof firstUser?.content === "string" ? firstUser.content : JSON.stringify(firstUser?.content ?? "");
+        if (!hasToolResult && promptText.includes("PI_DOUBLE_ABORT")) {
+          return {
+            toolCalls: [
+              { id: "call_abort_1", name: "workflow_abort", args: { reason: "首次中止" } },
+              { id: "call_abort_2", name: "workflow_abort", args: { reason: "重复中止" } },
+            ],
+          };
+        }
+        return { text: "ok" };
+      },
+    });
+    h.triggerTurnStart("telegram:-100905", "admin");
+
+    // 1. memory.clear(), mode: "replace", invalid mode, oversize error, and parallel p.spawnAll writes
+    const hugePayload = "m".repeat(MAX_MEMORY_STORE_BYTES + 16);
+    const memDone = await (await h.submit({
+      name: "memory-ops-and-parallel",
+      input: { hugePayload },
+      script: `
+        wf.memory.write("初始内容");
+        const beforeClear = wf.memory.read();
+        wf.memory.clear();
+        const afterClear = wf.memory.read();
+
+        return await wf.phase("mem-edge", async (p) => {
+          p.memory.write("阶段旧内容");
+          p.memory.clear();
+          const afterPhaseClear = p.memory.read();
+
+          const replaced = await p.spawn({
+            agent: "worker",
+            task: '[CALL_TOOL:workflow_memory_write:{"content":"整篇替换后的内容","mode":"replace"}]',
+          });
+          const afterReplace = p.memory.read();
+
+          const badMode = await p.spawn({
+            agent: "worker",
+            task: '[CALL_TOOL:workflow_memory_write:{"content":"x","mode":"overwrite"}]',
+          });
+
+          const oversized = await p.spawn({
+            agent: "worker",
+            task: '[CALL_TOOL:workflow_memory_write:' + JSON.stringify({ content: wf.input.hugePayload, mode: "replace" }) + ']',
+          });
+
+          // Parallel concurrent writes via p.spawnAll into a fresh store
+          const parallelStore = wf.memory.store("parallel");
+          await p.spawnAll([
+            { agent: "worker", memoryStore: "parallel", task: '[CALL_TOOL:workflow_memory_write:{"content":"PARALLEL_ITEM_1"}]' },
+            { agent: "worker", memoryStore: "parallel", task: '[CALL_TOOL:workflow_memory_write:{"content":"PARALLEL_ITEM_2"}]' },
+            { agent: "worker", memoryStore: "parallel", task: '[CALL_TOOL:workflow_memory_write:{"content":"PARALLEL_ITEM_3"}]' },
+          ], { concurrency: 3 });
+
+          return {
+            beforeClear,
+            afterClear,
+            afterPhaseClear,
+            replaced: wf.parseJson(replaced.summary),
+            afterReplace,
+            badMode: wf.parseJson(badMode.summary),
+            oversized: wf.parseJson(oversized.summary),
+            parallelText: parallelStore.read(),
+          };
+        });
+      `,
+    })).done;
+
+    expect(memDone.status).toBe("completed");
+    const res = memDone.result as {
+      beforeClear: string;
+      afterClear: string;
+      afterPhaseClear: string;
+      replaced: { result: string; isError: boolean };
+      afterReplace: string;
+      badMode: { result: string; isError: boolean };
+      oversized: { result: string; isError: boolean };
+      parallelText: string;
+    };
+    expect(res.beforeClear).toBe("初始内容");
+    expect(res.afterClear).toBe("");
+    expect(res.afterPhaseClear).toBe("");
+    expect(res.replaced.isError).toBe(false);
+    expect(res.afterReplace).toBe("整篇替换后的内容");
+    expect(res.badMode.isError).toBe(true);
+    expect(res.badMode.result).toContain("mode 必须是 append 或 replace");
+    expect(res.oversized.isError).toBe(true);
+    expect(res.oversized.result).toContain("超过上限");
+    expect(res.parallelText).toContain("PARALLEL_ITEM_1");
+    expect(res.parallelText).toContain("PARALLEL_ITEM_2");
+    expect(res.parallelText).toContain("PARALLEL_ITEM_3");
+
+    // 2. Duplicate workflow_abort in a single turn hits alreadyStopping: true
+    const dupStart = await h.callTool("workflow_run", {
+      name: "duplicate-abort",
+      script: `
+        return await wf.phase("dup-abort-phase", async (p) => {
+          return await p.spawn({ agent: "pi-worker", task: "PI_DOUBLE_ABORT" });
+        });
+      `,
+    });
+    const dupWfId = (dupStart.details as { workflowId: string }).workflowId;
+    const dupNotify = await waitFor(() => h.prompts[0], "重复中止工作流通知");
+    expect(dupNotify.text).toContain("首次中止");
+    const dupAbort = readWorkflowRecord(h.storeDir, dupWfId) as WorkflowRecord;
+    expect(dupAbort.status).toBe("failed");
+    expect(dupAbort.abortedBy?.reason).toBe("首次中止");
+    const saRec = readRunRecord(subagentSessionDir(h.agentDir, h.workspace), dupAbort.abortedBy!.runId)!;
+    const sessionLog = readFileSync(saRec.sessionFile, "utf8");
+    expect(sessionLog).toContain("已中止当前工作流并将异常情况反馈给主管");
+    expect(sessionLog).toContain("当前工作流已处于中止流程中");
+  }, 30_000);
+
+  test("writeTextAtomic cleans up .tmp file when rename fails", () => {
+    const storeDir = scope.tempDir("bb-wf-mem-atomic-", true);
+    const wfId = "wf-atomic-fail";
+    const memDir = workflowMemoryDir(storeDir, wfId);
+    const mgr = new WorkflowMemoryManager(storeDir, wfId);
+    mkdirSync(join(memDir, "blocked.md"), { recursive: true });
+
+    expect(() => mgr.store("blocked").write("should fail")).toThrow();
+    const leftovers = readdirSync(memDir).filter((name) => name.endsWith(".tmp"));
+    expect(leftovers).toEqual([]);
+  });
 });

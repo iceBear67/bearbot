@@ -83,7 +83,7 @@ function formatOutputSnippet(text: string, maxBytes: number, maxLines: number): 
   return result.truncated ? `…（已省略前部内容，仅显示末尾）\n${result.content}` : result.content;
 }
 
-export function formatWakeMessage(task: TaskRecord): string {
+function formatWakeMessage(task: TaskRecord): string {
   const lines: string[] = [
     `后台任务已结束：${task.id}${task.label ? `（${task.label}）` : ""}`,
     `状态：${task.status}`,

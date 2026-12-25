@@ -1,43 +1,40 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo, connect } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
+import { createTestScope } from "../../shared/test-helpers.ts";
 import {
   CONTACT_SUPERVISOR_TOOL,
-  parseDefinitionFile,
+  loadDefinitions,
   resolveAcpHostToolsDetailed,
   type SubagentDefinition,
 } from "../src/definitions.ts";
 import { AcpHostToolset, createAcpHostTools } from "../src/acp-tools.ts";
-import { acpStopReasonError, buildAcpChildEnv, redactSecrets } from "../src/acp.ts";
+import { AcpClient } from "../src/acp.ts";
 import { SubagentReporter, type SubagentEvent } from "../src/report.ts";
-import { buildAcpFreshResumePrompt, buildResumePrompt, findRunRecord, isSubagentSessionFile, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
+import { buildAcpFreshResumePrompt, buildResumePrompt, findRunRecord, readRunRecord, subagentSessionDir, type RunRecord } from "../src/resume.ts";
 import { SubagentRun, type SubagentCompletion, type SubagentRunDeps } from "../src/runner.ts";
 
 const MOCK_AGENT = fileURLToPath(new URL("./mock-acp-agent.mjs", import.meta.url));
 const BRIDGE_SCRIPT = fileURLToPath(new URL("../src/acp-mcp-bridge.mjs", import.meta.url));
-const dirs: string[] = [];
-const savedEnv: Record<string, string | undefined> = {};
+const scope = createTestScope();
 
-const temp = (): string => {
-  const dir = mkdtempSync(join(tmpdir(), "bb-subagent-acp-"));
-  dirs.push(dir);
-  return dir;
-};
+const temp = (): string => scope.tempDir("bb-subagent-acp-");
 
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  for (const key of Object.keys(savedEnv)) delete savedEnv[key];
-});
+afterEach(() => scope.cleanup());
+
+function loadSingleDefinition(filename: string, content: string): { def?: SubagentDefinition; error?: string } {
+  const cwd = temp();
+  const agentsDir = join(cwd, ".pi", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  writeFileSync(join(agentsDir, filename), content);
+  const loaded = loadDefinitions(cwd, "");
+  return { def: loaded.agents[0], error: loaded.errors[0] };
+}
 
 class CaptureReporter extends SubagentReporter {
   readonly events: SubagentEvent[] = [];
@@ -74,6 +71,7 @@ interface TraceEvent {
   envHasParentSecret?: boolean;
   envHasDefinitionSecret?: boolean;
   envAttachedFiles?: string | null;
+  outcome?: unknown;
   pid?: number;
 }
 
@@ -258,15 +256,11 @@ const baseEnv = (harness: Harness, extra: Record<string, string> = {}): Record<s
 
 describe("ACP definition frontmatter", () => {
   test("parses transport/command/args/cwd/env and defaults existing definitions to pi", () => {
-    const dir = temp();
-    const piFile = join(dir, "worker.md");
-    writeFileSync(piFile, "---\nname: worker\ndescription: 本地子代理\ntools: read, grep\n---\n本地\n");
-    const piDef = parseDefinitionFile(piFile, "worker").def;
+    const piDef = loadSingleDefinition("worker.md", "---\nname: worker\ndescription: 本地子代理\ntools: read, grep\n---\n本地\n").def;
     expect(piDef?.transport).toBe("pi");
     expect(piDef?.acp).toBeNull();
 
-    const acpFile = join(dir, "remote.md");
-    writeFileSync(acpFile, [
+    const parsed = loadSingleDefinition("remote.md", [
       "---",
       "name: remote-dev",
       "description: 远程服务器开发代理",
@@ -281,7 +275,6 @@ describe("ACP definition frontmatter", () => {
       "",
       "你是远程开发 agent。",
     ].join("\n"));
-    const parsed = parseDefinitionFile(acpFile, "remote");
     expect(parsed.error).toBeUndefined();
     expect(parsed.def).toMatchObject({
       name: "remote-dev",
@@ -297,9 +290,7 @@ describe("ACP definition frontmatter", () => {
   });
 
   test("accepts legacy pi-only fields on ACP definitions and ignores them for host tool resolution", () => {
-    const dir = temp();
-    const file = join(dir, "remote-legacy.md");
-    writeFileSync(file, [
+    const parsed = loadSingleDefinition("remote-legacy.md", [
       "---",
       "name: remote-legacy",
       "description: 带旧字段的 ACP 代理",
@@ -316,7 +307,6 @@ describe("ACP definition frontmatter", () => {
       "---",
       "正文",
     ].join("\n"));
-    const parsed = parseDefinitionFile(file, "remote-legacy");
     expect(parsed.error).toBeUndefined();
     expect(parsed.def?.transport).toBe("acp");
     expect(parsed.def?.skills).toEqual(["demo"]);
@@ -325,7 +315,6 @@ describe("ACP definition frontmatter", () => {
   });
 
   test("rejects invalid ACP fields and inheritTools with acp", () => {
-    const dir = temp();
     const cases: Array<[string, string, RegExp]> = [
       ["bad-transport", "transport: ssh\ndescription: d", /transport/],
       ["missing-command", "transport: acp\ndescription: d", /command/],
@@ -336,9 +325,7 @@ describe("ACP definition frontmatter", () => {
       ["inherit-tools", "transport: acp\ndescription: d\ncommand: node\ninheritTools: true", /inheritTools/],
     ];
     for (const [name, frontmatter, pattern] of cases) {
-      const file = join(dir, `${name}.md`);
-      writeFileSync(file, `---\nname: ${name}\n${frontmatter.split("\n").join("\n")}\n---\n`);
-      const parsed = parseDefinitionFile(file, name);
+      const parsed = loadSingleDefinition(`${name}.md`, `---\nname: ${name}\n${frontmatter.split("\n").join("\n")}\n---\n`);
       expect(parsed.error, name).toMatch(pattern);
     }
   });
@@ -398,14 +385,6 @@ describe("ACP host tool exposure", () => {
     expect(wildcardExtra.tools).toEqual([CONTACT_SUPERVISOR_TOOL]);
     const extraMissing = resolveAcpHostToolsDetailed(base, available, ["not-a-host-tool", "mcp:missing"]);
     expect(extraMissing).toEqual({ tools: [CONTACT_SUPERVISOR_TOOL], unresolved: ["not-a-host-tool", "mcp:missing"] });
-  });
-
-  test("buildAcpChildEnv keeps only safe baseline keys and never leaks parent secrets", () => {
-    const base = { PATH: "/usr/bin", SSH_AUTH_SOCK: "/tmp/agent.sock", PARENT_SECRET: "parent-secret-value" };
-    const local = buildAcpChildEnv({ DEFINED: "value" }, base);
-    expect(local).toMatchObject({ PATH: "/usr/bin", DEFINED: "value" });
-    expect(local.SSH_AUTH_SOCK).toBeUndefined();
-    expect(local.PARENT_SECRET).toBeUndefined();
   });
 });
 
@@ -676,7 +655,6 @@ describe("ACP subagent runs with mock agent", () => {
     expect(record?.status).toBe("completed");
     expect(record?.sessionFile).toMatch(/_subagent-sa-[^/]+\.jsonl$/);
     expect(existsSync(record!.sessionFile)).toBe(true);
-    expect(isSubagentSessionFile(record!.sessionFile)).toBe(true);
     expect(findRunRecord(harness.sessionDir, record!.sessionFile, harness.workspace)?.record.runId).toBe(handle.run.runId);
     const artifact = readFileSync(join(harness.workspace, completion!.artifactPath), "utf8");
     expect(artifact).toContain("- 后端：ACP");
@@ -747,8 +725,7 @@ describe("ACP subagent runs with mock agent", () => {
 
   test("does not leak parent or definition env secrets and redacts stderr on failure", async () => {
     const harness = makeHarness();
-    savedEnv.BEARBOT_TEST_PARENT_SECRET = process.env.BEARBOT_TEST_PARENT_SECRET;
-    process.env.BEARBOT_TEST_PARENT_SECRET = "parent-secret-value";
+    scope.setEnv("BEARBOT_TEST_PARENT_SECRET", "parent-secret-value");
     const env = baseEnv(harness, { MOCK_SECRET: "defined-secret-value" });
     const def = acpDefinition("remote-dev", env);
     const ok = beginRun(harness, def, "检查环境隔离");
@@ -796,12 +773,6 @@ describe("ACP subagent runs with mock agent", () => {
     expect(tokenEcho.completion()?.error).toContain("bridge token=***");
     expect(tokenEcho.completion()?.error).not.toMatch(/bridge token=[0-9a-f]{48}/);
   }, 30_000);
-
-  test("redactSecrets replaces longer values first and skips overly short values", () => {
-    expect(redactSecrets("a-secret-long a-secret", { SHORT: "a-secret", LONG: "a-secret-long" })).toBe("*** ***");
-    expect(redactSecrets("abc normal text", { TOKEN: "abc" })).toBe("abc normal text");
-    expect(acpStopReasonError("weird-secret-value", { SECRET: "secret-value" })).toContain("weird-***");
-  });
 
   test("redacts definition env secrets and bridge token in normal output, events, artifacts and contact_supervisor", async () => {
     const harness = makeHarness();
@@ -1169,7 +1140,163 @@ describe("ACP subagent runs with mock agent", () => {
       mode: "override",
       content: [{ type: "text", text: "完全替换系统提示" }],
     });
+
+    // systemPromptMode: "replace" falls back to "append" when agent lacks override capability
+    const h5 = makeHarness();
+    const fallbackDef = acpDefinition(
+      "replace-fallback",
+      baseEnv(h5, { MOCK_ACP_SYSTEM_PROMPT: "1", MOCK_ACP_SYSTEM_PROMPT_NO_OVERRIDE: "1" }),
+      { systemPromptMode: "replace", systemPrompt: "回退为追加的系统提示" },
+    );
+    const fbRun = beginRun(h5, fallbackDef, "测试系统提示回退");
+    await fbRun.settled;
+    expect(fbRun.completion()?.status).toBe("completed");
+    const fbSess = readTrace(h5.tracePath).find((e) => e.event === "session/new");
+    expect(fbSess?.systemPrompt).toEqual({
+      mode: "append",
+      content: [{ type: "text", text: "回退为追加的系统提示" }],
+    });
+
+    // Spawn ENOENT fails cleanly with startup error
+    const h6 = makeHarness();
+    const enoentDef = acpDefinition("missing-bin", baseEnv(h6), {
+      acp: { command: "/nonexistent-bearbot-acp-binary-xyz", args: [], cwd: null, env: {} },
+    });
+    const enoentRun = beginRun(h6, enoentDef, "不存在的命令");
+    await enoentRun.settled;
+    expect(enoentRun.completion()?.status).toBe("failed");
+    expect(enoentRun.completion()?.error).toContain("启动 ACP agent 失败");
   }, 30_000);
+
+  test("handles incoming session/request_permission (allow_once, allow_always, no-allow, cancelled-on-abort) and rejects unknown client methods with -32601", async () => {
+    // 1. allow_once, allow_always, no-allow -> cancelled, and unknown client method -> -32601
+    const h1 = makeHarness();
+    const permRun = beginRun(h1, acpDefinition("perm-test", baseEnv(h1)), "TEST_CLIENT_REQUESTS");
+    await permRun.settled;
+    expect(permRun.completion()?.status).toBe("completed");
+    const outcomes = JSON.parse(permRun.completion()!.summary!) as {
+      allowOnce: { outcome: string; optionId?: string };
+      allowAlways: { outcome: string; optionId?: string };
+      noAllow: { outcome: string };
+      unknownErrorCode: number;
+    };
+    expect(outcomes.allowOnce).toEqual({ outcome: "selected", optionId: "once-1" });
+    expect(outcomes.allowAlways).toEqual({ outcome: "selected", optionId: "always-2" });
+    expect(outcomes.noAllow).toEqual({ outcome: "cancelled" });
+    expect(outcomes.unknownErrorCode).toBe(-32601);
+
+    // 2. session/request_permission returns cancelled after AcpClient prompt abort
+    const h2 = makeHarness();
+    const client = await AcpClient.connect({
+      command: process.execPath,
+      args: [MOCK_AGENT],
+      cwd: h2.workspace,
+      env: baseEnv(h2, { MOCK_ACP_PERM_ON_CANCEL: "1" }),
+      definitionEnv: {},
+      onUpdate: () => {},
+    });
+    try {
+      await client.initialize();
+      const sid = await client.newSession({ cwd: h2.workspace, mcpServers: [] });
+      const abortCtl = new AbortController();
+      const promptPromise = client.prompt(sid, "HANG 等待取消后请求权限", abortCtl.signal);
+      await waitFor(() => readTrace(h2.tracePath).some((e) => e.event === "session/prompt"), 3000);
+      abortCtl.abort(new Error("aborted-by-test"));
+      await expect(promptPromise).rejects.toThrow("aborted-by-test");
+      await waitFor(() => readTrace(h2.tracePath).some((e) => e.event === "perm-after-cancel"), 3000);
+      const permTrace = readTrace(h2.tracePath).find((e) => e.event === "perm-after-cancel");
+      expect(permTrace?.outcome).toEqual({ outcome: "cancelled" });
+    } finally {
+      client.dispose();
+      await client.waitForExit(2000);
+    }
+  }, 30_000);
+
+  test("AcpHostToolset surfaces host-tool image blocks, soft isError, thrown errors, classifier blocks, and aborted calls", async () => {
+    const def = acpDefinition("host-tool-edges", {});
+    const imageTool = {
+      name: "snap_img",
+      label: "snap",
+      description: "returns an image block",
+      parameters: { type: "object", properties: {} },
+      async execute() {
+        return { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }], details: undefined };
+      },
+    };
+    const softErrorTool = {
+      name: "soft_err",
+      label: "soft_err",
+      description: "returns isError true",
+      parameters: { type: "object", properties: {} },
+      async execute() {
+        return { content: [{ type: "text", text: "soft failure" }], isError: true, details: undefined };
+      },
+    };
+    const throwTool = {
+      name: "boom_tool",
+      label: "boom",
+      description: "throws error",
+      parameters: { type: "object", properties: {} },
+      async execute() {
+        throw new Error("tool crashed");
+      },
+    };
+    const abortTool = {
+      name: "abort_tool",
+      label: "abort",
+      description: "waits for abort",
+      parameters: { type: "object", properties: {} },
+      async execute(_id: string, _args: unknown, signal: AbortSignal) {
+        if (signal.aborted) throw new Error("already aborted");
+        throw new Error("not aborted");
+      },
+    };
+    const hostTools = createAcpHostTools(
+      def,
+      [imageTool, softErrorTool, throwTool, abortTool] as unknown as ExtensionToolContext["tools"],
+      ["snap_img", "soft_err", "boom_tool", "abort_tool"],
+      {
+        beforeHostToolCall: async (toolName) =>
+          toolName === "soft_err" ? undefined : (toolName === "blocked_tool" ? { block: true, reason: "denied" } : undefined),
+      },
+    );
+
+    // Direct abort signal branch on created host tool
+    const abortCtl = new AbortController();
+    abortCtl.abort();
+    const abortedRes = await hostTools.find((t) => t.name === "abort_tool")!.execute({}, abortCtl.signal);
+    expect(abortedRes).toEqual({ content: [{ type: "text", text: "工具调用已中止" }], isError: true });
+
+    const toolset = new AcpHostToolset(hostTools, "sa-host-edges");
+    const { port } = await toolset.start();
+    const url = `http://127.0.0.1:${port}/mcp/sa-host-edges`;
+    const auth = { authorization: `Bearer ${toolset.authToken}`, "content-type": "application/json" };
+
+    try {
+      const callMcp = async (id: number, name: string) => {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } }),
+        });
+        return (await res.json()) as { result: { content: Array<Record<string, unknown>>; isError?: boolean } };
+      };
+
+      const imgRes = await callMcp(1, "snap_img");
+      expect(imgRes.result.isError).toBeUndefined();
+      expect(imgRes.result.content).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+
+      const softRes = await callMcp(2, "soft_err");
+      expect(softRes.result.isError).toBe(true);
+      expect(softRes.result.content[0]?.text).toBe("soft failure");
+
+      const boomRes = await callMcp(3, "boom_tool");
+      expect(boomRes.result.isError).toBe(true);
+      expect(boomRes.result.content[0]?.text).toContain("工具执行失败：tool crashed");
+    } finally {
+      await toolset.stop();
+    }
+  }, 15_000);
 
   test("AcpHostToolset HTTP server handles method/error branches, ping, server/discover, and contact_supervisor edge cases", async () => {
     const def = acpDefinition("mcp-edges", {});

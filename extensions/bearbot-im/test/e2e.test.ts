@@ -1,10 +1,12 @@
 import { readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { extractText } from "../../shared/stream-utils.ts";
+import { createTestScope, startJsonHttpServer, writeOpenAISse, writeOpenAITextSse } from "../../shared/test-helpers.ts";
 import { buildDaemon, callAgent, Daemon, ERROR_NOTICE, TestRoot, waitFor } from "./daemon-env.ts";
 import { removeTempDirs, SDK_FILE, tempDir } from "./helpers.ts";
 
-
+const scope = createTestScope();
 afterAll(removeTempDirs);
 
 let bin: string;
@@ -19,6 +21,7 @@ const daemons: Daemon[] = [];
 afterEach(async () => {
   for (const daemon of daemons.splice(0)) await daemon.stop();
   for (const root of roots.splice(0)) root.remove();
+  await scope.cleanup();
 });
 
 async function start(env: TestRoot): Promise<Daemon> {
@@ -589,4 +592,183 @@ export default function (pi: ExtensionAPI) {
     const quotes = env.readLog(join(env.workspace, "quotes.jsonl")).split("\n").filter((line) => line !== "").map((line) => JSON.parse(line));
     expect(quotes).toEqual([{ target: "console:main", replyTo: id }]);
   }, 300_000);
+
+  test("non-trial env cleanup and real bearbot-im tools (im_* and bearbot_*) against real daemon and gateway", async () => {
+    const env = newRoot();
+    env.writeWorkspaceFile("note.txt", "hello attachment");
+    // Workspace extension probes env cleanup and adds outbound drop/hold middleware for specific messages
+    env.writeWorkspaceFile(".pi/extensions/tool-probe.ts", `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { useBearbot } from ${JSON.stringify(SDK_FILE)};
+
+export default function (pi: ExtensionAPI) {
+  const bearbot = useBearbot(pi, { name: "e2e-tool-probe" });
+  bearbot.useOutbound((reply, next, ctl) => {
+    if (reply.markdown === "DROP_ME") {
+      ctl.drop("合规拦截");
+      return;
+    }
+    if (reply.markdown === "HOLD_ME") {
+      return;
+    }
+    next(reply);
+  }, { order: 10 });
+  pi.on("session_start", (_e, ctx) => {
+    if (bearbot.trial) return;
+    writeFileSync(
+      join(ctx.cwd, "env-cleanup.json"),
+      JSON.stringify({
+        agentSock: process.env.BEARBOT_AGENT_SOCKET ?? null,
+        gatewaySock: process.env.BEARBOT_GATEWAY_SOCKET ?? null,
+        uiIngestSock: process.env.BEARBOT_UI_INGEST_SOCKET ?? null,
+      }),
+    );
+  });
+}
+`);
+    const brokenExt = join(env.workspace, ".pi", "extensions", "broken-type.ts");
+
+    const toolSteps: Array<{ id: string; name: string; args: Record<string, unknown>; before?: () => void }> = [
+      { id: "t-targets", name: "im_targets", args: {} },
+      { id: "t-user-ok", name: "im_user", args: { identity: "console:operator" } },
+      { id: "t-user-miss", name: "im_user", args: { identity: "console:nobody" } },
+      { id: "t-avatar-none", name: "im_avatar", args: { identity: "console:operator" } },
+      { id: "t-send-empty", name: "im_send", args: { target: "console:main", text: "   " } },
+      { id: "t-send-badreply", name: "im_send", args: { target: "console:main", text: "hi", replyTo: "" } },
+      { id: "t-send-ok", name: "im_send", args: { text: "附上文档", files: ["note.txt"] } },
+      { id: "t-send-drop", name: "im_send", args: { target: "console:main", text: "DROP_ME" } },
+      { id: "t-send-hold", name: "im_send", args: { target: "console:main", text: "HOLD_ME" } },
+      { id: "t-edit-empty", name: "im_edit", args: { ref: "console:main|1", text: "   " } },
+      { id: "t-history", name: "im_history", args: { limit: 10 } },
+      { id: "t-status", name: "bearbot_status", args: {} },
+      { id: "t-logs-diag", name: "bearbot_logs", args: { source: "diagnostics", n: 5 } },
+      { id: "t-logs-stderr", name: "bearbot_logs", args: { source: "stderr", n: 10 } },
+      { id: "t-logs-rpc", name: "bearbot_logs", args: { source: "rpc", n: 10 } },
+      { id: "t-logs-exits", name: "bearbot_logs", args: { source: "exits", n: 10 } },
+      { id: "t-check-fail", name: "bearbot_check", args: {} },
+      { id: "t-apply-empty", name: "bearbot_apply", args: { summary: "   " } },
+      { id: "t-apply-reject", name: "bearbot_apply", args: { summary: "bad change" } },
+      {
+        id: "t-check-pass",
+        name: "bearbot_check",
+        args: {},
+        before: () => { rmSync(brokenExt, { force: true }); },
+      },
+      { id: "t-snap-list", name: "bearbot_snapshot", args: { action: "list" } },
+      { id: "t-snap-restore-empty", name: "bearbot_snapshot", args: { action: "restore", ref: "init", paths: [] } },
+      { id: "t-apply-ok", name: "bearbot_apply", args: { summary: "good change" } },
+    ];
+
+    let step = 0;
+    const toolResults = new Map<string, string>();
+    const llmServer = await startJsonHttpServer((_req, res, body) => {
+      const parsed = JSON.parse(body) as { messages: Array<{ role: string; tool_call_id?: string; content: unknown }> };
+      for (const msg of parsed.messages) {
+        if (msg.role === "tool" && msg.tool_call_id) {
+          toolResults.set(msg.tool_call_id, extractText(msg.content));
+        }
+      }
+      const next = toolSteps[step++];
+      if (!next) {
+        writeOpenAITextSse(res, `tools-done-${step}`, "tools-model", "all 12 tools verified");
+        return;
+      }
+      next.before?.();
+      const created = Math.floor(Date.now() / 1000);
+      writeOpenAISse(res, [
+        {
+          id: `tools-${step}`,
+          object: "chat.completion.chunk",
+          created,
+          model: "tools-model",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: next.id,
+                    type: "function",
+                    function: { name: next.name, arguments: JSON.stringify(next.args) },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        },
+        {
+          id: `tools-${step}`,
+          object: "chat.completion.chunk",
+          created,
+          model: "tools-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+        },
+      ]);
+    }, scope);
+
+    env.writeAgentProfileFile("models.json", JSON.stringify({
+      providers: {
+        localtest: { baseUrl: llmServer.baseUrl, api: "openai-completions", apiKey: "test-key", models: [{ id: "tools-model" }] },
+      },
+    }));
+    env.writeAgentProfileFile("settings.json", JSON.stringify({
+      quietStartup: true,
+      defaultProjectTrust: "never",
+      defaultProvider: "localtest",
+      defaultModel: "tools-model",
+    }));
+
+    const d = await start(env);
+    await d.waitLine("控制台已连接", 90_000);
+    const first = await d.waitRunning(90_000);
+    await d.waitReady(1, 60_000);
+
+    // 1. Verify non-trial bearbot-im removed all 3 internal socket env vars
+    const envCleanup = JSON.parse(readFileSync(join(env.workspace, "env-cleanup.json"), "utf8")) as Record<string, string | null>;
+    expect(envCleanup).toEqual({ agentSock: null, gatewaySock: null, uiIngestSock: null });
+
+    // Write a typecheck-failing extension after initial boot so bearbot_check #1 exercises formatCheckReport error formatting
+    env.writeWorkspaceFile(".pi/extensions/broken-type.ts", `export const bad: number = "not-a-number";\nexport default function () {}\n`);
+
+    // 2. Drive all real tools inside a real admin turn
+    const mark = d.lines.length;
+    d.send("exercise all tools");
+    await d.waitLine("all 12 tools verified", 180_000, mark);
+
+    // Daemon restarts cleanly into apply/1 after t-apply-ok
+    await d.waitRunning(90_000, first.pid);
+    await d.waitReady(2, 60_000);
+
+    expect(toolResults.get("t-targets")).toContain("console:main");
+    expect(toolResults.get("t-user-ok")).toContain('<user identity="console:operator" user-id="operator">');
+    expect(toolResults.get("t-user-miss")).toBe("查询不到 console:nobody 的资料");
+    expect(toolResults.get("t-avatar-none")).toBe("console:operator 没有头像");
+    expect(toolResults.get("t-send-empty")).toContain("text 与 files 不能同时为空");
+    expect(toolResults.get("t-send-badreply")).toContain("replyTo 不能为空字符串");
+    expect(toolResults.get("t-send-ok")).toContain("已发送到 console:main（ref console:main|");
+    expect(toolResults.get("t-send-drop")).toBe("出站中间件 e2e-tool-probe 丢弃了这条消息：合规拦截");
+    expect(toolResults.get("t-send-hold")).toBe("消息被出站中间件 e2e-tool-probe 扣留，目标 console:main");
+    expect(toolResults.get("t-edit-empty")).toContain("text 不能为空");
+    expect(toolResults.get("t-history")).toContain('<history target="console:main">');
+    expect(toolResults.get("t-history")).toContain('direction="in"');
+    expect(toolResults.get("t-history")).toContain('direction="out"');
+    expect(toolResults.get("t-status")).toContain("agent 状态：running；PID ");
+    expect(toolResults.get("t-status")).toContain("gateway：已连接");
+    expect(toolResults.get("t-logs-diag")).toBe("没有诊断记录");
+    expect(toolResults.get("t-logs-exits")).toBe("（没有内容）");
+    expect(toolResults.get("t-check-fail")).toContain("不通过");
+    expect(toolResults.get("t-check-fail")).toContain("类型检查：不通过");
+    expect(toolResults.get("t-check-fail")).toContain("broken-type.ts");
+    expect(toolResults.get("t-apply-empty")).toContain("summary 不能为空");
+    expect(toolResults.get("t-apply-reject")).toContain("检查没有通过，改动没有应用");
+    expect(toolResults.get("t-check-pass")).toContain("通过");
+    expect(toolResults.get("t-check-pass")).toContain("试运行：通过");
+    expect(toolResults.get("t-snap-list")).toContain("init");
+    expect(toolResults.get("t-snap-restore-empty")).toContain("恢复的文件：无");
+    expect(toolResults.get("t-apply-ok")).toContain("已安排，本轮结束后重启（快照 apply/1）");
+  }, 360_000);
 });

@@ -28,6 +28,12 @@ export async function buildDaemon(dir: string): Promise<string> {
   return out;
 }
 
+export async function buildUI(dir: string): Promise<string> {
+  const out = join(dir, "bearbot-ui");
+  await run("go", ["build", "-o", out, "./cmd/bearbot-ui"], { cwd: join(REPO, "ui"), timeout: 600_000 });
+  return out;
+}
+
 const SYMLINKS: [string, string][] = [
   ["/opt/bearbot/gateway", "@gateway"],
   ["/opt/bearbot/extensions", "@extensions"],
@@ -43,8 +49,16 @@ const SYMLINKS: [string, string][] = [
   ["/usr/local/bin/uvx", "/usr/bin/uvx"],
 ];
 
-function config(errorNotice: string, queuedSummaryAfter: number): string {
+function config(
+  errorNotice: string,
+  queuedSummaryAfter: number,
+  ui?: { port: number; passkey?: boolean },
+): string {
   const q = (value: string) => JSON.stringify(value);
+  const uiEnabled = ui !== undefined;
+  const uiListen = ui ? `127.0.0.1:${ui.port}` : "127.0.0.1:18080";
+  const uiBaseUrl = ui ? `http://127.0.0.1:${ui.port}` : "http://localhost:18080";
+  const uiPasskey = ui?.passkey ?? true;
   return `[daemon]
 log_level = "debug"
 shutdown_grace = "5s"
@@ -71,6 +85,8 @@ message_retention = "30d"
 attachment_timeout = "60s"
 image_max_bytes = 5242880
 maintenance_notice = "bearbot 正在修复，暂时无法回复。"
+
+[gateway.env]
 
 [platforms.telegram]
 enabled = false
@@ -117,10 +133,10 @@ on_exit = []
 hook_timeout = "10s"
 
 [ui]
-enabled = false
-listen = "127.0.0.1:18080"
-base_url = "http://localhost:18080"
-passkey = true
+enabled = ${uiEnabled}
+listen = ${q(uiListen)}
+base_url = ${q(uiBaseUrl)}
+passkey = ${uiPasskey}
 rp_id = ""
 rp_name = "bearbot"
 session_ttl = "12h"
@@ -133,7 +149,7 @@ export const ERROR_NOTICE = "处理时出现错误，已通知管理员。";
 export class TestRoot {
   readonly root: string;
 
-  constructor(options: { queuedSummaryAfter?: number } = {}) {
+  constructor(options: { queuedSummaryAfter?: number; ui?: { bin: string; port: number; passkey?: boolean } } = {}) {
     const gatewayMain = join(REPO, "gateway", "dist", "main.js");
     if (!existsSync(gatewayMain)) throw new Error(`${gatewayMain} 不存在：请先在仓库根目录执行 npm run build -w gateway`);
     this.root = mkdtempSync("/tmp/bb");
@@ -143,8 +159,17 @@ export class TestRoot {
       mkdirSync(dirname(this.path(link)), { recursive: true });
       symlinkSync(resolved, this.path(link));
     }
+    if (options.ui) {
+      const uiTarget = this.path("/usr/local/bin/bearbot-ui");
+      mkdirSync(dirname(uiTarget), { recursive: true });
+      symlinkSync(options.ui.bin, uiTarget);
+    }
     for (const dir of ["/bearbot/profile", "/bearbot/workspace", "/bearbot/config", "/home/bearbot"]) mkdirSync(this.path(dir), { recursive: true });
-    writeFileSync(this.path("/bearbot/config/bearbot.toml"), config(ERROR_NOTICE, options.queuedSummaryAfter ?? 10), { mode: 0o600 });
+    writeFileSync(
+      this.path("/bearbot/config/bearbot.toml"),
+      config(ERROR_NOTICE, options.queuedSummaryAfter ?? 10, options.ui),
+      { mode: 0o600 },
+    );
   }
 
   path(rel: string): string {
@@ -157,6 +182,16 @@ export class TestRoot {
 
   get agentSock(): string {
     return this.path("/run/bearbot/agent.sock");
+  }
+
+  get uiIngestSock(): string {
+    return this.path("/run/bearbot/ui/ingest.sock");
+  }
+
+  get sessionDir(): string {
+    const base = this.path("/bearbot/profile/agent/sessions");
+    const entries = existsSync(base) ? readdirSync(base) : [];
+    return entries.length === 1 ? join(base, entries[0]) : base;
   }
 
   get classifierMd(): string {

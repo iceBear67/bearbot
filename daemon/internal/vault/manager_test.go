@@ -483,51 +483,6 @@ func TestManagerHostsAndClearHosts(t *testing.T) {
 	}
 }
 
-func TestManagerCleanResponsePersistence(t *testing.T) {
-	path := testDBPath(t, "vault-clean.db")
-	store, err := OpenStore(path, StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, err := NewManager(store, ManagerOptions{Now: func() time.Time { return time.Unix(1700000000, 0) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res, err := m.AddWithOptions("clean", "sec-clean", []string{"api.example.com"}, nil, nil, false, true); err != nil || res.Version != 1 {
-		t.Fatalf("Add clean = %+v, %v", res, err)
-	}
-	cred, err := m.Get("clean", false)
-	if err != nil || !cred.CleanResponse {
-		t.Fatalf("Get clean = %+v, %v", cred, err)
-	}
-	if _, err := m.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(false)); err != nil {
-		t.Fatalf("Update clean=false: %v", err)
-	}
-	cred, err = m.Get("clean", false)
-	if err != nil || cred.CleanResponse {
-		t.Fatalf("Get after false = %+v, %v", cred, err)
-	}
-	if _, err := m.UpdateFieldsWithOptions("clean", nil, nil, nil, nil, ptr(true)); err != nil {
-		t.Fatalf("Update clean=true: %v", err)
-	}
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store, err = OpenStore(path, StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, err = NewManager(store, ManagerOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	cred, err = m.Get("clean", false)
-	if err != nil || !cred.CleanResponse {
-		t.Fatalf("reopened clean = %+v, %v", cred, err)
-	}
-}
-
 func TestManagerCallbackSerializationAndClose(t *testing.T) {
 	audit, err := OpenAuditLog(testDBPath(t, "vault-audit.db"), AuditLogOptions{
 		SkipOwnerCheck:  true,

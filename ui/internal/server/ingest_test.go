@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -11,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/sys/unix"
 
 	"bearbot/ui/internal/ctlclient"
 	"bearbot/ui/internal/subagent"
@@ -387,4 +390,200 @@ func TestIngestTelemetryLiveSubagentWorkflowAndAggregation(t *testing.T) {
 	if !strings.Contains(string(sessRaw), `"phase":"idle"`) || !strings.Contains(string(sessRaw), `"agentState":"incident"`) {
 		t.Fatalf("session ws payload after incident = %s", sessRaw)
 	}
+}
+
+func TestPeerCredListenerContinuesAfterRejectionAndStaleSocketReplaced(t *testing.T) {
+	// 1. PeerCredListener.Accept rejects mismatched connection and continues serving valid ones.
+	sockDir, err := os.MkdirTemp("/tmp", "bb-ui-peer-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "peer.sock")
+
+	rawLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLn.SetUnlinkOnClose(true)
+
+	var checkCalls atomic.Int32
+	peerLn := &PeerCredListener{
+		UnixListener: rawLn,
+		Log:          log.New(io.Discard, "", 0),
+		Check: func(ucred *unix.Ucred) bool {
+			return checkCalls.Add(1) > 1 && ucred.Uid == uint32(os.Getuid())
+		},
+	}
+	var handled atomic.Int32
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handled.Add(1)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(peerLn)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	newUnixClient := func(target string) *http.Client {
+		return &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", target)
+				},
+			},
+		}
+	}
+
+	client := newUnixClient(sockPath)
+	defer client.CloseIdleConnections()
+
+	// First connection is rejected by Check; second connection must succeed on the same listener.
+	if resp, err := client.Post("http://unix/v1/telemetry/usage", "application/json", strings.NewReader(`{}`)); err == nil {
+		resp.Body.Close()
+		t.Fatalf("first rejected connection unexpectedly succeeded with %d", resp.StatusCode)
+	}
+	resp, err := client.Post("http://unix/v1/telemetry/usage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("second allowed connection failed after rejection: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || handled.Load() != 1 || checkCalls.Load() != 2 {
+		t.Fatalf("after rejection: status=%d handled=%d checks=%d", resp.StatusCode, handled.Load(), checkCalls.Load())
+	}
+
+	// 2. ListenIngestUnix replaces a stale file at the socket path.
+	stalePath := filepath.Join(sockDir, "stale-ingest.sock")
+	if err := os.WriteFile(stalePath, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleLn, err := ListenIngestUnix(stalePath, uint32(os.Getuid()), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("ListenIngestUnix failed to replace stale file: %v", err)
+	}
+	staleSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]bool{"replaced": true})
+		}),
+	}
+	staleDone := make(chan struct{})
+	go func() {
+		defer close(staleDone)
+		_ = staleSrv.Serve(staleLn)
+	}()
+	t.Cleanup(func() {
+		_ = staleSrv.Close()
+		<-staleDone
+	})
+
+	staleClient := newUnixClient(stalePath)
+	defer staleClient.CloseIdleConnections()
+	resp, err = staleClient.Post("http://unix/v1/telemetry/usage", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("request to replaced stale socket failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("replaced stale socket status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestIngestMalformedJSONAllRoutesAndConcurrentStress(t *testing.T) {
+	tel, err := telemetry.OpenStore(filepath.Join(t.TempDir(), "telemetry-conc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	srv := New(Options{
+		BaseURL:    "http://localhost:18080",
+		SessionTTL: time.Hour,
+		Telemetry:  tel,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	ingest := srv.IngestHandler()
+
+	// Malformed JSON and unknown fields rejected with 400 on all 5 ingest routes.
+	routes := []string{
+		"/v1/telemetry/usage",
+		"/v1/telemetry/turn",
+		"/v1/telemetry/live",
+		"/v1/subagents/event",
+		"/v1/workflows/event",
+	}
+	for _, route := range routes {
+		for _, badBody := range []string{`{malformed`, `{"unexpectedField":123}`, `{}{}`, `{} trailing`} {
+			rec := postIngestJSON(ingest, route, badBody)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST %s body=%s -> %d %s, want 400", route, badBody, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// Trailing whitespace after a valid JSON object is accepted.
+	if rec := postIngestJSON(ingest, "/v1/telemetry/usage", "{\"provider\":\"p\",\"model\":\"m\",\"inputTokens\":1}\n  "); rec.Code != http.StatusOK {
+		t.Fatalf("POST valid JSON with trailing whitespace -> %d %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// Payloads exceeding maxIngestBodyBytes (16 MiB) are rejected with 413.
+	oversized := `{"kind":"text","text":"` + strings.Repeat("x", maxIngestBodyBytes) + `"}`
+	if rec := postIngestJSON(ingest, "/v1/telemetry/live", oversized); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST oversized body -> %d %s, want 413", rec.Code, rec.Body.String())
+	}
+
+	// Concurrent ingest across all 5 routes + concurrent reads under -race.
+	token, _ := srv.sessions.Create("pk-conc", "Conc")
+	api := srv.Handler()
+	const workers = 6
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			saID := fmt.Sprintf("sa-ing-%d", w)
+			wfID := fmt.Sprintf("wf-ing-%d", w)
+			if rec := postIngestJSON(ingest, "/v1/subagents/event", fmt.Sprintf(`{"runId":%q,"ts":100,"kind":"started","agent":"worker","task":"t"}`, saID)); rec.Code != http.StatusOK {
+				t.Errorf("subagent start %s = %d", saID, rec.Code)
+			}
+			if rec := postIngestJSON(ingest, "/v1/workflows/event", fmt.Sprintf(`{"workflowId":%q,"ts":100,"kind":"started","name":"wf"}`, wfID)); rec.Code != http.StatusOK {
+				t.Errorf("workflow start %s = %d", wfID, rec.Code)
+			}
+			for i := range 10 {
+				if rec := postIngestJSON(ingest, "/v1/telemetry/usage", fmt.Sprintf(`{"provider":"p","model":"m","inputTokens":%d,"outputTokens":5,"threadId":"t-%d"}`, i+1, w)); rec.Code != http.StatusOK {
+					t.Errorf("usage = %d", rec.Code)
+				}
+				if rec := postIngestJSON(ingest, "/v1/telemetry/turn", fmt.Sprintf(`{"threadId":"t-%d","channelId":"t-%d","totalMs":%d,"status":"completed"}`, w, w, 50+i)); rec.Code != http.StatusOK {
+					t.Errorf("turn = %d", rec.Code)
+				}
+				if rec := postIngestJSON(ingest, "/v1/telemetry/live", `{"kind":"thinking","text":"step"}`); rec.Code != http.StatusOK {
+					t.Errorf("live = %d", rec.Code)
+				}
+				if rec := postIngestJSON(ingest, "/v1/subagents/event", fmt.Sprintf(`{"runId":%q,"ts":%d,"kind":"text","text":"chunk-%d"}`, saID, 110+i, i)); rec.Code != http.StatusOK {
+					t.Errorf("subagent text = %d", rec.Code)
+				}
+				if rec := postIngestJSON(ingest, "/v1/workflows/event", fmt.Sprintf(`{"workflowId":%q,"ts":%d,"kind":"log","message":"m-%d"}`, wfID, 110+i, i)); rec.Code != http.StatusOK {
+					t.Errorf("workflow log = %d", rec.Code)
+				}
+				for _, p := range []string{"/ui/api/v1/subagents", "/ui/api/v1/workflows", "/ui/api/v1/telemetry/summary"} {
+					req := httptest.NewRequest(http.MethodGet, p, nil)
+					req.AddCookie(&http.Cookie{Name: "bbui_session", Value: token})
+					rec := httptest.NewRecorder()
+					api.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Errorf("GET %s = %d", p, rec.Code)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }

@@ -229,8 +229,10 @@ describe("pi subagent inherited permission enforcement", () => {
     expect(existsSync(adminOnTarget)).toBe(true);
     expect(readFileSync(adminOnTarget, "utf8")).toBe("WRITTEN");
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(decisions.some((d) => d.tool === "write" && d.decision === "deny" && d.turnId.startsWith("turn-100/"))).toBe(true);
+    await waitFor(
+      () => decisions.some((d) => d.tool === "write" && d.decision === "deny" && d.turnId.startsWith("turn-100/")),
+      "classifier deny decision recorded",
+    );
   }, 30_000);
 });
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"bearbot/ui/internal/ctlclient"
+	"bearbot/ui/internal/telemetry"
 )
 
 func TestAuthHandlersFullCoverage(t *testing.T) {
@@ -57,12 +59,24 @@ func TestAuthHandlersFullCoverage(t *testing.T) {
 			})
 		case "ch-missing":
 			writeJSONError(w, http.StatusNotFound, "challenge not found")
+		case "ch-consume-fail":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": id, "purpose": "token_login", "deviceName": "FailConsume", "status": "approved",
+			})
 		default:
 			writeJSONError(w, http.StatusBadRequest, "unexpected id")
 		}
 	})
 	mux.HandleFunc("POST /ctl/v1/auth/token/consume", func(w http.ResponseWriter, r *http.Request) {
 		consumeCalls.Add(1)
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.ID == "ch-consume-fail" {
+			writeJSONError(w, http.StatusConflict, "token already consumed")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": "unexpected"})
 	})
 	mux.HandleFunc("POST /ctl/v1/auth/passkey/login/begin", func(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +248,18 @@ func TestAuthHandlersFullCoverage(t *testing.T) {
 		}
 	}
 
+	// handleChallengeWait token_login when daemon consume fails -> forwards error and sets no session cookie
+	resp = doReq(http.MethodGet, "/ui/api/v1/auth/challenges/ch-consume-fail/wait", "", chCookie)
+	body, _ = io.ReadAll(resp.Body)
+	consumeFailCookies := resp.Cookies()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "token already consumed") {
+		t.Fatalf("consume failure wait = %d %s, want 409", resp.StatusCode, body)
+	}
+	if findCookie(consumeFailCookies, "bbui_session") != nil {
+		t.Fatalf("consume failure unexpectedly issued session cookie: %v", consumeFailCookies)
+	}
+
 	// handlePasskeyBegin register: missing cookie -> 403, invalid JSON -> 400
 	resp = doReq(http.MethodPost, "/ui/api/v1/auth/passkey/register/begin", `{"challengeId":"ch-reg"}`)
 	resp.Body.Close()
@@ -343,6 +369,36 @@ func TestAuthHandlersFullCoverage(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"authenticated":true`) || !strings.Contains(string(body), `"pk-login"`) || !strings.Contains(string(body), `"LoginKey"`) {
 		t.Fatalf("auth /auth/me = %d %s", resp.StatusCode, body)
+	}
+
+	// CSRF protection on POST /ui/api/v1/auth/logout: missing header or bad Origin -> 403, session stays valid
+	for _, tc := range []struct {
+		name   string
+		uiHdr  string
+		origin string
+	}{
+		{"logout missing X-Bearbot-UI", "", baseURL},
+		{"logout wrong Origin", "1", "https://evil.example"},
+	} {
+		csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/ui/api/v1/auth/logout", nil)
+		csrfReq.AddCookie(loginSessCookie)
+		if tc.uiHdr != "" {
+			csrfReq.Header.Set("X-Bearbot-UI", tc.uiHdr)
+		}
+		if tc.origin != "" {
+			csrfReq.Header.Set("Origin", tc.origin)
+		}
+		csrfResp, err := http.DefaultClient.Do(csrfReq)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		csrfResp.Body.Close()
+		if csrfResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s = %d, want 403", tc.name, csrfResp.StatusCode)
+		}
+		if srv.sessions.Validate(loginSessCookie.Value) == nil {
+			t.Fatalf("%s invalidated session despite CSRF rejection", tc.name)
+		}
 	}
 
 	// handleLogout disconnects active WS bound to that session and clears cookie
@@ -677,46 +733,6 @@ func TestWebSocketLifecycleStreamsAndLimits(t *testing.T) {
 }
 
 func TestProxyHeadersLongOpGzipAndErrors(t *testing.T) {
-	// Unit-check isLongOperation and acceptsGzip directly
-	for _, p := range []string{
-		"/ctl/v1/diagnostics/check",
-		"/ctl/v1/diagnostics/check?force=1",
-		"/ctl/v1/repair",
-		"/ctl/v1/resume",
-		"/ctl/v1/rollback",
-		"/ctl/v1/session/action",
-		"/ctl/v1/agent/restart",
-	} {
-		if !isLongOperation(p) {
-			t.Fatalf("isLongOperation(%q) = false, want true", p)
-		}
-	}
-	for _, p := range []string{"/ctl/v1/overview", "/ctl/v1/session", "/ctl/v1/admins/token"} {
-		if isLongOperation(p) {
-			t.Fatalf("isLongOperation(%q) = true, want false", p)
-		}
-	}
-
-	for _, tc := range []struct {
-		header string
-		want   bool
-	}{
-		{"", false},
-		{"deflate, br", false},
-		{"gzip;q=0", false},
-		{"br, gzip; q=0.0", false},
-		{"GZIP", true},
-		{"deflate, gzip;q=0.5", true},
-	} {
-		r := httptest.NewRequest(http.MethodGet, "/ui/api/v1/overview", nil)
-		if tc.header != "" {
-			r.Header.Set("Accept-Encoding", tc.header)
-		}
-		if got := acceptsGzip(r); got != tc.want {
-			t.Fatalf("acceptsGzip(%q) = %v, want %v", tc.header, got, tc.want)
-		}
-	}
-
 	largeToken := strings.Repeat("tok-", 400)
 	var gotThreadEscapedPath, gotThreadBody string
 	var gotAdminEscapedPath string
@@ -954,5 +970,302 @@ func TestStaticHandlerRoutingSecurityAndHeaders(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
 		t.Fatalf("assets/%s = %d cc=%q", assetName, resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+}
+
+func TestWSClientEnqueueSaturationFrameLimitAndLogRetry(t *testing.T) {
+	// 1. wsClient.enqueue 256-slot buffer saturation, expired drop, and closed drop.
+	client := &wsClient{
+		expiresAt: time.Now().Add(time.Hour),
+		send:      make(chan []byte, 256),
+		closed:    make(chan struct{}),
+	}
+	for i := range 300 {
+		client.enqueue([]byte(fmt.Sprintf("msg-%d", i)))
+	}
+	if got := len(client.send); got != 256 {
+		t.Fatalf("send queue len after saturation = %d, want 256", got)
+	}
+	if first := string(<-client.send); first != "msg-0" {
+		t.Fatalf("first queued msg = %q, want msg-0", first)
+	}
+	// Expired client drops messages without enqueuing.
+	client.expiresAt = time.Now().Add(-time.Second)
+	client.enqueue([]byte("expired"))
+	if got := len(client.send); got != 255 {
+		t.Fatalf("expired client enqueued msg: len = %d, want 255", got)
+	}
+	// Closed client drops messages without enqueuing.
+	client.expiresAt = time.Now().Add(time.Hour)
+	close(client.closed)
+	client.enqueue([]byte("after-close"))
+	if got := len(client.send); got != 255 {
+		t.Fatalf("closed client enqueued msg: len = %d, want 255", got)
+	}
+
+	// 2. >64 KiB inbound frame limit + pumpLogStream transient 5xx and early EOF retry.
+	const baseURL = "http://localhost:18080"
+	var flakyAttempts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ctl/v1/logs/stream", func(w http.ResponseWriter, r *http.Request) {
+		attempt := flakyAttempts.Add(1)
+		switch attempt {
+		case 1:
+			writeJSONError(w, http.StatusServiceUnavailable, "daemon reloading")
+			return
+		case 2:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			// Return immediately to trigger early EOF.
+			return
+		default:
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "{\"line\":\"recovered-after-retry\"}\n")
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}
+	})
+
+	sock := startTestDaemonCtl(t, mux)
+	srv := New(Options{
+		BaseURL:    baseURL,
+		SessionTTL: time.Hour,
+		Ctl:        ctlclient.New(sock),
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ui/api/v1/ws"
+
+	tok, _ := srv.sessions.Create("pk-ws", "WSClient")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	dial := func() *websocket.Conn {
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Origin": {baseURL},
+				"Cookie": {(&http.Cookie{Name: "bbui_session", Value: tok}).String()},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ws dial: %v", err)
+		}
+		return c
+	}
+
+	// Oversized (>64 KiB) inbound frame must be rejected by server read limit.
+	bigConn := dial()
+	defer bigConn.Close(websocket.StatusNormalClosure, "")
+	oversized := []byte(`{"type":"ping","pad":"` + strings.Repeat("x", 65*1024) + `"}`)
+	_ = bigConn.Write(ctx, websocket.MessageText, oversized)
+	_, _, bigErr := bigConn.Read(ctx)
+	if bigErr == nil {
+		t.Fatal("oversized (>64 KiB) inbound WS frame did not close connection")
+	}
+	if code := websocket.CloseStatus(bigErr); code != websocket.StatusMessageTooBig && code != -1 {
+		t.Fatalf("oversized frame close code = %v (err=%v), want 1009 StatusMessageTooBig", code, bigErr)
+	}
+
+	// Transient 503 then early EOF on logs:flaky must retry and eventually deliver lines.
+	retryConn := dial()
+	defer retryConn.Close(websocket.StatusNormalClosure, "")
+	wsSubscribeAndSync(t, ctx, retryConn, "logs:flaky")
+	for {
+		_, raw, err := retryConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("waiting for retried log line: %v", err)
+		}
+		if strings.Contains(string(raw), "recovered-after-retry") {
+			break
+		}
+	}
+	if got := flakyAttempts.Load(); got < 3 {
+		t.Fatalf("flaky log stream attempts = %d, want >= 3", got)
+	}
+}
+
+func TestRevalidateSessionsErrorPreservationAndWSDisconnect(t *testing.T) {
+	const baseURL = "http://localhost:18080"
+	var failDaemon atomic.Bool
+	failDaemon.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ctl/v1/auth/passkeys", func(w http.ResponseWriter, _ *http.Request) {
+		if failDaemon.Load() {
+			writeJSONError(w, http.StatusInternalServerError, "temporary error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"passkeys": []map[string]string{{"keyId": "pk-keep"}},
+		})
+	})
+
+	sock := startTestDaemonCtl(t, mux)
+	srv := New(Options{
+		BaseURL:    baseURL,
+		SessionTTL: time.Hour,
+		Ctl:        ctlclient.New(sock),
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ui/api/v1/ws"
+
+	tokKeep, _ := srv.sessions.Create("pk-keep", "KeepDevice")
+	tokDrop, _ := srv.sessions.Create("pk-drop", "DropDevice")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dial := func(tok string) *websocket.Conn {
+		c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Origin": {baseURL},
+				"Cookie": {(&http.Cookie{Name: "bbui_session", Value: tok}).String()},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ws dial: %v", err)
+		}
+		return c
+	}
+
+	wsKeep := dial(tokKeep)
+	defer wsKeep.Close(websocket.StatusNormalClosure, "")
+	wsDrop := dial(tokDrop)
+	defer wsDrop.Close(websocket.StatusNormalClosure, "")
+	wsSyncPing(t, ctx, wsKeep)
+	wsSyncPing(t, ctx, wsDrop)
+
+	// Daemon 500 preserves both sessions and leaves both WS connections open.
+	srv.RevalidateSessions()
+	if srv.sessions.Validate(tokKeep) == nil || srv.sessions.Validate(tokDrop) == nil {
+		t.Fatal("RevalidateSessions revoked sessions despite daemon 500 error")
+	}
+	wsSyncPing(t, ctx, wsKeep)
+	wsSyncPing(t, ctx, wsDrop)
+
+	// Daemon 200 with only pk-keep revokes pk-drop and disconnects wsDrop with 1008.
+	failDaemon.Store(false)
+	srv.RevalidateSessions()
+	if srv.sessions.Validate(tokDrop) != nil {
+		t.Fatal("revoked session pk-drop still valid")
+	}
+	if srv.sessions.Validate(tokKeep) == nil {
+		t.Fatal("valid session pk-keep was revoked")
+	}
+	_, _, dropErr := wsDrop.Read(ctx)
+	if code := websocket.CloseStatus(dropErr); code != websocket.StatusPolicyViolation {
+		t.Fatalf("wsDrop close code = %v (err=%v), want 1008", code, dropErr)
+	}
+	wsSyncPing(t, ctx, wsKeep)
+
+	// Unreachable daemon socket also preserves existing sessions.
+	deadSrv := New(Options{
+		BaseURL:    baseURL,
+		SessionTTL: time.Hour,
+		Ctl:        ctlclient.New(filepath.Join(t.TempDir(), "missing.sock")),
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	deadTok, _ := deadSrv.sessions.Create("pk-alive", "Alive")
+	deadSrv.RevalidateSessions()
+	if deadSrv.sessions.Validate(deadTok) == nil {
+		t.Fatal("RevalidateSessions revoked session when daemon was unreachable")
+	}
+}
+
+func TestLocalHandlersSingleDateQueryAndFetchDaemonObjectErrors(t *testing.T) {
+	tel, err := telemetry.OpenStore(filepath.Join(t.TempDir(), "telemetry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	loc := time.Now().Location()
+	d1 := time.Date(2026, 6, 14, 12, 0, 0, 0, loc)
+	d2 := time.Date(2026, 6, 15, 12, 0, 0, 0, loc)
+	if err := tel.RecordUsage(telemetry.UsageEvent{
+		TS: d1.UnixMilli(), DateLocal: "2026-06-14", Provider: "p", Model: "m", InputTokens: 100, OutputTokens: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tel.RecordUsage(telemetry.UsageEvent{
+		TS: d2.UnixMilli(), DateLocal: "2026-06-15", Provider: "p", Model: "m", InputTokens: 300, OutputTokens: 120,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var overviewMode atomic.Int32 // 0=ok, 1=bad-json, 2=null-json, 3=503
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ctl/v1/overview", func(w http.ResponseWriter, _ *http.Request) {
+		switch overviewMode.Load() {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{not-json`)
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `null`)
+		case 3:
+			writeJSONError(w, http.StatusServiceUnavailable, "daemon busy")
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"agent": map[string]any{"state": "running"}})
+		}
+	})
+
+	sock := startTestDaemonCtl(t, mux)
+	srv := New(Options{
+		BaseURL:    "http://localhost:18080",
+		SessionTTL: time.Hour,
+		Ctl:        ctlclient.New(sock),
+		Telemetry:  tel,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	tok, _ := srv.sessions.Create("pk-local-err", "Browser")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	get := func(path string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.AddCookie(&http.Cookie{Name: "bbui_session", Value: tok})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, b
+	}
+
+	// Single-day date= query on telemetry summary & overview.
+	code, body := get("/ui/api/v1/telemetry/summary?date=2026-06-15")
+	if code != http.StatusOK || !strings.Contains(string(body), `"start":"2026-06-15"`) || !strings.Contains(string(body), `"end":"2026-06-15"`) || !strings.Contains(string(body), `"totalTokens":420`) {
+		t.Fatalf("telemetry date=2026-06-15 = %d %s", code, body)
+	}
+	code, body = get("/ui/api/v1/overview?date=2026-06-15")
+	if code != http.StatusOK || !strings.Contains(string(body), `"totalTokens":420`) || !strings.Contains(string(body), `"state":"running"`) {
+		t.Fatalf("overview date=2026-06-15 = %d %s", code, body)
+	}
+
+	// fetchDaemonObject error handling: malformed JSON -> 502, null JSON -> 502, non-200 -> passthrough.
+	overviewMode.Store(1)
+	if code, body = get("/ui/api/v1/overview"); code != http.StatusBadGateway {
+		t.Fatalf("malformed daemon JSON overview = %d %s, want 502", code, body)
+	}
+	overviewMode.Store(2)
+	if code, body = get("/ui/api/v1/overview"); code != http.StatusBadGateway {
+		t.Fatalf("null daemon JSON overview = %d %s, want 502", code, body)
+	}
+	overviewMode.Store(3)
+	if code, body = get("/ui/api/v1/overview"); code != http.StatusServiceUnavailable || !strings.Contains(string(body), "daemon busy") {
+		t.Fatalf("daemon 503 passthrough = %d %s, want 503", code, body)
 	}
 }

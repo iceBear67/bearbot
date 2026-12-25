@@ -12,6 +12,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -215,13 +216,11 @@ func TestPasskeyFullFlowAndRevocation(t *testing.T) {
 	}
 
 	// 2. Start long poll and approve via CLI (synchronized without racing ApproveToken ahead of WaitChallenge).
-	enteredWait := make(chan struct{}, 1)
+	enteredWait := make(chan struct{})
+	var signalOnce sync.Once
 	origNow := mgr.now
 	mgr.now = func() time.Time {
-		select {
-		case enteredWait <- struct{}{}:
-		default:
-		}
+		signalOnce.Do(func() { close(enteredWait) })
 		return origNow()
 	}
 	waitDone := make(chan *ChallengeInfo, 1)
@@ -241,7 +240,6 @@ func TestPasskeyFullFlowAndRevocation(t *testing.T) {
 	// Acquire & release mgr.mu so WaitChallenge is guaranteed to have passed challengeStatusLocked with pending != nil.
 	mgr.mu.Lock()
 	mgr.mu.Unlock()
-	mgr.now = origNow
 	select {
 	case info := <-waitDone:
 		t.Fatalf("WaitChallenge returned before approval: %+v", info)

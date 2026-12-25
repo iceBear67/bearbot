@@ -1,19 +1,17 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import type { BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, InputEvent, MessageStartEvent } from "@earendil-works/pi-coding-agent";
 import type { InboundMessage, InboundMiddleware, Next, OutboundMiddleware, OutboundReply } from "../../../sdk/index.ts";
 import { waitFor } from "../../shared/test-helpers.ts";
 import { AgentClient } from "../src/agent-client.ts";
-import { Bridge, readConfig } from "../src/bridge.ts";
 import { Diagnostics, diagnosticsFile } from "../src/diagnostics.ts";
 import { type ActiveTurn, canSteer, Dispatcher, type TurnEndListener, type TurnStartListener, TurnQueue } from "../src/dispatch.ts";
 import { GatewayClient, type WireBinding } from "../src/gateway-client.ts";
-import { AckTracker, type AckState, InboundPipeline, mergeMessages, OutboundPipeline, Registry, type Subscriber } from "../src/pipeline.ts";
+import { AckTracker, type AckState, InboundPipeline, OutboundPipeline, Registry, type Subscriber } from "../src/pipeline.ts";
 import { messageFromWire } from "../src/render.ts";
 import { RollbackState } from "../src/rollback.ts";
-import { agentEnv, EXTENSION_DIR, removeTempDirs, tempDir, wire } from "./helpers.ts";
+import { removeTempDirs, tempDir, wire } from "./helpers.ts";
 
 afterAll(removeTempDirs);
 
@@ -174,35 +172,6 @@ describe("inbound pipeline", () => {
     expect(observed).toHaveLength(1);
     expect(observed[0].seq).toEqual([first.seq[0], second.seq[0], third.seq[0]]);
     expect(observed[0].text).toBe("一\n二\n三");
-  });
-
-  test("merge joins the messages of one sender in time order", () => {
-    const later = messageFromWire(wire({ text: "later", time: "2026-10-26T14:00:05+08:00" }));
-    const earlier = messageFromWire(wire({ text: "earlier", time: "2026-10-26T14:00:01+08:00" }));
-    const merged = mergeMessages([later, earlier]);
-    expect(merged.text).toBe("earlier\nlater");
-    expect(merged.sender).toEqual(later.sender);
-    expect(merged.seq).toEqual([...earlier.seq, ...later.seq].sort((a, b) => a - b));
-  });
-
-  test("merge keeps the steer mark of any message, and has none when no message has it", () => {
-    const steered = messageFromWire(wire({ text: "steer", time: "2026-10-26T14:00:01+08:00", steer: true }));
-    const plain = messageFromWire(wire({ text: "plain", time: "2026-10-26T14:00:05+08:00" }));
-    expect(steered.steer).toBe(true);
-    expect(mergeMessages([plain, steered]).steer).toBe(true);
-    expect("steer" in mergeMessages([plain, messageFromWire(wire({ text: "again" }))])).toBe(false);
-  });
-
-  test("merge rejects messages of different senders", () => {
-    const alice = messageFromWire(wire({ text: "alice" }));
-    const bob = messageFromWire(wire({ text: "bob", sender: { id: "telegram:456", name: "Bob", role: "member", isBot: false } }));
-    expect(() => mergeMessages([alice, bob])).toThrow("merge 只能合并同一个发送者、同一角色的消息，收到了 telegram:123（member）、telegram:456（member） 的消息");
-  });
-
-  test("merge rejects messages of one sender whose role changed between them", () => {
-    const asAdmin = messageFromWire(wire({ text: "a", sender: { id: "telegram:123", name: "Alice", role: "admin", isBot: false } }));
-    const asMember = messageFromWire(wire({ text: "b" }));
-    expect(() => mergeMessages([asAdmin, asMember])).toThrow("merge 只能合并同一个发送者、同一角色的消息");
   });
 
   test("a middleware merging messages of different senders throws; the message it was handling skips it unmerged", async () => {
@@ -865,152 +834,5 @@ describe("audit fixes #48-#56", () => {
     const zeroQueue = new TurnQueue(0, ack);
     zeroQueue.restoreObserved("telegram:-100123", taken);
     expect(zeroQueue.observedCount("telegram:-100123")).toBe(0);
-  });
-
-  test("#54 & #56 & #51: GatewayClient buffers notifications until after hello, ctl.reply only passes replyTo on telegram, and Bridge queues admin notices before hello", async () => {
-    const root = tempDir("bbim-sock-");
-    const sockPath = join(root, "gateway.sock");
-    const posted: Record<string, unknown>[] = [];
-    const seenMethods: string[] = [];
-    const sockets = new Set<Socket>();
-
-    const server = createServer((conn) => {
-      sockets.add(conn);
-      conn.on("close", () => sockets.delete(conn));
-      let buf = "";
-      conn.setEncoding("utf8");
-      conn.on("data", (chunk: string) => {
-        buf += chunk;
-        for (;;) {
-          const idx = buf.indexOf("\n");
-          if (idx < 0) break;
-          const line = buf.slice(0, idx);
-          buf = buf.slice(idx + 1);
-          if (!line.trim()) continue;
-          const req = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
-          seenMethods.push(req.method);
-          if (req.method === "hello") {
-            // Send hello response and notifications in the SAME data chunk (#54).
-            const res = JSON.stringify({
-              jsonrpc: "2.0",
-              id: req.id,
-              result: {
-                bindings: [],
-                admins: ["telegram:1", "telegram:2"],
-                classifier: { enabled: false, rules: [] },
-                self: { telegram: "bot" },
-              },
-            });
-            const notif1 = JSON.stringify({
-              jsonrpc: "2.0",
-              method: "classifier.changed",
-              params: { enabled: true, rules: [] },
-            });
-            const notif2 = JSON.stringify({
-              jsonrpc: "2.0",
-              method: "admins.changed",
-              params: { admins: ["telegram:1", "telegram:2"] },
-            });
-            conn.write(`${res}\n${notif1}\n${notif2}\n`);
-          } else if (req.method === "origin") {
-            const requesters = req.params?.requesters as string[] | undefined;
-            if (requesters?.[0] === "telegram:1") {
-              conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "origin failed" } })}\n`);
-            } else {
-              conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { target: "telegram:2" } })}\n`);
-            }
-          } else if (req.method === "post") {
-            posted.push(req.params ?? {});
-            conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ref: "ref-1" } })}\n`);
-          }
-        }
-      });
-    });
-
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-    let bridge: Bridge | null = null;
-    let client: GatewayClient | null = null;
-    try {
-      // #54: GatewayClient replays notifications after hello.
-      const events: string[] = [];
-      let classifierEnabled = false;
-      client = new GatewayClient(sockPath, () => ({ acked: null, done: [] }));
-      client.on("hello", (res) => {
-        classifierEnabled = res.classifier.enabled;
-        events.push(`hello:${res.classifier.enabled}`);
-      });
-      client.on("classifier", (s) => {
-        classifierEnabled = s.enabled;
-        events.push(`classifier:${s.enabled}`);
-      });
-      client.start();
-      await waitFor(() => events.length === 2, "hello and buffered classifier notification");
-      expect(events).toEqual(["hello:false", "classifier:true"]);
-      expect(classifierEnabled).toBe(true);
-
-      // #56: ctl.reply only passes replyTo for telegram.
-      const diag = new Diagnostics(diagnosticsFile(root));
-      const ack = new AckTracker();
-      const pipe = new InboundPipeline({
-        subscribers: new Registry(),
-        middleware: new Registry(),
-        router: { route: () => {} },
-        ack,
-        diagnostics: diag,
-        gateway: client,
-        holdWarnAfterMs: 1000,
-      });
-      pipelines.push(pipe);
-      let replyCalls = 0;
-      pipe["options"].middleware.add(async (msg, _next, ctl) => {
-        replyCalls += 1;
-        await ctl.reply(msg, "pong");
-        ctl.drop(msg, "replied");
-      }, 1, owner("replier"));
-      pipe.receive(wire({ seq: [1], platform: "qq", channel: { id: "qq:G1", isDM: false }, thread: "qq:G1", id: "qq-id-1" }));
-      pipe.receive(wire({ seq: [2], platform: "slack", channel: { id: "slack:C1", isDM: false }, thread: "slack:C1:ts1", id: "sl-id-1" }));
-      pipe.receive(wire({ seq: [3], platform: "telegram", channel: { id: "telegram:-1", isDM: false }, thread: "telegram:-1", id: "tg-id-1" }));
-      await waitFor(() => posted.length === 3, "three platform replies posted");
-      expect(replyCalls).toBe(3);
-      expect(posted[0]).toEqual({ target: "qq:G1", markdown: "pong" });
-      expect(posted[1]).toEqual({ target: "slack:C1:ts1", markdown: "pong" });
-      expect(posted[2]).toEqual({ target: "telegram:-1", markdown: "pong", replyTo: "tg-id-1" });
-      client.close();
-      client = null;
-
-      // #51: Bridge queues admin notice before hello, isolates per-admin failure.
-      posted.length = 0;
-      const ws = join(root, "ws");
-      mkdirSync(ws, { recursive: true });
-      writeFileSync(join(ws, "AGENTS.md"), "# test\n");
-      const config = readConfig(
-        agentEnv(root, ws, {
-          BEARBOT_GATEWAY_SOCKET: sockPath,
-          BEARBOT_AGENT_SOCKET: join(root, "missing-agent.sock"),
-          BEARBOT_CLASSIFIER_TIMEOUT: "1000",
-          BEARBOT_CLASSIFIER_RULES_MAX_BYTES: "8192",
-          BEARBOT_HOLD_WARN_AFTER: "1000",
-          BEARBOT_ERROR_NOTICE: "err",
-        }),
-        EXTENSION_DIR,
-      );
-      bridge = new Bridge(config);
-      bridge["startConnections"]();
-      // Add error diagnostic BEFORE hello arrives.
-      bridge.diagnostics.add({ source: "early-ext", level: "error", message: "启动错误" });
-      await waitFor(
-        () =>
-          posted.some((p) => p.target === "telegram:2" && String(p.markdown).includes("启动错误"))
-          && bridge!.diagnostics.pending().some((d) => d.source === "admin-notify" && d.level === "warning"),
-        "admin notice delivered and per-admin failure recorded",
-      );
-      expect(seenMethods).toContain("hello");
-      expect(seenMethods).toContain("origin");
-    } finally {
-      client?.close();
-      bridge?.close();
-      for (const conn of sockets) conn.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
   });
 });

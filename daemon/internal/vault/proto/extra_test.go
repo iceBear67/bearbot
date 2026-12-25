@@ -3,6 +3,7 @@ package proto
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"bearbot/daemon/internal/vault"
+	"golang.org/x/net/http2"
 )
 
 func TestLocalAcceptEncodingConvergence(t *testing.T) {
@@ -321,5 +323,49 @@ func TestLocalConnectionHopByHopCustomHeaderStripping(t *testing.T) {
 	if resp.StatusCode != 200 || string(body) != "ok" || customReq != "" || normalReq != "pass-me" ||
 		resp.Header.Get("X-Resp-Hop") != "" || resp.Header.Get("X-Resp-Keep") != "keep-me" {
 		t.Fatalf("hop-by-hop stripping mismatch: reqCustom=%q reqNormal=%q respHdr=%v", customReq, normalReq, resp.Header)
+	}
+}
+
+func TestDrainResponseTailOverflowRejected(t *testing.T) {
+	if err := drainResponseTail(bytes.NewReader(bytes.Repeat([]byte("a"), 100<<10)), codingIdentity); err != nil {
+		t.Fatalf("codingIdentity drainResponseTail = %v, want nil", err)
+	}
+	if err := drainResponseTail(bytes.NewReader(bytes.Repeat([]byte("a"), (64<<10)-1)), codingDeflate); err != nil {
+		t.Fatalf("drainResponseTail under 64 KiB = %v, want nil", err)
+	}
+	if err := drainResponseTail(bytes.NewReader(bytes.Repeat([]byte("a"), 64<<10)), codingDeflate); err == nil || !strings.Contains(err.Error(), "过多未消费数据") {
+		t.Fatalf("drainResponseTail at 64 KiB = %v, want overflow error", err)
+	}
+
+	// End-to-end HTTP/2 deflated response with >64 KiB unconsumed tail (beyond bufio's 4 KiB buffer) aborts the cleaned stream.
+	secret, dummy := "tail-overflow-secret", mustDummy(t)
+	validZlib := compressData(t, "zlib", []byte("body "+secret))
+	withOverflowTail := append(append([]byte(nil), validZlib...), bytes.Repeat([]byte{0x42}, 72<<10)...)
+	env := newTLSProxyEnv(t, []string{"tail.example.test"}, []string{"h2"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "deflate")
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = w.Write(withOverflowTail)
+	}), vault.Credential{Name: "tail", Secret: secret, Dummy: dummy, Hosts: []string{"tail.example.test"}, CleanResponse: true})
+
+	client := newProxyHTTPClient(t, env.proxyAddr, "tail.example.test", env.roots, true)
+	req, err := http.NewRequest("GET", "https://tail.example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Token", dummy)
+	req.Header.Set("Accept-Encoding", "deflate")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("H2 request failed before body: %v", err)
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(resp.Body)
+	var streamErr http2.StreamError
+	if !errors.As(rerr, &streamErr) {
+		t.Fatalf("overflow tail should abort H2 stream with StreamError, got err=%v bodyLen=%d", rerr, len(body))
+	}
+	if bytes.Contains(body, []byte(secret)) {
+		t.Fatalf("overflow tail stream leaked secret: %q", body)
 	}
 }

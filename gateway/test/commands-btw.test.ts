@@ -252,17 +252,23 @@ describe("Commands", () => {
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const { port } = server.address() as AddressInfo;
 
+    const prevQqApi = process.env.QQ_API_BASE_URL;
+    const prevQqTok = process.env.QQ_TOKEN_URL;
+    process.env.QQ_API_BASE_URL = `http://127.0.0.1:${port}`;
+    process.env.QQ_TOKEN_URL = `http://127.0.0.1:${port}/app/getAppAccessToken`;
+    cleanups.push(() => {
+      if (prevQqApi === undefined) delete process.env.QQ_API_BASE_URL;
+      else process.env.QQ_API_BASE_URL = prevQqApi;
+      if (prevQqTok === undefined) delete process.env.QQ_TOKEN_URL;
+      else process.env.QQ_TOKEN_URL = prevQqTok;
+    });
+
     const gw = await createInProcessGateway({
       prefix: "/tmp/bbcmd-qq",
       name: "cmd-qq",
       config: { platforms: { qq: { appId: "102000000", clientSecret: "secret", sandbox: true, markdown: false } } },
       withChat: false,
       listenBridge: true,
-      beforeInit: ({ platforms }) => {
-        const ep = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-        ep.apiBaseUrl = `http://127.0.0.1:${port}`;
-        ep.tokenEndpoint = `http://127.0.0.1:${port}/app/getAppAccessToken`;
-      },
     });
     cleanups.push(() => gw.close());
     gw.repo.putAdmin({ identity: "qq:M_ADMIN", displayName: "Admin", notifyThread: `qq:group/${GROUP_OPENID}`, addedBy: "test" });
@@ -311,11 +317,6 @@ describe("Commands", () => {
       name: "cmd-dir",
       config: { platforms: { qq: { appId: "102000000", clientSecret: "secret", sandbox: true, markdown: false } } },
       withChat: false,
-      beforeInit: ({ platforms }) => {
-        const ep = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-        ep.apiBaseUrl = `http://127.0.0.1:${port}`;
-        ep.tokenEndpoint = `http://127.0.0.1:${port}/app/getAppAccessToken`;
-      },
     });
     cleanups.push(() => gw2.close());
     gw2.repo.putAdmin({ identity: "qq:M_ADMIN", displayName: "Admin", notifyThread: `qq:group/${GROUP_OPENID}`, addedBy: "test" });

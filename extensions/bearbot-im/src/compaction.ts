@@ -87,7 +87,7 @@ export const TURN_PREFIX_PROMPT = `上面的对话是当前尚未结束回合的
 
 保持简短，丢弃无关背景。只总结明确出现的信息，不要推断后续内容。`;
 
-export function buildSummaryPrompt(
+function buildSummaryPrompt(
   conversationText: string,
   previousSummary?: string,
   customInstructions?: string,
@@ -104,7 +104,7 @@ export function buildSummaryPrompt(
   return promptText;
 }
 
-export function buildTurnPrefixPrompt(conversationText: string, customInstructions?: string): string {
+function buildTurnPrefixPrompt(conversationText: string, customInstructions?: string): string {
   let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_PROMPT}`;
   if (customInstructions) {
     promptText += `\n\n补充要求：${customInstructions}`;
@@ -112,12 +112,12 @@ export function buildTurnPrefixPrompt(conversationText: string, customInstructio
   return promptText;
 }
 
-export function extractModifiedFiles(fileOps: SessionBeforeCompactEvent["preparation"]["fileOps"]): string[] {
+function extractModifiedFiles(fileOps: SessionBeforeCompactEvent["preparation"]["fileOps"]): string[] {
   const modified = new Set<string>([...fileOps.edited, ...fileOps.written]);
   return [...modified].sort();
 }
 
-export function combineUsage(a: Usage, b: Usage): Usage {
+function combineUsage(a: Usage, b: Usage): Usage {
   const reasoning = a.reasoning !== undefined || b.reasoning !== undefined
     ? (a.reasoning ?? 0) + (b.reasoning ?? 0)
     : undefined;

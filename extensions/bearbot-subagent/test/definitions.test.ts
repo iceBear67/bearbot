@@ -6,8 +6,6 @@ import {
   DEFAULT_SUBAGENT_TOOLS,
   loadDefinitions,
   normalizeToolSelectors,
-  parseDefinitionFile,
-  resolveSubagentTools,
   resolveSubagentToolsDetailed,
   toPublicSubagentDefinition,
   type SubagentDefinition,
@@ -23,11 +21,18 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
+function loadSingleDefinition(filename: string, content: string): { def?: SubagentDefinition; error?: string } {
+  const cwd = temp();
+  const agentsDir = join(cwd, ".pi", "agents");
+  mkdirSync(agentsDir, { recursive: true });
+  writeFileSync(join(agentsDir, filename), content);
+  const loaded = loadDefinitions(cwd, "");
+  return { def: loaded.agents[0], error: loaded.errors[0] };
+}
+
 describe("subagent markdown definitions", () => {
   test("parses frontmatter and body, including blank lines and array tools", () => {
-    const dir = temp();
-    const file = join(dir, "worker.md");
-    writeFileSync(file, [
+    const parsed = loadSingleDefinition("worker.md", [
       "---",
       "name: code-worker",
       "description: 处理代码任务",
@@ -42,7 +47,6 @@ describe("subagent markdown definitions", () => {
       "只做最小改动。",
       "",
     ].join("\n"));
-    const parsed = parseDefinitionFile(file, "worker");
     expect(parsed.error).toBeUndefined();
     expect(parsed.def).toMatchObject({
       name: "code-worker",
@@ -73,10 +77,7 @@ describe("subagent markdown definitions", () => {
   });
 
   test("defaults: inheritTools false, agentsMd true, tools null, timeoutMs null, legacy fields safe defaults", () => {
-    const dir = temp();
-    const file = join(dir, "scout.md");
-    writeFileSync(file, "---\ndescription: 探查\n---\n");
-    const parsed = parseDefinitionFile(file, "scout");
+    const parsed = loadSingleDefinition("scout.md", "---\ndescription: 探查\n---\n");
     expect(parsed.def).toMatchObject({
       name: "scout",
       inheritTools: false,
@@ -94,9 +95,7 @@ describe("subagent markdown definitions", () => {
   });
 
   test("parses legacy pi-subagents fields and ignores unknown fields", () => {
-    const dir = temp();
-    const file = join(dir, "chaoxing-homework.md");
-    writeFileSync(file, [
+    const parsed = loadSingleDefinition("chaoxing-homework.md", [
       "---",
       "name: chaoxing-homework",
       "description: 学习通作业巡检",
@@ -114,7 +113,6 @@ describe("subagent markdown definitions", () => {
       "你是学习通作业巡检子代理。",
       "",
     ].join("\n"));
-    const parsed = parseDefinitionFile(file, "fallback");
     expect(parsed.error).toBeUndefined();
     expect(parsed.def).toMatchObject({
       name: "chaoxing-homework",
@@ -131,10 +129,7 @@ describe("subagent markdown definitions", () => {
   });
 
   test("supports singular skill alias and rejects invalid legacy values", () => {
-    const dir = temp();
-    const alias = join(dir, "alias.md");
-    writeFileSync(alias, "---\nname: alias\ndescription: d\nskill: [a, b]\n---\n");
-    expect(parseDefinitionFile(alias, "alias").def?.skills).toEqual(["a", "b"]);
+    expect(loadSingleDefinition("alias.md", "---\nname: alias\ndescription: d\nskill: [a, b]\n---\n").def?.skills).toEqual(["a", "b"]);
 
     const cases: Array<[string, string, RegExp]> = [
       ["bad-thinking", "thinking: ultra", /thinking/],
@@ -145,42 +140,33 @@ describe("subagent markdown definitions", () => {
       ["bad-skills", "skills: 1", /skills/],
     ];
     for (const [name, field, pattern] of cases) {
-      const file = join(dir, `${name}.md`);
-      writeFileSync(file, `---\nname: ${name}\ndescription: d\n${field}\n---\n`);
-      expect(parseDefinitionFile(file, name).error).toMatch(pattern);
+      expect(loadSingleDefinition(`${name}.md`, `---\nname: ${name}\ndescription: d\n${field}\n---\n`).error).toMatch(pattern);
     }
   });
 
   test("parses timeoutMs and rejects invalid values", () => {
-    const dir = temp();
-    const ok = join(dir, "slow.md");
-    writeFileSync(ok, "---\nname: slow\ndescription: 长任务\ntimeoutMs: 18000000\n---\n");
-    expect(parseDefinitionFile(ok, "slow").def?.timeoutMs).toBe(18000000);
-    const str = join(dir, "slow2.md");
-    writeFileSync(str, "---\nname: slow2\ndescription: 长任务\ntimeoutMs: \"900000\"\n---\n");
-    expect(parseDefinitionFile(str, "slow2").def?.timeoutMs).toBe(900000);
-    const bad = join(dir, "bad-timeout.md");
-    writeFileSync(bad, "---\nname: badtimeout\ndescription: 长任务\ntimeoutMs: -1\n---\n");
-    expect(parseDefinitionFile(bad, "badtimeout").error).toContain("timeoutMs");
+    expect(loadSingleDefinition("slow.md", "---\nname: slow\ndescription: 长任务\ntimeoutMs: 18000000\n---\n").def?.timeoutMs).toBe(18000000);
+    expect(loadSingleDefinition("slow2.md", "---\nname: slow2\ndescription: 长任务\ntimeoutMs: \"900000\"\n---\n").def?.timeoutMs).toBe(900000);
+    expect(loadSingleDefinition("bad-timeout.md", "---\nname: badtimeout\ndescription: 长任务\ntimeoutMs: -1\n---\n").error).toContain("timeoutMs");
   });
 
-  test("resolveSubagentTools applies defaults, allowlist, denylist, inheritance and blocks recursion", () => {
+  test("resolveSubagentToolsDetailed applies defaults, allowlist, denylist, inheritance and blocks recursion", () => {
     const base: SubagentDefinition = {
       name: "x", description: "d", systemPrompt: "", sourcePath: "", tools: null, denyTools: [],
       inheritTools: false, agentsMd: true, skills: [], thinking: null, systemPromptMode: "append",
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
       transport: "pi", acp: null,
     };
-    expect(resolveSubagentTools(base, ["read", "bash", "subagent"])).toEqual([...DEFAULT_SUBAGENT_TOOLS]);
+    expect(resolveSubagentToolsDetailed(base, ["read", "bash", "subagent"]).tools).toEqual([...DEFAULT_SUBAGENT_TOOLS]);
 
     const allow: SubagentDefinition = { ...base, tools: ["read", "bash", "subagent", "subagent_list", "subagent_resume", "subagent_stop"] };
-    expect(resolveSubagentTools(allow, ["read", "bash", "subagent"])).toEqual(["read", "bash"]);
+    expect(resolveSubagentToolsDetailed(allow, ["read", "bash", "subagent"]).tools).toEqual(["read", "bash"]);
 
     const inherit: SubagentDefinition = { ...base, inheritTools: true, tools: ["read", "bash", "im_send"], denyTools: ["bash"] };
-    expect(resolveSubagentTools(inherit, ["read", "bash", "im_send", "write", "subagent"])).toEqual(["read", "im_send"]);
+    expect(resolveSubagentToolsDetailed(inherit, ["read", "bash", "im_send", "write", "subagent"]).tools).toEqual(["read", "im_send"]);
 
     const inheritAll: SubagentDefinition = { ...base, inheritTools: true, denyTools: ["write", "subagent*"] };
-    expect(resolveSubagentTools(inheritAll, ["read", "write", "subagent", "subagent_list", "codemode", "tool_search", "im_send"])).toEqual(["read", "im_send"]);
+    expect(resolveSubagentToolsDetailed(inheritAll, ["read", "write", "subagent", "subagent_list", "codemode", "tool_search", "im_send"]).tools).toEqual(["read", "im_send"]);
   });
 
   test("expands mcp: prefix aliases against the parent registry including deferred tools", () => {
@@ -199,24 +185,24 @@ describe("subagent markdown definitions", () => {
       "mcp__teamcity__list_builds",
     ];
     const def: SubagentDefinition = { ...base, tools: ["read", "grep", "mcp:chrome"] };
-    expect(resolveSubagentTools(def, active, available)).toEqual([
+    expect(resolveSubagentToolsDetailed(def, active, available).tools).toEqual([
       "read",
       "grep",
       "mcp__chrome__navigate_page",
       "mcp__chrome__take_screenshot",
     ]);
     const oneTool: SubagentDefinition = { ...base, tools: ["mcp:chrome/take_screenshot"] };
-    expect(resolveSubagentTools(oneTool, active, available)).toEqual(["mcp__chrome__take_screenshot"]);
+    expect(resolveSubagentToolsDetailed(oneTool, active, available).tools).toEqual(["mcp__chrome__take_screenshot"]);
     const mixedWildcard: SubagentDefinition = { ...base, tools: ["read", "mcp:chrome/navigate*"] };
-    expect(resolveSubagentTools(mixedWildcard, active, available)).toEqual(["read", "mcp__chrome__navigate_page"]);
+    expect(resolveSubagentToolsDetailed(mixedWildcard, active, available).tools).toEqual(["read", "mcp__chrome__navigate_page"]);
     const wildcardDenied: SubagentDefinition = {
       ...base,
       tools: ["read", "mcp:chrome"],
       denyTools: ["mcp:chrome/navigate*"],
     };
-    expect(resolveSubagentTools(wildcardDenied, active, available)).toEqual(["read", "mcp__chrome__take_screenshot"]);
+    expect(resolveSubagentToolsDetailed(wildcardDenied, active, available).tools).toEqual(["read", "mcp__chrome__take_screenshot"]);
     const denied: SubagentDefinition = { ...base, tools: ["read", "mcp:chrome"], denyTools: ["mcp:chrome"] };
-    expect(resolveSubagentTools(denied, active, available)).toEqual(["read"]);
+    expect(resolveSubagentToolsDetailed(denied, active, available).tools).toEqual(["read"]);
     const missing: SubagentDefinition = { ...base, tools: ["read", "mcp:missing"] };
     expect(resolveSubagentToolsDetailed(missing, active, available)).toEqual({ tools: ["read"], unresolved: ["mcp:missing"] });
 
@@ -295,7 +281,7 @@ describe("subagent markdown definitions", () => {
     const active = ["read", "grep", "bash", "subagent", "codemode", "deepseek_search"];
     const available = [...active, "mcp__chrome__navigate_page", "mcp__chrome__take_screenshot"];
 
-    expect(resolveSubagentTools(base, active, available, ["bash", "mcp:chrome", "subagent", "subagent_list", "codemode", "tool_search"])).toEqual([
+    expect(resolveSubagentToolsDetailed(base, active, available, ["bash", "mcp:chrome", "subagent", "subagent_list", "codemode", "tool_search"]).tools).toEqual([
       ...DEFAULT_SUBAGENT_TOOLS,
       "bash",
       "mcp__chrome__navigate_page",
@@ -303,13 +289,13 @@ describe("subagent markdown definitions", () => {
     ]);
 
     const denied: SubagentDefinition = { ...base, denyTools: ["bash"] };
-    expect(resolveSubagentTools(denied, active, available, ["bash", "deepseek_search"])).toEqual([
+    expect(resolveSubagentToolsDetailed(denied, active, available, ["bash", "deepseek_search"]).tools).toEqual([
       ...DEFAULT_SUBAGENT_TOOLS,
       "deepseek_search",
     ]);
 
     const inherit: SubagentDefinition = { ...base, inheritTools: true, tools: ["read"] };
-    expect(resolveSubagentTools(inherit, active, available, ["mcp:chrome"])).toEqual([
+    expect(resolveSubagentToolsDetailed(inherit, active, available, ["mcp:chrome"]).tools).toEqual([
       "read",
       "mcp__chrome__navigate_page",
       "mcp__chrome__take_screenshot",
@@ -328,35 +314,23 @@ describe("subagent markdown definitions", () => {
       inheritProjectContext: null, inheritSkills: false, defaultContext: "fresh", timeoutMs: null,
       transport: "pi", acp: null,
     };
-    expect(resolveSubagentTools(base, ["grep"], ["grep"])).toEqual(["grep", "read"]);
-    expect(resolveSubagentTools({ ...base, denyTools: ["read"] }, ["grep"], ["grep"])).toEqual(["grep"]);
+    expect(resolveSubagentToolsDetailed(base, ["grep"], ["grep"]).tools).toEqual(["grep", "read"]);
+    expect(resolveSubagentToolsDetailed({ ...base, denyTools: ["read"] }, ["grep"], ["grep"]).tools).toEqual(["grep"]);
   });
 
   test("parses frontmatter model for pi definitions and rejects invalid or ACP model", () => {
-    const dir = temp();
-    const okPath = join(dir, "coder.md");
-    writeFileSync(okPath, "---\nname: coder\ndescription: d\nmodel: openrouter/anthropic/claude-sonnet-4\n---\n");
-    const ok = parseDefinitionFile(okPath, "coder");
+    const ok = loadSingleDefinition("coder.md", "---\nname: coder\ndescription: d\nmodel: openrouter/anthropic/claude-sonnet-4\n---\n");
     expect(ok.error).toBeUndefined();
     expect(ok.def?.model).toBe("openrouter/anthropic/claude-sonnet-4");
     expect(toPublicSubagentDefinition(ok.def!).model).toBe("openrouter/anthropic/claude-sonnet-4");
 
-    const badFormat = join(dir, "bad-model.md");
-    writeFileSync(badFormat, "---\nname: bad\ndescription: d\nmodel: /leading-slash\n---\n");
-    expect(parseDefinitionFile(badFormat, "bad").error).toContain("model");
+    expect(loadSingleDefinition("bad-model.md", "---\nname: bad\ndescription: d\nmodel: /leading-slash\n---\n").error).toContain("model");
 
-    const acpWithModel = join(dir, "acp-model.md");
-    writeFileSync(acpWithModel, "---\nname: remote\ndescription: d\ntransport: acp\ncommand: /bin/true\nmodel: openai/gpt-5\n---\n");
-    expect(parseDefinitionFile(acpWithModel, "remote").error).toContain("transport: acp 不支持 model");
+    expect(loadSingleDefinition("acp-model.md", "---\nname: remote\ndescription: d\ntransport: acp\ncommand: /bin/true\nmodel: openai/gpt-5\n---\n").error).toContain("transport: acp 不支持 model");
   });
 
   test("rejects invalid name and missing description", () => {
-    const dir = temp();
-    const badName = join(dir, "bad.md");
-    writeFileSync(badName, "---\nname: Bad Name\ndescription: d\n---\n");
-    expect(parseDefinitionFile(badName, "bad").error).toContain("name");
-    const missing = join(dir, "missing.md");
-    writeFileSync(missing, "---\nname: ok\n---\n");
-    expect(parseDefinitionFile(missing, "missing").error).toContain("description");
+    expect(loadSingleDefinition("bad.md", "---\nname: Bad Name\ndescription: d\n---\n").error).toContain("name");
+    expect(loadSingleDefinition("missing.md", "---\nname: ok\n---\n").error).toContain("description");
   });
 });

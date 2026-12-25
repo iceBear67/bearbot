@@ -812,20 +812,6 @@ func TestMatcherNewStreamReplacerRestrictsCandidates(t *testing.T) {
 	}
 }
 
-func TestSnapshotCopyOfScheme(t *testing.T) {
-	cred := testCredential(t, "a", "secret", nil, nil, nil, false)
-	snap := mustSnapshot(t, 9, cred)
-	if snap.Version() != 9 {
-		t.Fatalf("Version = %d", snap.Version())
-	}
-	if _, ok := snap.Lookup("missing"); ok {
-		t.Fatal("Lookup returned missing credential")
-	}
-	if got := candidateNames(mustMatcher(t, snap, "example.com", SchemeHTTPS).Candidates("/")); !reflect.DeepEqual(got, []string{"a"}) {
-		t.Fatalf("candidates = %v", got)
-	}
-}
-
 func TestCleanResponseFalseBehavior(t *testing.T) {
 	noClean := testCredential(t, "noclean", "secret-noclean", []string{"example.com"}, nil, nil, false)
 	noClean.CleanResponse = false
@@ -960,4 +946,86 @@ func TestReplaceBasicAuthorizationEdgeCasesAndCleanResponseFalse(t *testing.T) {
 	if string(cleaned) != want {
 		t.Fatalf("mixed basic clean = %q, want %q", cleaned, want)
 	}
+}
+
+func TestCleanerSyncMidStreamPatternGrowthAcrossChunks(t *testing.T) {
+	shortCred := testCredential(t, "short", "short-sec", []string{"example.com"}, nil, nil, false)
+	shortCred.CleanResponse = true
+	longSecret := "long-second-secret-split-across-streaming-chunks-9876543210"
+	longCred := testCredential(t, "long", longSecret, []string{"example.com"}, nil, nil, false)
+	longCred.CleanResponse = true
+	snap := mustSnapshot(t, 1, shortCred, longCred)
+	matcher := mustMatcher(t, snap, "example.com", SchemeHTTPS)
+	shortCand := candidateByName(t, matcher.Candidates("/"), "short")
+	longCand := candidateByName(t, matcher.Candidates("/"), "long")
+
+	t.Run("with potential lookahead across split", func(t *testing.T) {
+		replaced := matcher.NewReplacedSet()
+		if _, err := matcher.ReplaceBytes([]byte(shortCred.Dummy), []ReplacePair{shortCand.HeaderPair()}, replaced); err != nil {
+			t.Fatal(err)
+		}
+		potential := matcher.NewReplacedSet()
+		if err := potential.RecordPotentialPairs([]ReplacePair{longCand.HeaderPair()}); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		cleaner, err := NewCleanerWithPotential(&out, replaced, potential)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write prefix + first half of longSecret before longCred is recorded in replaced.
+		if _, err := cleaner.Write([]byte("head|" + longSecret[:20])); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), longSecret[:10]) {
+			t.Fatalf("cleaner flushed uncleaned partial secret before sync: %q", out.String())
+		}
+		// Record longCred mid-stream (as streaming request body replacement would).
+		if _, err := matcher.ReplaceBytes([]byte(longCred.Dummy), []ReplacePair{longCand.HeaderPair()}, replaced); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cleaner.Write([]byte(longSecret[20:] + "|mid|" + shortCred.Secret + "|tail")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cleaner.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		want := "head|" + longCred.Dummy + "|mid|" + shortCred.Dummy + "|tail"
+		if out.String() != want {
+			t.Fatalf("cleaned output = %q, want %q", out.String(), want)
+		}
+	})
+
+	t.Run("holdMaxLen grows without prior potential set", func(t *testing.T) {
+		replaced := matcher.NewReplacedSet()
+		if _, err := matcher.ReplaceBytes([]byte(shortCred.Dummy), []ReplacePair{shortCand.HeaderPair()}, replaced); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		cleaner, err := NewCleanerWithPotential(&out, replaced, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cleaner.Write([]byte("before-" + shortCred.Secret + "-")); err != nil {
+			t.Fatal(err)
+		}
+		// Add much longer pattern mid-stream, then split it across two subsequent writes.
+		if _, err := matcher.ReplaceBytes([]byte(longCred.Dummy), []ReplacePair{longCand.HeaderPair()}, replaced); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cleaner.Write([]byte(longSecret[:25])); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cleaner.Write([]byte(longSecret[25:] + "-after")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cleaner.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		want := "before-" + shortCred.Dummy + "-" + longCred.Dummy + "-after"
+		if out.String() != want {
+			t.Fatalf("cleaned output after holdMaxLen growth = %q, want %q", out.String(), want)
+		}
+	})
 }

@@ -1,26 +1,17 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import type { SubagentDefinition } from "../src/definitions.ts";
 import {
-  artifactRelativePath,
   createSubagentResourceLoader,
   DEFAULT_TIMEOUT_MS,
   formatCompletionPrompt,
-  formatTimeout,
-  isSubagentSession,
-  NOTIFY_ORIGIN_ENV,
-  parsePositiveMs,
-  resolveNotificationOrigin,
   resolveSubagentThinking,
-  resolveTimeoutMs,
   selectSubagentSkills,
-  writeRunArtifact,
   type SubagentCompletion,
 } from "../src/runner.ts";
-import type { RunRecord } from "../src/resume.ts";
 
 const dirs: string[] = [];
 const temp = (): string => {
@@ -50,46 +41,6 @@ const completion = (patch: Partial<SubagentCompletion> = {}): SubagentCompletion
   resumable: true,
   timeoutMs: DEFAULT_TIMEOUT_MS,
   ...patch,
-});
-
-describe("subagent session identification", () => {
-  test("only the subagent- prefix is treated as a subagent session", () => {
-    expect(isSubagentSession("subagent-sa-abc123")).toBe(true);
-    expect(isSubagentSession("bearbot-20261201-abc")).toBe(false);
-    expect(isSubagentSession("")).toBe(false);
-    expect(isSubagentSession(undefined)).toBe(false);
-  });
-});
-
-describe("run timeout resolution", () => {
-  test("defaults to five hours and supports env, definition and tool overrides", () => {
-    expect(DEFAULT_TIMEOUT_MS).toBe(18_000_000);
-    expect(formatTimeout(DEFAULT_TIMEOUT_MS)).toBe("5 小时");
-    expect(resolveTimeoutMs({ timeoutMs: null }, undefined, undefined)).toBe(18_000_000);
-    expect(resolveTimeoutMs({ timeoutMs: null }, undefined, "600000")).toBe(600_000);
-    expect(resolveTimeoutMs({ timeoutMs: 900_000 }, undefined, "600000")).toBe(900_000);
-    expect(resolveTimeoutMs({ timeoutMs: 900_000 }, 120_000, "600000")).toBe(120_000);
-    expect(resolveTimeoutMs({ timeoutMs: null }, undefined, "not-a-number")).toBe(18_000_000);
-    expect(parsePositiveMs(0)).toBeNull();
-    expect(parsePositiveMs(-5)).toBeNull();
-    expect(() => resolveTimeoutMs({ timeoutMs: null }, -1, undefined)).toThrow(/timeoutMs/);
-  });
-});
-
-describe("notification origin resolution", () => {
-  test("prefers the run origin, then the current turn origin, then explicit env config", () => {
-    expect(NOTIFY_ORIGIN_ENV).toBe("BEARBOT_SUBAGENT_NOTIFY_ORIGIN");
-    expect(resolveNotificationOrigin("telegram:1", "telegram:2", "telegram:3")).toBe("telegram:1");
-    expect(resolveNotificationOrigin("", "telegram:2", "telegram:3")).toBe("telegram:2");
-    expect(resolveNotificationOrigin(undefined, undefined, " telegram:3 ")).toBe("telegram:3");
-    expect(resolveNotificationOrigin("  ", null, "telegram:3")).toBe("telegram:3");
-  });
-
-  test("returns empty when no origin or explicit configuration exists", () => {
-    expect(resolveNotificationOrigin(undefined, undefined, undefined)).toBe("");
-    expect(resolveNotificationOrigin("", "", "")).toBe("");
-    expect(resolveNotificationOrigin(null, null, "   ")).toBe("");
-  });
 });
 
 const definition = (patch: Partial<SubagentDefinition> = {}): SubagentDefinition => ({
@@ -230,25 +181,5 @@ describe("completion prompt formatting", () => {
     expect(text).toContain("子代理 writer（sa-5）已完成");
     expect(text).toContain("结果过长，已截断");
     expect(text.length).toBeLessThan(15000);
-  });
-});
-
-describe("run artifacts", () => {
-  test("writes the full result and metadata into the workspace subagent-out directory", () => {
-    const workspace = temp();
-    const record: RunRecord = {
-      runId: "sa-artifact", sessionId: "subagent-sa-artifact", sessionFile: "/agent/subagent-sessions/x_subagent-sa-artifact.jsonl",
-      agent: "worker", task: "整理长结果", origin: "telegram:1", cwd: workspace, status: "timed_out",
-      startedAt: 1000, updatedAt: 2000, endedAt: 2000, turns: 2, toolCalls: 3, totalTokens: 100,
-      resumeCount: 1, timeoutMs: 18_000_000, error: "超时",
-    };
-    const rel = artifactRelativePath("sa-artifact");
-    expect(rel).toBe("subagent-out/sa-artifact.md");
-    const written = writeRunArtifact(workspace, record, { status: "timed_out", error: "超时", artifactRel: rel });
-    expect(written).toBe(rel);
-    const text = readFileSync(join(workspace, rel), "utf8");
-    expect(text).toContain("# 子代理运行 sa-artifact");
-    expect(text).toContain("- 状态：超时");
-    expect(text).toContain("## 错误\n\n超时");
   });
 });

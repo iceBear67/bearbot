@@ -132,7 +132,7 @@ function timeOf(m: InboundMessage): number {
   return value;
 }
 
-export function mergeMessages(msgs: InboundMessage[]): InboundMessage {
+function mergeMessages(msgs: InboundMessage[]): InboundMessage {
   if (msgs.length === 0) throw new Error("merge 需要至少一条消息");
   const senders = [...new Set(msgs.map((m) => `${m.sender.id}（${m.sender.role}）`))];
   if (senders.length > 1) throw new Error(`merge 只能合并同一个发送者、同一角色的消息，收到了 ${senders.join("、")} 的消息`);

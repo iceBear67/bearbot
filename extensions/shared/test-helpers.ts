@@ -437,6 +437,7 @@ export async function startExtensionSession(options: {
   cwd: string;
   agentDir: string;
   extensionFactories: Array<{ name: string; factory: ExtensionFactory }>;
+  sessionManager?: SessionManager;
   scope?: TestScope;
 }) {
   const loader = new DefaultResourceLoader({
@@ -453,7 +454,7 @@ export async function startExtensionSession(options: {
     cwd: options.cwd,
     agentDir: options.agentDir,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(),
   });
   options.scope?.addCleanup(() => session.dispose());
   const errors: ExtensionError[] = [];

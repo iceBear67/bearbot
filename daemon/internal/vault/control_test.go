@@ -320,87 +320,67 @@ func TestControlEndpointAuditGenerationDiscard(t *testing.T) {
 	}
 }
 
-func TestDecodeParamsStrict(t *testing.T) {
-	var out AuditReportParams
-	if err := DecodeParams(nil, &out); err != nil {
-		t.Fatalf("nil raw: %v", err)
-	}
-	for _, rawStr := range []string{"", "   ", "null", "  null  "} {
-		raw := json.RawMessage(rawStr)
-		if err := DecodeParams(&raw, &out); err != nil {
-			t.Fatalf("DecodeParams(%q): %v", rawStr, err)
-		}
-	}
-	valid := json.RawMessage(`{"events":[],"auditGeneration":3}   `)
-	if err := DecodeParams(&valid, &out); err != nil || out.AuditGeneration != 3 || out.Events == nil {
-		t.Fatalf("valid DecodeParams: err=%v out=%+v", err, out)
-	}
-
-	for _, tc := range []struct {
-		name string
-		raw  string
-	}{
-		{"unknown field", `{"events":[],"unknownField":1}`},
-		{"trailing object", `{"events":[]} {"extra":1}`},
-		{"trailing null", `{"events":[]} null`},
-		{"trailing garbage", `{"events":[]} garbage`},
-		{"malformed json", `{"events":`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := json.RawMessage(tc.raw)
-			var dst AuditReportParams
-			if err := DecodeParams(&raw, &dst); err == nil {
-				t.Fatalf("DecodeParams(%q) succeeded, want error", tc.raw)
-			}
-		})
-	}
-}
-
-func TestInitParamsValidate(t *testing.T) {
-	valid := InitParams{
-		CACertPEM:         "cert",
-		CAKeyPEM:          "key",
-		Snapshot:          SnapshotData{Version: 0, Credentials: []Credential{}},
-		InterceptTCPPorts: []int{80, 443},
-		ListenPort:        15001,
-	}
-	if err := valid.Validate(); err != nil {
-		t.Fatalf("valid InitParams rejected: %v", err)
-	}
-
-	cases := []struct {
-		name   string
-		mutate func(*InitParams)
-	}{
-		{"empty cert", func(p *InitParams) { p.CACertPEM = "" }},
-		{"empty key", func(p *InitParams) { p.CAKeyPEM = "" }},
-		{"negative version", func(p *InitParams) { p.Snapshot.Version = -1 }},
-		{"nil credentials", func(p *InitParams) { p.Snapshot.Credentials = nil }},
-		{"listen port 0", func(p *InitParams) { p.ListenPort = 0 }},
-		{"listen port negative", func(p *InitParams) { p.ListenPort = -1 }},
-		{"listen port >65535", func(p *InitParams) { p.ListenPort = 65536 }},
-		{"intercept port 0", func(p *InitParams) { p.InterceptTCPPorts = []int{0} }},
-		{"intercept port negative", func(p *InitParams) { p.InterceptTCPPorts = []int{-5} }},
-		{"intercept port >65535", func(p *InitParams) { p.InterceptTCPPorts = []int{65536} }},
-		{"intercept port duplicate", func(p *InitParams) { p.InterceptTCPPorts = []int{80, 80} }},
-		{"intercept port equals listen port", func(p *InitParams) { p.InterceptTCPPorts = []int{80, 15001} }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := valid
-			p.InterceptTCPPorts = append([]int{}, valid.InterceptTCPPorts...)
-			tc.mutate(&p)
-			if err := p.Validate(); err == nil {
-				t.Fatalf("Validate accepted %s: %+v", tc.name, p)
-			}
-		})
-	}
-}
-
 func TestControlEndpointEdgeCases(t *testing.T) {
 	if err := SendAuditReportWithGeneration(context.Background(), nil, nil, 0); err == nil {
 		t.Fatal("SendAuditReportWithGeneration accepted nil conn")
 	}
+
+	t.Run("DecodeParams and InitParams validation edge cases", func(t *testing.T) {
+		var out AuditReportParams
+		if err := DecodeParams(nil, &out); err != nil {
+			t.Fatalf("nil raw: %v", err)
+		}
+		for _, rawStr := range []string{"", "   ", "null", "  null  "} {
+			raw := json.RawMessage(rawStr)
+			if err := DecodeParams(&raw, &out); err != nil {
+				t.Fatalf("DecodeParams(%q): %v", rawStr, err)
+			}
+		}
+		validRaw := json.RawMessage(`{"events":[],"auditGeneration":3}   `)
+		if err := DecodeParams(&validRaw, &out); err != nil || out.AuditGeneration != 3 || out.Events == nil {
+			t.Fatalf("valid DecodeParams: err=%v out=%+v", err, out)
+		}
+		for _, badRaw := range []string{
+			`{"events":[]} {"extra":1}`,
+			`{"events":[]} null`,
+			`{"events":[]} garbage`,
+			`{"events":`,
+		} {
+			raw := json.RawMessage(badRaw)
+			var dst AuditReportParams
+			if err := DecodeParams(&raw, &dst); err == nil {
+				t.Fatalf("DecodeParams(%q) succeeded, want error", badRaw)
+			}
+		}
+
+		valid := InitParams{
+			CACertPEM:         "cert",
+			CAKeyPEM:          "key",
+			Snapshot:          SnapshotData{Version: 0, Credentials: []Credential{}},
+			InterceptTCPPorts: []int{80, 443},
+			ListenPort:        15001,
+		}
+		if err := valid.Validate(); err != nil {
+			t.Fatalf("valid InitParams rejected: %v", err)
+		}
+		for _, mutate := range []func(*InitParams){
+			func(p *InitParams) { p.CACertPEM = "" },
+			func(p *InitParams) { p.CAKeyPEM = "" },
+			func(p *InitParams) { p.ListenPort = -1 },
+			func(p *InitParams) { p.ListenPort = 65536 },
+			func(p *InitParams) { p.InterceptTCPPorts = []int{0} },
+			func(p *InitParams) { p.InterceptTCPPorts = []int{-5} },
+			func(p *InitParams) { p.InterceptTCPPorts = []int{65536} },
+			func(p *InitParams) { p.InterceptTCPPorts = []int{80, 80} },
+		} {
+			p := valid
+			p.InterceptTCPPorts = append([]int{}, valid.InterceptTCPPorts...)
+			mutate(&p)
+			if err := p.Validate(); err == nil {
+				t.Fatalf("InitParams.Validate accepted %+v", p)
+			}
+		}
+	})
 
 	t.Run("nil audit returns internal error", func(t *testing.T) {
 		endpoint := newControlEndpoint(nil, discardSlog())

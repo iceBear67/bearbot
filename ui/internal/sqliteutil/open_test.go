@@ -3,9 +3,11 @@ package sqliteutil
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -151,5 +153,69 @@ func TestOpenErrorsAndWithTx(t *testing.T) {
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM kv`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("row count = %d, err=%v; want 1", count, err)
+	}
+}
+
+func TestOpenCorruptRejectionWALPersistenceAndConcurrentAccess(t *testing.T) {
+	dir := t.TempDir()
+
+	// Non-SQLite / corrupted file is rejected during Open.
+	corruptPath := filepath.Join(dir, "corrupt.db")
+	if err := os.WriteFile(corruptPath, []byte("not a valid sqlite3 header payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(corruptPath, Options{Label: "损坏库"}, func(db *sql.DB) error {
+		_, err := db.Exec(`CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY)`)
+		return err
+	}); err == nil {
+		t.Fatal("Open succeeded on corrupted non-SQLite file")
+	}
+
+	// WAL persistence across close + reopen, and concurrent multi-goroutine access under -race.
+	walPath := filepath.Join(dir, "persist.db")
+	initSchema := func(db *sql.DB) error {
+		_, err := db.Exec(`CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT NOT NULL)`)
+		return err
+	}
+	db, err := Open(walPath, Options{Label: "持久化库"}, initSchema)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+
+	const workers = 6
+	const perWorker = 10
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			for i := range perWorker {
+				if err := WithTx(db, func(tx *sql.Tx) error {
+					_, err := tx.Exec(`INSERT INTO entries (val) VALUES (?)`, fmt.Sprintf("w%d-%d", w, i))
+					return err
+				}); err != nil {
+					t.Errorf("concurrent WithTx: %v", err)
+				}
+				var n int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM entries`).Scan(&n); err != nil {
+					t.Errorf("concurrent read: %v", err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(walPath, Options{Label: "持久化库"}, initSchema)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	var total int
+	if err := reopened.QueryRow(`SELECT COUNT(*) FROM entries`).Scan(&total); err != nil || total != workers*perWorker {
+		t.Fatalf("reopened row count = %d, err=%v; want %d", total, err, workers*perWorker)
 	}
 }

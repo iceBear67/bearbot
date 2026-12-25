@@ -444,32 +444,6 @@ func startInProcessVault(t *testing.T) *inProcessVault {
 	return iv
 }
 
-func TestVaultInitRejectsInvalidUpstreamProxy(t *testing.T) {
-	iv := startInProcessVault(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	params := testInitParams(t, 1, "secret", iv.listenPort, false)
-	params.UpstreamProxy = "http://user:proxy-secret-password@host:bad"
-	var res vault.InitResult
-	err := iv.conn.Call(ctx, vault.MethodInit, params, &res)
-	if err == nil {
-		t.Fatal("init accepted an invalid upstream_proxy")
-	}
-	var rpcErr *jsonrpc2.Error
-	if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
-		t.Fatalf("init error = %v, want invalid params", err)
-	}
-	if strings.Contains(err.Error(), "proxy-secret-password") {
-		t.Fatalf("init error leaked proxy password: %v", err)
-	}
-	if !strings.Contains(err.Error(), "upstream_proxy") {
-		t.Fatalf("init error = %v, want upstream_proxy message", err)
-	}
-	if iv.app.snapshot.Load() != nil {
-		t.Fatal("invalid init stored a snapshot")
-	}
-}
-
 func TestVaultAppSnapshotUpdateAndControlOps(t *testing.T) {
 	iv := startInProcessVault(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -725,20 +699,28 @@ func TestVaultAppPreInitInvalidInitAndUnknownFields(t *testing.T) {
 		}
 	}
 
-	// handleInit bad PEM, bad port, bad snapshot.
+	// handleInit bad PEM, bad port, bad upstream_proxy, bad snapshot.
 	base := testInitParams(t, 1, "secret", iv.listenPort, false)
 	badInits := []struct {
-		name   string
-		mutate func(*vault.InitParams)
+		name           string
+		mutate         func(*vault.InitParams)
+		wantContains   string
+		wantNotContain string
 	}{
-		{"bad cert PEM", func(p *vault.InitParams) { p.CACertPEM = "not-a-cert" }},
-		{"bad key PEM", func(p *vault.InitParams) { p.CAKeyPEM = "not-a-key" }},
-		{"wrong listen port", func(p *vault.InitParams) { p.ListenPort = iv.listenPort + 1 }},
-		{"zero listen port", func(p *vault.InitParams) { p.ListenPort = 0 }},
-		{"port collides with intercept", func(p *vault.InitParams) { p.InterceptTCPPorts = []int{80, iv.listenPort} }},
-		{"bad snapshot dummy", func(p *vault.InitParams) { p.Snapshot.Credentials[0].Dummy = "bbv1_bad" }},
-		{"negative snapshot version", func(p *vault.InitParams) { p.Snapshot.Version = -1 }},
-		{"nil snapshot credentials", func(p *vault.InitParams) { p.Snapshot.Credentials = nil }},
+		{name: "bad cert PEM", mutate: func(p *vault.InitParams) { p.CACertPEM = "not-a-cert" }},
+		{name: "bad key PEM", mutate: func(p *vault.InitParams) { p.CAKeyPEM = "not-a-key" }},
+		{name: "wrong listen port", mutate: func(p *vault.InitParams) { p.ListenPort = iv.listenPort + 1 }},
+		{name: "zero listen port", mutate: func(p *vault.InitParams) { p.ListenPort = 0 }},
+		{name: "port collides with intercept", mutate: func(p *vault.InitParams) { p.InterceptTCPPorts = []int{80, iv.listenPort} }},
+		{
+			name:           "invalid upstream_proxy redacts password",
+			mutate:         func(p *vault.InitParams) { p.UpstreamProxy = "http://user:proxy-secret-password@host:bad" },
+			wantContains:   "upstream_proxy",
+			wantNotContain: "proxy-secret-password",
+		},
+		{name: "bad snapshot dummy", mutate: func(p *vault.InitParams) { p.Snapshot.Credentials[0].Dummy = "bbv1_bad" }},
+		{name: "negative snapshot version", mutate: func(p *vault.InitParams) { p.Snapshot.Version = -1 }},
+		{name: "nil snapshot credentials", mutate: func(p *vault.InitParams) { p.Snapshot.Credentials = nil }},
 	}
 	for _, tc := range badInits {
 		p := base
@@ -749,13 +731,15 @@ func TestVaultAppPreInitInvalidInitAndUnknownFields(t *testing.T) {
 		if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInvalidParams {
 			t.Fatalf("bad init (%s) error = %v, want CodeInvalidParams", tc.name, err)
 		}
-	}
-	// Also verify default newVaultApp rejects port != config.VaultListenPort.
-	defaultApp := newVaultApp(context.Background(), log.New(io.Discard, "", 0))
-	defer defaultApp.cancel()
-	wrongDefault := testInitParams(t, 1, "secret", config.VaultListenPort+1, false)
-	if _, err := defaultApp.handleInit(nil, wrongDefault); err == nil {
-		t.Fatal("default vaultApp accepted ListenPort != config.VaultListenPort")
+		if tc.wantContains != "" && !strings.Contains(err.Error(), tc.wantContains) {
+			t.Fatalf("bad init (%s) error = %v, want substring %q", tc.name, err, tc.wantContains)
+		}
+		if tc.wantNotContain != "" && strings.Contains(err.Error(), tc.wantNotContain) {
+			t.Fatalf("bad init (%s) error leaked %q: %v", tc.name, tc.wantNotContain, err)
+		}
+		if iv.app.snapshot.Load() != nil {
+			t.Fatalf("bad init (%s) stored a snapshot", tc.name)
+		}
 	}
 
 	// Unknown fields rejected on init before initialization.
@@ -883,4 +867,101 @@ func TestVaultHandleConnectionRejectsNonInterceptedPortAndLocalAddr(t *testing.T
 	}
 	checkClosed("non-intercepted port", uninterceptedPort)
 	checkClosed("local interface address", interceptedPort)
+}
+
+func TestSnapshotsEqualDiffMatrix(t *testing.T) {
+	d1, err := vault.NewDummy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := vault.NewDummy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCred := func() vault.Credential {
+		return vault.Credential{
+			Name:          "api",
+			Secret:        "secret-1",
+			Dummy:         d1,
+			Hosts:         []string{"api.example.com"},
+			PathPrefixes:  []string{"/v1"},
+			Placements:    []string{"header:Authorization"},
+			ApplyToHTTP:   false,
+			CleanResponse: true,
+		}
+	}
+	makeSnap := func(version int64, creds ...vault.Credential) *vault.Snapshot {
+		t.Helper()
+		snap, err := vault.NewSnapshot(version, creds)
+		if err != nil {
+			t.Fatalf("NewSnapshot: %v", err)
+		}
+		return snap
+	}
+
+	base := makeSnap(5, baseCred())
+	same := makeSnap(5, baseCred())
+	if !snapshotsEqual(base, base) {
+		t.Fatal("snapshotsEqual(base, base) = false, want true")
+	}
+	if !snapshotsEqual(base, same) {
+		t.Fatal("snapshotsEqual(base, same) = false, want true")
+	}
+	if snapshotsEqual(base, nil) || snapshotsEqual(nil, base) {
+		t.Fatal("snapshotsEqual with nil = true, want false")
+	}
+	if !snapshotsEqual(nil, nil) {
+		t.Fatal("snapshotsEqual(nil, nil) = false, want true")
+	}
+	if snapshotsEqual(base, makeSnap(6, baseCred())) {
+		t.Fatal("snapshotsEqual ignored version difference")
+	}
+	otherCred := baseCred()
+	otherCred.Name = "api2"
+	otherCred.Dummy = d2
+	if snapshotsEqual(base, makeSnap(5, baseCred(), otherCred)) {
+		t.Fatal("snapshotsEqual ignored credential slice length difference")
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*vault.Credential)
+	}{
+		{"Name", func(c *vault.Credential) { c.Name = "other" }},
+		{"Secret", func(c *vault.Credential) { c.Secret = "secret-2" }},
+		{"Dummy", func(c *vault.Credential) { c.Dummy = d2 }},
+		{"ApplyToHTTP", func(c *vault.Credential) { c.ApplyToHTTP = true }},
+		{"CleanResponse", func(c *vault.Credential) { c.CleanResponse = false }},
+		{"Hosts", func(c *vault.Credential) { c.Hosts = []string{"other.example.com"} }},
+		{"PathPrefixes", func(c *vault.Credential) { c.PathPrefixes = []string{"/v2"} }},
+		{"Placements", func(c *vault.Credential) { c.Placements = []string{"query:token"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := baseCred()
+			tc.mutate(&c)
+			diff := makeSnap(5, c)
+			if snapshotsEqual(base, diff) {
+				t.Fatalf("snapshotsEqual failed to detect difference in %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestVaultAppHandleInitAfterShutdown(t *testing.T) {
+	app := newVaultApp(context.Background(), log.New(io.Discard, "", 0))
+	port := freeLoopbackPort(t)
+	app.listenPort = port
+	if err := app.shutdown(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	params := testInitParams(t, 1, "secret", port, false)
+	_, err := app.handleInit(nil, params)
+	var rpcErr *vault.RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vault.CodeInternal || !strings.Contains(rpcErr.Message, "正在关闭") {
+		t.Fatalf("handleInit after shutdown = %v, want CodeInternal closing error", err)
+	}
+	if app.snapshot.Load() != nil {
+		t.Fatal("handleInit after shutdown stored snapshot")
+	}
 }

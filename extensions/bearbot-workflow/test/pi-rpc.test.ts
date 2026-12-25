@@ -48,7 +48,7 @@ async function runProbe(prefix: string, extensionDirs: string[]) {
 describe("bearbot-workflow in the real pi (trial mode)", () => {
   test("loads with bearbot-im and bearbot-subagent, registers all workflow tools in trial mode", async () => {
     const result = await runProbe("bb-workflow-rpc-", [IM_EXTENSION_DIR, SUBAGENT_EXTENSION_DIR, WORKFLOW_EXTENSION_DIR]);
-    for (const tool of ["workflow_run", "workflow_list", "workflow_status", "workflow_cancel", "workflow_resume"]) {
+    for (const tool of ["workflow_run", "workflow_list", "workflow_status", "workflow_reply", "workflow_cancel", "workflow_resume"]) {
       expect(result.tools).toContain(tool);
       expect(result.active).toContain(tool);
     }

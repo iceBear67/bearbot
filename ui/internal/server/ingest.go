@@ -22,6 +22,8 @@ import (
 
 const maxIngestBodyBytes = 16 << 20
 
+var errIngestBodyTooLarge = errors.New("请求体过大")
+
 type PeerCredListener struct {
 	*net.UnixListener
 	Check func(*unix.Ucred) bool
@@ -92,9 +94,12 @@ func ListenIngestUnix(path string, agentUID uint32, logger *log.Logger) (net.Lis
 }
 
 func decodeStrictJSON(r io.Reader, dst any) error {
-	data, err := io.ReadAll(io.LimitReader(r, maxIngestBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(r, maxIngestBodyBytes+1))
 	if err != nil {
 		return fmt.Errorf("读取请求失败：%w", err)
+	}
+	if len(data) > maxIngestBodyBytes {
+		return errIngestBodyTooLarge
 	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
@@ -104,6 +109,10 @@ func decodeStrictJSON(r io.Reader, dst any) error {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("请求不是有效的 JSON：%w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("请求包含多余的 JSON 内容")
 	}
 	return nil
 }
@@ -124,7 +133,11 @@ func ingestJSON[T any](fn func(T) (int, any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body T
 		if err := decodeStrictJSON(r.Body, &body); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			status := http.StatusBadRequest
+			if errors.Is(err, errIngestBodyTooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeJSONError(w, status, err.Error())
 			return
 		}
 		status, res, err := fn(body)

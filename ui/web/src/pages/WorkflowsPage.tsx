@@ -13,7 +13,7 @@ import { errMsg } from "../hooks/errMsg";
 import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
 import { useI18n } from "../i18n";
 
-export const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
+const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
   [...items].sort((a, b) => {
     const ar = a.status === "running" ? 0 : 1;
     const br = b.status === "running" ? 0 : 1;
@@ -24,7 +24,7 @@ export const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
 const WF_TRUTHY_KEYS = ["name", "origin", "model", "script"] as const;
 const WF_DEFINED_KEYS = ["resumeCount", "timeoutMs", "maxSubagents", "subagentCount", "turns", "toolCalls", "totalTokens"] as const;
 
-export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun {
+function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): WorkflowRun {
   const existingIdx = event.seq !== undefined ? run.events.findIndex((item) => item.seq === event.seq) : -1;
   const events =
     existingIdx >= 0

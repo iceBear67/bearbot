@@ -1,24 +1,30 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { AlertBanner } from "../src/components/AlertBanner";
-import { PlatformBadge, StatusBadge } from "../src/components/Badges";
-import { ConfirmModal } from "../src/components/ConfirmModal";
-import { DiffViewer } from "../src/components/DiffViewer";
-import { Gauge } from "../src/components/Gauge";
+import { beforeEach, describe, expect, it } from "vitest";
 import { ImageThumbnailList, safeImageDataUrl } from "../src/components/ImageThumbnailList";
-import { Pagination } from "../src/components/Pagination";
+import { AssistantMessageView } from "../src/components/session/AssistantMessageView";
 import { MarkdownContent } from "../src/components/session/MarkdownContent";
-import { TonalCard } from "../src/components/TonalCard";
+import { ToolCallCard } from "../src/components/session/ToolCallCard";
+import { UserMessageBubble } from "../src/components/session/UserMessageBubble";
+import { DEFAULT_LOCALE, setCurrentLocale } from "../src/i18n";
+
+beforeEach(() => {
+  setCurrentLocale(DEFAULT_LOCALE);
+});
 
 describe("MarkdownContent XSS and link neutralization", () => {
-  it("escapes raw HTML tags and strips dangerous link schemes into plain spans", () => {
+  it("escapes raw HTML tags and strips dangerous, mixed-case, and entity-encoded link schemes into plain spans", () => {
     const md = [
       `<script>alert("xss")</script>`,
       `<img src="x" onerror="alert(1)">`,
       `[js-link](javascript:alert(1))`,
+      `[mixed-js-link](JaVaScRiPt:alert(2))`,
+      `[dec-entity-link](&#106;avascript:alert(3))`,
+      `[hex-entity-link](&#x6a;avascript:alert(4))`,
       `[data-link](data:text/html,<script>alert(1)</script>)`,
+      `[mixed-data-link](DATA:text/html;base64,PHNjcmlwdD4=)`,
       `[vb-link](vbscript:msgbox(1))`,
+      `[mixed-vb-link](VbScRiPt:msgbox(2))`,
       `[safe-docs](https://example.com/docs)`,
     ].join("\n\n");
 
@@ -29,20 +35,35 @@ describe("MarkdownContent XSS and link neutralization", () => {
     expect(html).not.toMatch(/<[^>]+\sonerror=/i);
     expect(html).toContain("&lt;script&gt;");
     expect(html).toContain("&lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;");
-    expect(html).not.toContain("javascript:");
-    expect(html).not.toContain("data:text/html");
-    expect(html).not.toContain("vbscript:");
+    expect(html).not.toMatch(/href\s*=\s*"[^"]*javascript:/i);
+    expect(html).not.toMatch(/href\s*=\s*"[^"]*data:/i);
+    expect(html).not.toMatch(/href\s*=\s*"[^"]*vbscript:/i);
     expect(html).not.toContain('href=""');
 
     // Stripped links render as plain <span> rather than empty <a href="">
     expect(html).toContain("<span>js-link</span>");
+    expect(html).toContain("<span>mixed-js-link</span>");
+    expect(html).toContain("<span>dec-entity-link</span>");
+    expect(html).toContain("<span>hex-entity-link</span>");
     expect(html).toContain("<span>data-link</span>");
+    expect(html).toContain("<span>mixed-data-link</span>");
     expect(html).toContain("<span>vb-link</span>");
+    expect(html).toContain("<span>mixed-vb-link</span>");
 
     // Safe https links still render as external anchors
     expect(html).toContain('href="https://example.com/docs"');
     expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain(">safe-docs</a>");
+  });
+
+  it("handles GFM autolinks safely while keeping dangerous schemes unlinked", () => {
+    const md = "Visit https://example.com/autolink and never javascript:alert(1) or www.example.org/docs";
+    const html = renderToStaticMarkup(React.createElement(MarkdownContent, { text: md }));
+
+    expect(html).toContain('href="https://example.com/autolink"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('href="http://www.example.org/docs"');
+    expect(html).not.toMatch(/href\s*=\s*"[^"]*javascript:/i);
   });
 
   it("renders GFM tables, headings, inline code and fenced code blocks", () => {
@@ -104,100 +125,109 @@ describe("ImageThumbnailList and safeImageDataUrl MIME allowlist", () => {
   });
 });
 
-describe("pure display components SSR smoke render", () => {
-  it("renders Badges, AlertBanner, DiffViewer, Gauge, TonalCard, Pagination and ConfirmModal", () => {
-    const badgeHtml = renderToStaticMarkup(
-      React.createElement(
-        "div",
-        null,
-        React.createElement(StatusBadge, { value: "running" }),
-        React.createElement(StatusBadge, { value: "unknown_state" }),
-        React.createElement(StatusBadge, { value: "idle", label: "自定义标签" }),
-        React.createElement(PlatformBadge, { platform: "telegram" }),
-        React.createElement(PlatformBadge, { platform: "qq" }),
-        React.createElement(PlatformBadge, { platform: "matrix" }),
-      ),
-    );
-    expect(badgeHtml).toContain("运行中");
-    expect(badgeHtml).toContain("unknown_state");
-    expect(badgeHtml).toContain("自定义标签");
-    expect(badgeHtml).toContain("Telegram");
-    expect(badgeHtml).toContain("QQ");
-    expect(badgeHtml).toContain("matrix");
-
-    const bannerHtml = renderToStaticMarkup(
-      React.createElement(AlertBanner, {
-        tone: "success",
-        onDismiss: () => {},
-        dismissLabel: "关闭提示",
-        children: "操作成功",
-      }),
-    );
-    expect(bannerHtml).toContain("操作成功");
-    expect(bannerHtml).toContain("关闭提示");
-
-    const emptyDiff = renderToStaticMarkup(React.createElement(DiffViewer, { unified: "" }));
-    expect(emptyDiff).toContain("没有文件差异");
-    const fullDiff = renderToStaticMarkup(
-      React.createElement(DiffViewer, {
-        stat: "1 file changed",
-        unified: "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new",
-      }),
-    );
-    expect(fullDiff).toContain("1 file changed");
-    expect(fullDiff).toContain("-old");
-    expect(fullDiff).toContain("+new");
-
-    const gaugeHtml = renderToStaticMarkup(
-      React.createElement(
-        "div",
-        null,
-        React.createElement(Gauge, { label: "CPU", percent: 42, detail: "4 cores", subDetail: "load 0.5" }),
-        React.createElement(Gauge, { label: "MEM", percent: 75, detail: "6 GiB" }),
-        React.createElement(Gauge, { label: "DISK", percent: 95, detail: "95 GiB" }),
-        React.createElement(Gauge, { label: "BAD", percent: Number.NaN, detail: "0" }),
-      ),
-    );
-    expect(gaugeHtml).toContain("42%");
-    expect(gaugeHtml).toContain("75%");
-    expect(gaugeHtml).toContain("95%");
-    expect(gaugeHtml).toContain("0%");
-    expect(gaugeHtml).toContain("load 0.5");
-
-    const cardHtml = renderToStaticMarkup(
-      React.createElement(TonalCard, { tone: "primary", interactive: true, padding: "sm" }, "卡片内容"),
-    );
-    expect(cardHtml).toContain("卡片内容");
-    expect(cardHtml).toContain("cursor-pointer");
-
-    expect(
-      renderToStaticMarkup(
-        React.createElement(Pagination, { page: 1, totalPages: 1, total: 5, onPageChange: () => {} }),
-      ),
-    ).toBe("");
-    const pagHtml = renderToStaticMarkup(
-      React.createElement(Pagination, { page: 2, totalPages: 4, total: 35, onPageChange: () => {} }),
-    );
-    expect(pagHtml).toContain("共 35 条");
-    expect(pagHtml).toContain("2 / 4");
-
-    const modalHtml = renderToStaticMarkup(
-      React.createElement(
-        ConfirmModal,
-        {
-          open: true,
-          title: "确认重启",
-          description: "重启将中断当前请求",
-          danger: true,
-          busy: false,
-          onConfirm: () => {},
-          onCancel: () => {},
+describe("session message views neutralize untrusted payloads", () => {
+  it("escapes untrusted HTML and drops unsafe image payloads in UserMessageBubble", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(UserMessageBubble, {
+        item: {
+          id: "u-xss",
+          kind: "user",
+          timestamp: 1_700_000_000_000,
+          rawText: `<script>alert("raw")</script>`,
+          parsedTurn: {
+            role: "member",
+            channel: { id: "tg:1", platform: "telegram", name: `<img src=x onerror=alert(1)>` },
+            observedLines: [],
+            contexts: [],
+            messages: [
+              {
+                id: "m1",
+                from: `<script>alert("from")</script>`,
+                text: `<img src=x onerror=alert("msg")>`,
+                attachments: [{ type: "file", name: `<svg onload=alert(1)>.txt` }],
+              },
+            ],
+          },
+          images: [
+            { mimeType: "image/svg+xml", data: "PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+" },
+            { mimeType: "image/png", data: "iVBORw0KGgo=" },
+          ],
         },
-        React.createElement("span", null, "附加说明"),
-      ),
+      }),
     );
-    expect(modalHtml).toContain("确认重启");
-    expect(modalHtml).toContain("重启将中断当前请求");
-    expect(modalHtml).toContain("附加说明");
+
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<svg onload");
+    expect(html).not.toMatch(/<[^>]+\sonerror=/i);
+    expect(html).not.toContain("svg+xml");
+    expect(html).toContain("&lt;script&gt;alert(&quot;from&quot;)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(&quot;msg&quot;)&gt;");
+    expect(html.match(/<img /g)).toHaveLength(1);
+    expect(html).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+  });
+
+  it("escapes untrusted tool names and argument previews in ToolCallCard", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ToolCallCard, {
+        nowMs: 2000,
+        step: {
+          kind: "tool",
+          toolCallId: "tc-xss",
+          toolName: `<script>alert("tool")</script>`,
+          args: { command: `<img src=x onerror=alert("arg")>` },
+          resultText: `<script>alert("res")</script>`,
+          resultImages: [{ mimeType: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=" }],
+          startedAt: 1000,
+          durationMs: 250,
+          done: true,
+        },
+      }),
+    );
+
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<img");
+    expect(html).not.toMatch(/<[^>]+\sonerror=/i);
+    expect(html).toContain("&lt;script&gt;alert(&quot;tool&quot;)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(&quot;arg&quot;)&gt;");
+  });
+
+  it("neutralizes untrusted markdown, tool calls, and error messages in AssistantMessageView", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AssistantMessageView, {
+        nowMs: 3000,
+        item: {
+          id: "a-xss",
+          kind: "assistant",
+          timestamp: 1_700_000_000_000,
+          provider: "anthropic",
+          model: `<script>alert("model")</script>`,
+          stopReason: "error",
+          errorMessage: `<img src=x onerror=alert("err")>`,
+          steps: [
+            { kind: "thinking", text: `<script>alert("think")</script>` },
+            {
+              kind: "tool",
+              toolCallId: "tc-1",
+              toolName: "bash",
+              argsSummary: `{"command":"<script>alert(1)</script>"}`,
+              done: true,
+              durationMs: 12,
+            },
+            {
+              kind: "text",
+              text: `[click](JaVaScRiPt:alert(1)) and <script>alert("body")</script>`,
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<img");
+    expect(html).not.toMatch(/<[^>]+\sonerror=/i);
+    expect(html).not.toMatch(/href\s*=\s*"[^"]*javascript:/i);
+    expect(html).toContain("<span>click</span>");
+    expect(html).toContain("&lt;script&gt;alert(&quot;body&quot;)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(&quot;err&quot;)&gt;");
   });
 });

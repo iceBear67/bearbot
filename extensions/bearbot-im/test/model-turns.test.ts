@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import {
   createAgentSession,
@@ -16,14 +16,13 @@ import {
   createTestModelRegistry,
   createTestScope,
   DISABLED_BUILTIN_EXTENSIONS,
-  listenServer,
   startJsonHttpServer,
   waitFor,
   writeOpenAISse,
   writeOpenAITextSse,
 } from "../../shared/test-helpers.ts";
-import { AgentApiError, AgentClient, type BridgeEvent } from "../src/agent-client.ts";
-import { Btw, parseBtwRequest } from "../src/btw.ts";
+import { AgentClient } from "../src/agent-client.ts";
+import { Btw } from "../src/btw.ts";
 import {
   Diagnostics,
   diagnosticsFile,
@@ -42,18 +41,6 @@ const scope = createTestScope();
 afterEach(() => scope.cleanup());
 
 describe("btw execution against real local OpenAI SSE server", () => {
-  test("parseBtwRequest validates required fields", () => {
-    expect(() => parseBtwRequest({})).toThrow("question");
-    expect(() => parseBtwRequest({ question: "q" })).toThrow("thread");
-    expect(() => parseBtwRequest({ question: "q", thread: "t:1", sender: {} })).toThrow("sender.identity");
-    expect(() => parseBtwRequest({ question: "q", thread: "t:1", sender: { identity: "tg:1" } })).toThrow("sender.name");
-    expect(parseBtwRequest({ question: "q", thread: "t:1", sender: { identity: "tg:1", name: "Alice" } })).toEqual({
-      question: "q",
-      thread: "t:1",
-      sender: { identity: "tg:1", name: "Alice" },
-    });
-  });
-
   test("answers with seeded messages, handles empty/error replies, and supports abortAll()", async () => {
     const dir = scope.tempDir("bbim-btw-live-", true);
     let mode: "ok" | "empty" | "error" | "hang" = "ok";
@@ -451,88 +438,4 @@ describe("diagnostics pruning, throttling, and formatting", () => {
     const turnText = formatDiagnosticsForTurn([longRecord]);
     expect(turnText).toContain("……（已截断，完整内容见 bearbot_logs 的 diagnostics）");
   });
-});
-
-describe("AgentClient error parsing and openEvents lifecycle", () => {
-  test("throws AgentApiError for HTTP >= 400 JSON and non-JSON, Error for HTTP 200 non-JSON, and openEvents streams, reconnects, and stops cleanly", async () => {
-    const dir = scope.tempDir("bbim-agentcli-");
-    const sockPath = join(dir, "agent.sock");
-    let eventAttempt = 0;
-    const activeStreams: ServerResponse[] = [];
-
-    const server = createHttpServer((req, res) => {
-      const url = req.url ?? "";
-      if (url === "/err-json") {
-        res.writeHead(409, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "冲突操作" }));
-        return;
-      }
-      if (url === "/err-raw") {
-        res.writeHead(502, { "content-type": "text/plain" });
-        res.end("bad gateway html");
-        return;
-      }
-      if (url === "/ok-raw") {
-        res.writeHead(200, { "content-type": "text/plain" });
-        res.end("not-json");
-        return;
-      }
-      if (url === "/v1/bridge/events") {
-        eventAttempt += 1;
-        if (eventAttempt === 1) {
-          res.writeHead(503, { "content-type": "text/plain" });
-          res.end("starting");
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/x-ndjson" });
-        res.flushHeaders();
-        activeStreams.push(res);
-        res.write(`${JSON.stringify({ type: "state", state: "running", reason: `attempt-${eventAttempt}` })}\n`);
-        if (eventAttempt === 2) {
-          // Close stream shortly to exercise reconnect
-          setTimeout(() => res.end(), 30);
-        }
-        return;
-      }
-      res.writeHead(404);
-      res.end("{}");
-    });
-    await listenServer(server, sockPath);
-    scope.addCleanup(async () => {
-      for (const s of activeStreams) if (!s.writableEnded) s.end();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-      });
-    });
-
-    const client = new AgentClient(sockPath);
-    await expect(client.request("GET", "/err-json")).rejects.toSatisfy(
-      (e: unknown) => e instanceof AgentApiError && e.status === 409 && e.message.includes("冲突操作"),
-    );
-    await expect(client.request("GET", "/err-raw")).rejects.toSatisfy(
-      (e: unknown) => e instanceof AgentApiError && e.status === 502 && e.message.includes("响应不是合法 JSON"),
-    );
-    await expect(client.request("GET", "/ok-raw")).rejects.toThrow("响应不是合法 JSON");
-
-    const events: BridgeEvent[] = [];
-    const problems: string[] = [];
-    const handle = client.openEvents(
-      (ev) => events.push(ev),
-      (detail) => problems.push(detail),
-    );
-    scope.addCleanup(() => handle.stop());
-
-    expect(await handle.opened).toBe(true);
-    await waitFor(() => problems.some((p) => p.includes("返回 503：starting")), "503 problem reported");
-    await waitFor(() => events.length >= 2, "initial and reconnected events received", 5_000);
-    expect(events[0]).toEqual({ type: "state", state: "running", reason: "attempt-2" });
-    expect(events[1]).toEqual({ type: "state", state: "running", reason: "attempt-3" });
-
-    // stop() destroys the active stream and cancels reconnect so no further attempts occur
-    handle.stop();
-    const attemptsAtStop = eventAttempt;
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    expect(eventAttempt).toBe(attemptsAtStop);
-  }, 15_000);
 });

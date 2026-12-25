@@ -3,12 +3,14 @@ package proto
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -309,5 +311,66 @@ func TestUpstreamProxyParseValidation(t *testing.T) {
 		if err != nil || p == nil || p.addr != tc.wantAddr {
 			t.Fatalf("parseUpstreamProxy(%q) = %+v err=%v, want addr %q", tc.raw, p, err, tc.wantAddr)
 		}
+	}
+}
+
+func TestUpstreamProxyReaderConnPipelinedBytesAndCloseWrite(t *testing.T) {
+	peerGot := make(chan string, 1)
+	peer := startTCPUpstream(t, func(conn net.Conn) {
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil || req.Method != http.MethodConnect {
+			return
+		}
+		// Send CONNECT 200 and initial tunneled bytes in a single write so bufio.Reader buffers pipelined bytes.
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\nPIPED-BANNER:")
+		// Wait for client half-close (CloseWrite), then send trailing bytes before closing.
+		clientData, _ := io.ReadAll(br)
+		peerGot <- string(clientData)
+		_, _ = io.WriteString(conn, "AFTER-HALF-CLOSE")
+	})
+
+	p, err := parseUpstreamProxy("http://" + peer.addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := p.dial(context.Background(), &net.Dialer{Timeout: 5 * time.Second}, netip.MustParseAddrPort("198.51.100.1:443"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("proxy.dial: %v", err)
+	}
+	defer conn.Close()
+	rc, ok := conn.(*readerConn)
+	if !ok {
+		t.Fatalf("expected *readerConn when proxy pipelines bytes after 200, got %T", conn)
+	}
+	if _, err := io.WriteString(rc, "client-hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.CloseWrite(); err != nil {
+		t.Fatalf("readerConn.CloseWrite: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read from readerConn: %v", err)
+	}
+	if string(got) != "PIPED-BANNER:AFTER-HALF-CLOSE" {
+		t.Fatalf("readerConn read = %q, want %q", got, "PIPED-BANNER:AFTER-HALF-CLOSE")
+	}
+	select {
+	case fromClient := <-peerGot:
+		if fromClient != "client-hello" {
+			t.Fatalf("peer received %q after CloseWrite, want %q", fromClient, "client-hello")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer did not observe EOF after readerConn.CloseWrite")
+	}
+
+	// Non-closeWriter net.Conn (net.Pipe) returns nil from CloseWrite.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	pipeRC := &readerConn{Conn: p1, r: bufio.NewReader(p1)}
+	if err := pipeRC.CloseWrite(); err != nil {
+		t.Fatalf("non-closeWriter readerConn.CloseWrite = %v, want nil", err)
 	}
 }

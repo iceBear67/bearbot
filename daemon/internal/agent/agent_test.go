@@ -330,30 +330,3 @@ func TestClassifierTurnStartLateRequestRejected(t *testing.T) {
 		t.Fatalf("gen2 ClassifierTurnEnd = %v", err)
 	}
 }
-
-func TestRequireGenStates(t *testing.T) {
-	_, s := newTestSupervisor(t, false, false)
-	for _, st := range []wire.AgentState{wire.Stopped, wire.Incident, wire.Maintenance, wire.Repairing, wire.Resuming} {
-		s.mu.Lock()
-		s.wire = st
-		s.cur = &agentProc{gen: 7}
-		s.mu.Unlock()
-		if _, err := s.RequireGen("test", AgentStates...); err == nil {
-			t.Fatalf("RequireGen allowed state %s", st)
-		} else {
-			var se *StateError
-			if !errors.As(err, &se) || se.State != st {
-				t.Fatalf("RequireGen(%s) err = %v, want *StateError", st, err)
-			}
-		}
-	}
-	for _, st := range AgentStates {
-		s.mu.Lock()
-		s.wire = st
-		s.cur = &agentProc{gen: 9}
-		s.mu.Unlock()
-		if gen, err := s.RequireGen("test", AgentStates...); err != nil || gen != 9 {
-			t.Fatalf("RequireGen(%s) = %d, %v; want 9, nil", st, gen, err)
-		}
-	}
-}

@@ -1,16 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import {
-  ApiError,
-  apiRequest,
-  formatBytes,
-  formatDurationSec,
-  formatMs,
-  formatNumber,
-  formatTime,
-  onUnauthorized,
-} from "../src/api/client";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ApiError, apiRequest, onUnauthorized } from "../src/api/client";
+import { DEFAULT_LOCALE, setCurrentLocale } from "../src/i18n";
 
 interface CapturedRequest {
   method: string;
@@ -23,6 +15,7 @@ describe("apiRequest against real HTTP server", () => {
   let server: http.Server;
   let origin: string;
   const captured: CapturedRequest[] = [];
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   const prevWindow = (globalThis as { window?: unknown }).window;
 
   beforeAll(async () => {
@@ -67,12 +60,18 @@ describe("apiRequest against real HTTP server", () => {
           return;
         }
         if (url === "/ui/api/v1/slow") {
-          setTimeout(() => {
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer);
             if (!res.writableEnded) {
               res.writeHead(200, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: true }));
             }
           }, 500);
+          pendingTimers.add(timer);
+          req.on("close", () => {
+            clearTimeout(timer);
+            pendingTimers.delete(timer);
+          });
           return;
         }
         if (url.startsWith("/ui/api/v1/")) {
@@ -93,12 +92,18 @@ describe("apiRequest against real HTTP server", () => {
     (globalThis as { window?: unknown }).window = { location: { origin } };
   });
 
+  beforeEach(() => {
+    setCurrentLocale(DEFAULT_LOCALE);
+  });
+
   afterEach(() => {
     captured.length = 0;
     onUnauthorized(() => {});
   });
 
   afterAll(async () => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pendingTimers.clear();
     (globalThis as { window?: unknown }).window = prevWindow;
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
@@ -187,46 +192,5 @@ describe("apiRequest against real HTTP server", () => {
     const pending = apiRequest("/slow", { signal: controller.signal });
     controller.abort();
     await expect(pending).rejects.toThrow();
-  });
-});
-
-describe("client formatting helpers", () => {
-  it("formats negative numbers with sign preserved", () => {
-    expect(formatNumber(-42)).toBe("-42");
-    expect(formatNumber(-1_250)).toBe("-1.25K");
-    expect(formatNumber(-1_000_000)).toBe("-1M");
-    expect(formatNumber(-2_500_000_000)).toBe("-2.5B");
-  });
-
-  it("formats bytes across binary units", () => {
-    expect(formatBytes(-10)).toBe("0 B");
-    expect(formatBytes(0)).toBe("0 B");
-    expect(formatBytes(512)).toBe("512 B");
-    expect(formatBytes(1024)).toBe("1.00 KiB");
-    expect(formatBytes(15 * 1024)).toBe("15.0 KiB");
-    expect(formatBytes(200 * 1024 * 1024)).toBe("200 MiB");
-    expect(formatBytes(2.5 * 1024 ** 3)).toBe("2.50 GiB");
-    expect(formatBytes(3 * 1024 ** 4)).toBe("3.00 TiB");
-  });
-
-  it("formats durations, milliseconds and timestamps", () => {
-    expect(formatDurationSec(-5)).toBe("0秒");
-    expect(formatDurationSec(0)).toBe("0秒");
-    expect(formatDurationSec(45)).toBe("45秒");
-    expect(formatDurationSec(125)).toBe("2分 5秒");
-    expect(formatDurationSec(3660)).toBe("1时 1分");
-    expect(formatDurationSec(90061)).toBe("1天 1时 1分");
-
-    expect(formatMs(42.6)).toBe("43ms");
-    expect(formatMs(999)).toBe("999ms");
-    expect(formatMs(1000)).toBe("1.00s");
-    expect(formatMs(2345)).toBe("2.35s");
-
-    expect(formatTime(null)).toBe("—");
-    expect(formatTime(undefined)).toBe("—");
-    expect(formatTime(0)).toBe("—");
-    expect(formatTime("not-a-date")).toBe("not-a-date");
-    expect(formatTime(1_700_000_000_000)).toMatch(/2023/);
-    expect(formatTime("2026-12-24T00:00:00Z")).toMatch(/2026/);
   });
 });

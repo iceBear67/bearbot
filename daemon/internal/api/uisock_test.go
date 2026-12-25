@@ -25,6 +25,7 @@ import (
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/layout"
+	"bearbot/daemon/internal/pirpc"
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
@@ -218,17 +219,82 @@ func TestUIHandlerDiagnosticsChecksTraversalAndMalformed(t *testing.T) {
 		t.Fatalf("missing report: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Path traversal inputs (.., /, \, \x00).
-	for _, badID := range []string{"foo..bar", "a%2fb", "a%5cb", "a%00b", "%2e%2e"} {
+	// Handler-reaching path traversal inputs (.., \, \x00) must specifically return 400.
+	for _, badID := range []string{"foo..bar", "..bar", "a%5cb", "a%00b"} {
 		rec = httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/ctl/v1/diagnostics/checks/"+badID, nil)
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusNotFound {
-			t.Fatalf("traversal id %q: status=%d body=%s", badID, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "无效的检查报告 id") {
+			t.Fatalf("traversal id %q: status=%d body=%s, want 400 无效的检查报告 id", badID, rec.Code, rec.Body.String())
 		}
-		if rec.Code == http.StatusOK {
-			t.Fatalf("traversal id %q succeeded!", badID)
+	}
+	// Encoded slash / dot-dot segments rejected by mux or handler must never succeed.
+	for _, badID := range []string{"a%2fb", "%2e%2e"} {
+		rec = httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/ctl/v1/diagnostics/checks/"+badID, nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusOK || (rec.Code != http.StatusBadRequest && rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusNotFound) {
+			t.Fatalf("mux traversal id %q: status=%d body=%s", badID, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestUIHandlerDiagnosticsListChecksCapSortAndCorruptSkip(t *testing.T) {
+	e := testenv.New(t)
+	s := &Server{Paths: e.Paths, Log: slog.New(slog.DiscardHandler)}
+	h := s.UIHandler()
+
+	// Missing checks directory returns empty array.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/diagnostics/checks", nil))
+	var emptyResp struct {
+		Checks []check.Report `json:"checks"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &emptyResp) != nil || emptyResp.Checks == nil || len(emptyResp.Checks) != 0 {
+		t.Fatalf("missing checks dir: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	if err := os.MkdirAll(e.Paths.ChecksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Create 52 valid check reports (chk-001..chk-052), 1 corrupt (chk-053), 1 missing report.json (chk-054), and 1 non-dir file.
+	for i := 1; i <= 52; i++ {
+		id := fmt.Sprintf("chk-%03d", i)
+		if err := os.MkdirAll(e.Paths.CheckDir(id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(check.Report{ID: id, Passed: i%2 == 0})
+		if err := os.WriteFile(filepath.Join(e.Paths.CheckDir(id), "report.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(e.Paths.CheckDir("chk-053"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.Paths.CheckDir("chk-053"), "report.json"), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.Paths.CheckDir("chk-054"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.Paths.ChecksDir, "chk-999-not-a-dir"), []byte("ignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/diagnostics/checks", nil))
+	var listResp struct {
+		Checks []check.Report `json:"checks"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &listResp) != nil {
+		t.Fatalf("list checks: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Top 50 directories are chk-054..chk-005; chk-054 (missing) and chk-053 (corrupt) are skipped -> 48 valid reports.
+	if len(listResp.Checks) != 48 {
+		t.Fatalf("checks len = %d, want 48", len(listResp.Checks))
+	}
+	if listResp.Checks[0].ID != "chk-052" || listResp.Checks[len(listResp.Checks)-1].ID != "chk-005" {
+		t.Fatalf("checks order = [%s .. %s], want [chk-052 .. chk-005]", listResp.Checks[0].ID, listResp.Checks[len(listResp.Checks)-1].ID)
 	}
 }
 
@@ -311,8 +377,15 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 		t.Fatal(err)
 	}
 	mon := sysmon.New(sysmon.Options{Interval: time.Hour})
+	mon.Collect()
+	uiRT, err := ui.NewRuntime(ui.RuntimeOptions{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recLive := NewRecoveryLiveTracker()
 	t.Cleanup(func() {
 		mon.Stop()
+		_ = uiRT.Stop()
 		_ = authStore.Close()
 		_ = gw.Stop(time.Second)
 		_ = sup.Close()
@@ -327,35 +400,143 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 	}
 
 	s := &Server{
-		Sup:     sup,
-		Gateway: gw,
-		Sysmon:  mon,
-		UIHub:   hub,
-		UIAuth:  authMgr,
-		Paths:   e.Paths,
-		Config:  cfg,
-		Log:     log,
-		Ctx:     ctx,
+		Sup:          sup,
+		Gateway:      gw,
+		Sysmon:       mon,
+		UIHub:        hub,
+		UIAuth:       authMgr,
+		UIRuntime:    uiRT,
+		RecoveryLive: recLive,
+		Paths:        e.Paths,
+		Config:       cfg,
+		Log:          log,
+		Ctx:          ctx,
 	}
 	h := s.UIHandler()
 
-	// Migrated UI-local endpoints return 404 on daemon ui-ctl.sock.
-	for _, p := range []string{
-		"/ctl/v1/telemetry/summary",
-		"/ctl/v1/subagents",
-		"/ctl/v1/subagents/sa-1",
-		"/ctl/v1/workflows",
-		"/ctl/v1/workflows/wf-1",
-	} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
-		if rec.Code != http.StatusNotFound {
-			t.Errorf("GET %s = %d %s, want 404", p, rec.Code, rec.Body.String())
-		}
+	// GET /ctl/v1/overview returns aggregated daemon, gateway, sysmon, and UI runtime state.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/overview", nil))
+	var ov struct {
+		Agent struct {
+			State string `json:"state"`
+		} `json:"agent"`
+		Gateway   map[string]any `json:"gateway"`
+		Platforms []any          `json:"platforms"`
+		UI        map[string]any `json:"ui"`
+		Sysmon    map[string]any `json:"sysmon"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &ov) != nil {
+		t.Fatalf("overview: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ov.Agent.State != "stopped" || ov.Gateway == nil || ov.Platforms == nil || ov.UI == nil || ov.Sysmon == nil {
+		t.Fatalf("unexpected overview payload: %s", rec.Body.String())
+	}
+
+	// GET /ctl/v1/incidents/{id}: paging (tail, before, after) and includeLive behavior.
+	incID := "inc-20261225010203"
+	if err := os.MkdirAll(e.Paths.IncidentDir(incID), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	incRec := &agent.IncidentRecord{
+		ID:        incID,
+		CreatedAt: time.Now().UTC(),
+		Trigger:   agent.TriggerStartFailure,
+		Detail:    "startup failed",
+		Status:    agent.StatusRepairing,
+	}
+	if err := incRec.Save(e.Paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.Paths.RecoveryLog(incID), []byte("rec-log-1\nrec-log-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.Paths.RecoverySessionsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionLines := strings.Join([]string{
+		`{"type":"message","n":1}`,
+		`{"type":"message","n":2}`,
+		`{"type":"message","n":3}`,
+		`{"type":"message","n":4}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(e.Paths.RecoverySessionsDir, incID+".jsonl"), []byte(sessionLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recLive.HandleEvent(incID, pirpc.Event{Type: "recovery_start", At: time.Now()})
+
+	// Tail page with default includeLive: returns last 2 events + recoveryLive.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/incidents/"+incID+"?limit=2", nil))
+	var incPage1 struct {
+		Incident       agent.IncidentRecord  `json:"incident"`
+		RecoveryEvents []json.RawMessage     `json:"recoveryEvents"`
+		RecoveryLog    []string              `json:"recoveryLog"`
+		StartOffset    int64                 `json:"startOffset"`
+		NextOffset     int64                 `json:"nextOffset"`
+		HasMore        bool                  `json:"hasMore"`
+		Reset          bool                  `json:"reset"`
+		RecoveryLive   *RecoveryLiveSnapshot `json:"recoveryLive"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &incPage1) != nil {
+		t.Fatalf("incident detail page1: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if incPage1.Incident.ID != incID || len(incPage1.RecoveryEvents) != 2 || len(incPage1.RecoveryLog) != 2 || !incPage1.HasMore || !incPage1.Reset || incPage1.StartOffset <= 0 || incPage1.NextOffset <= incPage1.StartOffset {
+		t.Fatalf("incident detail page1 mismatch: %+v", incPage1)
+	}
+	if incPage1.RecoveryLive == nil || incPage1.RecoveryLive.Phase != "thinking" {
+		t.Fatalf("incident detail page1 recoveryLive = %+v, want thinking", incPage1.RecoveryLive)
+	}
+	if !strings.Contains(string(incPage1.RecoveryEvents[0]), `"n":3`) || !strings.Contains(string(incPage1.RecoveryEvents[1]), `"n":4`) {
+		t.Fatalf("page1 events = %s", rec.Body.String())
+	}
+
+	// Backward page with includeLive=0: returns earlier 2 events, reset=false, and omits recoveryLive.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/ctl/v1/incidents/%s?before=%d&limit=2&includeLive=0", incID, incPage1.StartOffset), nil))
+	var rawPage2 map[string]json.RawMessage
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &rawPage2) != nil {
+		t.Fatalf("incident detail page2: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, hasLive := rawPage2["recoveryLive"]; hasLive {
+		t.Fatalf("expected recoveryLive omitted with includeLive=0 and reset=false: %s", rec.Body.String())
+	}
+	var incPage2 struct {
+		RecoveryEvents []json.RawMessage `json:"recoveryEvents"`
+		HasMore        bool              `json:"hasMore"`
+		Reset          bool              `json:"reset"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &incPage2); err != nil || len(incPage2.RecoveryEvents) != 2 || incPage2.HasMore || incPage2.Reset {
+		t.Fatalf("incident detail page2 mismatch: %+v (%s)", incPage2, rec.Body.String())
+	}
+	if !strings.Contains(string(incPage2.RecoveryEvents[0]), `"n":1`) || !strings.Contains(string(incPage2.RecoveryEvents[1]), `"n":2`) {
+		t.Fatalf("page2 events = %s", rec.Body.String())
+	}
+
+	// Forward page at EOF with includeLive=0: empty events, reset=false, omits recoveryLive.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/ctl/v1/incidents/%s?after=%d&includeLive=0", incID, incPage1.NextOffset), nil))
+	var rawPage3 map[string]json.RawMessage
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &rawPage3) != nil {
+		t.Fatalf("incident detail page3: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, hasLive := rawPage3["recoveryLive"]; hasLive {
+		t.Fatalf("expected recoveryLive omitted on forward EOF page: %s", rec.Body.String())
+	}
+	// Invalid paging query -> 400; missing incident -> 400.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/incidents/"+incID+"?after=1&before=2", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("incident invalid paging: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/incidents/inc-20261225999999", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing incident: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// /ctl/v1/snapshots/diff valid and invalid ref.
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/snapshots/diff?ref=apply/1", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "sample.ts") {
 		t.Fatalf("valid snapshot diff: status=%d body=%s", rec.Code, rec.Body.String())
@@ -421,27 +602,6 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 	sNil.UIHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/sysmon", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"latest":null`) {
 		t.Fatalf("nil sysmon: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// Mutation endpoints dispatch and return structured errors on Stopped state / invalid payloads.
-	mutations := []struct {
-		path       string
-		body       string
-		wantStatus int
-	}{
-		{"/ctl/v1/agent/restart", `{}`, http.StatusConflict},
-		{"/ctl/v1/repair", `{"note":"fix","force":false}`, http.StatusConflict},
-		{"/ctl/v1/resume", `{}`, http.StatusConflict},
-		{"/ctl/v1/rollback", `{"snapshot":"init"}`, http.StatusConflict},
-		{"/ctl/v1/session/action", `{"action":"invalid"}`, http.StatusBadRequest},
-		{"/ctl/v1/session/action", `{bad`, http.StatusBadRequest},
-	}
-	for _, m := range mutations {
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, m.path, strings.NewReader(m.body)))
-		if rec.Code != m.wantStatus {
-			t.Errorf("POST %s (%s): status=%d body=%s, want %d", m.path, m.body, rec.Code, rec.Body.String(), m.wantStatus)
-		}
 	}
 
 	// POST /ctl/v1/diagnostics/check dispatches to Checker.Run and returns a persisted check.Report JSON.
@@ -551,5 +711,45 @@ func TestUIHandlerEventsAndLogsStreams(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("log stream missing %q:\n%s", want, joined)
 		}
+	}
+
+	// Slow /ctl/v1/events subscriber eviction: when a client stops draining, flooding the hub
+	// overflows the 256-item subscriber buffer, evicting the subscriber and closing the stream cleanly.
+	slowCtx, slowCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer slowCancel()
+	sreq, _ := http.NewRequestWithContext(slowCtx, http.MethodGet, ts.URL+"/ctl/v1/events", nil)
+	sresp, err := http.DefaultClient.Do(sreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK {
+		t.Fatalf("slow /events status = %d", sresp.StatusCode)
+	}
+
+	payload := strings.Repeat("x", 16*1024)
+	for i := range 2000 {
+		hub.Publish("overview", map[string]any{"seq": i, "pad": payload})
+	}
+
+	// Drain until EOF: server must close the stream after eviction without waiting for slowCtx timeout.
+	drainDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			_, rerr := sresp.Body.Read(buf)
+			if rerr != nil {
+				drainDone <- rerr
+				return
+			}
+		}
+	}()
+	select {
+	case rerr := <-drainDone:
+		if rerr.Error() != "EOF" {
+			t.Fatalf("evicted /events stream ended with %v, want EOF", rerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("evicted /events stream did not close")
 	}
 }

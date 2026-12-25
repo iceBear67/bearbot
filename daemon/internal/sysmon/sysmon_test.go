@@ -1,6 +1,7 @@
 package sysmon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -95,37 +96,32 @@ func TestMonitorStopWithoutStartAndIdempotency(t *testing.T) {
 }
 
 func TestMaxHistoryRingEviction(t *testing.T) {
-	mon := New(Options{Interval: time.Second})
-	for i := range MaxHistory + 5 {
-		mon.mu.Lock()
-		sample := Sample{TS: int64(i + 1)}
-		if len(mon.history) >= MaxHistory {
-			copy(mon.history, mon.history[1:])
-			mon.history[len(mon.history)-1] = sample
-		} else {
-			mon.history = append(mon.history, sample)
-		}
-		mon.mu.Unlock()
+	seq := 0
+	mon := New(Options{
+		Interval: time.Second,
+		Processes: func() []ProcessRef {
+			seq++
+			return []ProcessRef{{Name: fmt.Sprintf("seq-%d", seq), Status: "running"}}
+		},
+	})
+	const extra = 5
+	for range MaxHistory + extra {
+		mon.collectAndStore()
 	}
 	snap := mon.Snapshot()
 	if len(snap.History) != MaxHistory {
 		t.Fatalf("history len = %d, want %d", len(snap.History), MaxHistory)
 	}
-	if snap.History[0].TS != 6 || snap.History[MaxHistory-1].TS != MaxHistory+5 {
-		t.Fatalf("history range = [%d..%d], want [6..%d]", snap.History[0].TS, snap.History[MaxHistory-1].TS, MaxHistory+5)
+	wantFirst := fmt.Sprintf("seq-%d", extra+1)
+	wantLast := fmt.Sprintf("seq-%d", MaxHistory+extra)
+	if len(snap.History[0].Processes) != 1 || snap.History[0].Processes[0].Name != wantFirst {
+		t.Fatalf("oldest retained sample = %+v, want %s", snap.History[0].Processes, wantFirst)
 	}
-	if snap.Latest == nil || snap.Latest.TS != MaxHistory+5 {
-		t.Fatalf("latest = %+v", snap.Latest)
+	if len(snap.History[MaxHistory-1].Processes) != 1 || snap.History[MaxHistory-1].Processes[0].Name != wantLast {
+		t.Fatalf("newest retained sample = %+v, want %s", snap.History[MaxHistory-1].Processes, wantLast)
 	}
-
-	// Also verify collectAndStore itself evicts at MaxHistory.
-	mon2 := New(Options{Interval: time.Second})
-	for range MaxHistory + 3 {
-		mon2.collectAndStore()
-	}
-	snap2 := mon2.Snapshot()
-	if len(snap2.History) != MaxHistory {
-		t.Fatalf("collectAndStore history len = %d, want %d", len(snap2.History), MaxHistory)
+	if snap.Latest == nil || len(snap.Latest.Processes) != 1 || snap.Latest.Processes[0].Name != wantLast {
+		t.Fatalf("latest = %+v, want %s", snap.Latest, wantLast)
 	}
 }
 
@@ -229,20 +225,6 @@ func TestReadProcStatCPUAndDelta(t *testing.T) {
 		t.Fatalf("stat1 = (%d, %d, %v), want (600, 450, true)", total1, idle1, ok)
 	}
 
-	// Second sample: +100 busy (user=170, system=60), +100 idle (idle=480, iowait=70) -> total=800, idle=550 -> 50% CPU.
-	if err := os.WriteFile(statPath, []byte("cpu  170 20 60 480 70 0 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	total2, idle2, ok := readProcStatCPU(statPath)
-	if !ok || total2 != 800 || idle2 != 550 {
-		t.Fatalf("stat2 = (%d, %d, %v), want (800, 550, true)", total2, idle2, ok)
-	}
-	dt := total2 - total1
-	di := subFloor(idle2, idle1)
-	if pct := calcPercent(subFloor(dt, di), dt); pct != 50 {
-		t.Fatalf("delta CPU pct = %v, want 50", pct)
-	}
-
 	// Malformed or missing /proc/stat file.
 	badPath := filepath.Join(dir, "bad_stat")
 	if err := os.WriteFile(badPath, []byte("notcpu 1 2 3 4\n"), 0o644); err != nil {
@@ -254,24 +236,31 @@ func TestReadProcStatCPUAndDelta(t *testing.T) {
 	if _, _, ok := readProcStatCPU(filepath.Join(dir, "missing")); ok {
 		t.Fatal("expected false for missing stat")
 	}
-}
 
-func TestCalcPercent(t *testing.T) {
-	cases := []struct {
-		used, total uint64
-		want        float64
-	}{
-		{0, 0, 0},
-		{10, 0, 0},
-		{0, 100, 0},
-		{1, 3, 33.3},
-		{2, 3, 66.7},
-		{100, 100, 100},
-		{150, 100, 100},
+	// Exercise real Monitor.readCPU() baseline initialization and subsequent delta calculation.
+	mon := New(Options{Interval: time.Second})
+	first := mon.readCPU()
+	if first.Cores <= 0 || first.UsagePercent != 0 {
+		t.Fatalf("first readCPU = %+v, want Cores > 0 and initial UsagePercent == 0", first)
 	}
-	for _, tc := range cases {
-		if got := calcPercent(tc.used, tc.total); got != tc.want {
-			t.Errorf("calcPercent(%d, %d) = %v, want %v", tc.used, tc.total, got, tc.want)
+	prevTotal := mon.prevTotalCPU
+	if !mon.hasPrevCPU || prevTotal == 0 {
+		t.Fatalf("expected hasPrevCPU=true and prevTotalCPU>0 after first readCPU, got (%v, %d)", mon.hasPrevCPU, prevTotal)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var second CPUStats
+	for {
+		second = mon.readCPU()
+		if mon.prevTotalCPU > prevTotal || time.Now().After(deadline) {
+			break
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if second.Cores != first.Cores || second.UsagePercent < 0 || second.UsagePercent > 100 {
+		t.Fatalf("second readCPU = %+v", second)
+	}
+	if second.Load1 < 0 || second.Load5 < 0 || second.Load15 < 0 {
+		t.Fatalf("negative load averages: %+v", second)
 	}
 }

@@ -675,3 +675,42 @@ func TestAuditReporterMultiBatchRequeueCapAndCloseCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditReporterClearToGenerationInterruptsBackoff(t *testing.T) {
+	var calls atomic.Int32
+	gen1Ch := make(chan []AuditEvent, 4)
+	reporter, err := NewAuditReporter(AuditReporterOptions{
+		RetryInitial:      time.Hour,
+		RetryMax:          time.Hour,
+		InitialGeneration: 0,
+		ReportWithGeneration: func(ctx context.Context, events []AuditEvent, gen uint64) error {
+			calls.Add(1)
+			if gen == 0 {
+				return errors.New("temporary failure")
+			}
+			gen1Ch <- append([]AuditEvent(nil), events...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reporter.Close()
+
+	reporter.Observe("api", "fail.example.com")
+	waitFor(t, 5*time.Second, "failed gen-0 report requeued into backoff", func() bool {
+		return calls.Load() >= 1 && !reporterInflight(reporter) && len(reporterQueueSlice(reporter)) == 1
+	})
+
+	reporter.ClearToGeneration(1)
+	reporter.Observe("api", "after-clear.example.com")
+
+	select {
+	case got := <-gen1Ch:
+		if len(got) != 1 || got[0] != (AuditEvent{Credential: "api", Host: "after-clear.example.com"}) {
+			t.Fatalf("gen-1 report = %+v, want after-clear.example.com", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClearToGeneration did not interrupt active backoff timer")
+	}
+}

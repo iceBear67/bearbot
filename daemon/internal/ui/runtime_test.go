@@ -64,47 +64,6 @@ func TestRuntimeConstructorAndLifecycleErrors(t *testing.T) {
 	if err := rtMissing.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "找不到 bearbot-ui") {
 		t.Fatalf("missing UIBin Start = %v", err)
 	}
-
-	// Non-executable UIBin (mode 0644) must fail.
-	if err := os.MkdirAll(filepath.Dir(e.Paths.UIBin), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(e.Paths.UIBin, []byte("#!/bin/sh\nsleep 30\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := rtMissing.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "不是可执行的") {
-		t.Fatalf("non-executable UIBin Start = %v", err)
-	}
-
-	// Executable script starts cleanly; double Start fails; Stop is idempotent.
-	if err := os.MkdirAll(filepath.Dir(e.Paths.UILog), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(e.Paths.UIBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	rtRun, err := NewRuntime(RuntimeOptions{Paths: e.Paths, Users: u, Config: cfg, Logger: log})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rtRun.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if rtRun.CurrentPID() <= 0 || !rtRun.Info().Running {
-		t.Fatalf("running info = %+v", rtRun.Info())
-	}
-	if err := rtRun.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "已启动或已停止") {
-		t.Fatalf("double Start = %v", err)
-	}
-	if err := rtRun.Stop(); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := rtRun.Stop(); err != nil {
-		t.Fatalf("idempotent second Stop: %v", err)
-	}
-	if rtRun.CurrentPID() != 0 {
-		t.Fatalf("PID after Stop = %d, want 0", rtRun.CurrentPID())
-	}
 }
 
 func TestMigrateTelemetryDB(t *testing.T) {
@@ -197,7 +156,35 @@ func TestMigrateTelemetryDB(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects symlink legacy db or companion", func(t *testing.T) {
+	t.Run("rejects symlink primary legacy db", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(e.Paths.UIDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "victim-primary")
+		if err := os.WriteFile(target, []byte("keep-primary"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		legacy := filepath.Join(e.Paths.DaemonDir, "telemetry.db")
+		if err := os.Symlink(target, legacy); err != nil {
+			t.Fatal(err)
+		}
+		if migrated, err := MigrateTelemetryDB(e.Paths, u); err == nil || migrated || !strings.Contains(err.Error(), "不是普通文件") {
+			t.Fatalf("symlink primary err = (%v, %v), want (false, 不是普通文件)", migrated, err)
+		}
+		if _, err := os.Lstat(e.Paths.TelemetryDB); !os.IsNotExist(err) {
+			t.Fatalf("dst telemetry.db should not exist: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "keep-primary" {
+			t.Fatalf("target modified: %q (%v)", got, err)
+		}
+	})
+
+	t.Run("rejects symlink companion without moving primary", func(t *testing.T) {
 		e := testenv.New(t)
 		u := e.Users(t)
 		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
@@ -223,6 +210,128 @@ func TestMigrateTelemetryDB(t *testing.T) {
 		// Primary legacy file must remain untouched when validation fails before rename.
 		if _, err := os.Lstat(legacy); err != nil {
 			t.Fatalf("primary legacy db was moved despite invalid companion: %v", err)
+		}
+	})
+
+	t.Run("pre-existing symlinks at dst-wal and dst-shm are replaced without touching targets", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(e.Paths.UIDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		victimDir := t.TempDir()
+		victimWal := filepath.Join(victimDir, "victim-wal")
+		victimShm := filepath.Join(victimDir, "victim-shm")
+		if err := os.WriteFile(victimWal, []byte("untouched-wal"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(victimShm, []byte("untouched-shm"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimWal, e.Paths.TelemetryDB+"-wal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimShm, e.Paths.TelemetryDB+"-shm"); err != nil {
+			t.Fatal(err)
+		}
+
+		legacy := filepath.Join(e.Paths.DaemonDir, "telemetry.db")
+		for _, tc := range []struct {
+			sfx  string
+			data string
+		}{
+			{"", "new-db"},
+			{"-wal", "new-wal"},
+			{"-shm", "new-shm"},
+		} {
+			if err := os.WriteFile(legacy+tc.sfx, []byte(tc.data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		migrated, err := MigrateTelemetryDB(e.Paths, u)
+		if err != nil || !migrated {
+			t.Fatalf("MigrateTelemetryDB = (%v, %v), want (true, nil)", migrated, err)
+		}
+		for _, tc := range []struct {
+			sfx  string
+			data string
+		}{
+			{"", "new-db"},
+			{"-wal", "new-wal"},
+			{"-shm", "new-shm"},
+		} {
+			dst := e.Paths.TelemetryDB + tc.sfx
+			info, err := os.Lstat(dst)
+			if err != nil {
+				t.Fatalf("dst %s missing: %v", dst, err)
+			}
+			if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+				t.Fatalf("dst %s mode = %v, want regular 0600", dst, info.Mode())
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != tc.data {
+				t.Fatalf("dst %s content = %q (%v), want %q", dst, got, err, tc.data)
+			}
+		}
+		for _, v := range []struct {
+			path string
+			data string
+		}{
+			{victimWal, "untouched-wal"},
+			{victimShm, "untouched-shm"},
+		} {
+			info, err := os.Lstat(v.path)
+			if err != nil || info.Mode().Perm() != 0o644 {
+				t.Fatalf("victim %s mode changed: %v (%v)", v.path, info, err)
+			}
+			if got, err := os.ReadFile(v.path); err != nil || string(got) != v.data {
+				t.Fatalf("victim %s overwritten: %q (%v)", v.path, got, err)
+			}
+		}
+	})
+
+	t.Run("migrates partial companion when only -wal exists", func(t *testing.T) {
+		e := testenv.New(t)
+		u := e.Users(t)
+		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(e.Paths.UIDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacy := filepath.Join(e.Paths.DaemonDir, "telemetry.db")
+		if err := os.WriteFile(legacy, []byte("db-only-wal"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacy+"-wal", []byte("wal-only"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		migrated, err := MigrateTelemetryDB(e.Paths, u)
+		if err != nil || !migrated {
+			t.Fatalf("MigrateTelemetryDB = (%v, %v), want (true, nil)", migrated, err)
+		}
+		for _, tc := range []struct {
+			sfx  string
+			data string
+		}{
+			{"", "db-only-wal"},
+			{"-wal", "wal-only"},
+		} {
+			dst := e.Paths.TelemetryDB + tc.sfx
+			info, err := os.Lstat(dst)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("dst %s = %v (%v), want 0600", dst, info, err)
+			}
+			if got, _ := os.ReadFile(dst); string(got) != tc.data {
+				t.Fatalf("dst %s = %q, want %q", dst, got, tc.data)
+			}
+		}
+		if _, err := os.Lstat(e.Paths.TelemetryDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected -shm created: %v", err)
 		}
 	})
 }

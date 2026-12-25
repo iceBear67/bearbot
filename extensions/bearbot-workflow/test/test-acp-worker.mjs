@@ -201,6 +201,9 @@ rl.on("line", (line) => {
 
     const timer = setTimeout(() => { void finishPrompt(); }, delayMs);
     pendingTimers.set(sid, { timer, reqId: id });
+    if (text.includes("[SIGNAL_MEMORY_READY]")) {
+      void invokeHostTool(state.mcpServers, "workflow_memory_write", { mode: "replace", content: "prompt-ready" });
+    }
     return;
   }
 

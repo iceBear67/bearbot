@@ -22,7 +22,7 @@ import {
   waitFor,
 } from "../../shared/test-helpers.ts";
 import bearbotWorkflow from "../index.ts";
-import type { WorkflowPendingAsk } from "../src/ask.ts";
+import { normalizeAskRequest, resolveAskReply, type WorkflowPendingAsk } from "../src/ask.ts";
 import { readWorkflowRecord, workflowStoreDir, type WorkflowRecord } from "../src/store.ts";
 
 const ACP_WORKER = fileURLToPath(new URL("./test-acp-worker.mjs", import.meta.url));
@@ -164,7 +164,10 @@ describe("bearbot-workflow in-process ask", () => {
       });
     });
     await listenServer(server, socketPath);
-    scope.addCleanup(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    scope.addCleanup(() => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    }));
 
     const h = await createAskHarness({ root, uiIngestSocket: socketPath });
     try {
@@ -452,9 +455,148 @@ describe("bearbot-workflow in-process ask", () => {
     const storeDir = workflowStoreDir(h.agentDir, h.workspace);
     const persisted = readWorkflowRecord(storeDir, shutdownWorkflowId);
     expect(persisted?.status).toBe("cancelled");
+    expect(persisted?.asks?.[0]?.status).toBe("cancelled");
     expect(persisted?.phases[0]?.name).toBe("prepare");
     expect(persisted?.phases[0]?.status).toBe("completed");
     expect(persisted?.phases[0]?.output).toEqual({ prepared: true });
+  });
+
+  test("rejects concurrent wf.ask, aborts p.ask on phase timeout, and validates workflow_reply error states and free-text/label replies", async () => {
+    const h = await createAskHarness();
+    try {
+      h.triggerTurnStart("telegram:admin-chat", "admin");
+
+      // 1) workflow_reply error states: unknown workflowId, completed workflow, running workflow without active ask
+      await expect(
+        h.callTool("workflow_reply", { workflowId: "wf-does-not-exist", answer: "ok" }),
+      ).rejects.toThrow("找不到工作流：wf-does-not-exist");
+
+      const doneHandle = await h.submit({ name: "quick-done", script: `return "ok";` });
+      await doneHandle.done;
+      await expect(
+        h.callTool("workflow_reply", { workflowId: doneHandle.workflowId, answer: "ok" }),
+      ).rejects.toThrow("没有待答复的提问");
+
+      const busyHandle = await h.submit({ name: "busy-no-ask", script: `await wf.sleep(5000); return 1;` });
+      await expect(
+        h.callTool("workflow_reply", { workflowId: busyHandle.workflowId, answer: "ok" }),
+      ).rejects.toThrow("当前没有待答复的提问");
+      busyHandle.cancel();
+      await busyHandle.done;
+
+      // 2) concurrent wf.ask rejected while one ask is already pending
+      const concHandle = await h.submit({
+        name: "concurrent-ask",
+        script: `
+          const first = wf.ask({ question: "第一个问题？" });
+          let secondErr = "";
+          try {
+            await wf.ask({ question: "第二个并发问题？" });
+          } catch (e) {
+            secondErr = String(e);
+          }
+          const ans = await first;
+          return { secondErr, ans };
+        `,
+      });
+      const concPending = await waitForAsync(
+        async () => getStatusDetails(await h.callTool("workflow_status", { workflowId: concHandle.workflowId })).pendingAsk ?? null,
+        "concurrent ask pending",
+      );
+      expect(concPending.question).toBe("第一个问题？");
+      // Reply using free-text answer (no preset options)
+      await expect(
+        h.callTool("workflow_reply", { workflowId: concHandle.workflowId, option: "1" }),
+      ).rejects.toThrow("当前提问没有预设选项");
+      await h.callTool("workflow_reply", {
+        workflowId: concHandle.workflowId,
+        answer: "自由文本决定",
+        note: "附带说明",
+      });
+      const concDone = await concHandle.done;
+      expect(concDone.status).toBe("completed");
+      expect(concDone.result).toMatchObject({
+        secondErr: expect.stringContaining("同一时刻不能并发发起多个提问"),
+        ans: { answered: true, answer: "自由文本决定", note: "附带说明", source: "tool" },
+      });
+
+      // 3) phase-level timeoutMs aborts p.ask and records timed_out ask
+      const phaseTimeoutHandle = await h.submit({
+        name: "phase-timeout-ask",
+        script: `
+          return await wf.phase("short-phase", { timeoutMs: 80 }, async (p) => {
+            return await p.ask({ question: "阶段超时前不会收到答复" });
+          });
+        `,
+      });
+      const phaseTimeoutDone = await phaseTimeoutHandle.done;
+      expect(phaseTimeoutDone.status).toBe("failed");
+      const phaseTimeoutRec = readWorkflowRecord(workflowStoreDir(h.agentDir, h.workspace), phaseTimeoutHandle.workflowId)!;
+      expect(phaseTimeoutRec.phases[0]?.status).toBe("timed_out");
+      expect(phaseTimeoutRec.asks?.[0]?.status).toBe("timed_out");
+    } finally {
+      await h.shutdown();
+    }
+  });
+
+  test("normalizeAskRequest and resolveAskReply validate invalid inputs, option labels, and free-text branches", () => {
+    expect(() => normalizeAskRequest(null)).toThrow("ask 参数必须是对象");
+    expect(() => normalizeAskRequest({ question: "  " })).toThrow("非空字符串 question");
+    expect(() => normalizeAskRequest({ question: "q", context: 123 as never })).toThrow("context 必须是字符串");
+    expect(() => normalizeAskRequest({ question: "q", options: "bad" as never })).toThrow("options 必须是数组");
+    expect(() => normalizeAskRequest({
+      question: "q",
+      options: [{ id: "dup", label: "A" }, { id: "dup", label: "B" }],
+    })).toThrow("重复的 id：dup");
+    expect(() => normalizeAskRequest({ question: "q", allowFreeText: false })).toThrow("必须提供至少一个 options");
+    expect(() => normalizeAskRequest({ question: "q", timeoutMs: 0 })).toThrow("timeoutMs 必须是正整数");
+    expect(() => normalizeAskRequest({ question: "q", onTimeout: "invalid" as never })).toThrow("onTimeout 只能是");
+    expect(() => normalizeAskRequest({ question: "q", onTimeout: "default" })).toThrow("必须提供非空 defaultAnswer");
+    expect(() => normalizeAskRequest({
+      question: "q",
+      options: ["A", "B"],
+      allowFreeText: false,
+      onTimeout: "default",
+      defaultAnswer: "C",
+    })).toThrow("defaultAnswer 必须匹配预设选项之一");
+
+    const pending: WorkflowPendingAsk = {
+      askId: "a12345678",
+      question: "选择部署方式",
+      options: [
+        { id: "canary", label: "灰度发布", description: "先 10%" },
+        { id: "full", label: "全量发布" },
+      ],
+      allowFreeText: true,
+      onTimeout: "fail",
+      askedAt: 1000,
+    };
+
+    // Match by label via answer, with note
+    const byLabel = resolveAskReply(pending, { answer: "灰度发布", note: "夜间执行" }, 2000);
+    expect(byLabel).toMatchObject({
+      status: "answered",
+      answer: "灰度发布",
+      selectedOption: { id: "canary", label: "灰度发布", description: "先 10%" },
+      note: "夜间执行",
+    });
+
+    // Match by option with answer serving as note when note omitted
+    const optionWithExtra = resolveAskReply(pending, { option: "全量发布", answer: "直接推主干" }, 2000);
+    expect(optionWithExtra).toMatchObject({
+      answer: "全量发布",
+      selectedOption: { id: "full", label: "全量发布" },
+      note: "直接推主干",
+    });
+
+    // Free-text answer not matching any preset option when allowFreeText=true
+    const freeText = resolveAskReply(pending, { answer: "先暂缓发布" }, 2000);
+    expect(freeText.answer).toBe("先暂缓发布");
+    expect(freeText.selectedOption).toBeUndefined();
+
+    // Invalid option and missing both option/answer
+    expect(() => resolveAskReply(pending, { option: "nonexistent" })).toThrow("无效选项");
+    expect(() => resolveAskReply(pending, {})).toThrow("请提供 option 或 answer");
   });
 
   test("submitWorkflow without origin records a diagnostic when asking and resolves via workflow_reply without waking main session on completion", async () => {

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -161,6 +163,18 @@ func TestStoreSummaryRange(t *testing.T) {
 	}
 	if _, err := store.SummaryRange(base, day2.Format("2006-01-02"), day0.Format("2006-01-02")); !errors.Is(err, ErrInvalidDateRange) {
 		t.Fatalf("inverted range err = %v, want ErrInvalidDateRange", err)
+	}
+
+	// end-only date query resolves to single-day range on end.
+	endOnly, err := store.SummaryRange(base, "", day1.Format("2006-01-02"))
+	if err != nil {
+		t.Fatalf("end-only SummaryRange: %v", err)
+	}
+	if endOnly.Range.Start != day1.Format("2006-01-02") || endOnly.Range.End != day1.Format("2006-01-02") || endOnly.Range.Days != 1 {
+		t.Fatalf("end-only range = %+v", endOnly.Range)
+	}
+	if endOnly.Selected.TotalTokens != 800 || endOnly.Selected.Messages != 1 {
+		t.Fatalf("end-only selected = %+v", endOnly.Selected)
 	}
 }
 
@@ -335,4 +349,103 @@ func TestLiveStateResetUnmatchedToolEndAndToolsCap(t *testing.T) {
 	if snap.TurnTools[0].ToolCallID != "tc-10" || snap.TurnTools[liveTurnToolsCap-1].ToolCallID != "tc-59" {
 		t.Fatalf("TurnTools bounds = [%s .. %s], want [tc-10 .. tc-59]", snap.TurnTools[0].ToolCallID, snap.TurnTools[liveTurnToolsCap-1].ToolCallID)
 	}
+}
+
+func TestThreadMetricsLimitClampingPercentileAndConcurrency(t *testing.T) {
+	// 1. percentile edge cases & immutability of caller slice.
+	if got := percentile(nil, 50); got != 0 {
+		t.Fatalf("percentile(nil, 50) = %d, want 0", got)
+	}
+	for _, p := range []int{0, 50, 90, 100} {
+		if got := percentile([]int64{42}, p); got != 42 {
+			t.Fatalf("percentile([42], %d) = %d, want 42", p, got)
+		}
+	}
+	orig := []int64{50, 10, 40, 20, 30}
+	snapshot := slices.Clone(orig)
+	if got := percentile(orig, 0); got != 10 {
+		t.Fatalf("percentile(p0) = %d, want 10", got)
+	}
+	if got := percentile(orig, 50); got != 30 {
+		t.Fatalf("percentile(p50) = %d, want 30", got)
+	}
+	if got := percentile(orig, 90); got != 50 {
+		t.Fatalf("percentile(p90) = %d, want 50", got)
+	}
+	if got := percentile(orig, 100); got != 50 {
+		t.Fatalf("percentile(p100) = %d, want 50", got)
+	}
+	if !slices.Equal(orig, snapshot) {
+		t.Fatalf("percentile mutated input slice: got %v, want %v", orig, snapshot)
+	}
+
+	// 2. ThreadMetrics limit clamping (<= 0 defaults to 50; > 500 clamps to 500).
+	store, err := OpenStore(filepath.Join(t.TempDir(), "telemetry-clamp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	baseTS := time.Now().UnixMilli()
+	for i := range 505 {
+		if err := store.RecordTurn(TurnMetric{
+			TS: baseTS + int64(i), ThreadID: "t-clamp", ChannelID: "t-clamp", TotalMs: int64(i + 1), Status: "completed",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordUsage(UsageEvent{
+			TS: baseTS + int64(i), Provider: "p", Model: "m", InputTokens: 1, ThreadID: "t-clamp",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, zeroOrNeg := range []int{0, -10} {
+		turns, usages, err := store.ThreadMetrics("t-clamp", zeroOrNeg)
+		if err != nil || len(turns) != 50 || len(usages) != 50 {
+			t.Fatalf("ThreadMetrics(limit=%d) = (%d, %d, %v), want (50, 50, nil)", zeroOrNeg, len(turns), len(usages), err)
+		}
+	}
+	turns, usages, err := store.ThreadMetrics("t-clamp", 999)
+	if err != nil || len(turns) != 500 || len(usages) != 500 {
+		t.Fatalf("ThreadMetrics(limit=999) = (%d, %d, %v), want (500, 500, nil)", len(turns), len(usages), err)
+	}
+
+	// 3. Multi-goroutine -race stress on Store and LiveState.
+	live := NewLiveState()
+	now := time.Now()
+	const workers = 6
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			tid := fmt.Sprintf("t-race-%d", w)
+			for i := range 15 {
+				if err := store.RecordUsage(UsageEvent{
+					TS: now.UnixMilli() + int64(w*100+i), Provider: "p", Model: "m", InputTokens: 10, OutputTokens: 5, ThreadID: tid,
+				}); err != nil {
+					t.Errorf("RecordUsage: %v", err)
+				}
+				if err := store.RecordTurn(TurnMetric{
+					TS: now.UnixMilli() + int64(w*100+i), ThreadID: tid, ChannelID: tid, TotalMs: 100, Status: "completed",
+				}); err != nil {
+					t.Errorf("RecordTurn: %v", err)
+				}
+				if _, err := store.Summary(now); err != nil {
+					t.Errorf("Summary: %v", err)
+				}
+				if _, _, err := store.ThreadMetrics(tid, 10); err != nil {
+					t.Errorf("ThreadMetrics: %v", err)
+				}
+				live.Apply(LiveEvent{Kind: "thinking", Text: fmt.Sprintf("w%d-%d", w, i), ThreadID: tid})
+				_ = live.Snapshot()
+			}
+			if err := store.Cleanup(now); err != nil {
+				t.Errorf("Cleanup: %v", err)
+			}
+		}(w)
+	}
+	wg.Wait()
+	live.Reset()
 }

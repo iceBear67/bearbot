@@ -17,7 +17,7 @@ import { APP_ERROR, INVALID_PARAMS, RpcError } from "./rpc.ts";
 import { localDate } from "./time.ts";
 import type { ProfileInfo, WireAvatar, WireUserInfo } from "./types.ts";
 
-export function qqAvatarUrl(appId: string, openid: string): string {
+function qqAvatarUrl(appId: string, openid: string): string {
   return `https://q.qlogo.cn/qqapp/${encodeURIComponent(appId)}/${encodeURIComponent(openid)}/640`;
 }
 

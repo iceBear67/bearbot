@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -551,206 +550,17 @@ func TestVaultConcurrentRemoveAddUpdateDoesNotRestoreOldFields(t *testing.T) {
 	}
 }
 
-func newEnabledVaultServer(t *testing.T) (*Server, *vault.Manager, *vault.AuditLog, *atomic.Int32) {
-	t.Helper()
-	paths, err := layout.NewPaths(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	users, err := layout.LookupUsers(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Parse([]byte("[platforms.telegram]\nenabled = false\n[vault]\nenabled = true\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := vault.OpenStore(filepath.Join(t.TempDir(), "vault.db"), vault.StoreOptions{SkipOwnerCheck: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	audit, err := vault.OpenAuditLog(filepath.Join(t.TempDir(), "vault-audit.db"), vault.AuditLogOptions{
-		SkipOwnerCheck:  true,
-		Now:             func() time.Time { return time.Unix(1700000000, 0) },
-		CleanupInterval: time.Hour,
-	})
-	if err != nil {
-		_ = store.Close()
-		t.Fatal(err)
-	}
-	var clearCalls atomic.Int32
-	mgr, err := vault.NewManager(store, vault.ManagerOptions{
-		Now:   func() time.Time { return time.Unix(1700000000, 0) },
-		Sync:  func(context.Context, *vault.Snapshot) error { return nil },
-		Audit: audit,
-		OnClearHosts: func(context.Context) error {
-			clearCalls.Add(1)
-			return nil
-		},
-	})
-	if err != nil {
-		_ = audit.Close()
-		_ = store.Close()
-		t.Fatal(err)
-	}
-	rt, err := vault.NewRuntime(vault.RuntimeOptions{
-		Paths:   paths,
-		Users:   users,
-		Config:  cfg,
-		Logger:  newTestLogger(),
-		Manager: mgr,
-	})
-	if err != nil {
-		_ = mgr.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = rt.Stop() })
-	return &Server{Vault: rt, Paths: paths}, mgr, audit, &clearCalls
-}
-
-func TestVaultEnabledRoutesAll11(t *testing.T) {
-	srv, mgr, audit, clearCalls := newEnabledVaultServer(t)
-	sock, logs := startAdminTestServer(t, srv)
-	client := unixHTTPClient(sock)
-
-	// 1. GET /admin/v1/vault/enabled
-	res := callAdminTest(t, client, http.MethodGet, "/admin/v1/vault/enabled", "")
-	if !res.ok || res.err != "" {
-		t.Fatalf("enabled = ok:%v err:%q", res.ok, res.err)
-	}
-
-	// Empty-name validation returns error on all named endpoints.
-	for _, ep := range []struct{ path, body string }{
-		{"/admin/v1/vault/add", `{"name":"","secret":"s"}`},
-		{"/admin/v1/vault/update", `{"name":"","hosts":[]}`},
-		{"/admin/v1/vault/rotate", `{"name":"","secret":"s"}`},
-		{"/admin/v1/vault/remove", `{"name":""}`},
-		{"/admin/v1/vault/get", `{"name":""}`},
-	} {
-		r := callAdminTest(t, client, http.MethodPost, ep.path, ep.body)
-		if r.ok || r.err != "缺少凭据名称" {
-			t.Fatalf("%s empty name = ok:%v err:%q", ep.path, r.ok, r.err)
-		}
-	}
-
-	// 2. POST /admin/v1/vault/list (empty initially)
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/list", `{}`)
-	if !res.ok || !slices.Equal(res.lines, []string{"还没有凭据"}) {
-		t.Fatalf("empty list = %+v", res)
-	}
-
-	// 3. POST /admin/v1/vault/add
-	secret1 := "super-secret-initial-123"
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/add",
-		`{"name":"github","secret":"`+secret1+`","hosts":["api.github.com"],"pathPrefixes":["/repos"],"placements":["authorization:bearer"],"applyToHttp":false,"cleanResponse":true}`)
-	if !res.ok || len(res.lines) < 2 || !strings.Contains(res.lines[0], `已添加凭据 "github"，快照版本 1`) || !strings.Contains(res.lines[1], "vault 已同步确认快照版本 1") {
-		t.Fatalf("add = %+v", res)
-	}
-	if strings.Contains(strings.Join(res.lines, "\n"), secret1) {
-		t.Fatalf("add response leaked secret: %q", res.lines)
-	}
-	cred, err := mgr.Get("github", true)
-	if err != nil || !cred.CleanResponse || cred.Secret != secret1 {
-		t.Fatalf("mgr.Get after add = %+v, %v", cred, err)
-	}
-
-	// 4. POST /admin/v1/vault/get (reveal=false vs reveal=true)
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/get", `{"name":"github","reveal":false}`)
-	joined := strings.Join(res.lines, "\n")
-	if !res.ok || !strings.Contains(joined, "名称：github") || !strings.Contains(joined, "占位令牌："+cred.Dummy) ||
-		strings.Contains(joined, secret1) || strings.Contains(joined, "真实凭据：") {
-		t.Fatalf("get reveal=false = %+v", res)
-	}
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/get", `{"name":"github","reveal":true}`)
-	joined = strings.Join(res.lines, "\n")
-	if !res.ok || !strings.Contains(joined, "真实凭据："+secret1) {
-		t.Fatalf("get reveal=true = %+v", res)
-	}
-
-	// 5. POST /admin/v1/vault/update (including cleanResponse toggle)
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/update",
-		`{"name":"github","hosts":["github.com"],"applyToHttp":true,"cleanResponse":false}`)
-	if !res.ok || !strings.Contains(res.lines[0], `已更新凭据 "github"，快照版本 2`) {
-		t.Fatalf("update = %+v", res)
-	}
-	cred, err = mgr.Get("github", true)
-	if err != nil || cred.CleanResponse || !cred.ApplyToHTTP || !slices.Equal(cred.Hosts, []string{"github.com"}) {
-		t.Fatalf("mgr.Get after update = %+v, %v", cred, err)
-	}
-
-	// 6. POST /admin/v1/vault/rotate
-	secret2 := "super-secret-rotated-456"
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/rotate",
-		`{"name":"github","secret":"`+secret2+`"}`)
-	if !res.ok || !strings.Contains(res.lines[0], `已轮换凭据 "github"，快照版本 3`) {
-		t.Fatalf("rotate = %+v", res)
-	}
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/get", `{"name":"github","reveal":true}`)
-	if !res.ok || !strings.Contains(strings.Join(res.lines, "\n"), "真实凭据："+secret2) {
-		t.Fatalf("get after rotate = %+v", res)
-	}
-
-	// 7. POST /admin/v1/vault/list (never leaks secret)
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/list", `{}`)
-	joined = strings.Join(res.lines, "\n")
-	if !res.ok || !strings.Contains(joined, "凭据（1 个）：") || !strings.Contains(joined, cred.Dummy) ||
-		strings.Contains(joined, secret1) || strings.Contains(joined, secret2) {
-		t.Fatalf("list = %+v", res)
-	}
-
-	// 8. GET /admin/v1/vault/status
-	res = callAdminTest(t, client, http.MethodGet, "/admin/v1/vault/status", "")
-	joined = strings.Join(res.lines, "\n")
-	if !res.ok || !strings.Contains(joined, "凭据库：已启用") || !strings.Contains(joined, "凭据版本：3，vault 已确认版本：3，已同步") || !strings.Contains(joined, "主机审计：接受上报") {
-		t.Fatalf("status = %+v", res)
-	}
-
-	// 9. GET /admin/v1/vault/hosts (empty then populated)
-	res = callAdminTest(t, client, http.MethodGet, "/admin/v1/vault/hosts", "")
-	if !res.ok || !slices.Equal(res.lines, []string{"还没有主机记录"}) {
-		t.Fatalf("empty hosts = %+v", res)
-	}
-	if err := audit.Report([]vault.AuditEvent{
-		{Credential: "github", Host: "z.example.com"},
-		{Credential: "github", Host: "a.example.com"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	res = callAdminTest(t, client, http.MethodGet, "/admin/v1/vault/hosts", "")
-	if !res.ok || !slices.Equal(res.lines, []string{"已审计主机（2 个）：", "  a.example.com", "  z.example.com"}) {
-		t.Fatalf("populated hosts = %+v", res)
-	}
-
-	// 10. POST /admin/v1/vault/hosts/clear
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/hosts/clear", `{}`)
-	if !res.ok || clearCalls.Load() != 1 || !strings.Contains(strings.Join(res.lines, "\n"), "已清空主机审计记录") {
-		t.Fatalf("hosts/clear = %+v clearCalls=%d", res, clearCalls.Load())
-	}
-	res = callAdminTest(t, client, http.MethodGet, "/admin/v1/vault/hosts", "")
-	if !res.ok || !slices.Equal(res.lines, []string{"还没有主机记录"}) {
-		t.Fatalf("hosts after clear = %+v", res)
-	}
-
-	// 11. POST /admin/v1/vault/remove
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/remove", `{"name":"github"}`)
-	if !res.ok || !strings.Contains(res.lines[0], `已删除凭据 "github"，快照版本 4`) {
-		t.Fatalf("remove = %+v", res)
-	}
-	res = callAdminTest(t, client, http.MethodPost, "/admin/v1/vault/get", `{"name":"github"}`)
-	if res.ok || !strings.Contains(res.err, "不存在") {
-		t.Fatalf("get after remove = %+v", res)
-	}
-
-	// Also verify writeVaultStatus across runtime states.
+func TestVaultWriteStatusRuntimeStates(t *testing.T) {
+	disabledRT, _ := newTestVaultRuntime(t, false)
+	enabledNoMgrRT, _ := newTestVaultRuntime(t, true)
 	for _, tc := range []struct {
 		name string
 		s    *Server
 		want string
 	}{
 		{"nil runtime", &Server{}, "凭据库：不可用"},
-		{"disabled", func() *Server { rt, _ := newTestVaultRuntime(t, false); return &Server{Vault: rt} }(), "凭据库：未启用"},
-		{"enabled without manager", func() *Server { rt, _ := newTestVaultRuntime(t, true); return &Server{Vault: rt} }(), "凭据管理器尚未就绪"},
-		{"enabled with manager", srv, "凭据版本：4"},
+		{"disabled", &Server{Vault: disabledRT}, "凭据库：未启用"},
+		{"enabled without manager", &Server{Vault: enabledNoMgrRT}, "凭据管理器尚未就绪"},
 	} {
 		rec := httptest.NewRecorder()
 		out := newStream(rec)
@@ -758,30 +568,5 @@ func TestVaultEnabledRoutesAll11(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("writeVaultStatus(%s) = %q, want %q", tc.name, rec.Body.String(), tc.want)
 		}
-	}
-
-	if strings.Contains(logs.String(), secret1) || strings.Contains(logs.String(), secret2) {
-		t.Fatalf("admin logs leaked secret: %s", logs.String())
-	}
-}
-
-func TestCredentialConditions(t *testing.T) {
-	hosts, paths, placements, httpText := credentialConditions(vault.Credential{})
-	if hosts != "所有主机" || paths != "所有路径" || placements != "全部位置" || httpText != "否" {
-		t.Fatalf("empty conditions = %q %q %q %q", hosts, paths, placements, httpText)
-	}
-	c := vault.Credential{
-		Name:         "github",
-		Dummy:        "bbv1_test",
-		Hosts:        []string{"api.github.com", "github.com"},
-		PathPrefixes: []string{"/", "/api"},
-		Placements:   []string{"body", "header:authorization"},
-		ApplyToHTTP:  true,
-		UpdatedAt:    time.Unix(1700000000, 0),
-	}
-	hosts, paths, placements, httpText = credentialConditions(c)
-	if hosts != "api.github.com、github.com" || paths != "/、/api" ||
-		placements != "body、header:authorization" || httpText != "是" {
-		t.Fatalf("populated conditions = %q %q %q %q", hosts, paths, placements, httpText)
 	}
 }

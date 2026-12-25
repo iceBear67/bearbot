@@ -265,6 +265,17 @@ describe("CtlServer edge cases", () => {
   });
 
   test("threads.list search, QQ c2c log fallback, threads.messages LIKE escaping, and threads.rename edge cases", async () => {
+    const prevQqApi = process.env.QQ_API_BASE_URL;
+    const prevQqTok = process.env.QQ_TOKEN_URL;
+    process.env.QQ_API_BASE_URL = "http://127.0.0.1:9";
+    process.env.QQ_TOKEN_URL = "http://127.0.0.1:9/tok";
+    cleanups.push(() => {
+      if (prevQqApi === undefined) delete process.env.QQ_API_BASE_URL;
+      else process.env.QQ_API_BASE_URL = prevQqApi;
+      if (prevQqTok === undefined) delete process.env.QQ_TOKEN_URL;
+      else process.env.QQ_TOKEN_URL = prevQqTok;
+    });
+
     const gw = await createInProcessGateway({
       prefix: "/tmp/bbctl-threads",
       name: "ctl-threads",
@@ -276,11 +287,6 @@ describe("CtlServer edge cases", () => {
       },
       withChat: false,
       listenCtl: true,
-      beforeInit: ({ platforms }) => {
-        const ep = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-        ep.apiBaseUrl = "http://127.0.0.1:9";
-        ep.tokenEndpoint = "http://127.0.0.1:9/tok";
-      },
     });
     cleanups.push(() => gw.close());
     const ctl = gw.ctlPeer!;

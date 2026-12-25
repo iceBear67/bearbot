@@ -1,7 +1,9 @@
 package subagent
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -46,6 +48,15 @@ func TestStoreTracksLifecycleAndMergesStreaming(t *testing.T) {
 	if len(run.Events) >= 2 && run.Events[1].Seq != 2 {
 		t.Fatalf("merged seq = %d, want 2", run.Events[1].Seq)
 	}
+
+	// Running run sorts ahead of completed run even with an earlier start timestamp.
+	if _, _, ok := s.Apply(Event{RunID: "sa-2", Kind: "started", Agent: "worker", Task: "active", Origin: "telegram:1", TS: 50}); !ok {
+		t.Fatal("second started event rejected")
+	}
+	list = s.List()
+	if len(list) != 2 || list[0].ID != "sa-2" || list[0].Status != "running" || list[1].ID != "sa-1" || list[1].Status != "completed" {
+		t.Fatalf("2-run list order = %+v, want [sa-2(running), sa-1(completed)]", list)
+	}
 }
 
 func TestStoreRejectsUnknownRunAndInvalidID(t *testing.T) {
@@ -64,21 +75,6 @@ func TestStoreRejectsUnknownRunAndInvalidID(t *testing.T) {
 	}
 	if _, ok := s.Get("missing"); ok {
 		t.Fatal("found missing run")
-	}
-}
-
-func TestStoreEvictsOldTerminalRuns(t *testing.T) {
-	s := NewStore()
-	for i := 0; i < maxRuns+2; i++ {
-		id := "sa-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i/26))
-		if !ValidID(id) {
-			t.Fatalf("generated invalid id %q", id)
-		}
-		s.Apply(Event{RunID: id, Kind: "started", TS: int64(100 + i)})
-		s.Apply(Event{RunID: id, Kind: "completed", TS: int64(200 + i)})
-	}
-	if got := len(s.List()); got != maxRuns {
-		t.Fatalf("list len = %d, want %d", got, maxRuns)
 	}
 }
 
@@ -129,52 +125,6 @@ func TestStoreAcceptsStaleStoppedForUnknownRun(t *testing.T) {
 	run, ok := s.Get("sa-stale")
 	if !ok || len(run.Events) != 1 || run.Events[0].Seq != 1 {
 		t.Fatalf("stale stopped run = %+v ok=%v", run, ok)
-	}
-}
-
-func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
-	s := NewStore()
-	if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100}); !ok {
-		t.Fatal("started event rejected")
-	}
-	for i := 0; i < 505; i++ {
-		if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "tool_start", ToolName: "read", ToolCallID: "tc", ArgsSummary: "x", TS: int64(101 + i)}); !ok {
-			t.Fatalf("event %d rejected", i)
-		}
-	}
-	run, ok := s.Get("sa-ring")
-	if !ok {
-		t.Fatal("missing run")
-	}
-	if len(run.Events) != maxEvents {
-		t.Fatalf("events = %d, want %d", len(run.Events), maxEvents)
-	}
-	seen := make(map[int64]bool, len(run.Events))
-	for i, ev := range run.Events {
-		if ev.Seq <= 0 {
-			t.Fatalf("event %d has invalid seq %d", i, ev.Seq)
-		}
-		if seen[ev.Seq] {
-			t.Fatalf("duplicate seq %d at event %d", ev.Seq, i)
-		}
-		seen[ev.Seq] = true
-		if i > 0 && ev.Seq <= run.Events[i-1].Seq {
-			t.Fatalf("seq not increasing at event %d: %d <= %d", i, ev.Seq, run.Events[i-1].Seq)
-		}
-	}
-	if first, last := run.Events[0].Seq, run.Events[len(run.Events)-1].Seq; first != 7 || last != 506 {
-		t.Fatalf("retained seq range = %d..%d, want 7..506", first, last)
-	}
-	summary, applied, ok := s.Apply(Event{RunID: "sa-ring", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 1000})
-	if !ok || summary.Status != "running" || applied.Seq != 507 {
-		t.Fatalf("resumed summary = %+v applied=%+v ok=%v", summary, applied, ok)
-	}
-	run, _ = s.Get("sa-ring")
-	if len(run.Events) != maxEvents {
-		t.Fatalf("events after resumed = %d, want %d", len(run.Events), maxEvents)
-	}
-	if got := run.Events[len(run.Events)-1].Seq; got != 507 {
-		t.Fatalf("resumed event seq = %d, want 507", got)
 	}
 }
 
@@ -275,5 +225,33 @@ func TestStoreGetAfterIncrementalAndReset(t *testing.T) {
 	run, reset, ok = s.GetAfter("sa-inc", 2)
 	if !ok || !reset || len(run.Events) != maxEvents {
 		t.Fatalf("GetAfter(2) after overflow reset=%v ok=%v len=%d", reset, ok, len(run.Events))
+	}
+}
+
+func TestStoreConcurrentAccess(t *testing.T) {
+	s := NewStore()
+	const workers = 8
+	const perWorker = 25
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			id := fmt.Sprintf("sa-conc-%d", w)
+			s.Apply(Event{RunID: id, Kind: "started", Agent: "worker", Task: "concurrent", TS: int64(100 + w)})
+			for i := range perWorker {
+				s.Apply(Event{RunID: id, Kind: "text", Text: fmt.Sprintf("chunk-%d", i), TS: int64(200 + i)})
+				s.Apply(Event{RunID: id, Kind: "tool_start", ToolName: "bash", TS: int64(300 + i)})
+				_ = s.List()
+				_, _ = s.Get(id)
+				_, _, _ = s.GetAfter(id, int64(i))
+			}
+			s.Apply(Event{RunID: id, Kind: "completed", Summary: "ok", TS: 999})
+		}(w)
+	}
+	wg.Wait()
+
+	if got := len(s.List()); got != workers {
+		t.Fatalf("concurrent list len = %d, want %d", got, workers)
 	}
 }

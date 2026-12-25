@@ -25,7 +25,7 @@ const profileText = (u: WireUserInfo): string => [
   "</user>",
 ].join("\n");
 
-export function formatCheckReport(report: CheckReport): string {
+function formatCheckReport(report: CheckReport): string {
   const { location, typecheck, trial } = report;
   const lines = [
     `检查 ${report.id}：${report.passed ? "通过" : "不通过"}`,

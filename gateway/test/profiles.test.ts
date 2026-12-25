@@ -1,15 +1,16 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
 import { createLogger, toChatLogger } from "../src/log.ts";
 import { Platforms } from "../src/platforms.ts";
-import { qqAvatarUrl, UserProfiles } from "../src/profiles.ts";
+import { UserProfiles } from "../src/profiles.ts";
 import type { InboundPayload } from "../src/types.ts";
 import { createInProcessGateway, makeTestConfig, PNG, type InProcessGateway } from "./helpers.ts";
 
 let gw: InProcessGateway;
 let server: Server;
+let prevTelegramApiBaseUrl: string | undefined;
 const calls: string[] = [];
 const chats: Record<string, unknown> = {};
 const chatErrors: Record<string, { status: number; error_code: number; description: string }> = {};
@@ -19,6 +20,7 @@ const filePayloads: Record<string, Buffer> = {
 let nextFilePath = "photos/file_1.png";
 
 beforeAll(async () => {
+  prevTelegramApiBaseUrl = process.env.TELEGRAM_API_BASE_URL;
   server = createServer((req, res) => void handle(req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -43,7 +45,18 @@ beforeAll(async () => {
 afterAll(async () => {
   await gw.close();
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  delete process.env.TELEGRAM_API_BASE_URL;
+  if (prevTelegramApiBaseUrl === undefined) delete process.env.TELEGRAM_API_BASE_URL;
+  else process.env.TELEGRAM_API_BASE_URL = prevTelegramApiBaseUrl;
+});
+
+beforeEach(() => {
+  calls.length = 0;
+  for (const key of Object.keys(chats)) delete chats[key];
+  for (const key of Object.keys(chatErrors)) delete chatErrors[key];
+  for (const key of Object.keys(filePayloads)) delete filePayloads[key];
+  filePayloads["photos/file_1.png"] = PNG;
+  nextFilePath = "photos/file_1.png";
+  gw.db.$client.exec("DELETE FROM message_log");
 });
 
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -168,7 +181,7 @@ test("telegram: a chat the bot does not know falls back to the name in message_l
   expect(await gw.profiles.avatar("telegram:999")).toBeNull();
 });
 
-test("qq: no profile interface, message_log gives the name; the avatar URL is the qlogo workaround", async () => {
+test("qq: no profile interface, message_log gives the name", async () => {
   const payload: InboundPayload = {
     kind: "message",
     id: "1-2",
@@ -192,7 +205,6 @@ test("qq: no profile interface, message_log gives the name; the avatar URL is th
     userName: "小明",
     isBot: false,
   });
-  expect(qqAvatarUrl("102000000", "MEMBER_OPENID")).toBe("https://q.qlogo.cn/qqapp/102000000/MEMBER_OPENID/640");
 });
 
 test("console: the builtin admin has no platform lookup and no avatar", async () => {
@@ -251,7 +263,7 @@ test("image format detection supports JPEG, GIF, WebP, and rejects unrecognized 
   }
 });
 
-test("ignoreTelegramNotFound suppresses 400/403/404 and rethrows 500; qqAvatarUrl encodes components", async () => {
+test("ignoreTelegramNotFound suppresses 400/403/404 and rethrows 500", async () => {
   chatErrors["801"] = { status: 404, error_code: 404, description: "Not Found" };
   chatErrors["802"] = { status: 403, error_code: 403, description: "Forbidden: bot was blocked" };
   chatErrors["803"] = { status: 500, error_code: 500, description: "Internal Server Error" };
@@ -263,5 +275,4 @@ test("ignoreTelegramNotFound suppresses 400/403/404 and rethrows 500; qqAvatarUr
   expect(await gw.profiles.avatar("telegram:804")).toBeNull();
   // Non-numeric Telegram userId skips getUserProfilePhotos and returns null
   expect(await gw.profiles.avatar("telegram:not-a-number")).toBeNull();
-  expect(qqAvatarUrl("102/app", "id with space")).toBe("https://q.qlogo.cn/qqapp/102%2Fapp/id%20with%20space/640");
 });

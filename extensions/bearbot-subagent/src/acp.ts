@@ -33,7 +33,7 @@ const SAFE_ENV_KEYS = [
   "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
 ] as const;
 
-export function buildAcpChildEnv(
+function buildAcpChildEnv(
   extra: Record<string, string>,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {

@@ -12,6 +12,7 @@ import {
 } from "../../../sdk/index.ts";
 import { Type } from "typebox";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import { readRunRecord, subagentSessionDir } from "../../bearbot-subagent/src/resume.ts";
 import {
   captureTools,
   createBearbotHarness,
@@ -324,7 +325,12 @@ describe("bearbot-workflow", () => {
         return r && r.status === "cancelled" ? r : null;
       }, "工作流进入 cancelled");
       expect(rec.error).toContain("测试手动取消");
-      await new Promise((r) => setTimeout(r, 100));
+      const saRunId = rec.phases[0]?.subagents[0]?.runId;
+      expect(saRunId).toBeTruthy();
+      await waitFor(
+        () => readRunRecord(subagentSessionDir(h.agentDir, h.workspace), saRunId!)?.status === "stopped",
+        "关联子代理进入 stopped",
+      );
       expect(h.prompts).toHaveLength(0);
     } finally {
       await h.shutdown();

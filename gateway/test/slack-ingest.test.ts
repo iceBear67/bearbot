@@ -270,9 +270,18 @@ afterAll(async () => {
   }
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  const cache = (gw.platforms.slack! as unknown as { channelNameCache: ChannelNameCache }).channelNameCache;
+  await Promise.allSettled([...cache.loads.values()]);
+  await gw.outbound.whenIdle();
+  await gw.peer!.request("targets", {});
   for (const identity of gw.repo.adminIdentities()) gw.repo.removeAdmin(identity);
   gw.repo.setClassifierEnabled(true, "test");
+  gw.db.$client.exec(
+    "DELETE FROM binding; DELETE FROM message_log; DELETE FROM maintenance_notice; DELETE FROM admin_token; DELETE FROM classifier_rule; DELETE FROM bridge_done; DELETE FROM sdk_kv; DELETE FROM sdk_lists; DELETE FROM sdk_locks; DELETE FROM sdk_queues; DELETE FROM sdk_subscriptions;",
+  );
+  gw.agentState.update("running", null);
+  cache.names.clear();
   slackApi.posted.length = 0;
   slackApi.conversationsInfoCalls.clear();
   slackApi.usersInfoCalls.clear();

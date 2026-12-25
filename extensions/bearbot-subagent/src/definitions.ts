@@ -171,7 +171,7 @@ function parseAcpFrontmatter(path: string, fm: Record<string, unknown>): { acp?:
   return { acp: { command: fm.command.trim(), args, cwd, env } };
 }
 
-export function parseDefinitionFile(path: string, fallbackName: string): { def?: SubagentDefinition; error?: string } {
+function parseDefinitionFile(path: string, fallbackName: string): { def?: SubagentDefinition; error?: string } {
   let content: string;
   try {
     content = readFileSync(path, "utf8");
@@ -464,14 +464,4 @@ export function resolveAcpHostToolsDetailed(
     !denied(name) && !FORBIDDEN_SET.has(name) && !BUILTIN_TOOL_NAMES.has(name));
   if (!selected.includes(CONTACT_SUPERVISOR_TOOL)) selected.push(CONTACT_SUPERVISOR_TOOL);
   return { tools: selected, unresolved: [...new Set(unresolved)] };
-}
-
-/** 兼容旧调用：只返回解析后的工具名列表。 */
-export function resolveSubagentTools(
-  def: SubagentDefinition,
-  parentActiveTools: readonly string[],
-  availableTools: readonly string[] = parentActiveTools,
-  extraTools: readonly string[] = [],
-): string[] {
-  return resolveSubagentToolsDetailed(def, parentActiveTools, availableTools, extraTools).tools;
 }

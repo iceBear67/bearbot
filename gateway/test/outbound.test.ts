@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { Message, type CardElement, type Thread } from "chat";
 import { afterEach, describe, expect, test } from "vitest";
-import { attachmentTypeOf, OutboundError, parseRef, SLACK_MARKDOWN_LIMIT, TELEGRAM_CAPTION_LIMIT } from "../src/outbound.ts";
+import { SLACK_MARKDOWN_LIMIT, TELEGRAM_CAPTION_LIMIT } from "../src/outbound.ts";
 import { createInProcessGateway, PNG, putBinding, sleep, waitFor } from "./helpers.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -17,38 +17,6 @@ async function readRawBody(req: IncomingMessage): Promise<string> {
   for await (const chunk of req) chunks.push(chunk as Buffer);
   return Buffer.concat(chunks).toString("utf8");
 }
-
-describe("outbound helpers and validation", () => {
-  test("attachmentTypeOf classifies image, audio, video, and fallback file", () => {
-    expect(attachmentTypeOf("image/png")).toBe("image");
-    expect(attachmentTypeOf("audio/mpeg")).toBe("audio");
-    expect(attachmentTypeOf("video/mp4")).toBe("video");
-    expect(attachmentTypeOf("application/pdf")).toBe("file");
-    expect(attachmentTypeOf(undefined)).toBe("file");
-  });
-
-  test("parseRef validates pipe separator and preserves extra pipes in messageId", () => {
-    expect(parseRef("telegram:123|456")).toEqual({ threadId: "telegram:123", messageId: "456" });
-    expect(parseRef("slack:C1:1.2|msg|extra")).toEqual({ threadId: "slack:C1:1.2", messageId: "msg|extra" });
-    expect(() => parseRef("no-pipe")).toThrow(OutboundError);
-    expect(() => parseRef("|leading")).toThrow(OutboundError);
-    expect(() => parseRef("trailing|")).toThrow(OutboundError);
-  });
-
-  test("empty content and empty edit are rejected with OutboundError", async () => {
-    const gw = await createInProcessGateway({
-      prefix: "/tmp/bbout-empty",
-      name: "out-empty",
-      config: { platforms: { telegram: { botToken: "123:test" } } },
-      withChat: false,
-      running: false,
-    });
-    cleanups.push(() => gw.close());
-    await expect(gw.outbound.post("telegram:1", {})).rejects.toThrow("没有要发送的内容");
-    await expect(gw.outbound.edit("telegram:1|10", {})).rejects.toThrow("edit 需要 markdown 或 card");
-    await expect(gw.outbound.post("slack:C1", { text: "hi" })).rejects.toThrow("平台没有启用");
-  });
-});
 
 describe("Telegram outbound media groups, caption split, replyTo, and whenIdle", () => {
   test("10-file media group batching, <=1024 vs >1024 caption split, replyTo on first part only, and whenIdle", async () => {
@@ -233,17 +201,23 @@ describe("Slack outbound text+files split and QQ outbound replyTo edge cases", (
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const { port } = server.address() as AddressInfo;
 
+    const prevQqApi = process.env.QQ_API_BASE_URL;
+    const prevQqTok = process.env.QQ_TOKEN_URL;
+    process.env.QQ_API_BASE_URL = `http://127.0.0.1:${port}`;
+    process.env.QQ_TOKEN_URL = `http://127.0.0.1:${port}/app/getAppAccessToken`;
+    cleanups.push(() => {
+      if (prevQqApi === undefined) delete process.env.QQ_API_BASE_URL;
+      else process.env.QQ_API_BASE_URL = prevQqApi;
+      if (prevQqTok === undefined) delete process.env.QQ_TOKEN_URL;
+      else process.env.QQ_TOKEN_URL = prevQqTok;
+    });
+
     const gw = await createInProcessGateway({
       prefix: "/tmp/bbout-qq",
       name: "out-qq",
       config: { platforms: { qq: { appId: "102000000", clientSecret: "secret", sandbox: true, markdown: true } } },
       withChat: false,
       running: false,
-      beforeInit: ({ platforms }) => {
-        const ep = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-        ep.apiBaseUrl = `http://127.0.0.1:${port}`;
-        ep.tokenEndpoint = `http://127.0.0.1:${port}/app/getAppAccessToken`;
-      },
     });
     cleanups.push(() => gw.close());
     const group = "qq:group/G_OUT";

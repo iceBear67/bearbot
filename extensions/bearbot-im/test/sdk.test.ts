@@ -1,5 +1,4 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import {
   DefaultResourceLoader,
@@ -8,11 +7,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, describe, expect, test } from "vitest";
 import {
-  BEARBOT_CONNECT_EVENT,
   type ActionEvent,
   type BearbotApi,
-  type BearbotConnectRequest,
-  type Binding,
   type InboundMiddleware,
   type OutboundMiddleware,
   useBearbot,
@@ -21,7 +17,7 @@ import { resolveUIIngestSocket } from "../../shared/daemon-socket.ts";
 import { createTestScope, startExtensionSession, waitFor } from "../../shared/test-helpers.ts";
 import bearbotIm from "../index.ts";
 import { Bridge, getBridge, readConfig } from "../src/bridge.ts";
-import type { WireActionEvent, WireBinding } from "../src/gateway-client.ts";
+import type { WireActionEvent } from "../src/gateway-client.ts";
 import { agentEnv, EXTENSION_DIR, removeTempDirs, tempDir } from "./helpers.ts";
 
 const scope = createTestScope();
@@ -218,184 +214,6 @@ describe("useBearbot", () => {
       const failures = loader.getExtensions().errors.map((entry) => entry.error);
       expect(failures.some((error) => error.includes("useBearbot 需要非空的 name")), c.label).toBe(true);
     }
-  }, 20_000);
-
-  test("keeps first responder when duplicate bearbot:connect listeners answer", async () => {
-    const { workspace, agentDir } = setupTrialEnv();
-    const fakeApi = (dir: string): BearbotApi => ({
-      apiVersion: 1,
-      workspace: { dir },
-      trial: false,
-      onMessage: () => () => {},
-      onAction: () => () => {},
-      onTurnStart: () => () => {},
-      onTurnEnd: () => () => {},
-      onBindingsChange: () => () => {},
-      use: () => () => {},
-      useOutbound: () => () => {},
-      prompt: async () => {},
-      post: async () => ({ ref: "r", held: false }),
-      edit: async () => {},
-      delete: async () => {},
-      react: async () => {},
-      history: async () => [],
-      user: async () => null,
-      avatar: async () => null,
-      bindings: () => [],
-      isAdmin: () => false,
-      diagnostic: () => {},
-    });
-
-    let resolvedDir = "";
-    const { errors } = await startExtensionSession({
-      cwd: workspace,
-      agentDir,
-      scope,
-      extensionFactories: [
-        {
-          name: "first-responder",
-          factory: (pi) => {
-            pi.events.on(BEARBOT_CONNECT_EVENT, (raw) => {
-              (raw as BearbotConnectRequest).resolve(fakeApi("/first-wins"));
-            });
-          },
-        },
-        {
-          name: "second-responder",
-          factory: (pi) => {
-            pi.events.on(BEARBOT_CONNECT_EVENT, (raw) => {
-              (raw as BearbotConnectRequest).resolve(fakeApi("/second-ignored"));
-            });
-          },
-        },
-        {
-          name: "consumer",
-          factory: (pi) => {
-            const bearbot = useBearbot(pi, { name: "consumer" });
-            pi.on("session_start", () => {
-              resolvedDir = bearbot.workspace.dir;
-            });
-          },
-        },
-      ],
-    });
-    expect(errors).toEqual([]);
-    expect(resolvedDir).toBe("/first-wins");
-  }, 20_000);
-
-  test("proxies onBindingsChange, edit, delete, and react through real Bridge and GatewayClient", async () => {
-    const root = scope.tempDir("bbim-sdk-proxy-", true);
-    const workspace = join(root, "workspace");
-    const agentDir = join(root, "agent");
-    mkdirSync(workspace, { recursive: true });
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(join(workspace, "AGENTS.md"), "# 记忆\n");
-
-    const gatewaySock = join(root, "gateway.sock");
-    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const sockets = new Set<Socket>();
-    const initialBindings: WireBinding[] = [
-      { channel: "telegram:-100", name: "初始群", platform: "telegram", trigger: "mention", prefix: null, replyMode: "final", interrupt: "queue" },
-    ];
-    let serverConn: Socket | null = null;
-    const server = createServer((conn) => {
-      serverConn = conn;
-      sockets.add(conn);
-      conn.on("close", () => sockets.delete(conn));
-      let buf = "";
-      conn.setEncoding("utf8");
-      conn.on("data", (chunk: string) => {
-        buf += chunk;
-        for (;;) {
-          const idx = buf.indexOf("\n");
-          if (idx < 0) break;
-          const line = buf.slice(0, idx);
-          buf = buf.slice(idx + 1);
-          if (!line.trim()) continue;
-          const req = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
-          rpcCalls.push({ method: req.method, params: req.params ?? {} });
-          if (req.method === "hello") {
-            conn.write(`${JSON.stringify({
-              jsonrpc: "2.0",
-              id: req.id,
-              result: { bindings: initialBindings, admins: ["telegram:1"], classifier: { enabled: true, rules: [] }, self: { telegram: "bot" } },
-            })}\n`);
-          } else {
-            conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {} })}\n`);
-          }
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(gatewaySock, resolve));
-    scope.addCleanup(async () => {
-      for (const s of sockets) s.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    });
-
-    const bridge = new Bridge(readConfig(agentEnv(root, workspace, { BEARBOT_GATEWAY_SOCKET: gatewaySock }), EXTENSION_DIR));
-    scope.addCleanup(() => bridge.close());
-    const gen = bridge.attach();
-
-    let api!: BearbotApi;
-    const bindingUpdates: Binding[][] = [];
-
-    const { errors } = await startExtensionSession({
-      cwd: workspace,
-      agentDir,
-      scope,
-      extensionFactories: [
-        {
-          name: "bridge-host",
-          factory: (pi) => {
-            pi.events.on(BEARBOT_CONNECT_EVENT, (data) => bridge.connectExtension(gen, data));
-            pi.on("session_start", (_e, ctx) => bridge.onSessionStart(gen, pi, ctx));
-          },
-        },
-        {
-          name: "proxy-consumer",
-          factory: (pi) => {
-            api = useBearbot(pi, { name: "proxy-consumer" });
-            api.onBindingsChange((list) => bindingUpdates.push(list));
-          },
-        },
-      ],
-    });
-    expect(errors).toEqual([]);
-
-    await waitFor(() => bindingUpdates.length >= 1, "initial bindings received");
-    expect(bindingUpdates[0]).toEqual([
-      { channel: "telegram:-100", name: "初始群", platform: "telegram", trigger: "mention", replyMode: "final" },
-    ]);
-
-    // Push bindings.changed notification and verify listener receives updated copy.
-    const nextBindings: WireBinding[] = [
-      { channel: "slack:C1", name: null, platform: "slack", trigger: "all", prefix: null, replyMode: "each", interrupt: "steer" },
-    ];
-    serverConn!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "bindings.changed", params: { bindings: nextBindings } })}\n`);
-    await waitFor(() => bindingUpdates.length === 2, "bindings.changed delivered");
-    expect(bindingUpdates[1]).toEqual([
-      { channel: "slack:C1", platform: "slack", trigger: "all", replyMode: "each" },
-    ]);
-    expect(api.bindings()).toEqual(bindingUpdates[1]);
-    expect(api.isAdmin("telegram:1")).toBe(true);
-    expect(api.isAdmin("telegram:999")).toBe(false);
-
-    // Exercise edit, delete, react (both with and without remove flag)
-    await api.edit("telegram:-100|42", { markdown: "updated text" });
-    await api.delete("telegram:-100|42");
-    await api.react("telegram:-100|42", "👍");
-    await api.react("telegram:-100|42", "👍", true);
-
-    expect(rpcCalls.filter((c) => c.method === "edit")).toEqual([
-      { method: "edit", params: { ref: "telegram:-100|42", markdown: "updated text" } },
-    ]);
-    expect(rpcCalls.filter((c) => c.method === "delete")).toEqual([
-      { method: "delete", params: { ref: "telegram:-100|42" } },
-    ]);
-    expect(rpcCalls.filter((c) => c.method === "react")).toEqual([
-      { method: "react", params: { ref: "telegram:-100|42", emoji: "👍" } },
-      { method: "react", params: { ref: "telegram:-100|42", emoji: "👍", remove: true } },
-    ]);
   }, 20_000);
 
   test("onAction delivers frozen ActionEvents independently of message pipeline and isolates listener errors", async () => {

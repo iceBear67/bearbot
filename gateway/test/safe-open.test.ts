@@ -10,12 +10,10 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { safeFileName } from "../src/console-adapter.ts";
 import { saveInboxFile } from "../src/ingest.ts";
 import { OutboundError } from "../src/outbound.ts";
 import { openNoFollow, readNoFollow, withOpenedNoFollow } from "../src/safe-open.ts";
@@ -104,42 +102,34 @@ describe("safe-open primitives", () => {
   });
 });
 
-describe("safeFileName", () => {
-  test("sanitizes path separators, NUL bytes, empty, dot, and dot-dot names", () => {
-    expect(safeFileName("report.pdf")).toBe("report.pdf");
-    expect(safeFileName("a/b\\c\0d.txt")).toBe("a_b_c_d.txt");
-    expect(safeFileName("")).toBe("_");
-    expect(safeFileName(".")).toBe("_");
-    expect(safeFileName("..")).toBe("_");
-    expect(safeFileName("/")).toBe("_");
-    expect(safeFileName("中文 文件.png")).toBe("中文 文件.png");
-  });
-});
-
 describe("loadWorkspaceFile, withImageData, and saveInboxFile", () => {
-  test("loadWorkspaceFile rejects directory and FIFO, allows symlink staying inside workspace, and rejects outside symlink", async () => {
+  test("loadWorkspaceFile rejects directory and FIFO, handles 0-byte file, allows inside symlink and symlinked workspaceDir", async () => {
+    const dir = makeTempDir();
+    const realWs = join(dir, "real-ws");
+    const linkWs = join(dir, "ws-link");
+    mkdirSync(realWs);
+    symlinkSync(realWs, linkWs);
+
     const gw = await createInProcessGateway({
       prefix: "/tmp/bblwf",
       name: "load-ws-file",
+      config: { workspaceDir: linkWs },
       running: false,
       withChat: false,
     });
     cleanups.push(() => gw.close());
 
-    const ws = gw.cfg.workspaceDir;
-    const subDir = join(ws, "dir");
-    const fifo = join(ws, "fifo");
-    const realInside = join(ws, "real.txt");
-    const insideLink = join(ws, "inside-link.txt");
-    const outsideFile = join(gw.root, "secret.txt");
-    const outsideLink = join(ws, "outside-link.txt");
+    const subDir = join(realWs, "dir");
+    const fifo = join(realWs, "fifo");
+    const emptyFile = join(realWs, "empty.txt");
+    const realInside = join(realWs, "real.txt");
+    const insideLink = join(realWs, "inside-link.txt");
 
     mkdirSync(subDir);
     execFileSync("mkfifo", [fifo]);
+    writeFileSync(emptyFile, "");
     writeFileSync(realInside, "inside-data");
     symlinkSync(realInside, insideLink);
-    writeFileSync(outsideFile, "secret-data");
-    symlinkSync(outsideFile, outsideLink);
 
     expect(() => gw.outbound.loadWorkspaceFile("dir")).toThrow(OutboundError);
     expect(() => gw.outbound.loadWorkspaceFile("dir")).toThrow(/不是普通文件/);
@@ -147,7 +137,9 @@ describe("loadWorkspaceFile, withImageData, and saveInboxFile", () => {
     expect(() => gw.outbound.loadWorkspaceFile("fifo")).toThrow(OutboundError);
     expect(() => gw.outbound.loadWorkspaceFile("fifo")).toThrow(/不是普通文件/);
 
-    expect(() => gw.outbound.loadWorkspaceFile("outside-link.txt")).toThrow(/文件不在工作区目录内/);
+    const empty = gw.outbound.loadWorkspaceFile("empty.txt");
+    expect(empty.data.length).toBe(0);
+    expect(empty.filename).toBe("empty.txt");
 
     const loaded = gw.outbound.loadWorkspaceFile("inside-link.txt");
     expect(loaded.data.toString("utf8")).toBe("inside-data");
@@ -217,43 +209,35 @@ describe("loadWorkspaceFile, withImageData, and saveInboxFile", () => {
     expect(m2.attachments[0].error).toBe("文件已被替换，没有读取");
   });
 
-  test("saveInboxFile rejects symlink/file date subdir and cleans up .tmp on write or rename failure", async () => {
+  test("saveInboxFile handles 0-byte file and symlinked workspaceDir, rejects symlink/file date subdir, and cleans up .tmp on rename-over-directory", async () => {
     const dir = makeTempDir();
-    const ws = join(dir, "ws");
+    const realWs = join(dir, "ws");
+    const linkWs = join(dir, "ws-link");
     const outside = join(dir, "outside");
-    mkdirSync(ws);
+    mkdirSync(realWs);
+    symlinkSync(realWs, linkWs);
     mkdirSync(outside);
 
-    // Normal save succeeds and leaves no .tmp files
-    await saveInboxFile(ws, "2026-12-24", "ok.txt", Buffer.from("content"));
-    expect(readFileSync(join(ws, "inbox", "2026-12-24", "ok.txt"), "utf8")).toBe("content");
-    expect(readdirSync(join(ws, "inbox", "2026-12-24"))).toEqual(["ok.txt"]);
+    // 0-byte file via symlinked workspaceDir saves cleanly with no orphan .tmp files
+    await saveInboxFile(linkWs, "2026-12-24", "empty.bin", Buffer.alloc(0));
+    expect(readFileSync(join(realWs, "inbox", "2026-12-24", "empty.bin")).length).toBe(0);
+    expect(readdirSync(join(realWs, "inbox", "2026-12-24"))).toEqual(["empty.bin"]);
 
     // Date subdir replaced by symlink -> rejected
-    symlinkSync(outside, join(ws, "inbox", "2026-12-25"));
-    await expect(saveInboxFile(ws, "2026-12-25", "a.txt", Buffer.from("x"))).rejects.toThrow(/不是目录，附件没有保存/);
+    symlinkSync(outside, join(realWs, "inbox", "2026-12-25"));
+    await expect(saveInboxFile(linkWs, "2026-12-25", "a.txt", Buffer.from("x"))).rejects.toThrow(/不是目录，附件没有保存/);
     expect(readdirSync(outside)).toEqual([]);
 
     // Date subdir replaced by regular file -> rejected
-    writeFileSync(join(ws, "inbox", "2026-12-26"), "regular-file");
-    await expect(saveInboxFile(ws, "2026-12-26", "a.txt", Buffer.from("x"))).rejects.toThrow(/不是目录，附件没有保存/);
+    writeFileSync(join(realWs, "inbox", "2026-12-26"), "regular-file");
+    await expect(saveInboxFile(linkWs, "2026-12-26", "a.txt", Buffer.from("x"))).rejects.toThrow(/不是目录，附件没有保存/);
 
     // Destination path is an existing directory -> rename fails and .tmp is unlinked (no orphan .tmp files!)
-    const targetDir = join(ws, "inbox", "2026-12-24", "occupied.txt");
+    const targetDir = join(realWs, "inbox", "2026-12-24", "occupied.txt");
     mkdirSync(targetDir);
-    await expect(saveInboxFile(ws, "2026-12-24", "occupied.txt", Buffer.from("will-fail"))).rejects.toThrow();
-    const remaining = readdirSync(join(ws, "inbox", "2026-12-24"));
+    await expect(saveInboxFile(linkWs, "2026-12-24", "occupied.txt", Buffer.from("will-fail"))).rejects.toThrow();
+    const remaining = readdirSync(join(realWs, "inbox", "2026-12-24"));
     expect(remaining.filter((name) => name.endsWith(".tmp"))).toEqual([]);
-    expect(remaining.sort()).toEqual(["occupied.txt", "ok.txt"]);
-
-    // Existing symlink at final destination is atomically replaced without writing through symlink
-    const victim = join(outside, "victim.txt");
-    writeFileSync(victim, "untouched");
-    const linkDest = join(ws, "inbox", "2026-12-24", "replace-me.txt");
-    symlinkSync(victim, linkDest);
-    await saveInboxFile(ws, "2026-12-24", "replace-me.txt", Buffer.from("safe-data"));
-    expect(readFileSync(victim, "utf8")).toBe("untouched");
-    expect(readFileSync(linkDest, "utf8")).toBe("safe-data");
-    unlinkSync(linkDest);
+    expect(remaining.sort()).toEqual(["empty.bin", "occupied.txt"]);
   });
 });

@@ -101,7 +101,7 @@ export function resolveWorkflowTimeoutMs(override?: number, envValue: string | u
   return parsePositiveInt(envValue) ?? DEFAULT_WORKFLOW_TIMEOUT_MS;
 }
 
-export function parseJsonFromText(text: string): unknown {
+function parseJsonFromText(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed === "") throw new Error("wf.parseJson 收到空文本，无法解析 JSON");
   const candidates: string[] = [trimmed];

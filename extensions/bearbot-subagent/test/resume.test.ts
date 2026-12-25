@@ -8,11 +8,9 @@ import {
   buildAcpFreshResumePrompt,
   buildResumePrompt,
   findRunRecord,
-  isResumableStatus,
   listRunRecords,
   readRunRecord,
   reconcileStaleRuns,
-  staleStoppedRecord,
   subagentSessionDir,
   writeRunRecord,
   type RunRecord,
@@ -95,26 +93,6 @@ describe("run records and resume lookup", () => {
     })));
     expect(readRunRecord(sessionDir, runId)).toBeNull();
     expect(findRunRecord(sessionDir, runId, root)).toBeNull();
-  });
-
-  test("completed, failed, timed_out and stopped runs are resumable while running is not", () => {
-    expect(isResumableStatus("completed")).toBe(true);
-    expect(isResumableStatus("failed")).toBe(true);
-    expect(isResumableStatus("timed_out")).toBe(true);
-    expect(isResumableStatus("stopped")).toBe(true);
-    expect(isResumableStatus("running")).toBe(false);
-  });
-
-  test("converts a stale running record into a resumable stopped record", () => {
-    const stale = staleStoppedRecord(
-      recordFor("sa-stale-helper", "/tmp/a.jsonl", { status: "running", endedAt: undefined }),
-      3000,
-    );
-    expect(stale.status).toBe("stopped");
-    expect(stale.endedAt).toBe(3000);
-    expect(stale.updatedAt).toBe(3000);
-    expect(stale.error).toContain("可恢复");
-    expect(stale.runId).toBe("sa-stale-helper");
   });
 
   test("reconciles stale running records after a session restart but keeps active runs", () => {

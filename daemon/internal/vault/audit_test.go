@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -915,5 +916,84 @@ func TestAuditLogHostEntriesAndPostCloseErrors(t *testing.T) {
 	}
 	if err := log.ClearHosts(); !errors.Is(err, ErrAuditClosed) {
 		t.Fatalf("ClearHosts after Close = %v, want ErrAuditClosed", err)
+	}
+}
+
+func TestAuditLogInitialCleanupFailurePendingRetry(t *testing.T) {
+	path := testDBPath(t, "vault-audit-init-retry.db")
+	now := time.Unix(1700000000, 0)
+
+	seed, err := OpenAuditStore(path, AuditOptions{SkipOwnerCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.UpsertEvents(testAuditEvents([]string{"seed.example.com"}), now); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+
+	// Hold an open SQLite read transaction on the WAL before closing seed so
+	// OpenAuditLog's initial RollingCleanup fails PRAGMA wal_checkpoint(TRUNCATE).
+	reader, err := sql.Open("sqlite", sqliteDSN(path, nil))
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.Begin()
+	if err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM audit_hosts`).Scan(&count); err != nil {
+		_ = tx.Rollback()
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+
+	log, err := OpenAuditLog(path, AuditLogOptions{
+		SkipOwnerCheck:  true,
+		Now:             func() time.Time { return now },
+		CleanupInterval: time.Hour,
+		RetryInitial:    20 * time.Millisecond,
+		RetryMax:        100 * time.Millisecond,
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("OpenAuditLog with blocked initial cleanup: %v", err)
+	}
+	defer log.Close()
+
+	st := log.Status()
+	if st.Accepting || !st.RetryScheduled || st.LastCleanupError == "" {
+		_ = tx.Rollback()
+		t.Fatalf("initial status = %+v, want accepting=false retryScheduled=true non-empty error", st)
+	}
+	if err := log.Report(testAuditEvents([]string{"paused.example.com"})); !errors.Is(err, ErrAuditPaused) {
+		_ = tx.Rollback()
+		t.Fatalf("Report while initial cleanup pending = %v, want ErrAuditPaused", err)
+	}
+
+	_ = tx.Rollback()
+	_ = reader.Close()
+
+	waitFor(t, 5*time.Second, "initial cleanup retry recovery", func() bool {
+		s := log.Status()
+		return s.Accepting && !s.RetryScheduled && s.LastCleanupError == ""
+	})
+	if err := log.Report(testAuditEvents([]string{"recovered.example.com"})); err != nil {
+		t.Fatalf("Report after initial cleanup retry: %v", err)
+	}
+	hosts, err := log.Hosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hosts, []string{"recovered.example.com", "seed.example.com"}) {
+		t.Fatalf("hosts after recovery = %v", hosts)
 	}
 }

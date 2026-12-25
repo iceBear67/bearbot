@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { DEFAULT_LOCALE, setCurrentLocale } from "../src/i18n";
 import {
   countDaysInclusive,
   describeRange,
@@ -12,6 +13,10 @@ import {
 
 describe("dateRange helpers", () => {
   const today = "2026-12-23";
+
+  beforeEach(() => {
+    setCurrentLocale(DEFAULT_LOCALE);
+  });
 
   it("computes presets and detects them accurately", () => {
     expect(presetToRange("today", today)).toEqual({ start: "2026-12-23", end: "2026-12-23" });

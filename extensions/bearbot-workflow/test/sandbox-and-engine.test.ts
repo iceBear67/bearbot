@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import { submitWorkflow, type WorkflowSubmitHandle, type WorkflowSubmitRequest } from "../../../sdk/index.ts";
+import bearbotIm from "../../bearbot-im/index.ts";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
+import { resolveUIIngestSocket } from "../../shared/daemon-socket.ts";
 import {
   captureTools,
   createBearbotHarness,
@@ -16,7 +18,6 @@ import {
   waitFor,
 } from "../../shared/test-helpers.ts";
 import bearbotWorkflow from "../index.ts";
-import { parseJsonFromText } from "../src/engine.ts";
 import type { WorkflowEvent } from "../src/report.ts";
 import { MAX_SCRIPT_BYTES, validateWorkflowScript } from "../src/sandbox.ts";
 import {
@@ -282,8 +283,10 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
       name: "steer-in-phase",
       script: `
         return await wf.phase("steer-p", async (p) => {
-          const handle = await p.start({ agent: "worker", task: "[DELAY:5000][ECHO:initial]" });
-          await wf.sleep(80);
+          const handle = await p.start({ agent: "worker", task: "[SIGNAL_MEMORY_READY][DELAY:5000][ECHO:initial]" });
+          while (!p.memory.read().includes("prompt-ready")) {
+            await wf.sleep(20);
+          }
           await handle.steer("change-direction-now");
           const res = await handle.wait();
           return { summary: res.summary.trim() };
@@ -359,18 +362,17 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
 
     const h = await createHarness({ uiIngestSocket: sockPath });
 
-    // Unit-check parseJsonFromText edge cases directly
-    expect(() => parseJsonFromText("   ")).toThrow("收到空文本");
-    expect(parseJsonFromText('{"a":1}')).toEqual({ a: 1 });
-    expect(parseJsonFromText("```JSON\n[1, 2, 3]\n```")).toEqual([1, 2, 3]);
-    expect(parseJsonFromText("prefix text {\"nested\": true} suffix")).toEqual({ nested: true });
-    expect(parseJsonFromText("prefix [\"x\",\"y\"] suffix")).toEqual(["x", "y"]);
-    expect(() => parseJsonFromText("not json at all")).toThrow("无法从文本中提取合法 JSON");
-
-    // Run workflow exercising readArtifact pagination, bounds, sleep bounds, and reporter events
+    // Run workflow exercising wf.parseJson, readArtifact pagination, bounds, sleep bounds, and reporter events
     const wfRes = await (await h.submit({
       name: "artifact-and-sleep",
       script: `
+        const parseEmptyErr = (() => { try { wf.parseJson("   "); return ""; } catch (e) { return String(e); } })();
+        const parseDirect = wf.parseJson('{"a":1}');
+        const parseFence = wf.parseJson("\`\`\`JSON\\n[1, 2, 3]\\n\`\`\`");
+        const parsePrefixObj = wf.parseJson('prefix text {"nested": true} suffix');
+        const parsePrefixArr = wf.parseJson('prefix ["x","y"] suffix');
+        const parseInvalidErr = (() => { try { wf.parseJson("not json at all"); return ""; } catch (e) { return String(e); } })();
+
         const out = await wf.phase("read-checks", async (p) => {
           p.log("checking artifact pagination", { step: 1 });
           const r = await p.spawn({ agent: "worker", task: "[ECHO:artifact-payload]" });
@@ -400,7 +402,15 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
             badSleepHuge,
           };
         });
-        return out;
+        return {
+          ...out,
+          parseEmptyErr,
+          parseDirect,
+          parseFence,
+          parsePrefixObj,
+          parsePrefixArr,
+          parseInvalidErr,
+        };
       `,
     })).done;
 
@@ -415,7 +425,19 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
       zeroMaxErr: string;
       badSleepNeg: string;
       badSleepHuge: string;
+      parseEmptyErr: string;
+      parseDirect: unknown;
+      parseFence: unknown;
+      parsePrefixObj: unknown;
+      parsePrefixArr: unknown;
+      parseInvalidErr: string;
     };
+    expect(data.parseEmptyErr).toContain("收到空文本");
+    expect(data.parseDirect).toEqual({ a: 1 });
+    expect(data.parseFence).toEqual([1, 2, 3]);
+    expect(data.parsePrefixObj).toEqual({ nested: true });
+    expect(data.parsePrefixArr).toEqual(["x", "y"]);
+    expect(data.parseInvalidErr).toContain("无法从文本中提取合法 JSON");
     expect(data.page1.truncated).toBe(true);
     expect(data.page1.content.length).toBeGreaterThan(0);
     expect(data.page1.content).toContain("# 子代理");
@@ -480,5 +502,124 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
     expect(escapedRec.status).toBe("failed");
     expect(escapedRec.error).toContain("非法产物路径");
     expect(escapedRec.error).not.toContain("TOP_SECRET_OUTSIDE");
+  }, 30_000);
+
+  test("real bearbot-im deletes BEARBOT_UI_INGEST_SOCKET on load while bearbot-subagent and bearbot-workflow still deliver events via the global bridge symbol", async () => {
+    const bridgeKey = Symbol.for("bearbot-im.bridge");
+    const globalStore = globalThis as unknown as Record<symbol, { close?: () => void } | undefined>;
+    const prevBridge = globalStore[bridgeKey];
+    delete globalStore[bridgeKey];
+    scope.addCleanup(() => {
+      try { globalStore[bridgeKey]?.close?.(); } catch { /* ignore */ }
+      if (prevBridge === undefined) delete globalStore[bridgeKey];
+      else globalStore[bridgeKey] = prevBridge;
+    });
+
+    const root = scope.tempDir("bb-combined-ingest-", true);
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    const runDir = join(root, "run");
+    mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(runDir, { recursive: true });
+
+    writeFileSync(
+      join(workspace, ".pi", "agents", "worker.md"),
+      [
+        "---",
+        "name: worker",
+        "description: 联合集成测试 ACP 子代理",
+        "transport: acp",
+        `command: ${process.execPath}`,
+        "args:",
+        `  - ${ACP_WORKER}`,
+        "---",
+        "你是测试子代理。",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const uiIngestSock = join(runDir, "ingest.sock");
+    const subagentEvents: Array<{ runId?: string; kind?: string }> = [];
+    const workflowEvents: Array<{ workflowId?: string; kind?: string }> = [];
+    const ingestServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        if (req.method === "POST" && req.url === "/v1/subagents/event") subagentEvents.push(parsed);
+        if (req.method === "POST" && req.url === "/v1/workflows/event") workflowEvents.push(parsed);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await listenServer(ingestServer, uiIngestSock);
+    scope.addCleanup(
+      () =>
+        new Promise<void>((resolve) => {
+          ingestServer.close(() => resolve());
+          ingestServer.closeAllConnections();
+        }),
+    );
+
+    scope.setEnvs({
+      PI_CODING_AGENT_DIR: agentDir,
+      BEARBOT_WORKSPACE_DIR: workspace,
+      BEARBOT_AGENT_SOCKET: join(runDir, "agent.sock"),
+      BEARBOT_GATEWAY_SOCKET: join(runDir, "gateway.sock"),
+      BEARBOT_UI_INGEST_SOCKET: uiIngestSock,
+      BEARBOT_CLASSIFIER_MODEL: "testprovider/classifier",
+      BEARBOT_CLASSIFIER_TIMEOUT: "5000",
+      BEARBOT_CLASSIFIER_RULES_MAX_BYTES: "4096",
+      BEARBOT_OBSERVE_LIMIT: "10",
+      BEARBOT_QUEUED_SUMMARY_AFTER: "5",
+      BEARBOT_HOLD_WARN_AFTER: "5000",
+      BEARBOT_ERROR_NOTICE: "error",
+      BEARBOT_TRIAL: undefined,
+    });
+
+    let callerPi!: ExtensionAPI;
+    const { session, errors } = await startExtensionSession({
+      cwd: workspace,
+      agentDir,
+      scope,
+      extensionFactories: [
+        { name: "bearbot-im", factory: bearbotIm },
+        { name: "bearbot-subagent", factory: bearbotSubagent },
+        { name: "bearbot-workflow", factory: bearbotWorkflow },
+        { name: "caller", factory: (pi) => { callerPi = pi; } },
+      ],
+    });
+    expect(errors).toEqual([]);
+    scope.addCleanup(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    });
+
+    // bearbot-im deleted all socket env vars during load, yet resolveUIIngestSocket() still resolves via the real bridge symbol
+    expect(process.env.BEARBOT_UI_INGEST_SOCKET).toBeUndefined();
+    expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
+    expect(process.env.BEARBOT_GATEWAY_SOCKET).toBeUndefined();
+    expect(resolveUIIngestSocket()).toBe(uiIngestSock);
+
+    const handle = await submitWorkflow(callerPi, {
+      name: "combined-ui-ingest",
+      script: `
+        return await wf.phase("run", async (p) => {
+          const r = await p.spawn({ agent: "worker", task: "[ECHO:bridge-ok]" });
+          return { runId: r.runId, summary: r.summary.trim() };
+        });
+      `,
+    });
+    const done = await handle.done;
+    expect(done.status).toBe("completed");
+    const runId = (done.result as { runId: string; summary: string }).runId;
+    expect((done.result as { summary: string }).summary).toBe("DONE:bridge-ok");
+
+    await waitFor(
+      () =>
+        workflowEvents.some((e) => e.workflowId === handle.workflowId && e.kind === "completed") &&
+        subagentEvents.some((e) => e.runId === runId && e.kind === "completed"),
+      "both bearbot-workflow and bearbot-subagent delivered events over real ingest.sock after env cleanup",
+    );
   }, 30_000);
 });

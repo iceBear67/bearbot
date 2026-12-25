@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,27 +148,144 @@ func TestRecoveryLiveTrackerTextDeltaAssistantConcurrentToolsAndHelpers(t *testi
 			t.Errorf("expected false for %s %s", bad.Type, bad.Raw)
 		}
 	}
+}
 
-	// Helper functions: extractPiText and summarizePiResult.
-	if got := extractPiText(nil); got != "" {
-		t.Fatalf("extractPiText(nil) = %q", got)
-	}
-	if got := extractPiText(json.RawMessage(`"plain string"`)); got != "plain string" {
-		t.Fatalf("extractPiText(string) = %q", got)
-	}
-	if got := extractPiText(json.RawMessage(`[{"type":"text","text":"a"},{"type":"image","text":"skip"},{"type":"text","text":"b"}]`)); got != "a\nb" {
-		t.Fatalf("extractPiText(parts) = %q", got)
-	}
-	if got := extractPiText(json.RawMessage(`{invalid`)); got != "" {
-		t.Fatalf("extractPiText(invalid) = %q", got)
-	}
-	if got := summarizePiResult(nil); got != "" {
-		t.Fatalf("summarizePiResult(nil) = %q", got)
-	}
-	if got := summarizePiResult(json.RawMessage(`{"content":[{"type":"text","text":"summary"}]}`)); got != "summary" {
-		t.Fatalf("summarizePiResult(content) = %q", got)
-	}
-	if got := summarizePiResult(json.RawMessage(`  {"exit":0}  `)); got != `{"exit":0}` {
-		t.Fatalf("summarizePiResult(raw) = %q", got)
-	}
+func TestRecoveryLiveTrackerCapsToolMatchingAndConcurrency(t *testing.T) {
+	t.Run("event ring and turn tools FIFO eviction at caps", func(t *testing.T) {
+		tr := NewRecoveryLiveTracker()
+		const incID = "inc-20261225010101"
+		base := time.UnixMilli(1700000200000)
+
+		const totalTools = recoveryLiveTurnToolsCap + 5 // 55 tools -> 110 events (> 100 ring cap)
+		for i := range totalTools {
+			id := fmt.Sprintf("tc-%d", i)
+			startRaw := json.RawMessage(fmt.Sprintf(`{"type":"tool_execution_start","toolCallId":%q,"toolName":"grep","args":{"i":%d}}`, id, i))
+			endRaw := json.RawMessage(fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":%q,"toolName":"grep","isError":false,"result":"ok-%d"}`, id, i))
+			if _, ok := tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_start", Raw: startRaw, At: base.Add(time.Duration(i*2) * time.Millisecond)}); !ok {
+				t.Fatalf("tool start %d ignored", i)
+			}
+			if _, ok := tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_end", Raw: endRaw, At: base.Add(time.Duration(i*2+1) * time.Millisecond)}); !ok {
+				t.Fatalf("tool end %d ignored", i)
+			}
+		}
+
+		snap := tr.Snapshot(incID)
+		if snap == nil {
+			t.Fatal("nil snapshot")
+		}
+		if len(snap.Events) != recoveryLiveEventRingSize {
+			t.Fatalf("events len = %d, want %d", len(snap.Events), recoveryLiveEventRingSize)
+		}
+		wantFirstSeq := int64(totalTools*2 - recoveryLiveEventRingSize + 1)
+		wantLastSeq := int64(totalTools * 2)
+		if snap.Events[0].Seq != wantFirstSeq || snap.Events[len(snap.Events)-1].Seq != wantLastSeq {
+			t.Fatalf("event seq range = [%d..%d], want [%d..%d]", snap.Events[0].Seq, snap.Events[len(snap.Events)-1].Seq, wantFirstSeq, wantLastSeq)
+		}
+		if len(snap.TurnTools) != recoveryLiveTurnToolsCap {
+			t.Fatalf("turnTools len = %d, want %d", len(snap.TurnTools), recoveryLiveTurnToolsCap)
+		}
+		wantFirstTool := fmt.Sprintf("tc-%d", totalTools-recoveryLiveTurnToolsCap)
+		wantLastTool := fmt.Sprintf("tc-%d", totalTools-1)
+		if snap.TurnTools[0].ToolCallID != wantFirstTool || snap.TurnTools[len(snap.TurnTools)-1].ToolCallID != wantLastTool {
+			t.Fatalf("turnTools range = [%s..%s], want [%s..%s]", snap.TurnTools[0].ToolCallID, snap.TurnTools[len(snap.TurnTools)-1].ToolCallID, wantFirstTool, wantLastTool)
+		}
+	})
+
+	t.Run("duplicate ToolCallID updates in place and empty ToolCallID matches by ToolName", func(t *testing.T) {
+		tr := NewRecoveryLiveTracker()
+		const incID = "inc-20261225010102"
+		base := time.UnixMilli(1700000300000)
+
+		start1 := json.RawMessage(`{"type":"tool_execution_start","toolCallId":"dup-1","toolName":"read","args":{"path":"a.go"}}`)
+		start2 := json.RawMessage(`{"type":"tool_execution_start","toolCallId":"dup-1","toolName":"read","args":{"path":"b.go"}}`)
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_start", Raw: start1, At: base})
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_start", Raw: start2, At: base.Add(50 * time.Millisecond)})
+
+		snap := tr.Snapshot(incID)
+		if len(snap.TurnTools) != 1 || snap.TurnTools[0].ToolCallID != "dup-1" || !strings.Contains(snap.TurnTools[0].ArgsSummary, "b.go") || snap.TurnTools[0].StartedAt != base.Add(50*time.Millisecond).UnixMilli() {
+			t.Fatalf("duplicate ToolCallID TurnTools = %+v", snap.TurnTools)
+		}
+
+		// Finish dup-1 cleanly.
+		endDup := json.RawMessage(`{"type":"tool_execution_end","toolCallId":"dup-1","toolName":"read","isError":false,"result":"done"}`)
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_end", Raw: endDup, At: base.Add(80 * time.Millisecond)})
+
+		// Empty ToolCallID start + end falls back to matching the latest undone entry by ToolName.
+		emptyStart := json.RawMessage(`{"type":"tool_execution_start","toolCallId":"","toolName":"bash","args":{"cmd":"ls"}}`)
+		emptyEnd := json.RawMessage(`{"type":"tool_execution_end","toolCallId":"","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"file1"}]}}`)
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_start", Raw: emptyStart, At: base.Add(100 * time.Millisecond)})
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_end", Raw: emptyEnd, At: base.Add(140 * time.Millisecond)})
+
+		snap = tr.Snapshot(incID)
+		if snap.ActiveTool != nil {
+			t.Fatalf("ActiveTool = %+v, want nil", snap.ActiveTool)
+		}
+		if len(snap.TurnTools) != 2 {
+			t.Fatalf("TurnTools len = %d, want 2: %+v", len(snap.TurnTools), snap.TurnTools)
+		}
+		got := snap.TurnTools[1]
+		if got.ToolCallID != "" || got.ToolName != "bash" || !got.Done || got.ResultPreview != "file1" || got.DurationMs == nil || *got.DurationMs != 40 {
+			t.Fatalf("empty ToolCallID matched tool = %+v", got)
+		}
+
+		// Unmatched tool_execution_end with ToolName appends a completed entry.
+		orphanEnd := json.RawMessage(`{"type":"tool_execution_end","toolCallId":"","toolName":"stat","isError":true,"result":"missing"}`)
+		tr.HandleEvent(incID, pirpc.Event{Type: "tool_execution_end", Raw: orphanEnd, At: base.Add(160 * time.Millisecond)})
+		snap = tr.Snapshot(incID)
+		if len(snap.TurnTools) != 3 || !snap.TurnTools[2].Done || snap.TurnTools[2].ToolName != "stat" || snap.TurnTools[2].IsError == nil || !*snap.TurnTools[2].IsError {
+			t.Fatalf("unmatched tool_end TurnTools = %+v", snap.TurnTools)
+		}
+	})
+
+	t.Run("concurrent HandleEvent and Snapshot", func(t *testing.T) {
+		tr := NewRecoveryLiveTracker()
+		const incID = "inc-20261225010103"
+		base := time.UnixMilli(1700000400000)
+
+		var wg sync.WaitGroup
+		for w := range 4 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for i := range 40 {
+					ts := base.Add(time.Duration(worker*1000+i*10) * time.Millisecond)
+					id := fmt.Sprintf("w%d-t%d", worker, i)
+					tr.HandleEvent(incID, pirpc.Event{
+						Type: "tool_execution_start",
+						Raw:  json.RawMessage(fmt.Sprintf(`{"type":"tool_execution_start","toolCallId":%q,"toolName":"grep","args":{"w":%d}}`, id, worker)),
+						At:   ts,
+					})
+					tr.HandleEvent(incID, pirpc.Event{
+						Type: "message_update",
+						Raw:  json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"step"}}`),
+						At:   ts.Add(time.Millisecond),
+					})
+					tr.HandleEvent(incID, pirpc.Event{
+						Type: "tool_execution_end",
+						Raw:  json.RawMessage(fmt.Sprintf(`{"type":"tool_execution_end","toolCallId":%q,"toolName":"grep","isError":false,"result":"ok"}`, id)),
+						At:   ts.Add(2 * time.Millisecond),
+					})
+				}
+			}(w)
+		}
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 80 {
+					if snap := tr.Snapshot(incID); snap != nil {
+						if len(snap.Events) > recoveryLiveEventRingSize || len(snap.TurnTools) > recoveryLiveTurnToolsCap {
+							t.Errorf("cap exceeded: events=%d tools=%d", len(snap.Events), len(snap.TurnTools))
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		snap := tr.Snapshot(incID)
+		if snap == nil || len(snap.Events) != recoveryLiveEventRingSize || len(snap.TurnTools) != recoveryLiveTurnToolsCap {
+			t.Fatalf("final concurrent snapshot = %+v", snap)
+		}
+	})
 }

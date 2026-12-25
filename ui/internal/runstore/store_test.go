@@ -1,8 +1,10 @@
 package runstore
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -167,5 +169,75 @@ func TestNilReceiverSafety(t *testing.T) {
 	}
 	if _, _, ok := st.GetAfter("id", 0); ok {
 		t.Fatal("nil GetAfter returned true")
+	}
+}
+
+func TestGetIsolationDefaultsAndConcurrentAccess(t *testing.T) {
+	// Default limits when MaxRuns <= 0 and MaxEvents <= 0.
+	st := newTestStore(0, -5)
+
+	if _, ok := st.Get("missing"); ok {
+		t.Fatal("Get(missing) returned true")
+	}
+	if _, ok := st.Get("../invalid"); ok {
+		t.Fatal("Get(invalid) returned true")
+	}
+
+	for i := range DefaultMaxRuns + 3 {
+		id := fmt.Sprintf("run-%03d", i)
+		st.Mutate(id, func() (testRun, bool) {
+			return testRun{testSummary: testSummary{ID: id, Running: false, StartedAt: int64(i + 1)}}, true
+		}, func(_ *testRun, log *EventLog[testEvent]) {
+			log.Append(testEvent{Kind: "start", Text: id})
+		})
+	}
+	if got := len(st.List()); got != DefaultMaxRuns {
+		t.Fatalf("default MaxRuns cap = %d, want %d", got, DefaultMaxRuns)
+	}
+
+	// DefaultMaxEvents cap + Get hit + cloned slice isolation.
+	targetID := fmt.Sprintf("run-%03d", DefaultMaxRuns+2)
+	st.Mutate(targetID, func() (testRun, bool) { return testRun{}, false }, func(_ *testRun, log *EventLog[testEvent]) {
+		for i := range DefaultMaxEvents + 4 {
+			log.Append(testEvent{Kind: "tick", Text: fmt.Sprintf("ev-%d", i)})
+		}
+	})
+	gotRun, ok := st.Get(targetID)
+	if !ok || len(gotRun.Events) != DefaultMaxEvents {
+		t.Fatalf("Get(%s) ok=%v len=%d, want true/%d", targetID, ok, len(gotRun.Events), DefaultMaxEvents)
+	}
+	origFirst := gotRun.Events[0].Text
+	gotRun.Events[0].Text = "mutated"
+	gotRun.Events = append(gotRun.Events, testEvent{Seq: 9999, Kind: "extra"})
+	freshRun, ok := st.Get(targetID)
+	if !ok || len(freshRun.Events) != DefaultMaxEvents || freshRun.Events[0].Text != origFirst {
+		t.Fatalf("Get returned non-isolated slice: len=%d first=%q want %d/%q", len(freshRun.Events), freshRun.Events[0].Text, DefaultMaxEvents, origFirst)
+	}
+
+	// Concurrent Mutate / List / Get / GetAfter stress under -race.
+	conc := newTestStore(16, 32)
+	const workers = 8
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(w int) {
+			defer wg.Done()
+			id := fmt.Sprintf("c-%d", w)
+			for i := range 40 {
+				conc.Mutate(id, func() (testRun, bool) {
+					return testRun{testSummary: testSummary{ID: id, Running: true, StartedAt: int64(w + 1)}}, true
+				}, func(r *testRun, log *EventLog[testEvent]) {
+					r.Running = i < 39
+					log.Append(testEvent{Kind: "m", Text: fmt.Sprintf("%d", i)})
+				})
+				_ = conc.List()
+				_, _ = conc.Get(id)
+				_, _, _ = conc.GetAfter(id, int64(i/2))
+			}
+		}(w)
+	}
+	wg.Wait()
+	if got := len(conc.List()); got != workers {
+		t.Fatalf("concurrent list len = %d, want %d", got, workers)
 	}
 }

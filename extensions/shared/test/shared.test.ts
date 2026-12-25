@@ -2,12 +2,12 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, describe, expect, test } from "vitest";
 import { resolveUIIngestSocket, UnixEventReporter, unixHttpRequest } from "../daemon-socket.ts";
 import {
   checkRecordSchema,
-  isSafeRecordId,
   listJsonRecords,
   readJsonRecord,
   reconcileStaleRecords,
@@ -20,13 +20,8 @@ import {
   completeSingleTurn,
   ConcurrencyLimiter,
   createDiagnosticThrottle,
-  errorDetail,
-  errorMessage,
-  formatTimeout,
-  parsePositiveInt,
-  resolveNotificationOrigin,
+  modelRuntimeOptions,
   signalProcessGroup,
-  textToolResult,
   toolResult,
   useEventRuntime,
 } from "../runtime-utils.ts";
@@ -36,7 +31,6 @@ import {
   summarizeResult,
   ThrottledDeltaBuffer,
   ThrottledStreamEmitter,
-  truncateText,
 } from "../stream-utils.ts";
 import {
   createTestModelRegistry,
@@ -257,33 +251,31 @@ describe("daemon-socket", () => {
 });
 
 describe("runtime-utils", () => {
-  test("基础格式化、正整数解析、来源解析与截断结果", () => {
-    expect(errorMessage(new Error("boom"))).toBe("boom");
-    expect(errorMessage("raw")).toBe("raw");
-    expect(errorDetail(new Error("boom"))).toContain("boom");
-    expect(errorDetail(42)).toBe("42");
-
-    expect(parsePositiveInt(10)).toBe(10);
-    expect(parsePositiveInt(" 42 ")).toBe(42);
-    expect(parsePositiveInt(0)).toBeNull();
-    expect(parsePositiveInt(-5)).toBeNull();
-    expect(parsePositiveInt(1.5)).toBeNull();
-    expect(parsePositiveInt("12px")).toBeNull();
-    expect(parsePositiveInt(null)).toBeNull();
-
-    expect(formatTimeout(7_200_000)).toBe("2 小时");
-    expect(formatTimeout(180_000)).toBe("3 分钟");
-    expect(formatTimeout(5_000)).toBe("5 秒");
-    expect(formatTimeout(750)).toBe("750 毫秒");
-
-    expect(resolveNotificationOrigin("  ", "tg:1", "env:2")).toBe("tg:1");
-    expect(resolveNotificationOrigin(undefined, null, "  slack:3  ")).toBe("slack:3");
-    expect(resolveNotificationOrigin("", "", "")).toBe("");
-
-    expect(textToolResult("ok", { a: 1 })).toEqual({ content: [{ type: "text", text: "ok" }], details: { a: 1 } });
+  test("toolResult 截断超长输出", () => {
     const huge = "line\n".repeat(10_000);
     const truncated = toolResult(huge);
     expect((truncated.content[0] as { text: string }).text).toContain("…（输出已截断）");
+  });
+
+  test("modelRuntimeOptions 透传自定义 providerConfig 与运行时 API key，未注册 provider 返回空对象", async () => {
+    const baseRuntime = await ModelRuntime.create({ allowModelNetwork: false });
+    const baseRegistry = new ModelRegistry(baseRuntime);
+    expect(await modelRuntimeOptions(baseRegistry, "unregistered-provider")).toEqual({});
+
+    const customRegistry = await createTestModelRegistry({
+      custom: { baseUrl: "http://127.0.0.1:1/v1", apiKey: "custom-config-key", models: ["m1"] },
+    });
+    const customOpts = await modelRuntimeOptions(customRegistry, "custom");
+    expect(customOpts.modelRuntime).toBeDefined();
+    const childCustomRegistry = new ModelRegistry(customOpts.modelRuntime!);
+    expect(childCustomRegistry.find("custom", "m1")?.baseUrl).toBe("http://127.0.0.1:1/v1");
+    expect(await childCustomRegistry.getApiKeyForProvider("custom")).toBe("custom-config-key");
+
+    await baseRuntime.setRuntimeApiKey("openai", "sk-runtime-override");
+    const runtimeKeyOpts = await modelRuntimeOptions(baseRegistry, "openai");
+    expect(runtimeKeyOpts.modelRuntime).toBeDefined();
+    const childRuntimeKeyRegistry = new ModelRegistry(runtimeKeyOpts.modelRuntime!);
+    expect(await childRuntimeKeyRegistry.getApiKeyForProvider("openai")).toBe("sk-runtime-override");
   });
 
   test("ConcurrencyLimiter 支持并发上限、AbortSignal 取消、rejectAll 与 reset", async () => {
@@ -522,14 +514,7 @@ describe("runtime-utils", () => {
 });
 
 describe("record-store", () => {
-  test("isSafeRecordId 与 checkRecordSchema 正确校验", () => {
-    expect(isSafeRecordId("run_01-a.b")).toBe(true);
-    expect(isSafeRecordId("")).toBe(false);
-    expect(isSafeRecordId("a..b")).toBe(false);
-    expect(isSafeRecordId("../escape")).toBe(false);
-    expect(isSafeRecordId("a/b")).toBe(false);
-    expect(isSafeRecordId("x".repeat(101))).toBe(false);
-
+  test("checkRecordSchema 校验合法与非法记录结构", () => {
     const schema = Type.Object({ id: Type.String(), count: Type.Number() });
     expect(checkRecordSchema(schema, { id: "a", count: 1 })).toBe(true);
     expect(checkRecordSchema(schema, { id: "a", count: "1" })).toBe(false);
@@ -604,13 +589,7 @@ describe("record-store", () => {
 });
 
 describe("stream-utils", () => {
-  test("truncateText、extractText、summarizeArgs 与 summarizeResult 处理循环引用与截断", () => {
-    expect(truncateText("abcdef", 4)).toBe("abcd…");
-    expect(truncateText("abcd", 4)).toBe("abcd");
-    expect(extractText("plain")).toBe("plain");
-    expect(extractText([{ type: "text", text: "a" }, { type: "image" }, { type: "text", text: "b" }])).toBe("ab");
-    expect(extractText(123)).toBe("");
-
+  test("summarizeArgs 与 summarizeResult 处理循环引用与截断", () => {
     const circular: Record<string, unknown> = {};
     circular.self = circular;
     expect(summarizeArgs(undefined)).toBe("");

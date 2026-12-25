@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   captureTools,
@@ -52,7 +52,6 @@ async function createNotifyHarness(options: {
   );
 
   const tools = new Map<string, ToolDefinition>();
-  const sendMessageCalls: unknown[] = [];
 
   const harness = createBearbotHarness({
     workspace,
@@ -65,27 +64,19 @@ async function createNotifyHarness(options: {
     },
   });
 
-  const instrumentSubagent = (pi: ExtensionAPI) => {
-    const origSendMessage = pi.sendMessage.bind(pi);
-    pi.sendMessage = ((...args: Parameters<ExtensionAPI["sendMessage"]>) => {
-      sendMessageCalls.push(args);
-      return origSendMessage(...args);
-    }) as ExtensionAPI["sendMessage"];
-    return bearbotSubagent(pi);
-  };
-
   const { session, errors } = await startExtensionSession({
     cwd: workspace,
     agentDir,
     scope,
     extensionFactories: [
       { name: "bearbot-harness", factory: harness.factory },
-      { name: "bearbot-subagent", factory: captureTools(tools, instrumentSubagent) },
+      { name: "bearbot-subagent", factory: captureTools(tools, bearbotSubagent) },
     ],
   });
   expect(errors).toEqual([]);
   const { callTool } = createToolCaller({ tools, cwd: workspace, session });
-  return { harness, callTool, sendMessageCalls };
+  const customMessages = () => session.sessionManager.getEntries().filter((e) => e.type === "custom_message");
+  return { harness, callTool, customMessages };
 }
 
 describe("main-loop notification behavioral contract", () => {
@@ -103,7 +94,7 @@ describe("main-loop notification behavioral contract", () => {
     expect(h.harness.prompts[0].text).toContain("2 个后台子代理任务已结束");
     expect(h.harness.prompts[0].text).toContain("BATCH_TASK_ONE");
     expect(h.harness.prompts[0].text).toContain("BATCH_TASK_TWO");
-    expect(h.sendMessageCalls).toEqual([]);
+    expect(h.customMessages()).toEqual([]);
   }, 15_000);
 
   test("falls back to BEARBOT_SUBAGENT_NOTIFY_ORIGIN env when dispatched without a turn origin", async () => {
@@ -115,7 +106,7 @@ describe("main-loop notification behavioral contract", () => {
     expect(h.harness.prompts[0].role).toBe("member");
     expect(h.harness.prompts[0].origin).toBe("qq:group/env-fallback");
     expect(h.harness.prompts[0].text).toContain("ENV_ORIGIN_TASK");
-    expect(h.sendMessageCalls).toEqual([]);
+    expect(h.customMessages()).toEqual([]);
   }, 15_000);
 
   test("never hardcodes a personal notification target and logs a diagnostic when no origin is configured", async () => {
@@ -127,6 +118,6 @@ describe("main-loop notification behavioral contract", () => {
       "missing origin diagnostic warning",
     );
     expect(h.harness.prompts).toEqual([]);
-    expect(h.sendMessageCalls).toEqual([]);
+    expect(h.customMessages()).toEqual([]);
   }, 15_000);
 });

@@ -88,9 +88,9 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 	}
 	runRead := func(data []byte, step, maxBytes int) ([]byte, *clientHello, error) {
 		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		writeDone := make(chan struct{})
 		go func() {
+			defer close(writeDone)
 			for rest := data[1:]; len(rest) > 0; {
 				n := min(step, len(rest))
 				if _, err := c2.Write(rest[:n]); err != nil {
@@ -99,7 +99,11 @@ func TestLocalLargeFragmentedClientHelloParsing(t *testing.T) {
 				rest = rest[n:]
 			}
 		}()
-		return readTLSClientHello(c1, data[0], maxBytes)
+		raw, hello, err := readTLSClientHello(c1, data[0], maxBytes)
+		_ = c1.Close()
+		_ = c2.Close()
+		<-writeDone
+		return raw, hello, err
 	}
 
 	if _, _, err := runRead(buildClientHelloRecords("example.test.", nil, 0), 4096, 64<<10); err == nil {
@@ -336,11 +340,16 @@ func TestServeConnIncludesSniffedHostnameOnError(t *testing.T) {
 	_ = ln.Close()
 
 	client, server := net.Pipe()
-	defer client.Close()
+	writeDone := make(chan struct{})
 	go func() {
+		defer close(writeDone)
 		_, _ = client.Write(buildClientHelloRecords("unreachable.example.test", []string{"http/1.1"}, 0))
 	}()
-	if err := srv.ServeConn(context.Background(), server, closedAddr); err == nil || !strings.Contains(err.Error(), "unreachable.example.test") {
+	err = srv.ServeConn(context.Background(), server, closedAddr)
+	_ = client.Close()
+	_ = server.Close()
+	<-writeDone
+	if err == nil || !strings.Contains(err.Error(), "unreachable.example.test") {
 		t.Fatalf("错误信息应包含主机名：%v", err)
 	}
 }

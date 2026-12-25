@@ -154,7 +154,7 @@ function writeAcpSessionPlaceholder(
 
 export const artifactRelativePath = (runId: string): string => safeArtifactRelativePath(ARTIFACT_DIR, runId);
 
-export function writeRunArtifact(
+function writeRunArtifact(
   workspaceDir: string,
   record: RunRecord,
   info: { status: Exclude<SubagentStatus, "running">; summary?: string; error?: string; artifactRel: string },

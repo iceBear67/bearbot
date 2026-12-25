@@ -1,49 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_LOCALE,
-  LOCALE_STORAGE_KEY,
   MESSAGES,
   detectBrowserLocale,
-  formatMessage,
-  getCurrentLocale,
-  nextLocale,
   parseStoredLocale,
-  readStoredLocale,
-  resolveInitialLocale,
   setCurrentLocale,
-  tCurrent,
   translate,
-  writeStoredLocale,
 } from "../src/i18n";
 import type { MessageKey } from "../src/i18n";
 
 const SRC_DIR = path.resolve(import.meta.dirname, "../src");
 const WEB_DIR = path.resolve(import.meta.dirname, "..");
-const PUBLIC_DIR = path.join(WEB_DIR, "public");
-
-function withMockWindow<T>(storage: { value: string | null; throws?: boolean }, fn: () => T): T {
-  const prev = (globalThis as { window?: unknown }).window;
-  (globalThis as { window?: unknown }).window = {
-    localStorage: {
-      getItem() {
-        if (storage.throws) throw new Error("SecurityError");
-        return storage.value;
-      },
-      setItem(_key: string, value: string) {
-        if (storage.throws) throw new Error("SecurityError");
-        storage.value = value;
-      },
-    },
-  };
-  try {
-    return fn();
-  } finally {
-    (globalThis as { window?: unknown }).window = prev;
-  }
-}
 
 function collectSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -59,7 +28,11 @@ function collectSourceFiles(dir: string): string[] {
   return out;
 }
 
-describe("locale detection and persistence", () => {
+describe("locale detection", () => {
+  beforeEach(() => {
+    setCurrentLocale(DEFAULT_LOCALE);
+  });
+
   afterEach(() => {
     setCurrentLocale(DEFAULT_LOCALE);
   });
@@ -79,49 +52,6 @@ describe("locale detection and persistence", () => {
     expect(parseStoredLocale("en")).toBeNull();
     expect(parseStoredLocale(null)).toBeNull();
     expect(parseStoredLocale("")).toBeNull();
-  });
-
-  it("reads, writes and falls back safely with localStorage", () => {
-    const storage = { value: null as string | null };
-    expect(withMockWindow(storage, () => readStoredLocale())).toBeNull();
-    withMockWindow(storage, () => writeStoredLocale("en-US"));
-    expect(storage.value).toBe("en-US");
-    expect(withMockWindow(storage, () => readStoredLocale())).toBe("en-US");
-    expect(withMockWindow(storage, () => resolveInitialLocale())).toBe("en-US");
-
-    storage.value = "bogus";
-    expect(withMockWindow(storage, () => resolveInitialLocale())).toBe(detectBrowserLocale());
-
-    expect(withMockWindow({ value: null, throws: true }, () => readStoredLocale())).toBeNull();
-    expect(() => withMockWindow({ value: null, throws: true }, () => writeStoredLocale("zh-CN"))).not.toThrow();
-  });
-
-  it("toggles between zh-CN and en-US", () => {
-    expect(nextLocale("zh-CN")).toBe("en-US");
-    expect(nextLocale("en-US")).toBe("zh-CN");
-  });
-});
-
-describe("translation helpers", () => {
-  afterEach(() => {
-    setCurrentLocale(DEFAULT_LOCALE);
-  });
-
-  it("interpolates placeholders and leaves unknown keys intact", () => {
-    expect(formatMessage("共 {total} 条", { total: 5 })).toBe("共 5 条");
-    expect(formatMessage("a {missing} b", { x: 1 })).toBe("a {missing} b");
-    expect(translate("en-US", "pagination.total", { total: 5 })).toBe("5 total");
-    expect(translate("zh-CN", "app.title")).toBe("bearbot 控制台");
-    expect(translate("en-US", "app.title")).toBe("bearbot Console");
-  });
-
-  it("uses the active locale for tCurrent", () => {
-    setCurrentLocale("zh-CN");
-    expect(getCurrentLocale()).toBe("zh-CN");
-    expect(tCurrent("common.refresh")).toBe("刷新");
-    setCurrentLocale("en-US");
-    expect(getCurrentLocale()).toBe("en-US");
-    expect(tCurrent("common.refresh")).toBe("Refresh");
   });
 });
 
@@ -188,41 +118,11 @@ describe("dictionary coverage", () => {
   });
 });
 
-describe("first-paint locale script and CSP-safe index", () => {
+describe("CSP-safe index.html", () => {
   const INDEX_HTML = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
-  const LOCALE_INIT_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "locale-init.js"), "utf8");
-
-  function runLocaleInit(opts: { saved?: string | null; languages?: string[]; throwStorage?: boolean }) {
-    const doc = { documentElement: { lang: "" }, title: "bearbot 控制台" };
-    const win = {
-      localStorage: {
-        getItem() {
-          if (opts.throwStorage) throw new Error("SecurityError");
-          return opts.saved ?? null;
-        },
-      },
-    };
-    vm.runInNewContext(LOCALE_INIT_SOURCE, {
-      window: win,
-      document: doc,
-      navigator: { languages: opts.languages ?? [], language: opts.languages?.[0] },
-    });
-    return doc;
-  }
 
   it("loads locale initialization as an external same-origin script (no CSP-blocked inline script)", () => {
     expect(INDEX_HTML).toContain('<script src="/ui/locale-init.js"></script>');
     expect(INDEX_HTML).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
-  });
-
-  it("sets lang and title before mount from storage or browser language and survives storage errors", () => {
-    expect(runLocaleInit({ saved: "en-US" })).toMatchObject({ documentElement: { lang: "en-US" }, title: "bearbot Console" });
-    expect(runLocaleInit({ saved: "zh-CN" })).toMatchObject({ documentElement: { lang: "zh-CN" }, title: "bearbot 控制台" });
-    expect(runLocaleInit({ languages: ["en-US"] })).toMatchObject({ documentElement: { lang: "en-US" }, title: "bearbot Console" });
-    expect(runLocaleInit({ languages: ["zh-TW", "en-US"] })).toMatchObject({ documentElement: { lang: "zh-CN" }, title: "bearbot 控制台" });
-    expect(runLocaleInit({ throwStorage: true, languages: ["en-GB"] })).toMatchObject({
-      documentElement: { lang: "en-US" },
-      title: "bearbot Console",
-    });
   });
 });

@@ -100,6 +100,8 @@ func TestGatewayFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Platforms.QQ = config.QQ{Enabled: true, AppID: "qq-app", ClientSecret: "qq-secret", Sandbox: true, Markdown: true}
+	cfg.UI.Enabled = true
 	if err := WriteFile(e.Paths, u, BuildFile(e.Paths, u, cfg, true)); err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +133,10 @@ func TestGatewayFile(t *testing.T) {
 		"imageMaxBytes":            float64(5242880),
 		"maintenanceNotice":        "bearbot 正在修复，暂时无法回复。",
 		"classifierEnabledDefault": true,
-		"uiThreadEvents":           false,
+		"uiThreadEvents":           true,
 		"platforms": map[string]any{
 			"telegram": map[string]any{"botToken": "123:abc"},
+			"qq":       map[string]any{"appId": "qq-app", "clientSecret": "qq-secret", "sandbox": true, "markdown": true},
 			"slack":    map[string]any{"botToken": "xoxb-bot", "appToken": "xapp-app"},
 		},
 		"console": map[string]any{"inputFd": float64(3), "outputFd": float64(4)},
@@ -144,12 +147,23 @@ func TestGatewayFile(t *testing.T) {
 		t.Fatalf("gateway.json\n got  %s\n want %s", gotJSON, wantJSON)
 	}
 
+	cfg.UI.Enabled = false
 	if err := WriteFile(e.Paths, u, BuildFile(e.Paths, u, cfg, false)); err != nil {
 		t.Fatal(err)
 	}
-	data, _ = os.ReadFile(e.Paths.GatewayConfig)
-	if strings.Contains(string(data), `"console"`) {
+	data, err = os.ReadFile(e.Paths.GatewayConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDisabled map[string]any
+	if err := json.Unmarshal(data, &gotDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasConsole := gotDisabled["console"]; hasConsole {
 		t.Fatalf("console present without the console: %s", data)
+	}
+	if gotDisabled["uiThreadEvents"] != false {
+		t.Fatalf("uiThreadEvents = %v, want false: %s", gotDisabled["uiThreadEvents"], data)
 	}
 }
 
@@ -166,9 +180,7 @@ func TestStopBeforeStart(t *testing.T) {
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- g.Stop(time.Second) }()
-	for !g.stopping() {
-		time.Sleep(time.Millisecond)
-	}
+	<-g.child.StopCh()
 	ran := make(chan struct{})
 	go func() {
 		g.Run(context.Background())
@@ -256,42 +268,5 @@ func TestConnectRespectsDeadline(t *testing.T) {
 	case c := <-accepted:
 		c.Close()
 	default:
-	}
-}
-
-func TestBuildFilePlatformsQQTelegramSlack(t *testing.T) {
-	e := testenv.New(t)
-	u := e.Users(t)
-	cfg, err := config.Load(e.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Platforms.Telegram = config.Telegram{Enabled: true, BotToken: "tg-token"}
-	cfg.Platforms.QQ = config.QQ{Enabled: true, AppID: "qq-app", ClientSecret: "qq-secret", Sandbox: true, Markdown: true}
-	cfg.Platforms.Slack = config.Slack{Enabled: true, BotToken: "xoxb-1", AppToken: "xapp-1"}
-	cfg.UI.Enabled = true
-
-	got := BuildFile(e.Paths, u, cfg, false)
-	if got["uiThreadEvents"] != true {
-		t.Fatalf("uiThreadEvents = %v, want true", got["uiThreadEvents"])
-	}
-	if _, hasConsole := got["console"]; hasConsole {
-		t.Fatalf("unexpected console key: %v", got["console"])
-	}
-	platforms, ok := got["platforms"].(map[string]any)
-	if !ok || len(platforms) != 3 {
-		t.Fatalf("platforms = %#v", got["platforms"])
-	}
-	tg, _ := platforms["telegram"].(map[string]any)
-	if tg["botToken"] != "tg-token" {
-		t.Fatalf("telegram = %#v", tg)
-	}
-	qq, _ := platforms["qq"].(map[string]any)
-	if qq["appId"] != "qq-app" || qq["clientSecret"] != "qq-secret" || qq["sandbox"] != true || qq["markdown"] != true {
-		t.Fatalf("qq = %#v", qq)
-	}
-	slack, _ := platforms["slack"].(map[string]any)
-	if slack["botToken"] != "xoxb-1" || slack["appToken"] != "xapp-1" {
-		t.Fatalf("slack = %#v", slack)
 	}
 }

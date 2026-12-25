@@ -78,13 +78,34 @@ let frame = 1;
 let prevApiBaseUrl: string | undefined;
 let prevTokenUrl: string | undefined;
 
+function withQQEndpoints<T>(baseUrl: string, tokenEndpoint: string, fn: () => T): T {
+  const prevApi = process.env.QQ_API_BASE_URL;
+  const prevTok = process.env.QQ_TOKEN_URL;
+  process.env.QQ_API_BASE_URL = baseUrl;
+  process.env.QQ_TOKEN_URL = tokenEndpoint;
+  const restore = () => {
+    if (prevApi === undefined) delete process.env.QQ_API_BASE_URL;
+    else process.env.QQ_API_BASE_URL = prevApi;
+    if (prevTok === undefined) delete process.env.QQ_TOKEN_URL;
+    else process.env.QQ_TOKEN_URL = prevTok;
+  };
+  try {
+    const result = fn();
+    if (result instanceof Promise) {
+      return result.finally(restore) as T;
+    }
+    restore();
+    return result;
+  } catch (e) {
+    restore();
+    throw e;
+  }
+}
+
 function makeQQOutbound(baseUrl: string, markdown: boolean, name: string): { outbound: Outbound; platforms: Platforms } {
   const logger = createLogger("silent");
   const outCfg = makeTestConfig(gw.root, name, { platforms: { qq: { ...QQ_TEST_PLATFORM.qq, markdown } } });
-  const outPlatforms = new Platforms(outCfg, logger, toChatLogger(logger));
-  const qqEndpoints = outPlatforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-  qqEndpoints.apiBaseUrl = baseUrl;
-  qqEndpoints.tokenEndpoint = `${baseUrl}/app/getAppAccessToken`;
+  const outPlatforms = withQQEndpoints(baseUrl, `${baseUrl}/app/getAppAccessToken`, () => new Platforms(outCfg, logger, toChatLogger(logger)));
   return {
     outbound: new Outbound(outPlatforms, gw.log, gw.repo, logger, join(gw.root, "ws")),
     platforms: outPlatforms,
@@ -599,19 +620,16 @@ test("QQ channel names resolve via group/user info APIs, persist to binding, and
     },
   });
 
-  const sub = await createInProcessGateway({
-    prefix: "/tmp/bbqqname",
-    name: "qq-names",
-    config: { platforms: QQ_TEST_PLATFORM },
-    running: false,
-    withChat: false,
-    listenCtl: true,
-    beforeInit: ({ platforms }) => {
-      const qqEndpoints = platforms.qq as unknown as { apiBaseUrl: string; tokenEndpoint: string };
-      qqEndpoints.apiBaseUrl = server.baseUrl;
-      qqEndpoints.tokenEndpoint = server.tokenEndpoint;
-    },
-  });
+  const sub = await withQQEndpoints(server.baseUrl, server.tokenEndpoint, () =>
+    createInProcessGateway({
+      prefix: "/tmp/bbqqname",
+      name: "qq-names",
+      config: { platforms: QQ_TEST_PLATFORM },
+      running: false,
+      withChat: false,
+      listenCtl: true,
+    }),
+  );
   try {
     const ctlPeer = sub.ctlPeer!;
     const groupOkId = `qq:group/${GROUP_OK}`;
