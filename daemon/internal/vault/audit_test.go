@@ -718,11 +718,19 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 	if err := log.Report(testAuditEvents([]string{"trigger.example.com"})); err != nil {
 		t.Fatalf("threshold Report: %v", err)
 	}
-	waitFor(t, 10*time.Second, "cleanup failure state", func() bool {
-		st := log.Status()
-		return !st.Accepting && st.LastCleanupError != ""
+	if log.Accepting() {
+		t.Fatal("audit writes still enabled after crossing the cleanup threshold")
+	}
+	// Each attempt runs VACUUM before the WAL checkpoint can wait on the reader.
+	const cleanupTimeout = time.Minute
+	var status AuditStatus
+	waitFor(t, cleanupTimeout, "cleanup failure state", func() bool {
+		status = log.Status()
+		if status.Accepting {
+			t.Fatalf("audit writes resumed while the reader still held its transaction: %+v", status)
+		}
+		return status.LastCleanupError != ""
 	})
-	status := log.Status()
 	if !status.RetryScheduled {
 		t.Fatalf("cleanup failure did not schedule a retry: %+v", status)
 	}
@@ -739,16 +747,19 @@ func TestAuditLogCleanupFailurePausesAndRetries(t *testing.T) {
 		}
 	}
 	closeReader()
-	waitFor(t, 10*time.Second, "cleanup retry success", func() bool {
-		if !log.Accepting() {
-			return false
-		}
-		count, err := log.store.Count()
-		return err == nil && count == 50000
+	waitFor(t, cleanupTimeout, "cleanup retry success", func() bool {
+		status = log.Status()
+		return status.Accepting
 	})
-	status = log.Status()
 	if status.LastCleanupError != "" || status.RetryScheduled {
 		t.Fatalf("status after retry = %+v", status)
+	}
+	count, err := log.store.Count()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 50000 {
+		t.Fatalf("rows after retry = %d, want 50000", count)
 	}
 	hostsAfter, err := log.Hosts()
 	if err != nil {

@@ -52,6 +52,14 @@ Run these from the repository root unless noted. Install dependencies with `npm 
 - No test needs a model service or real IM credentials. Tests that need a model write provider `testprovider` with an address that refuses connections.
 - Vault tests in `internal/vault` (including `internal/vault/proto`, `internal/vault/netfilter`, `internal/vault/cli`), `internal/api`, `internal/cli`, `cmd/bearbot-vault` and e2e (`TestVaultCLIDisabled`, `TestVaultEnabledRejectedRootless`, `TestLoginVaultCertsMissing`) are part of the Go test commands. Tests requiring root and `CAP_NET_ADMIN` (`TestRuntimeRootPrerequisites`, `TestLocalInstallExistsRemoveWithCapability`, `TestVaultHandleConnectionRejectsNonInterceptedPortAndLocalAddr`, `TestHelperSubprocessPrivilegedCapDropAndIdentity`) call `t.Skip` when run as a normal user and are executed without skipping in the CI `privileged-tests` container job. The full container redirect scenarios are in VAULT_DESIGN.md section 11.
 
+### Required alint checks
+
+Before finishing any code or test change, run these checks from the repository root alongside the tests for the affected components:
+
+1. Run `npm run typecheck:alint && npm run lint:static && node_modules/.bin/vitest run tools/alint-plugin/test` to check the plugin, scan the repository and run the rule tests. CI runs the same checks.
+2. Run `npm run lint:semantic` before committing so it can review staged, unstaged and untracked files. This step requires a configured model provider. If it cannot run, report the reason and which files still need review.
+3. Review each diagnostic against the code. Fix issues introduced by the change and rerun the affected checks. Report unrelated findings separately and explain any dismissed diagnostics.
+
 ### Testing rules
 
 All tests use real components: real `bearbotd`, `bearbot-ui`, gateway, pi processes, git, uv and npm. Do not use stand-in adapters or servers, `vi.fn()`, `vi.spyOn()`, `vi.mock()`, `vi.stubGlobal()`, or module replacement. The following hand-rolled stand-ins and anti-patterns are equally forbidden (and enforced by `alint.config.ts`, `ui/web/alint.config.ts`, and `npm run lint:static`):

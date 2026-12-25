@@ -444,34 +444,53 @@ func TestLocalInstallExistsRemoveWithCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer udpListener.Close()
-	udpPort := udpListener.LocalAddr().(*net.UDPAddr).Port
-	udpCfg := Config{SkUID: uint32(os.Getuid()), BlockUDPPorts: []int{udpPort}, ListenPort: 15998}
+	udpAddr := udpListener.LocalAddr().(*net.UDPAddr)
+	udpCfg := Config{SkUID: uint32(os.Getuid()), BlockUDPPorts: []int{udpAddr.Port}, ListenPort: 15998}
 	if err := Install(udpCfg); err != nil {
 		t.Fatalf("安装 UDP 拒绝规则失败：%v", err)
 	}
-	client, err := net.DialUDP("udp4", nil, udpListener.LocalAddr().(*net.UDPAddr))
+	client, err := net.DialUDP("udp4", nil, udpAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 	buf := make([]byte, 16)
-	_, writeErr := client.Write([]byte("hello"))
+	_, writeErr := client.Write([]byte("blocked"))
 	if writeErr != nil {
-		if !errors.Is(writeErr, syscall.ECONNREFUSED) {
+		// 本机输出链拒绝数据包时，内核可能直接向发送方返回 EPERM。
+		if !errors.Is(writeErr, syscall.EPERM) && !errors.Is(writeErr, syscall.ECONNREFUSED) {
 			t.Fatalf("被拒绝的 UDP 写入返回非预期错误：%v", writeErr)
 		}
 	} else {
-		_ = client.SetReadDeadline(time.Now().Add(time.Second))
+		if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		if _, _, readErr := client.ReadFromUDP(buf); !errors.Is(readErr, syscall.ECONNREFUSED) {
 			t.Fatalf("被拒绝的 UDP 流量应返回 ECONNREFUSED，得到：%v", readErr)
 		}
 	}
-	_ = udpListener.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, _, err := udpListener.ReadFromUDP(buf); err == nil {
-		t.Fatal("被拒绝的 UDP 数据包不应到达本地监听端口")
-	}
 	if err := Remove(); err != nil {
 		t.Fatalf("删除表失败：%v", err)
+	}
+	// 使用新连接，避免上一次发送产生的 ICMP 错误影响本次写入。
+	allowed, err := net.DialUDP("udp4", nil, udpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer allowed.Close()
+	const want = "allowed"
+	if _, err := allowed.Write([]byte(want)); err != nil {
+		t.Fatalf("删除规则后发送 UDP 数据包失败：%v", err)
+	}
+	if err := udpListener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := udpListener.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("删除规则后接收 UDP 数据包失败：%v", err)
+	}
+	if string(buf[:n]) != want {
+		t.Fatalf("监听端口收到的首个 UDP 数据包为 %q，期望收到删除规则后发送的 %q", buf[:n], want)
 	}
 	exists, err = Exists()
 	if err != nil || exists {

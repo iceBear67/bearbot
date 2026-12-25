@@ -387,7 +387,9 @@ vault 进程意外退出时，nftables 重定向规则保持存在，`bearbot` �
 
 凭据存储、匹配和缓存测试使用真实的 SQLite 数据库、`bearbotd` 与 `bearbot-vault` 进程，验证域名后缀按标签分隔匹配（包括主域名、多级子域名和仅在字符串结尾相同的其他域名）、空 `hosts`/`path_prefixes`/`placements` 生效且 `apply_to_http` 默认为关闭、省略的列表在重启后保持为空、`vault update` 与 `vault get --reveal` 行为、管理操作提交后快照版本递增且同步确认 daemon 与 vault 版本一致、vault 重启或推送失败重试后取得当前快照、已经开始处理的请求继续使用旧快照、数据库及 `-wal`/`-shm` 权限在 `umask(0002)` 下仍保持 `0600`。审计日志测试验证数据库启用 WAL 模式、`vault hosts` 输出只有规范化主机名且主机名唯一、超过 24 小时和超过 50,000 条的记录被删除、记录超过 100,000 条时暂停接受上报并在删除到 50,000 条和完成 `VACUUM` 后恢复、清理失败时持续拒绝写入且代理仍可转发，以及清空命令删除全部数据库记录并重置上报状态。
 
-需要 `CAP_NET_ADMIN` 的测试在授予该能力的 Docker 容器中运行，启动真实的 `bearbotd`、`bearbot-vault`、agent 进程和本地测试服务，验证：
+CI 的 `privileged-tests` 任务在授予 `NET_ADMIN` 的 Docker 容器中运行 `TestLocalInstallExistsRemoveWithCapability`。测试为本机 UDP 监听端口安装拒绝规则，发送时允许内核返回 `EPERM` 或 `ECONNREFUSED`；若写入成功，随后读取必须返回 `ECONNREFUSED`。删除规则后，测试使用新连接向同一端口发送另一条消息，确认监听端口收到的第一条消息是删除规则后发送的消息。
+
+完整的容器重定向测试在授予 `CAP_NET_ADMIN` 的 Docker 容器中启动真实的 `bearbotd`、`bearbot-vault`、agent 进程和本地测试服务，验证：
 
 - agent 以 `bearbot` 用户运行，TCP 80 与 443 流量被重定向到 vault；gateway 和 vault 的流量不经过 vault，agent 直接连接 vault 监听端口时连接被关闭；
 - `bearbot` 用户的 `udp/443` 被拒绝并返回端口不可达，其他 UDP 端口和其他 TCP 端口直接由内核转发；容器启用 IPv6 时 IPv6 的 TCP 80 与 443 以及 UDP 443 使用相同规则，容器未启用 IPv6 时 vault 仅监听 IPv4 并正常启动；
