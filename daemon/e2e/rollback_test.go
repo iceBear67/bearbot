@@ -97,15 +97,14 @@ func TestProbationExitAndDefaultRollback(t *testing.T) {
 	if !contains(files, "workspace/.pi/extensions/exit-later.ts") {
 		t.Fatalf("rollback/1/before files %v", files)
 	}
-	b.waitFor("last-good at rollback/2/after", 30*time.Second, func() bool {
-		info, _ := b.agentStatus()
-		return info.LastGood != nil && *info.LastGood == "rollback/2/after"
+	b.waitFor("incident closed", 30*time.Second, func() bool {
+		return b.state().OpenIncident == nil
 	})
+	if info, code := b.agentStatus(); code != 200 || info.LastGood == nil || *info.LastGood != "rollback/2/after" {
+		t.Fatalf("last-good after probation: %d %+v", code, info)
+	}
 	if rec := b.incident(id); rec.Status != "closed" {
 		t.Fatalf("incident after the rollbacks: %+v", rec)
-	}
-	if b.state().OpenIncident != nil {
-		t.Fatal("incident still open")
 	}
 }
 

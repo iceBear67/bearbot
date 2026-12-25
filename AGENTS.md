@@ -32,14 +32,16 @@ Run these from the repository root unless noted. Install dependencies with `npm 
 
 | Task | Command |
 |---|---|
+| Static test-quality & parity lint (zero model) | `npm run typecheck:alint && npm run lint:static && node_modules/.bin/vitest run tools/alint-plugin/test` |
+| Semantic `alint` review on dirty files (requires configured model provider) | `npm run lint:semantic` |
 | Build gateway (`gateway/dist/main.js`; the Go e2e tests need it) | `npm run build -w gateway` |
 | Typecheck gateway and its tests | `npm run typecheck -w gateway` |
 | Typecheck bearbot-im, SDK, recovery | `node_modules/.bin/tsc -p extensions/tsconfig.json` and `node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` |
-| Gateway tests | `npm test -w gateway` (a single file: `npm test -w gateway -- test/<name>.test.ts`) |
-| Web UI typecheck, build and tests | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run typecheck:test && npm --prefix ui/web run build && npm --prefix ui/web test` (or `node_modules/.bin/vitest run ui/web/test`) |
-| Web UI Go vet and tests | `cd ui && go vet ./... && go test -count=1 ./...` |
+| Gateway tests (shuffled order in CI) | `npm test -w gateway -- --sequence.shuffle` (a single file: `npm test -w gateway -- test/<name>.test.ts`) |
+| Web UI typecheck, build and tests (shuffled order in CI) | `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run typecheck:test && npm --prefix ui/web run build && node_modules/.bin/vitest run ui/web/test --sequence.shuffle` |
+| Web UI Go vet and race tests | `cd ui && go vet ./... && go test -race -count=1 ./...` |
 | Extension tests | `node_modules/.bin/vitest run extensions` (a single file or test: `node_modules/.bin/vitest run extensions/bearbot-im/test/e2e.test.ts -t "<name>"`) |
-| Go vet and all Go tests | `cd daemon && go vet ./... && go test -count=1 -timeout 40m ./...` |
+| Go vet, internal race tests and e2e tests | `cd daemon && go vet ./... && go test -race -count=1 -timeout 20m ./cmd/... ./internal/... && go test -count=1 -timeout 40m ./e2e/...` |
 | Vault package tests | `cd daemon && go test -count=1 ./internal/vault/... ./internal/api ./internal/cli ./cmd/bearbot-vault` |
 | A single Go test | `cd daemon && go test -count=1 -run '^TestName$' ./e2e/` (or `./internal/<pkg>/`) |
 | Regenerate drizzle migrations | `npm run db:generate -w gateway` |
@@ -48,14 +50,22 @@ Run these from the repository root unless noted. Install dependencies with `npm 
 - The gateway console tests need util-linux `script` and `tmux`. The Go and TS test environments symlink `/usr/bin/python3.14`, `/usr/bin/uv` and `/usr/bin/uvx`.
 - Run `gofmt` on Go changes.
 - No test needs a model service or real IM credentials. Tests that need a model write provider `testprovider` with an address that refuses connections.
-- Vault tests in `internal/vault` (including `internal/vault/proto`, `internal/vault/netfilter`, `internal/vault/cli`), `internal/api`, `internal/cli`, `cmd/bearbot-vault` and e2e (`TestVaultCLIDisabled`, `TestVaultEnabledRejectedRootless`, `TestLoginVaultCertsMissing`) are part of the Go test commands. Tests requiring root and `CAP_NET_ADMIN` (`TestRuntimeRootPrerequisites`, `TestLocalInstallExistsRemoveWithCapability`) call `t.Skip` when those are unavailable; this repository's CI runs as a normal user and skips them. The full container redirect scenarios are in VAULT_DESIGN.md section 11.
+- Vault tests in `internal/vault` (including `internal/vault/proto`, `internal/vault/netfilter`, `internal/vault/cli`), `internal/api`, `internal/cli`, `cmd/bearbot-vault` and e2e (`TestVaultCLIDisabled`, `TestVaultEnabledRejectedRootless`, `TestLoginVaultCertsMissing`) are part of the Go test commands. Tests requiring root and `CAP_NET_ADMIN` (`TestRuntimeRootPrerequisites`, `TestLocalInstallExistsRemoveWithCapability`, `TestVaultHandleConnectionRejectsNonInterceptedPortAndLocalAddr`, `TestHelperSubprocessPrivilegedCapDropAndIdentity`) call `t.Skip` when run as a normal user and are executed without skipping in the CI `privileged-tests` container job. The full container redirect scenarios are in VAULT_DESIGN.md section 11.
 
 ### Testing rules
 
-All tests use real components: real `bearbotd`, gateway, pi processes, git, uv and npm. Do not use stand-in adapters or servers, `vi.fn()`, or module replacement. Tests run as a normal user through rootless mode:
+All tests use real components: real `bearbotd`, `bearbot-ui`, gateway, pi processes, git, uv and npm. Do not use stand-in adapters or servers, `vi.fn()`, `vi.spyOn()`, `vi.mock()`, `vi.stubGlobal()`, or module replacement. The following hand-rolled stand-ins and anti-patterns are equally forbidden (and enforced by `alint.config.ts`, `ui/web/alint.config.ts`, and `npm run lint:static`):
+
+- Hand-rolled internal Unix socket servers replacing `agent.sock`, `gateway.sock`, `gateway-ctl.sock`, `ui-ctl.sock`, or `ingest.sock`, fake child scripts (`node -e`, `#!/bin/sh sleep`) standing in for real binaries, or `net.Pipe()` RPC stand-ins mutating unexported runtime fields.
+- Type-cast mutations of private runtime state (e.g. `(bridge.dispatcher as unknown as { current }).current`), synthetic `extensionRunner.emit(...)` event injection (only `session_start`/`session_shutdown` lifecycle teardown is permitted), or simulating browser globals (`CacheStorage`, `localStorage`, `ServiceWorkerGlobalScope`, `Proxy`-forged `Response.type`) inside `ui/web/test/`.
+- Exporting zero-production-caller helpers, hooks (e.g. test-only config fields), or internal page/module helpers solely for unit tests. Test behavior through production entrypoints.
+- Fixed wall-clock sleeps (`time.Sleep`, `setTimeout`, `wf.sleep`) used to wait for async readiness or assert negative outcomes; synchronize with `waitFor`, channels, or real business signals, and reset shared DB/module/locale state in `beforeEach`.
+- Changes touching cross-process or cross-extension contracts (env-var cleanup, `Symbol.for(...)` bridges, `pi.events`, `SO_PEERCRED` auth, tool registrations, or HTTP/Unix routes) must update real combined integration tests and remove obsolete placeholder tests.
+
+Tests run as a normal user through rootless mode:
 
 - `bearbotd --root <dir> --rootless <subcommand>` prefixes every path with `<dir>`. With `--rootless`, children run as the current user and ownership is never changed.
 - `daemon/internal/testenv` builds the test root under `/tmp`, because unix socket paths are limited to 108 bytes. It symlinks the repository's gateway, extensions, sdk, skills, recovery-profile and `node_modules` pi into the root and writes `bearbot.toml` from a template. In `--rootless` the `bearbot-vault` account is not resolved and `[vault] enabled = true` is rejected.
-- `extensions/bearbot-im/test/daemon-env.ts` is the TypeScript copy of the same environment. When you change templates or symlinks in one, change the other too.
+- `extensions/bearbot-im/test/daemon-env.ts` is the TypeScript copy of the same environment. `TestDaemonEnvTSParity` and `bearbot-static/daemon-env-parity` enforce symlink, base-directory, and TOML section/key parity between both files.
 
 Architecture refer to: ARCHITECTURE.md. Content may be stale, remember to keep this up to date when you edit.

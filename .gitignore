@@ -6,3 +6,5 @@ ui/internal/server/dist/*
 daemon/bin/
 *.log
 local-test/
+.alint/
+.alintcache

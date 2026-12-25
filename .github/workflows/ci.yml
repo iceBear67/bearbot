@@ -39,9 +39,12 @@ jobs:
           sudo ln -sf "$(command -v uvx)" /usr/bin/uvx
       - run: npm ci
       - run: npm audit --audit-level=moderate
+      - run: npm run typecheck:alint
+      - run: npm run lint:static
+      - run: node_modules/.bin/vitest run tools/alint-plugin/test
       - run: npm run build -w gateway
       - run: npm run typecheck -w gateway
-      - run: npm test -w gateway
+      - run: npm test -w gateway -- --sequence.shuffle
       - run: node_modules/.bin/tsc -p extensions/tsconfig.json
       - run: node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json
       - run: node_modules/.bin/vitest run extensions
@@ -49,10 +52,39 @@ jobs:
       - run: npm --prefix ui/web run typecheck
       - run: npm --prefix ui/web run typecheck:test
       - run: npm --prefix ui/web run build
-      - run: node_modules/.bin/vitest run ui/web/test
-      - run: cd ui && go vet ./... && go test -count=1 ./...
+      - run: node_modules/.bin/vitest run ui/web/test --sequence.shuffle
+      - run: cd ui && go vet ./... && go test -race -count=1 ./...
       - run: cd daemon && go vet ./...
-      - run: cd daemon && go test -count=1 -timeout 40m ./...
+      - run: cd daemon && go test -race -count=1 -timeout 20m ./cmd/... ./internal/...
+      - run: cd daemon && go test -count=1 -timeout 40m ./e2e/...
+
+  privileged-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run root and CAP_NET_ADMIN tests in isolated container
+        run: |
+          docker run --rm --cap-add=NET_ADMIN \
+            -v "${{ github.workspace }}:/src" \
+            -w /src/daemon \
+            golang:1.27-bookworm \
+            /bin/bash -euo pipefail -c '
+              groupadd -g 1000 bearbot
+              useradd -m -u 1000 -g bearbot -s /bin/bash bearbot
+              useradd -M -u 1001 -U -G bearbot -s /usr/sbin/nologin bearbot-gw
+              useradd -M -u 1002 -U -s /usr/sbin/nologin bearbot-vault
+              useradd -M -u 1003 -U -s /usr/sbin/nologin bearbot-ui
+              log=$(mktemp)
+              go test -race -count=1 -v -run "^TestRuntimeRootPrerequisites$" ./internal/vault | tee -a "$log"
+              go test -race -count=1 -v -run "^TestLocalInstallExistsRemoveWithCapability$" ./internal/vault/netfilter | tee -a "$log"
+              go test -race -count=1 -v -run "^TestVaultHandleConnectionRejectsNonInterceptedPortAndLocalAddr$" ./cmd/bearbot-vault | tee -a "$log"
+              go test -race -count=1 -v -run "^TestHelperSubprocessPrivilegedCapDropAndIdentity$" ./internal/proc | tee -a "$log"
+              if grep -q -- "--- SKIP:" "$log"; then
+                echo "Expected privileged tests to execute without skipping" >&2
+                exit 1
+              fi
+            '
 
   image:
     runs-on: ubuntu-latest
@@ -103,6 +135,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - test
+      - privileged-tests
       - image
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -135,6 +168,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - test
+      - privileged-tests
       - image
     uses: docker/github-builder/.github/workflows/build.yml@v1
     permissions:

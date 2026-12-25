@@ -1,0 +1,45 @@
+name: alint-semantic
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  semantic-review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.ALINT_API_ENDPOINT != '' &&
+      vars.ALINT_MODEL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Configure alint provider and run semantic rules on changed files
+        env:
+          ALINT_API_KEY: ${{ secrets.ALINT_API_KEY }}
+          ALINT_API_ENDPOINT: ${{ vars.ALINT_API_ENDPOINT }}
+          ALINT_MODEL: ${{ vars.ALINT_MODEL }}
+          ALINT_DIFF_BASE: origin/${{ github.base_ref }}
+        run: |
+          if [ -z "${ALINT_API_KEY}" ]; then
+            echo "ALINT_API_KEY secret is not configured; skipping semantic review."
+            exit 0
+          fi
+          npx alint setup -N --local \
+            --provider-endpoint "${ALINT_API_ENDPOINT}" \
+            --provider-header "Authorization=Bearer \$ALINT_API_KEY" \
+            --provider-model "${ALINT_MODEL}"
+          mapfile -t changed_files < <(git diff --name-only --diff-filter=ACMR "${ALINT_DIFF_BASE}...HEAD")
+          if [ "${#changed_files[@]}" -eq 0 ]; then
+            exit 0
+          fi
+          npx alint --lang zh-CN --rule 'bearbot/*' --rule 'js/*' "${changed_files[@]}"

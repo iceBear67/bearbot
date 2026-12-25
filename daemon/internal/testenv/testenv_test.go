@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,5 +132,123 @@ func TestRepoRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repo, "daemon", "go.mod")); err != nil {
 		t.Fatalf("repo root %s: %v", repo, err)
+	}
+}
+
+func TestDaemonEnvTSParity(t *testing.T) {
+	repo, err := RepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsRaw, err := os.ReadFile(filepath.Join(repo, "extensions", "bearbot-im", "test", "daemon-env.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsText := string(tsRaw)
+
+	// 1. Symlink table parity
+	symBlockRe := regexp.MustCompile(`(?s)const\s+SYMLINKS\s*:\s*\[string,\s*string\]\[\]\s*=\s*\[(.*?)\];`)
+	symMatch := symBlockRe.FindStringSubmatch(tsText)
+	if symMatch == nil {
+		t.Fatal("missing SYMLINKS table in extensions/bearbot-im/test/daemon-env.ts")
+	}
+	pairRe := regexp.MustCompile(`\[\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\]`)
+	rawPairs := pairRe.FindAllStringSubmatch(symMatch[1], -1)
+	tsSymlinks := make([][2]string, 0, len(rawPairs))
+	for _, m := range rawPairs {
+		tsSymlinks = append(tsSymlinks, [2]string{m[1], m[2]})
+	}
+	if !slices.Equal(symlinks, tsSymlinks) {
+		t.Fatalf("daemon-env.ts SYMLINKS diverged from daemon/internal/testenv/testenv.go:\nGo: %v\nTS: %v", symlinks, tsSymlinks)
+	}
+
+	// 2. Base directories parity
+	goRaw, err := os.ReadFile(filepath.Join(repo, "daemon", "internal", "testenv", "testenv.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goDirBlockRe := regexp.MustCompile(`(?s)for\s+_,\s*d\s*:=\s*range\s*\[\]string\{([^}]+)\}`)
+	goDirMatch := goDirBlockRe.FindStringSubmatch(string(goRaw))
+	if goDirMatch == nil {
+		t.Fatal("missing base directory loop in daemon/internal/testenv/testenv.go")
+	}
+	dirBlockRe := regexp.MustCompile(`(?s)for\s*\(\s*const\s+dir\s+of\s+\[([^\]]+)\]\s*\)`)
+	dirMatch := dirBlockRe.FindStringSubmatch(tsText)
+	if dirMatch == nil {
+		t.Fatal("missing base directory loop in extensions/bearbot-im/test/daemon-env.ts")
+	}
+	quotedRe := regexp.MustCompile(`"([^"]+)"`)
+	var goDirs []string
+	for _, m := range quotedRe.FindAllStringSubmatch(goDirMatch[1], -1) {
+		goDirs = append(goDirs, m[1])
+	}
+	slices.Sort(goDirs)
+	var tsDirs []string
+	for _, m := range quotedRe.FindAllStringSubmatch(dirMatch[1], -1) {
+		tsDirs = append(tsDirs, m[1])
+	}
+	slices.Sort(tsDirs)
+	if !slices.Equal(goDirs, tsDirs) {
+		t.Fatalf("daemon-env.ts base dirs = %v, want %v", tsDirs, goDirs)
+	}
+
+	// 3. TOML sections & keys parity against RenderConfig(DefaultConfig())
+	goRendered, err := RenderConfig(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsTmplRe := regexp.MustCompile("(?s)return `(\\[daemon\\].*?)`;")
+	tsTmplMatch := tsTmplRe.FindStringSubmatch(tsText)
+	if tsTmplMatch == nil {
+		t.Fatal("missing TOML template in extensions/bearbot-im/test/daemon-env.ts")
+	}
+	parseTOMLKeys := func(src string) map[string]map[string]bool {
+		out := map[string]map[string]bool{}
+		secRe := regexp.MustCompile(`^\[([a-zA-Z0-9_.-]+)\]$`)
+		keyRe := regexp.MustCompile(`^([a-zA-Z0-9_]+)\s*=`)
+		var sec string
+		for _, raw := range strings.Split(src, "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if m := secRe.FindStringSubmatch(line); m != nil {
+				sec = m[1]
+				if out[sec] == nil {
+					out[sec] = map[string]bool{}
+				}
+				continue
+			}
+			if m := keyRe.FindStringSubmatch(line); m != nil && sec != "" {
+				out[sec][m[1]] = true
+			}
+		}
+		return out
+	}
+	goSchema := parseTOMLKeys(string(goRendered))
+	tsSchema := parseTOMLKeys(tsTmplMatch[1])
+	for sec, keys := range goSchema {
+		tsKeys, ok := tsSchema[sec]
+		if !ok {
+			t.Errorf("daemon-env.ts missing TOML section [%s]", sec)
+			continue
+		}
+		for k := range keys {
+			if !tsKeys[k] {
+				t.Errorf("daemon-env.ts section [%s] missing key %q", sec, k)
+			}
+		}
+	}
+	for sec, keys := range tsSchema {
+		goKeys, ok := goSchema[sec]
+		if !ok {
+			t.Errorf("daemon-env.ts has extra TOML section [%s]", sec)
+			continue
+		}
+		for k := range keys {
+			if !goKeys[k] {
+				t.Errorf("daemon-env.ts section [%s] has extra key %q", sec, k)
+			}
+		}
 	}
 }
