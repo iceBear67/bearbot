@@ -124,10 +124,12 @@ export interface RangeCopy {
   isSingleDay: boolean;
 }
 
-const MULTI_DAY_LABELS: Partial<Record<DatePreset, string>> = {
-  "7d": "近 7 天",
-  "14d": "近 14 天",
-  "30d": "近 30 天",
+import { tCurrent } from "../i18n";
+
+const MULTI_DAY_LABEL_KEYS: Partial<Record<DatePreset, "range.7d" | "range.14d" | "range.30d">> = {
+  "7d": "range.7d",
+  "14d": "range.14d",
+  "30d": "range.30d",
 };
 
 export function describeRange(range: LocalDateRange, today: string): RangeCopy {
@@ -138,32 +140,38 @@ export function describeRange(range: LocalDateRange, today: string): RangeCopy {
   const shortEnd = range.end.slice(5);
 
   if (isSingleDay) {
-    const shortLabel = preset === "today" ? "今日" : preset === "yesterday" ? "昨日" : shortStart;
+    const shortLabel =
+      preset === "today"
+        ? tCurrent("range.today")
+        : preset === "yesterday"
+          ? tCurrent("range.yesterday")
+          : shortStart;
     const trendTitle =
       preset === "today"
-        ? "近 14 天用量趋势"
+        ? tCurrent("range.trendTitleToday")
         : preset === "yesterday"
-          ? "用量趋势（截至昨日 14 天）"
-          : `用量趋势（截至 ${shortStart} 的 14 天）`;
+          ? tCurrent("range.trendTitleYesterday")
+          : tCurrent("range.trendTitleUntil", { date: shortStart });
     return {
       shortLabel,
       compactBadge: range.start,
-      heroTitle: "Token 与费用",
-      pieTitle: `${shortLabel} Token 构成`,
+      heroTitle: tCurrent("range.heroTitle"),
+      pieTitle: tCurrent("range.pieTitle", { label: shortLabel }),
       trendTitle,
-      trendSubtitle: "按本地日期汇总，点击柱条可切换查看单日明细",
+      trendSubtitle: tCurrent("range.trendSubtitle"),
       days,
       isSingleDay: true,
     };
   }
-  const label = (preset !== "custom" && MULTI_DAY_LABELS[preset]) || `${shortStart} ~ ${shortEnd}`;
+  const presetKey = preset !== "custom" ? MULTI_DAY_LABEL_KEYS[preset] : undefined;
+  const label = presetKey ? tCurrent(presetKey) : `${shortStart} ~ ${shortEnd}`;
   return {
     shortLabel: label,
     compactBadge: `${range.start} ~ ${range.end}`,
-    heroTitle: "Token 与费用",
-    pieTitle: `${label} Token 构成`,
-    trendTitle: `区间用量趋势（共 ${days} 天）`,
-    trendSubtitle: `${range.start} 至 ${range.end} 每日汇总，点击柱条可切至单日`,
+    heroTitle: tCurrent("range.heroTitle"),
+    pieTitle: tCurrent("range.pieTitle", { label }),
+    trendTitle: tCurrent("range.trendTitleRange", { days }),
+    trendSubtitle: tCurrent("range.trendSubtitleRange", { start: range.start, end: range.end }),
     days,
     isSingleDay: false,
   };

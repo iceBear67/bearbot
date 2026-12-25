@@ -9,6 +9,7 @@ import { getAppScheme } from "../src/theme/theme";
 const PUBLIC_DIR = path.resolve(import.meta.dirname, "../public");
 const SW_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "sw.js"), "utf8");
 const THEME_INIT_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "theme-init.js"), "utf8");
+const MANIFEST_SOURCE = fs.readFileSync(path.join(PUBLIC_DIR, "manifest.webmanifest"), "utf8");
 
 function hexFromArgb(argb: number): string {
   return "#" + (argb & 0xffffff).toString(16).padStart(6, "0");
@@ -97,7 +98,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   });
 
-  function loadSW() {
+  function loadSW(opts?: { languages?: string[] }) {
     const listeners = new Map<string, (ev: unknown) => void>();
     let skipWaitingCalled = false;
     let clientsClaimCalled = false;
@@ -123,6 +124,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     const store = createMemoryCacheStorage(origin, fetchBasic);
     const selfObj: Record<string, unknown> = {
       location: { origin },
+      ...(opts?.languages ? { navigator: { languages: opts.languages, language: opts.languages[0] } } : {}),
       addEventListener(type: string, fn: (ev: unknown) => void) {
         listeners.set(type, fn);
       },
@@ -179,6 +181,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     expect(sw.wasSkipWaitingCalled()).toBe(true);
     expect(sw.store.buckets.has("bearbot-ui-shell-v2")).toBe(true);
     expect(sw.store.buckets.get("bearbot-ui-shell-v2")?.has(`${origin}/ui/theme-init.js`)).toBe(true);
+    expect(sw.store.buckets.get("bearbot-ui-shell-v2")?.has(`${origin}/ui/locale-init.js`)).toBe(true);
 
     // Seed an obsolete bearbot cache and an unrelated cache
     await sw.store.caches.open("bearbot-ui-shell-v1");
@@ -231,6 +234,45 @@ describe("public/sw.js caching and API bypass rules", () => {
     expect(offlineResp.status).toBe(503);
     expect(await offlineResp.text()).toContain("离线");
     serverOnline = true;
+  });
+
+  it("uses navigator.languages and primary Accept-Language tag for offline fallback", async () => {
+    serverOnline = false;
+    try {
+      const enNavSw = loadSW({ languages: ["en-US", "zh-CN"] });
+      const navReq = new Request(`${origin}/ui/overview`);
+      Object.defineProperty(navReq, "mode", { value: "navigate" });
+      const enNavResp = await enNavSw.dispatchFetch(navReq)!;
+      expect(enNavResp.status).toBe(503);
+      expect(await enNavResp.text()).toContain("Offline");
+
+      const zhNavSw = loadSW({ languages: ["zh-CN", "en-US"] });
+      const zhNavReq = new Request(`${origin}/ui/overview`);
+      Object.defineProperty(zhNavReq, "mode", { value: "navigate" });
+      const zhNavResp = await zhNavSw.dispatchFetch(zhNavReq)!;
+      expect(zhNavResp.status).toBe(503);
+      expect(await zhNavResp.text()).toContain("离线");
+
+      const headerSw = loadSW();
+      const headerReq = new Request(`${origin}/ui/overview`, {
+        headers: { "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.5" },
+      });
+      Object.defineProperty(headerReq, "mode", { value: "navigate" });
+      const headerResp = await headerSw.dispatchFetch(headerReq)!;
+      expect(headerResp.status).toBe(503);
+      expect(await headerResp.text()).toContain("Offline");
+    } finally {
+      serverOnline = true;
+    }
+  });
+});
+
+describe("PWA manifest language neutrality", () => {
+  it("does not hard-code Chinese name, description or lang", () => {
+    expect(MANIFEST_SOURCE).not.toMatch(/[\u4e00-\u9fff]/);
+    const manifest = JSON.parse(MANIFEST_SOURCE) as Record<string, unknown>;
+    expect(manifest.lang).toBeUndefined();
+    expect(manifest.name).toBe("bearbot");
   });
 });
 

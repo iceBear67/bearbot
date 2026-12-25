@@ -4,11 +4,12 @@ import { Button, IconButton } from "material/react";
 import { iconHtml } from "./iconHtml";
 import { useTheme } from "../theme/ThemeProvider";
 import type { ThemeMode } from "../theme/theme";
+import { useI18n } from "../i18n";
 
-const OPTIONS: Array<{ value: ThemeMode; label: string; icon: LucideIcon }> = [
-  { value: "system", label: "跟随系统", icon: Monitor },
-  { value: "light", label: "浅色主题", icon: Sun },
-  { value: "dark", label: "深色主题", icon: Moon },
+const OPTIONS: Array<{ value: ThemeMode; labelKey: "theme.system" | "theme.light" | "theme.dark"; icon: LucideIcon }> = [
+  { value: "system", labelKey: "theme.system", icon: Monitor },
+  { value: "light", labelKey: "theme.light", icon: Sun },
+  { value: "dark", labelKey: "theme.dark", icon: Moon },
 ];
 
 export const ThemeCycleButton: React.FC<{ showLabel?: boolean; className?: string }> = ({
@@ -16,11 +17,13 @@ export const ThemeCycleButton: React.FC<{ showLabel?: boolean; className?: strin
   className = "",
 }) => {
   const { mode, resolvedTheme, cycleMode } = useTheme();
+  const { t } = useI18n();
   const current = OPTIONS.find((o) => o.value === mode) ?? OPTIONS[0];
+  const currentLabel = t(current.labelKey);
   const tooltip =
     mode === "system"
-      ? `主题：跟随系统（当前${resolvedTheme === "dark" ? "深色" : "浅色"}），点击切换`
-      : `主题：${current.label}，点击切换`;
+      ? t("theme.tooltipSystem", { current: t(resolvedTheme === "dark" ? "theme.currentDark" : "theme.currentLight") })
+      : t("theme.tooltip", { label: currentLabel });
 
   if (showLabel) {
     return (
@@ -33,7 +36,7 @@ export const ThemeCycleButton: React.FC<{ showLabel?: boolean; className?: strin
         onClick={cycleMode}
         className={className}
       >
-        {current.label}
+        {currentLabel}
       </Button>
     );
   }

@@ -38,7 +38,7 @@ func newStaticHandler() http.Handler {
 				case cleaned == "manifest.webmanifest":
 					w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 					w.Header().Set("Cache-Control", "no-cache")
-				case cleaned == "theme-init.js":
+				case cleaned == "theme-init.js" || cleaned == "locale-init.js":
 					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 					w.Header().Set("Cache-Control", "no-cache")
 				case strings.HasPrefix(cleaned, "icons/"):

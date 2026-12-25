@@ -912,14 +912,16 @@ func TestStaticHandlerRoutingSecurityAndHeaders(t *testing.T) {
 		}
 	}
 
-	// Specific cache & MIME headers for theme-init.js, icons/*, and built assets/*
-	resp, err = noRedirect.Get(ts.URL + "/ui/theme-init.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/javascript") || resp.Header.Get("Cache-Control") != "no-cache" {
-		t.Fatalf("theme-init.js = %d ct=%q cc=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Cache-Control"))
+	// Specific cache & MIME headers for theme-init.js, locale-init.js, icons/*, and built assets/*
+	for _, script := range []string{"theme-init.js", "locale-init.js"} {
+		resp, err = noRedirect.Get(ts.URL + "/ui/" + script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/javascript") || resp.Header.Get("Cache-Control") != "no-cache" {
+			t.Fatalf("%s = %d ct=%q cc=%q", script, resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Cache-Control"))
+		}
 	}
 
 	resp, err = noRedirect.Get(ts.URL + "/ui/icons/icon-192.png")

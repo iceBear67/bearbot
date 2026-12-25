@@ -256,8 +256,9 @@ ui/
 └── web/                          # React 19 + TypeScript + Vite + material (Material Design 3) + Tailwind CSS v4 + Recharts + Lucide + @simplewebauthn/browser
     └── src/
         ├── api/                  # REST 客户端（/ui/api/v1）+ WebSocket 实时订阅 Hook（/ui/api/v1/ws）
+        ├── i18n/                 # 简体中文 / 英文双语词典、语言偏好持久化与 React Context
         ├── theme/                # 基于 material/theme/2025 的 Material Design 3 动态色阶（跟随系统 / 浅色 / 深色）与图表色板
-        ├── components/           # 基于 material/react 的自适应导航框架、主题切换器、图表组件、状态徽章、差异对比视图、对话框与会话组件
+        ├── components/           # 基于 material/react 的自适应导航框架、主题与语言切换器、图表组件、状态徽章、差异对比视图、对话框与会话组件
         └── pages/
             ├── LoginPage.tsx         # Passkey 登录、新设备 CLI 审批注册、非 Passkey 令牌登录页
             ├── OverviewPage.tsx      # 运行总览（Token 趋势图、构成图、耗时分布、服务器资源仪表盘与进程表）
@@ -273,7 +274,7 @@ ui/
 ### 8. 前端页面与视觉设计
 
 - **前端框架与工具**：React 19、TypeScript、Vite（`base: "/ui/"`）、`material`（`md3.io` Material Design 3 组件库与 2025 动态配色方案）、Tailwind CSS v4、Recharts（图表渲染）、Lucide Icons、`@simplewebauthn/browser`（Passkey 交互）。
-- **视觉与交互风格**：基于 `material/react` 组件库与 `material/theme/2025` 动态色阶构建的 Material Design 3 Expressive 运维控制台，全站卡片仅通过容器色阶区分层级，去除常规卡片投影；默认采用「跟随系统」主题模式，通过外置首屏脚本 `/ui/theme-init.js`（符合 `script-src 'self'` CSP）在渲染前应用主题标记与 `theme-color`，并实时监听操作系统 `prefers-color-scheme` 变化，同时通过顶部应用栏右上角的单按钮循环切换并记忆「跟随系统 / 浅色 / 深色」三态偏好。界面按桌面端展开式 `NavigationRail`、平板端折叠式 `NavigationRail` 与手机端 `AppBar` 配合模态 `NavigationDrawer` 三级断点自适应，并支持移动端 PWA 安装（提供 `/ui/manifest.webmanifest`、标准及 `maskable` 与 Apple Touch 图标、仅缓存静态外壳并跳过 `/ui/api/` 的 `/ui/sw.js` Service Worker、`no-cache` 响应头以及安全区留白）；讨论串与故障页在窄屏下采用列表与详情切换视图，宽表页面在手机端切换为卡片列表。顶部应用栏实时显示 WebSocket 连接状态、当前 Agent 状态与主题切换按钮。
+- **视觉与交互风格**：基于 `material/react` 组件库与 `material/theme/2025` 动态色阶构建的 Material Design 3 Expressive 运维控制台，全站卡片仅通过容器色阶区分层级，去除常规卡片投影；默认采用「跟随系统」主题模式，通过外置首屏脚本 `/ui/theme-init.js`（符合 `script-src 'self'` CSP）在渲染前应用主题标记与 `theme-color`，并实时监听操作系统 `prefers-color-scheme` 变化，同时通过顶部应用栏右上角的单按钮循环切换并记忆「跟随系统 / 浅色 / 深色」三态偏好。界面支持简体中文（`zh-CN`，默认）与英文（`en-US`）双语切换，通过外置首屏脚本 `/ui/locale-init.js`（符合 `script-src 'self'` CSP，并由 Service Worker 预缓存）在渲染前根据 `localStorage` 或浏览器语言设置 `document.documentElement.lang` 与页面标题，登录页右上角、桌面端侧边栏、平板端折叠栏与手机端抽屉菜单均提供语言切换入口；离线 503 提示依据浏览器语言返回对应文案。界面按桌面端展开式 `NavigationRail`、平板端折叠式 `NavigationRail` 与手机端 `AppBar` 配合模态 `NavigationDrawer` 三级断点自适应，并支持移动端 PWA 安装（提供语言中性 `/ui/manifest.webmanifest`、标准及 `maskable` 与 Apple Touch 图标、仅缓存静态外壳并跳过 `/ui/api/` 的 `/ui/sw.js` Service Worker、`no-cache` 响应头以及安全区留白）；讨论串与故障页在窄屏下采用列表与详情切换视图，宽表页面在手机端切换为卡片列表。顶部应用栏实时显示 WebSocket 连接状态、当前 Agent 状态与主题切换按钮。
 - **八大核心页面**：
   1. **运行总览（Overview）**：
      - 顶部日期与区间控制条：提供「今日 / 昨日 / 近 7 天 / 近 14 天 / 近 30 天」快捷预设、前后时段步进按钮，以及基于 `material/react` 模态区间 `Datepicker` 的日期选择器（双击同一天即为单日）；

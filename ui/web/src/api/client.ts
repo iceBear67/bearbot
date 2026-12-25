@@ -1,3 +1,5 @@
+import { getCurrentLocale, tCurrent, type Locale } from "../i18n";
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -67,13 +69,13 @@ export async function apiRequest<T>(
     const msg =
       typeof parsed === "object" && parsed !== null && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
         ? (parsed as { error: string }).error
-        : `请求失败（HTTP ${resp.status}）`;
+        : tCurrent("error.http", { status: resp.status });
     throw new ApiError(resp.status, msg);
   }
   return parsed as T;
 }
 
-export function formatNumber(n: number): string {
+export function formatNumber(n: number, locale: Locale = getCurrentLocale()): string {
   const abs = Math.abs(n);
   const sign = n < 0 ? "-" : "";
   const scaled = (divisor: number, suffix: string): string => {
@@ -84,7 +86,7 @@ export function formatNumber(n: number): string {
   if (abs >= 999_500_000) return scaled(1_000_000_000, "B");
   if (abs >= 999_500) return scaled(1_000_000, "M");
   if (abs >= 999.5) return scaled(1_000, "K");
-  return n.toLocaleString("zh-CN");
+  return n.toLocaleString(locale);
 }
 
 export function formatBytes(bytes: number): string {
@@ -100,15 +102,15 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDurationSec(sec: number): string {
-  if (sec <= 0) return "0秒";
+  if (sec <= 0) return tCurrent("duration.zero");
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = Math.floor(sec % 60);
-  if (d > 0) return `${d}天 ${h}时 ${m}分`;
-  if (h > 0) return `${h}时 ${m}分`;
-  if (m > 0) return `${m}分 ${s}秒`;
-  return `${s}秒`;
+  if (d > 0) return tCurrent("duration.days", { d, h, m });
+  if (h > 0) return tCurrent("duration.hours", { h, m });
+  if (m > 0) return tCurrent("duration.minutes", { m, s });
+  return tCurrent("duration.seconds", { s });
 }
 
 export function formatMs(ms: number): string {
@@ -116,9 +118,28 @@ export function formatMs(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-export function formatTime(ts: number | string | null | undefined): string {
+export function formatTime(ts: number | string | null | undefined, locale: Locale = getCurrentLocale()): string {
   if (!ts) return "—";
   const d = typeof ts === "number" ? new Date(ts) : new Date(ts);
   if (Number.isNaN(d.getTime())) return String(ts);
-  return d.toLocaleString("zh-CN", { hour12: false });
+  return d.toLocaleString(locale, { hour12: false });
+}
+
+function toValidDate(ts: number | string | null | undefined): Date | string {
+  if (!ts) return "—";
+  const d = typeof ts === "number" ? new Date(ts) : new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts);
+  return d;
+}
+
+export function formatShortTime(ts: number | string | null | undefined, locale: Locale = getCurrentLocale()): string {
+  const d = toValidDate(ts);
+  if (typeof d === "string") return d;
+  return d.toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+export function formatClockTime(ts: number | string | null | undefined, locale: Locale = getCurrentLocale()): string {
+  const d = toValidDate(ts);
+  if (typeof d === "string") return d;
+  return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }

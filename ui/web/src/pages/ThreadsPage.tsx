@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Check, ChevronUp, Clock, Coins, Paperclip, Pencil, Terminal, X } from "lucide-react";
 import { Button, IconButton, TextField } from "material/react";
-import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
+import { apiRequest, formatMs, formatNumber, formatShortTime, formatTime } from "../api/client";
 import type { ThreadMessage, ThreadSummary, TurnMetric, UsageEvent } from "../api/types";
 import { useWSReconnect, useWSTopic, type WSEvent } from "../api/ws";
 import { PlatformBadge } from "../components/Badges";
@@ -11,6 +11,7 @@ import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
 import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { errMsg } from "../hooks/errMsg";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { useI18n } from "../i18n";
 
 const THREAD_LIST_INITIAL_LIMIT = 40;
 const THREAD_LIST_STEP = 40;
@@ -19,6 +20,7 @@ const MESSAGE_INCREMENTAL_LIMIT = 40;
 const SEARCH_DEBOUNCE_MS = 250;
 
 export const ThreadsPage: React.FC = () => {
+  const { t } = useI18n();
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadLimit, setThreadLimit] = useState(THREAD_LIST_INITIAL_LIMIT);
   const [hasMoreThreads, setHasMoreThreads] = useState(false);
@@ -249,23 +251,23 @@ export const ThreadsPage: React.FC = () => {
           <PillSearchInput
             value={threadSearch}
             onChange={setThreadSearch}
-            placeholder="搜索讨论串或频道..."
-            ariaLabel="搜索讨论串或频道"
+            placeholder={t("threads.search")}
+            ariaLabel={t("threads.search")}
           />
         </div>
         <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
           {threads.length === 0 ? (
-            <div className="p-8 text-center text-xs text-md-on-surface-variant">暂无讨论串记录</div>
+            <div className="p-8 text-center text-xs text-md-on-surface-variant">{t("threads.empty")}</div>
           ) : (
-            threads.map((t) => {
-              const active = t.threadId === selectedId;
-              const isUnread = unread[t.threadId];
+            threads.map((th) => {
+              const active = th.threadId === selectedId;
+              const isUnread = unread[th.threadId];
               return (
                 <button
-                  key={t.threadId}
+                  key={th.threadId}
                   type="button"
                   onClick={() => {
-                    setSelectedId(t.threadId);
+                    setSelectedId(th.threadId);
                     setMobileView("detail");
                   }}
                   className={`block w-full rounded-2xl px-3.5 py-3 text-left transition-colors ${
@@ -276,21 +278,21 @@ export const ThreadsPage: React.FC = () => {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <PlatformBadge platform={t.platform} />
-                      <span className="truncate text-xs font-semibold">{t.channelName || t.channelId}</span>
+                      <PlatformBadge platform={th.platform} />
+                      <span className="truncate text-xs font-semibold">{th.channelName || th.channelId}</span>
                     </div>
                     {isUnread && <span className="h-2 w-2 shrink-0 rounded-full bg-md-primary" />}
                   </div>
                   <div className="mt-1.5 truncate text-xs opacity-80">
-                    {t.lastSenderName ? `${t.lastSenderName}：` : ""}
-                    {t.lastText || "（无文本）"}
+                    {th.lastSenderName ? t("threads.senderPrefix", { sender: th.lastSenderName }) : ""}
+                    {th.lastText || t("threads.noText")}
                   </div>
                   <div className="mt-1.5 flex items-center justify-between text-[11px] opacity-65">
                     <span>
-                      入 {t.inboundCount} · 出 {t.outboundCount}
-                      {t.trigger ? ` · ${t.trigger}` : ""}
+                      {t("threads.counts", { in: th.inboundCount, out: th.outboundCount })}
+                      {th.trigger ? ` · ${th.trigger}` : ""}
                     </span>
-                    <span className="font-mono">{formatTime(t.lastActiveAt).slice(5, 16)}</span>
+                    <span className="font-mono">{formatShortTime(th.lastActiveAt)}</span>
                   </div>
                 </button>
               );
@@ -306,7 +308,7 @@ export const ThreadsPage: React.FC = () => {
                 onClick={() => void handleLoadMoreThreads()}
                 className="w-full"
               >
-                {loadingMoreThreads ? "加载中..." : "加载更多讨论串"}
+                {loadingMoreThreads ? t("common.loading") : t("threads.loadMore")}
               </Button>
             </div>
           )}
@@ -326,7 +328,7 @@ export const ThreadsPage: React.FC = () => {
                 variant="standard"
                 size="s"
                 icon={iconHtml(ArrowLeft, 18)}
-                ariaLabel="返回讨论串列表"
+                ariaLabel={t("threads.back")}
                 onClick={() => setMobileView("list")}
               />
             </span>
@@ -344,7 +346,7 @@ export const ThreadsPage: React.FC = () => {
                     <TextField
                       variant="filled"
                       density="compact"
-                      placeholder="输入频道名称（留空恢复默认）"
+                      placeholder={t("threads.renamePlaceholder")}
                       value={nameDraft}
                       disabled={savingName}
                       className="w-full max-w-60"
@@ -356,31 +358,31 @@ export const ThreadsPage: React.FC = () => {
                       type="submit"
                       disabled={savingName}
                       icon={iconHtml(Check, 16)}
-                      ariaLabel="保存名称"
-                      title="保存名称"
+                      ariaLabel={t("threads.saveName")}
+                      title={t("threads.saveName")}
                     />
                     <IconButton
                       variant="standard"
                       size="xs"
                       disabled={savingName}
                       icon={iconHtml(X, 16)}
-                      ariaLabel="取消"
-                      title="取消"
+                      ariaLabel={t("common.cancel")}
+                      title={t("common.cancel")}
                       onClick={() => setEditingName(false)}
                     />
                   </form>
                 ) : (
                   <>
                     <h2 className="truncate text-sm font-semibold text-md-on-surface">
-                      {selectedThread?.channelName || selectedId || "请选择讨论串"}
+                      {selectedThread?.channelName || selectedId || t("threads.select")}
                     </h2>
                     {selectedThread?.bound && (
                       <IconButton
                         variant="standard"
                         size="xs"
                         icon={iconHtml(Pencil, 15)}
-                        ariaLabel="修改频道名称"
-                        title="修改频道名称"
+                        ariaLabel={t("threads.editName")}
+                        title={t("threads.editName")}
                         onClick={startRename}
                       />
                     )}
@@ -397,9 +399,9 @@ export const ThreadsPage: React.FC = () => {
             <PillSearchInput
               value={msgSearch}
               onChange={setMsgSearch}
-              placeholder="筛选本串消息关键字..."
-              ariaLabel="筛选本串消息关键字"
-              clearLabel="清空筛选"
+              placeholder={t("threads.filterPlaceholder")}
+              ariaLabel={t("threads.filterPlaceholder")}
+              clearLabel={t("threads.clearFilter")}
             />
           </div>
         </div>
@@ -419,13 +421,13 @@ export const ThreadsPage: React.FC = () => {
                     icon={iconHtml(ChevronUp, 15)}
                     onClick={() => void handleLoadMore()}
                   >
-                    {loadingMore ? "加载中..." : "向上加载更早历史"}
+                    {loadingMore ? t("common.loading") : t("threads.loadEarlier")}
                   </Button>
                 </div>
               )}
 
               {messages.length === 0 ? (
-                <div className="py-12 text-center text-xs text-md-on-surface-variant">暂无消息</div>
+                <div className="py-12 text-center text-xs text-md-on-surface-variant">{t("threads.noMessages")}</div>
               ) : (
                 messages.map((m) => {
                   const isOut = m.direction === "out";
@@ -436,7 +438,7 @@ export const ThreadsPage: React.FC = () => {
                         <span className="font-medium text-md-on-surface">{m.sender.name}</span>
                         {m.kind === "command" && (
                           <span className="inline-flex items-center gap-0.5 rounded-md bg-md-warning-container px-1.5 py-0.5 text-md-on-warning-container">
-                            <Terminal className="h-3 w-3" /> 命令
+                            <Terminal className="h-3 w-3" /> {t("threads.command")}
                           </span>
                         )}
                         <span className="font-mono">{formatTime(m.createdAt)}</span>
@@ -449,7 +451,7 @@ export const ThreadsPage: React.FC = () => {
                             : "rounded-[22px] rounded-tl-md bg-md-surface-container-high text-md-on-surface"
                         }`}
                       >
-                        {m.text || (m.command ? `/${m.command.name} ${m.command.args}` : "（无文本）")}
+                        {m.text || (m.command ? `/${m.command.name} ${m.command.args}` : t("threads.noText"))}
                         {m.attachments.length > 0 && (
                           <div className="mt-2 space-y-1 border-t border-current/15 pt-1.5 text-xs opacity-90">
                             {m.attachments.map((att, idx) => (
@@ -457,7 +459,7 @@ export const ThreadsPage: React.FC = () => {
                                 <Paperclip className="h-3 w-3 shrink-0" />
                                 <span className="break-all">
                                   [{att.type}] {att.name}
-                                  {att.error ? `（错误：${att.error}）` : ""}
+                                  {att.error ? t("user.attachmentError", { err: att.error }) : ""}
                                 </span>
                               </div>
                             ))}
@@ -469,7 +471,7 @@ export const ThreadsPage: React.FC = () => {
                           {turn && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-md-surface-container px-2.5 py-0.5 font-mono">
                               <Clock className="h-3 w-3" />
-                              {formatMs(turn.totalMs)}（模型 {formatMs(turn.modelMs)} / 工具 {formatMs(turn.toolMs)}）
+                              {t("threads.turnMetric", { total: formatMs(turn.totalMs), model: formatMs(turn.modelMs), tool: formatMs(turn.toolMs) })}
                             </span>
                           )}
                           {usage && (

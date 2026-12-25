@@ -9,8 +9,10 @@ import { ScrollToBottomButton } from "../components/ScrollToBottomButton";
 import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { TonalCard } from "../components/TonalCard";
 import { errMsg } from "../hooks/errMsg";
+import { useI18n } from "../i18n";
 
 export const AuditLogsPage: React.FC = () => {
+  const { t } = useI18n();
   const [target, setTarget] = useState("daemon");
   const [recoveryId, setRecoveryId] = useState("");
   const [lineLimit, setLineLimit] = useState(200);
@@ -86,7 +88,7 @@ export const AuditLogsPage: React.FC = () => {
           <Select
             variant="filled"
             density="compact"
-            label="日志源"
+            label={t("logs.source")}
             value={target}
             className="w-40"
             onChange={(e) => {
@@ -98,14 +100,14 @@ export const AuditLogsPage: React.FC = () => {
             <SelectOption value="agent" label="agent" />
             <SelectOption value="ui" label="ui" />
             <SelectOption value="vault" label="vault" />
-            <SelectOption value="recovery" label="recovery:<故障id>" />
+            <SelectOption value="recovery" label={t("logs.sourceRecovery")} />
           </Select>
 
           {target === "recovery" && (
             <TextField
               variant="filled"
               density="compact"
-              label="故障 ID"
+              label={t("logs.incidentId")}
               placeholder="inc-2026..."
               value={recoveryId}
               className="w-44"
@@ -116,7 +118,7 @@ export const AuditLogsPage: React.FC = () => {
           <Select
             variant="filled"
             density="compact"
-            label="行数"
+            label={t("logs.lines")}
             value={String(lineLimit)}
             className="w-36"
             onChange={(e) => {
@@ -124,15 +126,15 @@ export const AuditLogsPage: React.FC = () => {
               if (Number.isFinite(n) && n > 0) setLineLimit(n);
             }}
           >
-            <SelectOption value="100" label="100 行" />
-            <SelectOption value="200" label="200 行" />
-            <SelectOption value="500" label="500 行" />
-            <SelectOption value="1000" label="1000 行" />
+            <SelectOption value="100" label={t("logs.linesOption", { count: 100 })} />
+            <SelectOption value="200" label={t("logs.linesOption", { count: 200 })} />
+            <SelectOption value="500" label={t("logs.linesOption", { count: 500 })} />
+            <SelectOption value="1000" label={t("logs.linesOption", { count: 1000 })} />
           </Select>
 
           <div className="min-w-[180px] flex-1 basis-full sm:basis-auto">
             <Search
-              placeholder="关键字过滤与高亮..."
+              placeholder={t("logs.filterPlaceholder")}
               value={filter}
               className="w-full"
               onInput={(e) => setFilter((e.detail as { value?: string })?.value ?? "")}
@@ -149,10 +151,10 @@ export const AuditLogsPage: React.FC = () => {
                 else setPaused(true);
               }}
             >
-              {paused ? "恢复滚动" : "暂停滚动"}
+              {paused ? t("logs.resume") : t("logs.pause")}
             </Button>
             <Button variant="tonal" size="s" icon={iconHtml(RefreshCw, 16)} onClick={() => void loadLogTail()}>
-              刷新
+              {t("common.refresh")}
             </Button>
           </div>
         </div>
@@ -168,7 +170,7 @@ export const AuditLogsPage: React.FC = () => {
         >
           <div ref={scroll.contentRef}>
             {filteredLines.length === 0 ? (
-              <div className="text-md-terminal-fg/55">暂无日志内容</div>
+              <div className="text-md-terminal-fg/55">{t("logs.empty")}</div>
             ) : (
               filteredLines.map((line, i) => (
                 <div key={i} className="whitespace-pre-wrap break-all rounded px-1 py-0.5 hover:bg-white/5">

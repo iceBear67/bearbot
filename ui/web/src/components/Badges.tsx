@@ -1,4 +1,6 @@
 import React from "react";
+import { useI18n } from "../i18n";
+import type { MessageKey } from "../i18n";
 
 const tone = (cls: string, keys: string[]): Record<string, string> =>
   Object.fromEntries(keys.map((k) => [k, cls]));
@@ -16,35 +18,36 @@ const STATE_STYLES: Record<string, string> = {
   ]),
 };
 
-export const STATE_LABELS: Record<string, string> = {
-  running: "运行中",
-  starting: "启动中",
-  draining: "排空中",
-  restarting: "重启中",
-  incident: "故障中",
-  repairing: "修复中",
-  resuming: "恢复中",
-  maintenance: "维护中",
-  rolling_back: "回滚中",
-  stopped: "已停止",
-  cancelled: "已取消",
-  connected: "已连接",
-  connecting: "连接中",
-  disconnected: "已断开",
-  ready: "就绪",
-  disabled: "未启用",
-  idle: "空闲",
-  thinking: "思考中",
-  responding: "生成回复",
-  tool_running: "执行工具",
-  compacting: "压缩会话",
-  probation: "观察期",
-  closed: "已关闭",
-  allow: "放行",
-  deny: "拒绝",
-  failed: "失败",
-  timed_out: "超时",
-  completed: "已完成",
+export const STATE_LABEL_KEYS: Record<string, MessageKey> = {
+  running: "state.running",
+  starting: "state.starting",
+  draining: "state.draining",
+  restarting: "state.restarting",
+  incident: "state.incident",
+  repairing: "state.repairing",
+  resuming: "state.resuming",
+  maintenance: "state.maintenance",
+  rolling_back: "state.rolling_back",
+  stopped: "state.stopped",
+  cancelled: "state.cancelled",
+  connected: "state.connected",
+  connecting: "state.connecting",
+  disconnected: "state.disconnected",
+  ready: "state.ready",
+  disabled: "state.disabled",
+  idle: "state.idle",
+  thinking: "state.thinking",
+  responding: "state.responding",
+  tool_running: "state.tool_running",
+  compacting: "state.compacting",
+  probation: "state.probation",
+  closed: "state.closed",
+  allow: "state.allow",
+  deny: "state.deny",
+  failed: "state.failed",
+  timed_out: "state.timed_out",
+  completed: "state.completed",
+  error: "state.error",
 };
 
 export const StatusBadge: React.FC<{ value: string; label?: string; className?: string }> = ({
@@ -52,23 +55,26 @@ export const StatusBadge: React.FC<{ value: string; label?: string; className?: 
   label,
   className = "",
 }) => {
+  const { t } = useI18n();
   const style = STATE_STYLES[value] ?? "bg-md-surface-container-highest text-md-on-surface-variant";
+  const key = STATE_LABEL_KEYS[value];
   return (
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium ${style} ${className}`}
     >
       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />
-      {label ?? STATE_LABELS[value] ?? value}
+      {label ?? (key ? t(key) : value)}
     </span>
   );
 };
 
 export const PlatformBadge: React.FC<{ platform: string }> = ({ platform }) => {
+  const { t } = useI18n();
   const map: Record<string, { label: string; cls: string }> = {
     telegram: { label: "Telegram", cls: "bg-md-info-container text-md-on-info-container" },
     qq: { label: "QQ", cls: "bg-md-primary-container text-md-on-primary-container" },
     slack: { label: "Slack", cls: "bg-md-tertiary-container text-md-on-tertiary-container" },
-    console: { label: "控制台", cls: "bg-md-success-container text-md-on-success-container" },
+    console: { label: t("platform.console"), cls: "bg-md-success-container text-md-on-success-container" },
   };
   const item = map[platform] ?? {
     label: platform,

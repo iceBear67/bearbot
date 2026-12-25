@@ -1,5 +1,6 @@
 import React from "react";
 import { Button, Dialog } from "material/react";
+import { useI18n } from "../i18n";
 
 interface ConfirmModalProps {
   open: boolean;
@@ -17,13 +18,14 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   open,
   title,
   description,
-  confirmLabel = "确认",
+  confirmLabel,
   danger = false,
   busy = false,
   children,
   onConfirm,
   onCancel,
 }) => {
+  const { t } = useI18n();
   return (
     <Dialog
       open={open}
@@ -36,7 +38,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       actions={
         <>
           <Button variant="text" disabled={busy} onClick={onCancel}>
-            取消
+            {t("common.cancel")}
           </Button>
           <Button
             variant="filled"
@@ -45,7 +47,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
             className={danger ? "mtrl-danger-button" : undefined}
             onClick={onConfirm}
           >
-            {busy ? "处理中..." : confirmLabel}
+            {busy ? t("common.processing") : (confirmLabel ?? t("common.confirm"))}
           </Button>
         </>
       }

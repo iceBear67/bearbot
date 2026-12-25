@@ -1,3 +1,5 @@
+import { tCurrent } from "../../i18n/translate";
+
 export interface SessionImage {
   data: string;
   mimeType: string;
@@ -421,29 +423,29 @@ export function parseSessionEvents(events: Array<Record<string, unknown>>): Pars
     const resolveContent = (fallback: unknown) => (edit && !edit.omitted && edit.content !== undefined ? edit.content : fallback);
 
     if (edit?.omitted) {
-      items.push({ id: entryId, kind: "internal", entryType: `${type} (已从上下文移除)`, timestamp: ts, preview: JSON.stringify(entry).slice(0, 260) });
+      items.push({ id: entryId, kind: "internal", entryType: tCurrent("parse.session.removed", { type }), timestamp: ts, preview: JSON.stringify(entry).slice(0, 260) });
       continue;
     }
 
     if (type === "session") {
       hasSessionHeader = true;
       const sid = str(entry.id);
-      items.push({ id: `session-${i}`, kind: "divider", dividerKind: "session", timestamp: ts, title: `会话开始${sid ? ` · ${sid}` : ""}`, detail: optStr(entry.cwd) || undefined });
+      items.push({ id: `session-${i}`, kind: "divider", dividerKind: "session", timestamp: ts, title: `${tCurrent("parse.session.start")}${sid ? ` · ${sid}` : ""}`, detail: optStr(entry.cwd) || undefined });
       continue;
     }
     if (type === "model_change") {
       const provider = str(entry.provider);
       const modelId = str(entry.modelId);
-      items.push({ id: entryId, kind: "divider", dividerKind: "model", timestamp: ts, title: `切换模型为 ${provider ? `${provider}/${modelId}` : modelId}` });
+      items.push({ id: entryId, kind: "divider", dividerKind: "model", timestamp: ts, title: tCurrent("parse.modelChange", { model: provider ? `${provider}/${modelId}` : modelId }) });
       continue;
     }
     if (type === "thinking_level_change") {
-      items.push({ id: entryId, kind: "divider", dividerKind: "thinking", timestamp: ts, title: `思考等级调整为 ${str(entry.thinkingLevel) || "off"}` });
+      items.push({ id: entryId, kind: "divider", dividerKind: "thinking", timestamp: ts, title: tCurrent("parse.thinkingLevel", { level: str(entry.thinkingLevel) || "off" }) });
       continue;
     }
     if (type === "session_info") {
       const name = str(entry.name);
-      if (name) items.push({ id: entryId, kind: "divider", dividerKind: "info", timestamp: ts, title: `会话名称：${name}` });
+      if (name) items.push({ id: entryId, kind: "divider", dividerKind: "info", timestamp: ts, title: tCurrent("parse.sessionName", { name }) });
       continue;
     }
     if (type === "compaction" || type === "branch_summary") {

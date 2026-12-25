@@ -30,13 +30,14 @@ import { useAutoFollowScroll } from "../components/session/useAutoFollowScroll";
 import { useJsonlLiveSession } from "../components/session/useJsonlLiveSession";
 import { useNowTick } from "../components/session/useNowTick";
 import { errMsg } from "../hooks/errMsg";
+import { useI18n, type MessageKey } from "../i18n";
 
-const SESSION_MODAL_COPY = {
-  new: { title: "新建主会话", description: "将为 Agent 分配全新的 Session ID 并清空当前上下文。" },
-  abort: { title: "中止当前回合", description: "将向 pi 发送中止请求以停止当前正在执行的回合。" },
-  compact: { title: "压缩当前会话", description: "将压缩历史上下文为摘要以释放上下文窗口。" },
-  restart: { title: "重启 Agent 进程", description: "等待当前回合结束后重启主 Agent 进程。" },
-} as const;
+const SESSION_MODAL_KEYS: Record<"new" | "abort" | "compact" | "restart", { title: MessageKey; description: MessageKey }> = {
+  new: { title: "session.modal.new.title", description: "session.modal.new.desc" },
+  abort: { title: "session.modal.abort.title", description: "session.modal.abort.desc" },
+  compact: { title: "session.modal.compact.title", description: "session.modal.compact.desc" },
+  restart: { title: "session.modal.restart.title", description: "session.modal.restart.desc" },
+};
 
 interface SessionResponse {
   status: AgentStatus;
@@ -52,6 +53,7 @@ const INITIAL_LIMIT = 20;
 const INCREMENTAL_LIMIT = 40;
 
 export const SessionPage: React.FC = () => {
+  const { t, locale } = useI18n();
   const nowMs = useNowTick(500);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [modal, setModal] = useState<null | "new" | "abort" | "compact" | "restart">(null);
@@ -91,7 +93,7 @@ export const SessionPage: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, [previewImage]);
 
-  const parsed = useMemo(() => parseSessionEvents(session.data?.events ?? []), [session.data?.events]);
+  const parsed = useMemo(() => parseSessionEvents(session.data?.events ?? []), [session.data?.events, locale]);
 
   const visibleItems = useMemo(() => {
     if (showInternal) return parsed.items;
@@ -153,19 +155,19 @@ export const SessionPage: React.FC = () => {
         : undefined;
   const activeToolElapsed = live?.activeTool ? Math.max(0, nowMs - live.activeTool.startedAt) : 0;
   const canLoadEarlier = Boolean(session.data?.hasMore);
-  const modelText = live?.provider ? `${live.provider}/${live.modelId}` : live?.modelId || "未选择模型";
+  const modelText = live?.provider ? `${live.provider}/${live.modelId}` : live?.modelId || t("session.noModel");
 
   const liveStatusLine = useMemo(() => {
-    if (!live || live.phase === "idle") return "主会话空闲 · 等待来自 IM 频道或控制台的新消息";
+    if (!live || live.phase === "idle") return t("session.idle");
     if (live.phase === "tool_running") {
       return live.activeTool
-        ? `正在执行工具 ${live.activeTool.toolName} · ${formatMs(activeToolElapsed)}`
-        : "正在执行工具...";
+        ? t("session.runningTool", { name: live.activeTool.toolName, ms: formatMs(activeToolElapsed) })
+        : t("session.runningToolNoName");
     }
-    if (live.phase === "responding") return "正在生成回复...";
-    if (live.phase === "compacting") return "正在压缩会话上下文...";
-    return "正在思考...";
-  }, [live, activeToolElapsed]);
+    if (live.phase === "responding") return t("session.responding");
+    if (live.phase === "compacting") return t("session.compacting");
+    return t("session.thinking");
+  }, [live, activeToolElapsed, t]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-3 overflow-hidden">
@@ -188,10 +190,10 @@ export const SessionPage: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-1">
             <Button variant="tonal" size="xs" icon={iconHtml(PlusCircle, 14)} onClick={() => setModal("new")}>
-              新建
+              {t("session.new")}
             </Button>
             <Button variant="tonal" size="xs" icon={iconHtml(Minimize2, 14)} onClick={() => setModal("compact")}>
-              压缩
+              {t("session.compact")}
             </Button>
             <Button
               variant="tonal"
@@ -200,7 +202,7 @@ export const SessionPage: React.FC = () => {
               className="mtrl-danger-button"
               onClick={() => setModal("restart")}
             >
-              重启
+              {t("session.restart")}
             </Button>
 
             <Button
@@ -209,7 +211,7 @@ export const SessionPage: React.FC = () => {
               icon={iconHtml(Terminal, 14)}
               onClick={() => setDrawerOpen((v) => !v)}
             >
-              <span className="hidden md:inline">事件流</span>
+              <span className="hidden md:inline">{t("session.events")}</span>
               {(live?.events.length ?? 0) > 0 ? ` (${live?.events.length})` : ""}
             </Button>
           </div>
@@ -219,12 +221,12 @@ export const SessionPage: React.FC = () => {
         {(actionMsg || session.error) && (
           <div className="space-y-1.5 px-4 pt-2.5">
             {actionMsg && (
-              <AlertBanner tone="success" className="px-3.5 py-2" dismissLabel="关闭提示" onDismiss={() => setActionMsg(null)}>
+              <AlertBanner tone="success" className="px-3.5 py-2" dismissLabel={t("session.dismissNotice")} onDismiss={() => setActionMsg(null)}>
                 {actionMsg}
               </AlertBanner>
             )}
             {session.error && (
-              <AlertBanner className="px-3.5 py-2" dismissLabel="关闭错误" onDismiss={() => session.setError(null)}>
+              <AlertBanner className="px-3.5 py-2" dismissLabel={t("session.dismissError")} onDismiss={() => session.setError(null)}>
                 {session.error}
               </AlertBanner>
             )}
@@ -247,7 +249,7 @@ export const SessionPage: React.FC = () => {
                       icon={iconHtml(ChevronUp, 15)}
                       onClick={() => void session.loadEarlier()}
                     >
-                      {session.loadingMore ? "加载中..." : "加载更早会话记录"}
+                      {session.loadingMore ? t("common.loading") : t("session.loadEarlier")}
                     </Button>
                   </div>
                 )}
@@ -257,9 +259,9 @@ export const SessionPage: React.FC = () => {
                     <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-3xl bg-md-primary-container text-md-on-primary-container">
                       <Bot className="h-7 w-7" />
                     </div>
-                    <h2 className="text-base font-semibold text-md-on-surface">Pi 主会话尚无对话记录</h2>
+                    <h2 className="text-base font-semibold text-md-on-surface">{t("session.emptyTitle")}</h2>
                     <p className="mt-1.5 max-w-md text-xs leading-relaxed text-md-on-surface-variant">
-                      来自 Telegram、QQ、Slack 或终端控制台的消息进入主会话后，思考过程、工具调用与 Markdown 回复将在此处实时流式呈现。
+                      {t("session.emptyDesc")}
                     </p>
                   </div>
                 ) : (
@@ -295,7 +297,7 @@ export const SessionPage: React.FC = () => {
                     <div className="truncate text-xs font-medium text-md-on-surface">{liveStatusLine}</div>
                     {live?.activeThreadId && (
                       <div className="truncate font-mono text-[11px] text-md-on-surface-variant">
-                        来源讨论串：{live.activeThreadId}
+                        {t("session.sourceThread", { id: live.activeThreadId })}
                       </div>
                     )}
                   </div>
@@ -305,7 +307,7 @@ export const SessionPage: React.FC = () => {
                   {/* Context window meter */}
                   <div
                     className="flex items-center gap-2 rounded-full bg-md-surface-container-low px-2.5 py-1 text-[11px]"
-                    title="上下文窗口占用"
+                    title={t("session.contextWindow")}
                     style={ctxToneStyle}
                   >
                     <div className="w-14 sm:w-16">
@@ -322,8 +324,8 @@ export const SessionPage: React.FC = () => {
                     variant={showInternal ? "tonal" : "standard"}
                     size="xs"
                     icon={iconHtml(showInternal ? Eye : EyeOff, 16)}
-                    ariaLabel={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
-                    title={showInternal ? "隐藏内部与系统明细条目" : "显示内部与系统明细条目"}
+                    ariaLabel={showInternal ? t("session.hideInternal") : t("session.showInternal")}
+                    title={showInternal ? t("session.hideInternal") : t("session.showInternal")}
                     onClick={() => setShowInternal((v) => !v)}
                   />
 
@@ -335,7 +337,7 @@ export const SessionPage: React.FC = () => {
                       className="mtrl-danger-button"
                       onClick={() => setModal("abort")}
                     >
-                      中止回合
+                      {t("session.abort")}
                     </Button>
                   ) : (
                     <Button
@@ -346,7 +348,7 @@ export const SessionPage: React.FC = () => {
                       icon={iconHtml(RefreshCw, 14)}
                       onClick={() => void session.syncIncremental(false, true)}
                     >
-                      刷新
+                      {t("common.refresh")}
                     </Button>
                   )}
                 </div>
@@ -372,15 +374,15 @@ export const SessionPage: React.FC = () => {
               <IconButton
                 variant="filled"
                 icon={iconHtml(X, 20)}
-                ariaLabel="关闭预览"
-                title="关闭预览"
+                ariaLabel={t("session.closePreview")}
+                title={t("session.closePreview")}
                 onClick={() => setPreviewImage(null)}
               />
             </div>
             <div className="relative max-h-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
               <img
                 src={previewSrc}
-                alt="图片预览"
+                alt={t("session.imagePreview")}
                 className="max-h-[85dvh] max-w-full rounded-2xl object-contain shadow-2xl"
               />
             </div>
@@ -391,8 +393,8 @@ export const SessionPage: React.FC = () => {
       {/* Session control confirm modal */}
       <ConfirmModal
         open={modal !== null}
-        title={modal ? SESSION_MODAL_COPY[modal].title : ""}
-        description={modal ? SESSION_MODAL_COPY[modal].description : ""}
+        title={modal ? t(SESSION_MODAL_KEYS[modal].title) : ""}
+        description={modal ? t(SESSION_MODAL_KEYS[modal].description) : ""}
         danger={modal === "abort" || modal === "restart"}
         busy={busy}
         onConfirm={runAction}
@@ -401,7 +403,7 @@ export const SessionPage: React.FC = () => {
         {modal === "compact" && (
           <TextField
             variant="filled"
-            label="压缩附加指令（可选）"
+            label={t("session.compactInstructions")}
             rows={3}
             value={compactInstructions}
             className="w-full"

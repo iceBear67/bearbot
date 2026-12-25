@@ -6,6 +6,7 @@ import {
   GitBranch,
   KeyRound,
   LayoutDashboard,
+  Languages,
   LogOut,
   Menu,
   MessageSquare,
@@ -26,8 +27,10 @@ import {
 } from "material/react";
 import { StatusBadge } from "./Badges";
 import { iconHtml } from "./iconHtml";
+import { LanguageCycleButton } from "./LanguageSelector";
 import { ThemeCycleButton } from "./ThemeSelector";
 import type { WSStatus } from "../api/ws";
+import { LOCALE_LABELS, useI18n, type MessageKey } from "../i18n";
 
 export type PageId =
   | "overview"
@@ -42,21 +45,21 @@ export type PageId =
 
 interface NavItem {
   id: PageId;
-  label: string;
-  shortLabel: string;
+  labelKey: MessageKey;
+  shortLabelKey: MessageKey;
   icon: LucideIcon;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "运行总览", shortLabel: "总览", icon: LayoutDashboard },
-  { id: "threads", label: "讨论串对话", shortLabel: "讨论串", icon: MessageSquare },
-  { id: "session", label: "Pi 主会话", shortLabel: "主会话", icon: Cpu },
-  { id: "subagents", label: "子代理", shortLabel: "子代理", icon: Bot },
-  { id: "workflows", label: "工作流", shortLabel: "工作流", icon: GitBranch },
-  { id: "secrets", label: "凭据库", shortLabel: "凭据库", icon: KeyRound },
-  { id: "logs", label: "日志", shortLabel: "日志", icon: ScrollText },
-  { id: "incidents", label: "故障与恢复", shortLabel: "故障", icon: AlertTriangle },
-  { id: "diagnostics", label: "诊断与快照", shortLabel: "诊断", icon: Wrench },
+  { id: "overview", labelKey: "nav.overview", shortLabelKey: "nav.overviewShort", icon: LayoutDashboard },
+  { id: "threads", labelKey: "nav.threads", shortLabelKey: "nav.threadsShort", icon: MessageSquare },
+  { id: "session", labelKey: "nav.session", shortLabelKey: "nav.sessionShort", icon: Cpu },
+  { id: "subagents", labelKey: "nav.subagents", shortLabelKey: "nav.subagents", icon: Bot },
+  { id: "workflows", labelKey: "nav.workflows", shortLabelKey: "nav.workflows", icon: GitBranch },
+  { id: "secrets", labelKey: "nav.secrets", shortLabelKey: "nav.secrets", icon: KeyRound },
+  { id: "logs", labelKey: "nav.logs", shortLabelKey: "nav.logs", icon: ScrollText },
+  { id: "incidents", labelKey: "nav.incidents", shortLabelKey: "nav.incidentsShort", icon: AlertTriangle },
+  { id: "diagnostics", labelKey: "nav.diagnostics", shortLabelKey: "nav.diagnosticsShort", icon: Wrench },
 ];
 
 const FULL_HEIGHT_PAGES = new Set<PageId>(["threads", "session", "subagents", "workflows", "logs"]);
@@ -65,10 +68,10 @@ export function isPageId(value: string | null | undefined): value is PageId {
   return NAV_ITEMS.some((item) => item.id === value);
 }
 
-const WS_BADGE: Record<WSStatus, { cls: string; label: string; icon: LucideIcon; iconCls?: string }> = {
-  connected: { cls: "bg-md-success-container text-md-on-success-container", label: "实时已连接", icon: Wifi },
-  connecting: { cls: "bg-md-warning-container text-md-on-warning-container", label: "正在连接", icon: Wifi, iconCls: "animate-pulse" },
-  disconnected: { cls: "bg-md-error-container text-md-on-error-container", label: "连接断开", icon: WifiOff },
+const WS_BADGE: Record<WSStatus, { cls: string; key: MessageKey; icon: LucideIcon; iconCls?: string }> = {
+  connected: { cls: "bg-md-success-container text-md-on-success-container", key: "ws.connected", icon: Wifi },
+  connecting: { cls: "bg-md-warning-container text-md-on-warning-container", key: "ws.connecting", icon: Wifi, iconCls: "animate-pulse" },
+  disconnected: { cls: "bg-md-error-container text-md-on-error-container", key: "ws.disconnected", icon: WifiOff },
 };
 
 interface LayoutProps {
@@ -91,11 +94,16 @@ export const Layout: React.FC<LayoutProps> = ({
   children,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const { t, locale, toggleLocale } = useI18n();
 
   const handleNavChange = (value: string | null | undefined) => {
     if (value === "__logout__") {
       setDrawerOpen(false);
       onLogout();
+      return;
+    }
+    if (value === "__lang__") {
+      toggleLocale();
       return;
     }
     if (isPageId(value)) {
@@ -108,6 +116,7 @@ export const Layout: React.FC<LayoutProps> = ({
   const isFullHeightPage = FULL_HEIGHT_PAGES.has(page);
   const wsMeta = WS_BADGE[wsStatus];
   const WsIcon = wsMeta.icon;
+  const wsLabel = t(wsMeta.key);
 
   const statusTrailing = (
     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
@@ -118,12 +127,13 @@ export const Layout: React.FC<LayoutProps> = ({
 
       <div
         className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium ${wsMeta.cls}`}
-        title={wsMeta.label}
+        title={wsLabel}
       >
         <WsIcon className={`h-3.5 w-3.5 shrink-0 ${wsMeta.iconCls ?? ""}`} />
-        <span className="hidden sm:inline">{wsMeta.label}</span>
+        <span className="hidden sm:inline">{wsLabel}</span>
       </div>
 
+      <LanguageCycleButton showLabel={false} />
       <ThemeCycleButton />
     </div>
   );
@@ -143,7 +153,7 @@ export const Layout: React.FC<LayoutProps> = ({
           />
           <div>
             <div className="text-base font-semibold tracking-tight text-md-on-surface">bearbot</div>
-            <div className="text-[11px] text-md-on-surface-variant">运维控制台</div>
+            <div className="text-[11px] text-md-on-surface-variant">{t("layout.subtitle")}</div>
           </div>
         </div>
 
@@ -153,7 +163,7 @@ export const Layout: React.FC<LayoutProps> = ({
             noToggle
             expandedWidth={256}
             value={page}
-            ariaLabel="主导航"
+            ariaLabel={t("layout.mainNav")}
             onChange={(e) => handleNavChange(e.detail.value)}
             style={{ paddingBlock: "8px 12px" } as React.CSSProperties}
           >
@@ -161,7 +171,7 @@ export const Layout: React.FC<LayoutProps> = ({
               <NavigationRailItem
                 key={item.id}
                 value={item.id}
-                label={item.label}
+                label={t(item.labelKey)}
                 icon={iconHtml(item.icon, 20)}
               />
             ))}
@@ -174,9 +184,10 @@ export const Layout: React.FC<LayoutProps> = ({
               className="truncate rounded-2xl bg-md-surface-container-low px-3.5 py-2 text-xs text-md-on-surface-variant"
               title={deviceName}
             >
-              设备：{deviceName}
+              {t("layout.device", { name: deviceName })}
             </div>
           )}
+          <LanguageCycleButton showLabel className="w-full" />
           <Button
             variant="text"
             size="s"
@@ -184,7 +195,7 @@ export const Layout: React.FC<LayoutProps> = ({
             onClick={onLogout}
             className="w-full"
           >
-            退出登录
+            {t("layout.logout")}
           </Button>
         </div>
       </aside>
@@ -198,8 +209,8 @@ export const Layout: React.FC<LayoutProps> = ({
           <IconButton
             variant="standard"
             icon={iconHtml(Menu, 22)}
-            ariaLabel="展开导航抽屉"
-            title="展开导航抽屉"
+            ariaLabel={t("layout.expandDrawer")}
+            title={t("layout.expandDrawer")}
             onClick={() => setDrawerOpen(true)}
           />
         </div>
@@ -208,7 +219,7 @@ export const Layout: React.FC<LayoutProps> = ({
             noToggle
             collapsedWidth={96}
             value={page}
-            ariaLabel="侧边导航栏"
+            ariaLabel={t("layout.sideNav")}
             onChange={(e) => handleNavChange(e.detail.value)}
             style={{ paddingBlock: "4px 8px" } as React.CSSProperties}
           >
@@ -216,19 +227,20 @@ export const Layout: React.FC<LayoutProps> = ({
               <NavigationRailItem
                 key={item.id}
                 value={item.id}
-                label={item.shortLabel}
+                label={t(item.shortLabelKey)}
                 icon={iconHtml(item.icon, 20)}
               />
             ))}
           </NavigationRail>
         </div>
         <div className="flex shrink-0 flex-col items-center gap-1.5 pt-2 pb-2">
+          <LanguageCycleButton showLabel={false} />
           <IconButton
             variant="standard"
             size="s"
             icon={iconHtml(LogOut, 18)}
-            ariaLabel="退出登录"
-            title="退出登录"
+            ariaLabel={t("layout.logout")}
+            title={t("layout.logout")}
             onClick={onLogout}
           />
         </div>
@@ -239,8 +251,8 @@ export const Layout: React.FC<LayoutProps> = ({
         modal
         open={drawerOpen}
         value={page}
-        headline={deviceName ? `bearbot · ${deviceName}` : "bearbot 控制台"}
-        ariaLabel="导航菜单"
+        headline={deviceName ? `bearbot · ${deviceName}` : t("app.title")}
+        ariaLabel={t("layout.drawerMenu")}
         onClose={() => setDrawerOpen(false)}
         onChange={(e) => handleNavChange(e.detail.value)}
       >
@@ -248,12 +260,17 @@ export const Layout: React.FC<LayoutProps> = ({
           <NavigationDrawerItem
             key={item.id}
             value={item.id}
-            label={item.label}
+            label={t(item.labelKey)}
             icon={iconHtml(item.icon, 20)}
           />
         ))}
         <NavigationDrawerItem type="divider" />
-        <NavigationDrawerItem value="__logout__" label="退出登录" icon={iconHtml(LogOut, 20)} />
+        <NavigationDrawerItem
+          value="__lang__"
+          label={`${t("language.label")} · ${LOCALE_LABELS[locale]}`}
+          icon={iconHtml(Languages, 20)}
+        />
+        <NavigationDrawerItem value="__logout__" label={t("layout.logout")} icon={iconHtml(LogOut, 20)} />
       </NavigationDrawer>
 
       {/* Main Content Shell */}
@@ -263,14 +280,14 @@ export const Layout: React.FC<LayoutProps> = ({
           <AppBar
             type="small"
             noScroll
-            headline={currentNav?.label ?? "bearbot"}
-            ariaLabel="顶部应用栏"
+            headline={currentNav ? t(currentNav.labelKey) : "bearbot"}
+            ariaLabel={t("layout.appBar")}
             leading={
               <span className="md:hidden">
                 <IconButton
                   variant="standard"
                   icon={iconHtml(Menu, 22)}
-                  ariaLabel="打开导航菜单"
+                  ariaLabel={t("layout.openMenu")}
                   onClick={() => setDrawerOpen(true)}
                 />
               </span>

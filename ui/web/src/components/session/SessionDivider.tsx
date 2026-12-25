@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, GitBranch, Layers, Terminal } from "lucide-react";
 import { Divider } from "material/react";
-import { formatNumber, formatTime } from "../../api/client";
+import { formatNumber, formatShortTime, formatTime } from "../../api/client";
 import { ImageThumbnailList } from "../ImageThumbnailList";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ChatItem, SessionImage } from "./parseSession";
+import { useI18n } from "../../i18n";
 
 type DividerItem = Extract<ChatItem, { kind: "divider" }>;
 type SummaryItem = Extract<ChatItem, { kind: "summary" }>;
@@ -18,7 +19,7 @@ export const SessionDividerView: React.FC<{ item: DividerItem }> = ({ item }) =>
     <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full bg-md-surface-container px-3 py-0.5 font-mono">
       <span>{item.title}</span>
       {item.detail && <span className="opacity-75">({item.detail})</span>}
-      {item.timestamp !== undefined && <span className="opacity-70">· {formatTime(item.timestamp).slice(5, 16)}</span>}
+      {item.timestamp !== undefined && <span className="opacity-70">· {formatShortTime(item.timestamp)}</span>}
     </div>
     <Divider className="flex-1" />
   </div>
@@ -26,6 +27,7 @@ export const SessionDividerView: React.FC<{ item: DividerItem }> = ({ item }) =>
 
 export const SummaryCardView: React.FC<{ item: SummaryItem }> = ({ item }) => {
   const [open, setOpen] = useState(false);
+  const { t } = useI18n();
   const isCompaction = item.summaryKind === "compaction";
   return (
     <div className="my-3 overflow-hidden rounded-2xl bg-md-tertiary-container/55">
@@ -37,8 +39,8 @@ export const SummaryCardView: React.FC<{ item: SummaryItem }> = ({ item }) => {
         <span className="flex items-center gap-1.5">
           {isCompaction ? <Layers className="h-3.5 w-3.5 shrink-0" /> : <GitBranch className="h-3.5 w-3.5 shrink-0" />}
           <span>
-            {isCompaction ? "已压缩历史上下文" : "分支摘要"}
-            {item.tokensBefore !== undefined ? `（压缩前约 ${formatNumber(item.tokensBefore)} tokens）` : ""}
+            {isCompaction ? t("summary.compaction") : t("summary.branch")}
+            {item.tokensBefore !== undefined ? t("summary.tokensBefore", { tokens: formatNumber(item.tokensBefore) }) : ""}
           </span>
         </span>
         <span className="flex items-center gap-2">
@@ -48,14 +50,16 @@ export const SummaryCardView: React.FC<{ item: SummaryItem }> = ({ item }) => {
       </button>
       {open && (
         <div className="bg-md-surface-container-lowest/85 px-4 py-3 dark:bg-md-surface-container-low">
-          <MarkdownContent text={item.summary || "（无摘要内容）"} className="text-xs leading-6" />
+          <MarkdownContent text={item.summary || t("summary.empty")} className="text-xs leading-6" />
         </div>
       )}
     </div>
   );
 };
 
-export const BashCardView: React.FC<{ item: BashItem }> = ({ item }) => (
+export const BashCardView: React.FC<{ item: BashItem }> = ({ item }) => {
+  const { t } = useI18n();
+  return (
   <div className="my-2 overflow-hidden rounded-2xl bg-md-terminal-bg text-md-terminal-fg">
     <div className="flex items-center justify-between bg-md-terminal-header px-3.5 py-1.5 font-mono text-[11px] text-md-terminal-fg/80">
       <span className="flex items-center gap-1.5 truncate">
@@ -63,8 +67,8 @@ export const BashCardView: React.FC<{ item: BashItem }> = ({ item }) => (
         <span className="truncate">$ {item.command}</span>
       </span>
       <span className="shrink-0 opacity-75">
-        {item.cancelled ? "已取消" : item.exitCode !== undefined ? `exit ${item.exitCode}` : ""}
-        {item.excludeFromContext ? " · 未入上下文" : ""}
+        {item.cancelled ? t("bash.cancelled") : item.exitCode !== undefined ? `exit ${item.exitCode}` : ""}
+        {item.excludeFromContext ? t("bash.excluded") : ""}
       </span>
     </div>
     {item.output && (
@@ -73,33 +77,37 @@ export const BashCardView: React.FC<{ item: BashItem }> = ({ item }) => (
       </pre>
     )}
     {item.truncated && (
-      <div className="bg-md-terminal-header/70 px-3.5 py-1 text-[11px] text-[#ffb951]">输出已截断</div>
+      <div className="bg-md-terminal-header/70 px-3.5 py-1 text-[11px] text-[#ffb951]">{t("bash.truncated")}</div>
     )}
   </div>
-);
+  );
+};
 
 export const CustomMessageCard: React.FC<{ item: CustomItem; onPreviewImage?: (img: SessionImage) => void }> = ({
   item,
   onPreviewImage,
-}) => (
+}) => {
+  const { t } = useI18n();
+  return (
   <div className="my-2 rounded-2xl bg-md-surface-container px-3.5 py-2.5 text-xs">
     <div className="mb-1 flex items-center justify-between text-[11px] text-md-on-surface-variant">
       <span className="font-mono font-semibold text-md-on-surface">
-        扩展消息 · {item.customType}
-        {!item.display ? "（隐藏）" : ""}
+        {t("custom.message", { type: item.customType })}
+        {!item.display ? t("custom.hidden") : ""}
       </span>
       {item.timestamp !== undefined && <span className="font-mono">{formatTime(item.timestamp)}</span>}
     </div>
     {item.text && <div className="whitespace-pre-wrap break-words text-md-on-surface-variant">{item.text}</div>}
     <ImageThumbnailList
       images={item.images}
-      altPrefix="扩展图片"
+      altPrefix={t("custom.imageAlt")}
       btnClassName="overflow-hidden rounded-xl"
       imgClassName="max-h-36 max-w-xs object-contain"
       onPreview={onPreviewImage}
     />
   </div>
-);
+  );
+};
 
 export const InternalEntryCard: React.FC<{ item: InternalItem }> = ({ item }) => (
   <div className="my-1 rounded-xl bg-md-surface-container-low px-3 py-2 font-mono text-[11px] text-md-on-surface-variant">
