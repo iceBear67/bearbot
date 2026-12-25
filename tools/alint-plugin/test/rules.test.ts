@@ -38,7 +38,7 @@ function makeFixtureRepo(): string {
       `import { bearbotStaticPlugin } from ${JSON.stringify(PLUGIN_ENTRY)};`,
       `export default defineConfig([`,
       `  { plugins: { languages: languagesPlugin, "bearbot-static": bearbotStaticPlugin } },`,
-      `  { rules: { "bearbot-static/no-test-only-ts-exports": "error", "bearbot-static/daemon-env-parity": "error" } },`,
+      `  { rules: { "bearbot-static/no-test-only-ts-exports": "error", "bearbot-static/daemon-env-parity": "error", "bearbot-static/valid-docker-metadata-tags": "error" } },`,
       `  { files: ["**/*_test.go", "**/*.test.ts", "**/*.test.tsx"], rules: { "bearbot-static/no-forbidden-test-patterns": "error" } },`,
       `]);`,
     ].join("\n"),
@@ -240,5 +240,48 @@ describe("bearbot-static alint rules", () => {
     expect(res.code).toBe(1);
     const parsed = JSON.parse(res.stdout) as { diagnostics: Array<{ message: string }> };
     expect(parsed.diagnostics.some((d) => d.message.includes("[gateway.env]"))).toBe(true);
+  }, 30_000);
+
+  test("rejects broken docker/metadata-action tag patterns while allowing valid regexes without commas", async () => {
+    const dir = makeFixtureRepo();
+    mkdirSync(join(dir, ".github/workflows"), { recursive: true });
+
+    writeFileSync(
+      join(dir, ".github/workflows/ci.yml"),
+      [
+        `name: ci`,
+        `jobs:`,
+        `  docker:`,
+        `    uses: docker/github-builder/.github/workflows/build.yml@v1`,
+        `    with:`,
+        `      meta-tags: |`,
+        `        type=semver,pattern={{version}}`,
+        `        type=match,"pattern=/^v(?:0|[1-9][0-9]{0,14})()$/",group=1,prefix=latest`,
+        `        type=match,pattern=/^v(?:0|[1-9][0-9]{0,14})()$/,group=1,prefix=broken`,
+        `        type=match,pattern=/^v(?![0-9]{16})(?:0|[1-9][0-9]*)()$/,group=2,prefix=bad-group`,
+        `        type=match,pattern=/^v(?![0-9]{16})(?:0|[1-9][0-9]*)()$/,group=1,prefix=latest`,
+        `  direct:`,
+        `    runs-on: ubuntu-latest`,
+        `    steps:`,
+        `      - uses: docker/metadata-action@v5`,
+        `        with:`,
+        `          tags: |`,
+        `            type=raw,value=edge,enable=\${{ github.ref == 'refs/heads/main' }}`,
+        `            type=match,pattern=/^v([0-9]+$/,group=1`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = await runAlint(dir, ["--format", "json", "--rule", "bearbot-static/valid-docker-metadata-tags", "."]);
+    expect(res.code).toBe(1);
+    const parsed = JSON.parse(res.stdout) as { diagnostics: Array<{ message: string; loc?: { start?: { line?: number } } }> };
+    const byLine = new Map(parsed.diagnostics.map((d) => [d.loc?.start?.line, d.message]));
+    expect(byLine.get(8)).toContain("剥离 CSV 引号");
+    expect(byLine.get(9)).toContain("正则表达式无效");
+    expect(byLine.get(10)).toContain("group=2");
+    expect(byLine.get(19)).toContain("正则表达式无效");
+    expect(byLine.has(7)).toBe(false);
+    expect(byLine.has(11)).toBe(false);
+    expect(byLine.has(18)).toBe(false);
   }, 30_000);
 });

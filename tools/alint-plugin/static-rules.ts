@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { defineRule, type RuleContext } from "@alint-js/plugin";
 import { parseSync } from "oxc-parser";
+import { isMap, isScalar, isSeq, LineCounter, parseDocument, type Node } from "yaml";
 import { isTestFilePath } from "./test-paths.ts";
 
 interface ForbiddenPattern {
@@ -481,6 +482,285 @@ export const daemonEnvParityRule = defineRule({
           loc: { start: { line: diff.line, column: 0 } },
           message: diff.message,
         });
+      }
+    },
+  }),
+});
+
+const DOCKER_META_TAG_TYPES = new Set([
+  "schedule",
+  "semver",
+  "pep440",
+  "match",
+  "edge",
+  "ref",
+  "raw",
+  "sha",
+]);
+
+const DOCKER_META_REF_EVENTS = new Set(["branch", "tag", "pr"]);
+const DOCKER_META_SHA_FORMATS = new Set(["short", "long"]);
+
+interface CsvField {
+  readonly value: string;
+  readonly quoted: boolean;
+}
+
+function parseCsvLine(line: string, relaxQuotes: boolean): { fields?: CsvField[]; error?: string } {
+  const fields: CsvField[] = [];
+  let i = 0;
+
+  while (i <= line.length) {
+    if (i === line.length) {
+      if (fields.length > 0 && line.endsWith(",")) {
+        fields.push({ value: "", quoted: false });
+      }
+      break;
+    }
+
+    if (line[i] === '"') {
+      i += 1;
+      let value = "";
+      let closed = false;
+      while (i < line.length) {
+        if (line[i] === '"') {
+          if (line[i + 1] === '"') {
+            value += '"';
+            i += 2;
+          } else {
+            closed = true;
+            i += 1;
+            break;
+          }
+        } else {
+          value += line[i]!;
+          i += 1;
+        }
+      }
+      if (!closed) {
+        if (!relaxQuotes) return { error: "CSV 引号未闭合" };
+      } else if (i < line.length && line[i] !== ",") {
+        if (!relaxQuotes) return { error: "CSV 闭合引号后存在非法字符" };
+        while (i < line.length && line[i] !== ",") {
+          value += line[i]!;
+          i += 1;
+        }
+      }
+      fields.push({ value, quoted: true });
+      if (i < line.length && line[i] === ",") {
+        i += 1;
+      } else {
+        break;
+      }
+    } else {
+      let value = "";
+      while (i < line.length && line[i] !== ",") {
+        if (line[i] === '"' && !relaxQuotes) {
+          return { error: "未加引号的 CSV 字段中出现双引号" };
+        }
+        value += line[i]!;
+        i += 1;
+      }
+      fields.push({ value, quoted: false });
+      if (i < line.length && line[i] === ",") {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  return { fields };
+}
+
+function validateDockerMetadataTagLine(line: string): string[] {
+  const pass1 = parseCsvLine(line, true);
+  if (!pass1.fields) return [pass1.error ?? "无法按 CSV 解析标签行"];
+
+  for (const field of pass1.fields) {
+    if (field.quoted && field.value.includes(",")) {
+      return [
+        "docker/metadata-action 会先由 actions-toolkit 剥离 CSV 引号并以逗号拼接，再二次按 CSV 拆分，带逗号的引号字段会被截断（请改写模式避免逗号）",
+      ];
+    }
+  }
+
+  const rejoined = pass1.fields.map((f) => f.value).join(",");
+  const pass2 = parseCsvLine(rejoined, false);
+  if (!pass2.fields) {
+    return [`docker/metadata-action 二次 CSV 解析失败: ${pass2.error}`];
+  }
+
+  let type: string | undefined;
+  const attrs: Record<string, string> = {};
+  for (const field of pass2.fields) {
+    const parts = field.value.split(/(?<=^[^=]+?)=/).map((item) => item.trim());
+    if (parts.length === 1) {
+      attrs.value = parts[0]!;
+    } else {
+      const key = parts[0]!.toLowerCase();
+      const value = parts[1]!;
+      if (key === "type") {
+        if (!DOCKER_META_TAG_TYPES.has(value)) {
+          return [`docker/metadata-action 不支持标签类型: ${value}`];
+        }
+        type = value;
+      } else {
+        attrs[key] = value;
+      }
+    }
+  }
+
+  const resolvedType = type ?? "raw";
+  const errors: string[] = [];
+
+  if (resolvedType === "semver" || resolvedType === "pep440") {
+    if (!Object.prototype.hasOwnProperty.call(attrs, "pattern")) {
+      errors.push(`type=${resolvedType} 缺少 pattern 属性`);
+    }
+  } else if (resolvedType === "ref") {
+    const event = attrs.event;
+    if (!event) {
+      errors.push("type=ref 缺少 event 属性");
+    } else if (!event.includes("${{") && !DOCKER_META_REF_EVENTS.has(event)) {
+      errors.push(`type=ref 的 event 属性无效: ${event}`);
+    }
+  } else if (resolvedType === "raw") {
+    if (!Object.prototype.hasOwnProperty.call(attrs, "value")) {
+      errors.push("type=raw 缺少 value 属性");
+    }
+  } else if (resolvedType === "sha") {
+    const format = attrs.format;
+    if (format && !format.includes("${{") && !DOCKER_META_SHA_FORMATS.has(format)) {
+      errors.push(`type=sha 的 format 属性无效: ${format}`);
+    }
+  } else if (resolvedType === "match") {
+    const pattern = attrs.pattern;
+    if (!pattern) {
+      errors.push("type=match 缺少 pattern 属性");
+      return errors;
+    }
+
+    const groupRaw = attrs.group ?? "0";
+    let groupNum: number | null = null;
+    if (!groupRaw.includes("${{")) {
+      if (!/^\d+$/.test(groupRaw)) {
+        errors.push(`type=match 的 group 属性必须为非负整数: ${groupRaw}`);
+      } else {
+        groupNum = Number(groupRaw);
+      }
+    }
+
+    if (!pattern.includes("${{")) {
+      const regexMatch = pattern.match(/^\/(.+)\/(.*)$/);
+      const source = regexMatch ? regexMatch[1]! : pattern;
+      const flags = regexMatch ? regexMatch[2]! : "";
+      try {
+        new RegExp(source, flags);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`type=match 的正则表达式无效（若模式中含逗号会先被 CSV 拆分）: ${msg}`);
+        return errors;
+      }
+      if (groupNum !== null) {
+        const captureCount = (new RegExp(`(?:${source})|`, flags).exec("")?.length ?? 1) - 1;
+        if (groupNum > captureCount) {
+          errors.push(`type=match 指定了 group=${groupNum}，但正则仅有 ${captureCount} 个捕获组`);
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
+function extractDockerMetadataTagNodes(workflowText: string): Array<{ line: number; value: string; rawSlice: string }> {
+  const lineCounter = new LineCounter();
+  const doc = parseDocument(workflowText, { lineCounter });
+  const results: Array<{ line: number; value: string; rawSlice: string }> = [];
+
+  const collectFromWith = (withNode: Node | null | undefined, key: string) => {
+    if (!isMap(withNode)) return;
+    const node = withNode.get(key, true);
+    if (!isScalar(node) || typeof node.value !== "string" || !node.range) return;
+    const startLine = lineCounter.linePos(node.range[0]).line;
+    results.push({
+      line: startLine,
+      value: node.value,
+      rawSlice: workflowText.slice(node.range[0], node.range[1]),
+    });
+  };
+
+  if (!isMap(doc.contents)) return results;
+  const jobsNode = doc.contents.get("jobs", true);
+  if (!isMap(jobsNode)) return results;
+
+  for (const jobPair of jobsNode.items) {
+    const job = jobPair.value;
+    if (!isMap(job)) continue;
+    const jobUses = job.get("uses");
+    if (typeof jobUses === "string" && /^docker\/github-builder\//.test(jobUses)) {
+      collectFromWith(job.get("with", true) as Node | undefined, "meta-tags");
+    }
+    const steps = job.get("steps", true);
+    if (!isSeq(steps)) continue;
+    for (const step of steps.items) {
+      if (!isMap(step)) continue;
+      const stepUses = step.get("uses");
+      if (typeof stepUses === "string" && /^docker\/metadata-action@/.test(stepUses)) {
+        collectFromWith(step.get("with", true) as Node | undefined, "tags");
+      }
+    }
+  }
+
+  return results;
+}
+
+function locateTagEntryLines(block: { line: number; value: string; rawSlice: string }): Array<{ line: number; text: string }> {
+  const entries: Array<{ line: number; text: string }> = [];
+  const rawLines = block.rawSlice.split(/\r?\n/);
+  const isBlockScalar = /^[|>][+-]?\d*(?:\s+#.*)?$/.test(rawLines[0]?.trim() ?? "");
+
+  if (isBlockScalar) {
+    for (let i = 1; i < rawLines.length; i += 1) {
+      const trimmed = rawLines[i]!.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      entries.push({ line: block.line + i, text: trimmed });
+    }
+    return entries;
+  }
+
+  for (const raw of block.value.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    entries.push({ line: block.line, text: trimmed });
+  }
+  return entries;
+}
+
+export const validDockerMetadataTagsRule = defineRule({
+  cache: false,
+  create: (ctx) => ({
+    onTargetProject(target) {
+      const workflowsDir = join(target.root, ".github/workflows");
+      if (!existsSync(workflowsDir)) return;
+      const files = readdirSync(workflowsDir)
+        .filter((name) => /\.ya?ml$/.test(name))
+        .sort();
+      for (const name of files) {
+        const filePath = join(workflowsDir, name);
+        const text = readFileSync(filePath, "utf8");
+        for (const block of extractDockerMetadataTagNodes(text)) {
+          for (const entry of locateTagEntryLines(block)) {
+            for (const message of validateDockerMetadataTagLine(entry.text)) {
+              ctx.report({
+                filePath,
+                loc: { start: { line: entry.line, column: 0 } },
+                message,
+              });
+            }
+          }
+        }
       }
     },
   }),

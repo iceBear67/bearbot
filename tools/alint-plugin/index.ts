@@ -12,6 +12,7 @@ import {
   daemonEnvParityRule,
   noForbiddenTestPatternsRule,
   noTestOnlyTsExportsRule,
+  validDockerMetadataTagsRule,
 } from "./static-rules.ts";
 
 export const bearbotStaticPlugin = definePlugin({
@@ -19,6 +20,7 @@ export const bearbotStaticPlugin = definePlugin({
     "daemon-env-parity": daemonEnvParityRule,
     "no-forbidden-test-patterns": noForbiddenTestPatternsRule,
     "no-test-only-ts-exports": noTestOnlyTsExportsRule,
+    "valid-docker-metadata-tags": validDockerMetadataTagsRule,
   },
 });
 

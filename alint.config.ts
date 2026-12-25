@@ -139,6 +139,7 @@ export default defineConfig([
     rules: {
       "bearbot-static/no-test-only-ts-exports": "error",
       "bearbot-static/daemon-env-parity": "error",
+      "bearbot-static/valid-docker-metadata-tags": "error",
       "bearbot/cross-component-contract-sync": "warn",
     },
   },

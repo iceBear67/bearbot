@@ -224,12 +224,14 @@ jobs:
         latest=false
       # GitHub expressions have no regex match function; use metadata-action's
       # regex support with an empty capture group and prefix to emit fixed tags.
-      # Pattern fields with commas are CSV-quoted for metadata-action's parser.
+      # Avoid commas and CSV quotes in patterns: actions-toolkit's getInputList
+      # strips CSV quotes and rejoins with commas before metadata-action parses
+      # each tag line as CSV a second time.
       meta-tags: |
         type=semver,pattern={{version}}
         type=semver,pattern={{major}}.{{minor}}
-        type=match,"pattern=/^v(?:0|[1-9][0-9]{0,14})\.(?:0|[1-9][0-9]{0,14})\.(?:0|[1-9][0-9]{0,14})()$/",group=1,prefix=latest
-        type=match,"pattern=/^v(?:0|[1-9][0-9]{0,14})\.(?:0|[1-9][0-9]{0,14})\.(?:0|[1-9][0-9]{0,14})-(?:[nN][iI][gG][hH][tT][lL][yY])(\.(?:0|[1-9][0-9]{0,14}))?()$/",group=2,prefix=latest-nightly
+        type=match,pattern=/^v(?![0-9]{16})(?:0|[1-9][0-9]*)\.(?![0-9]{16})(?:0|[1-9][0-9]*)\.(?![0-9]{16})(?:0|[1-9][0-9]*)()$/,group=1,prefix=latest
+        type=match,pattern=/^v(?![0-9]{16})(?:0|[1-9][0-9]*)\.(?![0-9]{16})(?:0|[1-9][0-9]*)\.(?![0-9]{16})(?:0|[1-9][0-9]*)-(?:[nN][iI][gG][hH][tT][lL][yY])(?:\.(?![0-9]{16})(?:0|[1-9][0-9]*))?()$/,group=1,prefix=latest-nightly
       set-meta-labels: true
     secrets:
       registry-auths: |
