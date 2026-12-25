@@ -28,6 +28,7 @@ import {
   type AskReplyInput,
   type AskRequestInput,
   type SandboxAskResult,
+  type WorkflowPendingAsk,
 } from "./ask.ts";
 import {
   formatCustomMethodLabel,
@@ -65,8 +66,6 @@ import {
   type PhaseSubagentRef,
   type WorkflowAbortInfo,
   type WorkflowAskRecord,
-  type WorkflowAskSentCard,
-  type WorkflowPendingAsk,
   type WorkflowRecord,
   type WorkflowRole,
   type WorkflowStatus,
@@ -153,16 +152,6 @@ export interface WorkflowAskCreatedInfo {
   origin: string;
   role: WorkflowRole;
   pending: WorkflowPendingAsk;
-  wakeSupervisor: boolean;
-}
-
-export interface WorkflowAskSettledInfo {
-  workflowId: string;
-  name: string;
-  origin: string;
-  role: WorkflowRole;
-  pending: WorkflowPendingAsk;
-  record: WorkflowAskRecord;
 }
 
 export interface WorkflowCompletion {
@@ -170,7 +159,7 @@ export interface WorkflowCompletion {
   name: string;
   origin: string;
   role: WorkflowRole;
-  status: Exclude<WorkflowStatus, "running" | "waiting">;
+  status: Exclude<WorkflowStatus, "running">;
   phases: PhaseRecord[];
   subagentCount: number;
   turns: number;
@@ -202,13 +191,10 @@ export interface WorkflowRunInit {
   onComplete?: ((completion: WorkflowCompletion) => void) | null;
   onSettled?: ((workflowId: string) => void) | null;
   onAskCreated?: ((info: WorkflowAskCreatedInfo) => void) | null;
-  onAskSettled?: ((info: WorkflowAskSettledInfo) => void) | null;
   timeoutMs: number;
   maxSubagents: number;
   maxConcurrency: number;
   resumeRecord?: WorkflowRecord;
-  /** 进程重启后因收到答复或默认超时自动继续等待中的工作流：不递增 resumeCount 且沿用剩余总超时。 */
-  resumeFromWaiting?: boolean;
   fromPhase?: string;
   customMethods?: readonly WorkflowCustomMethodEntry[];
   sandboxOptions?: {
@@ -222,7 +208,6 @@ interface ActiveAskState {
   pending: WorkflowPendingAsk;
   timer: NodeJS.Timeout | null;
   reply: (input: AskReplyInput) => { record: WorkflowAskRecord; pending: WorkflowPendingAsk };
-  abortForShutdown: () => void;
 }
 
 export class WorkflowRun {
@@ -236,7 +221,6 @@ export class WorkflowRun {
   private readonly onComplete: ((completion: WorkflowCompletion) => void) | null;
   private readonly onSettled: ((workflowId: string) => void) | null;
   private readonly onAskCreated: ((info: WorkflowAskCreatedInfo) => void) | null;
-  private readonly onAskSettled: ((info: WorkflowAskSettledInfo) => void) | null;
   private readonly customMethods: readonly WorkflowCustomMethodEntry[];
   private readonly sandboxOptions: WorkflowRunInit["sandboxOptions"];
   private readonly abortController = new AbortController();
@@ -245,10 +229,6 @@ export class WorkflowRun {
   private readonly phaseOccurrence = new Map<string, number>();
   private readonly allowedArtifacts = new Set<string>();
   private readonly memory: WorkflowMemoryManager;
-  private readonly resolvedAskByKey = new Map<string, WorkflowAskRecord>();
-  private readonly askCounterByScope = new Map<string, number>();
-  private readonly usedAskKeys = new Set<string>();
-  private readonly resumeFromWaiting: boolean;
   private activePhase: PhaseRecord | null = null;
   private activePhaseSignal: AbortSignal | null = null;
   private activeAsk: ActiveAskState | null = null;
@@ -256,7 +236,6 @@ export class WorkflowRun {
   private stopReason: string | null = null;
   private abortInfo: WorkflowAbortInfo | null = null;
   private timeoutTimer: NodeJS.Timeout | null = null;
-  private preservingWaitingOnShutdown = false;
   private completed = false;
   private disposed = false;
   private finalCompletion: WorkflowCompletion | null = null;
@@ -273,10 +252,8 @@ export class WorkflowRun {
     this.onComplete = init.onComplete ?? null;
     this.onSettled = init.onSettled ?? null;
     this.onAskCreated = init.onAskCreated ?? null;
-    this.onAskSettled = init.onAskSettled ?? null;
     this.customMethods = init.customMethods ? init.customMethods.slice() : [];
     this.sandboxOptions = init.sandboxOptions;
-    this.resumeFromWaiting = init.resumeFromWaiting === true;
     this.concurrencyLimiter = new ConcurrencyLimiter(init.maxConcurrency);
 
     this.record = {
@@ -294,16 +271,14 @@ export class WorkflowRun {
       timeoutMs: init.timeoutMs,
       maxSubagents: init.maxSubagents,
       maxConcurrency: init.maxConcurrency,
-      resumeCount: init.resumeRecord
-        ? (this.resumeFromWaiting ? init.resumeRecord.resumeCount : init.resumeRecord.resumeCount + 1)
-        : 0,
+      resumeCount: init.resumeRecord ? init.resumeRecord.resumeCount + 1 : 0,
       subagentCount: 0,
       turns: 0,
       toolCalls: 0,
       totalTokens: 0,
       phases: [],
       logs: init.resumeRecord ? init.resumeRecord.logs.slice(-MAX_STORED_LOGS).map((e) => ({ ...e })) : [],
-      asks: [],
+      asks: init.resumeRecord?.asks ? init.resumeRecord.asks.slice(-MAX_ASK_HISTORY).map((a) => ({ ...a, options: a.options.map((o) => ({ ...o })) })) : [],
       artifactPath: workflowArtifactRelativePath(workflowId),
     };
 
@@ -314,19 +289,10 @@ export class WorkflowRun {
     if (init.resumeRecord) {
       let cut = false;
       const fromPhase = init.fromPhase?.trim();
-      const droppedPhaseKeys = new Set<string>();
       for (const prev of init.resumeRecord.phases) {
         for (const sa of prev.subagents) if (sa.artifactPath) this.allowedArtifacts.add(sa.artifactPath);
         if (fromPhase && (prev.key === fromPhase || prev.name === fromPhase)) cut = true;
         if (!cut) this.checkpointByKey.set(prev.key, prev);
-        else droppedPhaseKeys.add(prev.key);
-      }
-      for (const prevAsk of init.resumeRecord.asks ?? []) {
-        if (fromPhase && prevAsk.phaseKey && droppedPhaseKeys.has(prevAsk.phaseKey)) continue;
-        this.record.asks!.push({ ...prevAsk });
-        if (prevAsk.status === "answered" || prevAsk.status === "timed_out") {
-          this.resolvedAskByKey.set(prevAsk.askKey, { ...prevAsk });
-        }
       }
     }
   }
@@ -346,12 +312,9 @@ export class WorkflowRun {
       ...(rec.resumeCount > 0 ? { resumeCount: rec.resumeCount } : {}),
     }));
 
-    const effectiveTimeoutMs = this.resumeFromWaiting
-      ? Math.max(1000, rec.startedAt + rec.timeoutMs - Date.now())
-      : rec.timeoutMs;
     this.timeoutTimer = setTimeout(() => {
       this.requestStop("timed_out", `工作流超过 ${formatTimeout(rec.timeoutMs)}（${rec.timeoutMs}ms）未完成`);
-    }, effectiveTimeoutMs);
+    }, rec.timeoutMs);
     this.timeoutTimer.unref?.();
 
     const toMemoryBindings = (store: WorkflowMemoryStore): MemoryStoreHostBindings => ({
@@ -388,7 +351,7 @@ export class WorkflowRun {
       log: (level, message, data) => this.appendLog(level, message, data, this.activePhase?.name),
     };
 
-    const terminalStatusOf = (kind: "timed_out" | "cancelled" | "aborted"): Exclude<WorkflowStatus, "running" | "waiting"> =>
+    const terminalStatusOf = (kind: "timed_out" | "cancelled" | "aborted"): Exclude<WorkflowStatus, "running"> =>
       kind === "aborted" ? "failed" : kind;
 
     this.donePromise = executeWorkflowScript({
@@ -400,7 +363,6 @@ export class WorkflowRun {
       sliceTimeoutMs: this.sandboxOptions?.sliceTimeoutMs ?? DEFAULT_SLICE_TIMEOUT_MS,
     }).then(
       (rawResult) => {
-        if (this.preservingWaitingOnShutdown) return this.buildShutdownPlaceholderCompletion();
         if (this.stopKind !== null) {
           return this.finish(terminalStatusOf(this.stopKind), {
             error: this.stopReason ?? "工作流已中止",
@@ -415,8 +377,7 @@ export class WorkflowRun {
         }
       },
       (error: unknown) => {
-        if (this.preservingWaitingOnShutdown) return this.buildShutdownPlaceholderCompletion();
-        const finalStatus: Exclude<WorkflowStatus, "running" | "waiting"> =
+        const finalStatus: Exclude<WorkflowStatus, "running"> =
           this.stopKind !== null ? terminalStatusOf(this.stopKind) : "failed";
         const message = this.stopKind !== null ? (this.stopReason ?? errorMessage(error)) : errorMessage(error);
         return this.finish(finalStatus, { error: message, notify: !this.disposed && this.stopKind !== "cancelled" });
@@ -429,12 +390,18 @@ export class WorkflowRun {
     this.requestStop("cancelled", reason);
   }
 
+  role(): WorkflowRole {
+    return this.record.role ?? "member";
+  }
+
   isWaiting(): boolean {
     return this.activeAsk !== null && !this.completed;
   }
 
   pendingAsk(): WorkflowPendingAsk | null {
-    return this.activeAsk ? { ...this.activeAsk.pending } : null;
+    return this.activeAsk
+      ? { ...this.activeAsk.pending, options: this.activeAsk.pending.options.map((o) => ({ ...o })) }
+      : null;
   }
 
   replyAsk(input: AskReplyInput): { record: WorkflowAskRecord; pending: WorkflowPendingAsk } {
@@ -444,47 +411,12 @@ export class WorkflowRun {
     return this.activeAsk.reply(input);
   }
 
-  attachSentCards(askId: string, cards: WorkflowAskSentCard[]): void {
-    if (cards.length === 0 || !this.activeAsk || this.activeAsk.pending.askId !== askId) return;
-    const existing = this.activeAsk.pending.sentCards ?? [];
-    this.activeAsk.pending.sentCards = [...existing, ...cards];
-    if (this.record.pendingAsk && this.record.pendingAsk.askId === askId) {
-      this.record.pendingAsk = { ...this.activeAsk.pending, sentCards: [...this.activeAsk.pending.sentCards] };
-    }
-    this.persist();
-  }
-
   shutdown(): void {
     this.disposed = true;
     this.clearTimer();
     if (this.completed) return;
-    if (this.activeAsk !== null) {
-      this.preservingWaitingOnShutdown = true;
-      const now = Date.now();
-      this.scope.stopAll("工作流在等待主管答复期间随会话关闭，保留等待状态并暂停关联子代理");
-      for (const phase of this.record.phases) {
-        if (phase.status === "running") {
-          for (const sa of phase.subagents) {
-            if (sa.status === "running") {
-              sa.status = "stopped";
-              sa.endedAt = now;
-              sa.resumable = true;
-            }
-          }
-        }
-      }
-      this.record.status = "waiting";
-      this.record.pendingAsk = { ...this.activeAsk.pending };
-      this.persist();
-      this.activeAsk.abortForShutdown();
-      if (!this.abortController.signal.aborted) {
-        this.abortController.abort(new Error("会话关闭，保留工作流等待状态"));
-      }
-      this.onSettled?.(this.workflowId);
-      return;
-    }
     this.requestStop("cancelled", "工作流随会话关闭而中止");
-    const status: Exclude<WorkflowStatus, "running" | "waiting"> = this.stopKind === "timed_out" ? "timed_out" : "cancelled";
+    const status: Exclude<WorkflowStatus, "running"> = this.stopKind === "timed_out" ? "timed_out" : "cancelled";
     this.finish(status, { error: this.stopReason ?? "工作流随会话关闭而中止", notify: false });
   }
 
@@ -500,26 +432,6 @@ export class WorkflowRun {
 
   snapshot(): WorkflowRecord {
     return this.buildRecord();
-  }
-
-  private buildShutdownPlaceholderCompletion(): WorkflowCompletion {
-    const rec = this.record;
-    return {
-      workflowId: rec.workflowId,
-      name: rec.name,
-      origin: rec.origin,
-      role: rec.role ?? "member",
-      status: "cancelled",
-      phases: rec.phases.map((p) => ({ ...p, subagents: p.subagents.map((sa) => ({ ...sa })) })),
-      subagentCount: rec.subagentCount,
-      turns: rec.turns,
-      toolCalls: rec.toolCalls,
-      totalTokens: rec.totalTokens,
-      resumeCount: rec.resumeCount,
-      resumable: true,
-      artifactPath: rec.artifactPath ?? "",
-      error: "工作流在等待主管答复期间随会话关闭，等待状态已持久化",
-    };
   }
 
   private requestStop(kind: "timed_out" | "cancelled", reason: string): void {
@@ -692,18 +604,15 @@ export class WorkflowRun {
 
   private recordAsk(askRec: WorkflowAskRecord): void {
     const list = this.record.asks ?? (this.record.asks = []);
-    const idx = list.findIndex((item) => item.askKey === askRec.askKey && item.askId === askRec.askId);
+    const idx = list.findIndex((item) => item.askId === askRec.askId);
     if (idx >= 0) list[idx] = { ...askRec };
     else list.push({ ...askRec });
     if (list.length > MAX_ASK_HISTORY) list.splice(0, list.length - MAX_ASK_HISTORY);
-    if (askRec.status === "answered" || askRec.status === "timed_out") {
-      this.resolvedAskByKey.set(askRec.askKey, { ...askRec });
-    }
   }
 
   private async askSupervisor(
     rawRequest: AskRequestInput,
-    explicitPhase?: { name: string; key: string; signal: AbortSignal },
+    explicitPhase?: { name: string; signal: AbortSignal },
   ): Promise<SandboxAskResult> {
     if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
     if (this.activeAsk !== null) {
@@ -714,40 +623,14 @@ export class WorkflowRun {
       ?? (this.activePhase
         ? {
             name: this.activePhase.name,
-            key: this.activePhase.key,
             signal: this.activePhaseSignal ?? this.abortController.signal,
           }
         : null);
-    const scopePrefix = phaseCtx ? phaseCtx.key : "__root__";
-    let askKey: string;
-    if (req.key !== undefined) {
-      askKey = `${scopePrefix}:${req.key}`;
-      if (this.usedAskKeys.has(askKey)) {
-        throw new Error(`提问 key 在同一作用域内重复：${req.key}`);
-      }
-    } else {
-      const seq = (this.askCounterByScope.get(scopePrefix) ?? 0) + 1;
-      this.askCounterByScope.set(scopePrefix, seq);
-      askKey = `${scopePrefix}:ask#${seq}`;
-    }
-    this.usedAskKeys.add(askKey);
-
-    const cached = this.resolvedAskByKey.get(askKey);
-    if (cached) {
-      this.recordAsk(cached);
-      this.appendLog("info", `提问 ${askKey} 命中已持久化答复，直接继续执行`, undefined, phaseCtx?.name);
-      this.persist();
-      if (cached.status === "timed_out" && req.onTimeout === "fail") {
-        throw new Error(`工作流提问 ${cached.askId} 等待答复超时`);
-      }
-      return toSandboxAskResult(cached);
-    }
 
     const now = Date.now();
     const pending: WorkflowPendingAsk = {
       askId: createAskId(),
-      askKey,
-      ...(phaseCtx ? { phase: phaseCtx.name, phaseKey: phaseCtx.key } : {}),
+      ...(phaseCtx ? { phase: phaseCtx.name } : {}),
       question: req.question,
       options: req.options.map((opt) => ({ ...opt })),
       ...(req.context ? { context: req.context } : {}),
@@ -759,22 +642,7 @@ export class WorkflowRun {
     };
 
     const rec = this.record;
-    rec.status = "waiting";
-    rec.pendingAsk = { ...pending };
     this.appendLog("info", `向主管提问（${pending.askId}）：${truncateChars(pending.question, 300)}`, undefined, phaseCtx?.name);
-    this.persist();
-    this.reporter.publish(this.event("ask_created", {
-      ...(phaseCtx ? { phase: phaseCtx.name, phaseKey: phaseCtx.key } : {}),
-      askId: pending.askId,
-      askKey: pending.askKey,
-      question: pending.question,
-      options: pending.options,
-      ...(pending.context ? { context: pending.context } : {}),
-      allowFreeText: pending.allowFreeText,
-      askedAt: pending.askedAt,
-      ...(pending.expiresAt === undefined ? {} : { expiresAt: pending.expiresAt }),
-    }));
-
     const waitSignal = phaseCtx?.signal ?? this.abortController.signal;
 
     return await new Promise<SandboxAskResult>((resolvePromise, rejectPromise) => {
@@ -798,46 +666,15 @@ export class WorkflowRun {
       ): void => {
         if (settled) return;
         settled = true;
-        const latestPending = this.activeAsk?.pending.askId === pending.askId
-          ? { ...this.activeAsk.pending }
-          : { ...pending };
         cleanup();
-        rec.pendingAsk = undefined;
-        if (rec.status === "waiting") rec.status = "running";
         this.recordAsk(askRec);
         this.persist();
-        this.reporter.publish(this.event("ask_resolved", {
-          ...(phaseCtx ? { phase: phaseCtx.name, phaseKey: phaseCtx.key } : {}),
-          askId: askRec.askId,
-          askKey: askRec.askKey,
-          question: askRec.question,
-          askStatus: askRec.status,
-          ...(askRec.answer === undefined ? {} : { answer: askRec.answer }),
-          ...(askRec.selectedOption ? { selectedOption: askRec.selectedOption } : {}),
-          ...(askRec.note ? { note: askRec.note } : {}),
-          ...(askRec.answeredBy ? { answeredBy: askRec.answeredBy } : {}),
-          ...(askRec.source ? { answerSource: askRec.source } : {}),
-        }));
-        this.onAskSettled?.({
-          workflowId: rec.workflowId,
-          name: rec.name,
-          origin: rec.origin,
-          role: rec.role ?? "member",
-          pending: latestPending,
-          record: askRec,
-        });
         if (action.kind === "resolve") resolvePromise(action.result);
         else rejectPromise(action.error);
       };
 
       const onAbort = (): void => {
         if (settled) return;
-        if (this.preservingWaitingOnShutdown) {
-          settled = true;
-          cleanup();
-          rejectPromise(new Error("会话关闭，保留工作流等待状态"));
-          return;
-        }
         const reason = waitSignal.reason instanceof Error ? waitSignal.reason.message : (this.stopReason ?? "工作流已中止");
         const isTimeout = this.stopKind === "timed_out" || /超过.*未完成/.test(reason);
         const askRec = isTimeout ? buildTimeoutAskRecord(pending) : buildCancelledAskRecord(pending);
@@ -871,21 +708,15 @@ export class WorkflowRun {
         timer,
         reply: (input: AskReplyInput) => {
           const askRec = resolveAskReply(pending, input);
-          const latestPending = { ...pending };
+          const latestPending = { ...pending, options: pending.options.map((o) => ({ ...o })) };
           this.appendLog(
             "info",
-            `收到提问 ${pending.askId} 的答复（来源：${input.source}${askRec.answeredBy ? `，答复者：${askRec.answeredBy}` : ""}）：${truncateChars(askRec.answer ?? "", 200)}`,
+            `收到提问 ${pending.askId} 的答复：${truncateChars(askRec.answer ?? "", 200)}`,
             undefined,
             phaseCtx?.name,
           );
           finishAsk(askRec, { kind: "resolve", result: toSandboxAskResult(askRec) });
           return { record: askRec, pending: latestPending };
-        },
-        abortForShutdown: () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          rejectPromise(new Error("会话关闭，保留工作流等待状态"));
         },
       };
 
@@ -900,8 +731,7 @@ export class WorkflowRun {
         name: rec.name,
         origin: rec.origin,
         role: rec.role ?? "member",
-        pending: { ...pending },
-        wakeSupervisor: req.wakeSupervisor,
+        pending: { ...pending, options: pending.options.map((o) => ({ ...o })) },
       });
     });
   }
@@ -1267,7 +1097,7 @@ export class WorkflowRun {
       spawnAll: (specs, opts) => spawnAll(specs, opts),
       resume: (runId, promptOrOpts) => resumeOne(runId, promptOrOpts),
       startResume: (runId, promptOrOpts) => startResumeOne(runId, promptOrOpts),
-      ask: (request) => this.askSupervisor(request, { name, key, signal: phaseSignal }),
+      ask: (request) => this.askSupervisor(request, { name, signal: phaseSignal }),
       log: (message, data) => this.appendLog("info", message, data, name),
     };
 
@@ -1293,7 +1123,6 @@ export class WorkflowRun {
       }));
       return output;
     } catch (error) {
-      if (this.preservingWaitingOnShutdown) throw error;
       const errMsg = errorMessage(error);
       const deferredAbortRunId = this.stopKind === "aborted" ? this.abortInfo?.runId : undefined;
       for (const [id, handle] of activePhaseHandles.entries()) {
@@ -1324,21 +1153,12 @@ export class WorkflowRun {
   }
 
   private buildRecord(now = Date.now()): WorkflowRecord {
-    const isTerminal = this.record.status !== "running" && this.record.status !== "waiting";
+    const isTerminal = this.record.status !== "running";
     return {
       ...this.record,
       updatedAt: now,
       ...(isTerminal ? { endedAt: now } : {}),
       ...(this.abortInfo ? { abortedBy: { ...this.abortInfo } } : {}),
-      ...(this.record.pendingAsk
-        ? {
-            pendingAsk: {
-              ...this.record.pendingAsk,
-              options: this.record.pendingAsk.options.map((o) => ({ ...o })),
-              ...(this.record.pendingAsk.sentCards ? { sentCards: this.record.pendingAsk.sentCards.map((c) => ({ ...c })) } : {}),
-            },
-          }
-        : { pendingAsk: undefined }),
       ...(this.record.asks && this.record.asks.length > 0
         ? { asks: this.record.asks.map((a) => ({ ...a, options: a.options.map((o) => ({ ...o })) })) }
         : { asks: undefined }),
@@ -1357,7 +1177,7 @@ export class WorkflowRun {
   }
 
   private finish(
-    finalStatus: Exclude<WorkflowStatus, "running" | "waiting">,
+    finalStatus: Exclude<WorkflowStatus, "running">,
     info: { result?: unknown; error?: string; notify?: boolean },
   ): WorkflowCompletion {
     if (this.completed && this.finalCompletion !== null) return this.finalCompletion;

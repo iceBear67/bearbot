@@ -1,10 +1,4 @@
 import { DaemonEventReporter } from "../../shared/daemon-socket.ts";
-import type {
-  WorkflowAskOption,
-  WorkflowAskSelectedOption,
-  WorkflowAskSource,
-  WorkflowAskStatus,
-} from "./store.ts";
 
 /** 工作流上报事件：与 daemon internal/workflow 的 JSON 字段保持一致。 */
 export interface WorkflowEvent {
@@ -17,8 +11,6 @@ export interface WorkflowEvent {
     | "phase_completed"
     | "phase_failed"
     | "subagent_linked"
-    | "ask_created"
-    | "ask_resolved"
     | "log"
     | "completed"
     | "failed"
@@ -38,20 +30,6 @@ export interface WorkflowEvent {
   label?: string;
   subagentStatus?: string;
   artifactPath?: string;
-  askId?: string;
-  askKey?: string;
-  question?: string;
-  options?: WorkflowAskOption[];
-  context?: string;
-  allowFreeText?: boolean;
-  askedAt?: number;
-  expiresAt?: number;
-  askStatus?: WorkflowAskStatus;
-  answer?: string;
-  selectedOption?: WorkflowAskSelectedOption;
-  note?: string;
-  answeredBy?: string;
-  answerSource?: WorkflowAskSource;
   message?: string;
   level?: "info" | "warn" | "error";
   result?: string;

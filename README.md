@@ -16,7 +16,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 [pi coding agent](http
 | `bearbot-ui` | `ui/` | Go 编写的 Web 控制台进程。通过 `/run/bearbot/ui-ctl.sock` 读取 daemon 状态、凭据库、讨论串与日志，提供 `/ui` 页面、Passkey 与 CLI 一次性令牌认证以及 WebSocket 实时事件 |
 | `bearbot-telemetry` | `extensions/bearbot-telemetry/` | 预装到 agent 进程的遥测扩展（UI 未启用时不采集）。上报模型用量、回合阶段耗时与主会话实时状态 |
 | `bearbot-subagent` | `extensions/bearbot-subagent/` | 预装到 agent 进程的原生后台子代理扩展：按 markdown 定义异步派发独立会话（同进程 pi 或外部命令启动的 ACP agent），完成后非阻塞通知主会话，并在 Web UI「子代理」页展示实时进度 |
-| `bearbot-workflow` | `extensions/bearbot-workflow/` | 预装到 agent 进程的多阶段工作流编排扩展：在 QuickJS WASM 沙箱中执行 JavaScript 编排脚本，按阶段动态调度子代理、支持 `wf.ask`/`p.ask` 向管理员主动提问等待决策、持久化检查点与等待状态，并在 Web UI「工作流」页实时查看与答复 |
+| `bearbot-workflow` | `extensions/bearbot-workflow/` | 预装到 agent 进程的多阶段工作流编排扩展：在 QuickJS WASM 沙箱中执行 JavaScript 编排脚本，按阶段动态调度子代理、支持进程内 `wf.ask`/`p.ask` 向主会话提问等待决策、持久化检查点支持恢复，并在 Web UI「工作流」页只读展示实时进度 |
 | `bearbot-task-monitor` | `extensions/bearbot-task-monitor/` | 预装到 agent 进程的后台任务监控扩展。提供 `task_run`、`task_list`、`task_output`、`task_kill` 工具，命令结束或超时后按发起回合的角色唤醒 agent（`admin` 回合发起的以 `admin` 唤醒，其余或无活动回合回落 `member`） |
 | `bearbot-im` | `extensions/bearbot-im/` | 加载到 agent 进程中的 pi 扩展。连接 gateway，把消息交给 agent，把回复发回 IM；检查成员发起的回合中的工具调用（classifier）；向其他扩展提供订阅与中间件 API |
 | bearbot SDK | `sdk/index.ts` | 其他扩展取得 `bearbot-im` API 用的辅助模块与类型定义 |

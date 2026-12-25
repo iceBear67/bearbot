@@ -11,7 +11,7 @@ const STATE_STYLES: Record<string, string> = {
   ...tone("bg-md-info-container text-md-on-info-container", ["running", "starting", "connecting", "responding", "resuming"]),
   ...tone("bg-md-tertiary-container text-md-on-tertiary-container", ["thinking", "compacting"]),
   ...tone("bg-md-warning-container text-md-on-warning-container", [
-    "waiting", "tool_running", "draining", "restarting", "probation", "repairing", "rolling_back", "timed_out",
+    "tool_running", "draining", "restarting", "probation", "repairing", "rolling_back", "timed_out",
   ]),
   ...tone("bg-md-error-container text-md-on-error-container", [
     "maintenance", "incident", "error", "failed", "deny", "stopped", "cancelled", "disconnected",
@@ -20,7 +20,6 @@ const STATE_STYLES: Record<string, string> = {
 
 export const STATE_LABEL_KEYS: Record<string, MessageKey> = {
   running: "state.running",
-  waiting: "state.waiting",
   starting: "state.starting",
   draining: "state.draining",
   restarting: "state.restarting",

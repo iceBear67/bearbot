@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -152,13 +151,11 @@ func (s *Server) buildHandler() http.Handler {
 	for _, pat := range []string{
 		"GET /ui/api/v1/subagents", "GET /ui/api/v1/subagents/{id}",
 		"GET /ui/api/v1/workflows", "GET /ui/api/v1/workflows/{id}",
-		"POST /ui/api/v1/workflows/{id}/cancel",
 		"POST /ui/api/v1/vault/credentials/{name}/reveal",
 		"POST /ui/api/v1/admins/token",
 	} {
 		apiMux.HandleFunc(pat, noStoreProxy)
 	}
-	apiMux.HandleFunc("POST /ui/api/v1/workflows/{id}/reply", protected(s.handleWorkflowReply))
 
 	apiMux.HandleFunc("/ui/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "接口不存在："+r.URL.Path)
@@ -196,49 +193,6 @@ func (s *Server) buildHandler() http.Handler {
 		}
 		http.NotFound(w, r)
 	})
-}
-
-func (s *Server) handleWorkflowReply(w http.ResponseWriter, r *http.Request) {
-	sess := s.currentSession(r)
-	if sess == nil {
-		writeJSONError(w, http.StatusUnauthorized, "未登录或会话已过期")
-		return
-	}
-	var body struct {
-		AskID  string `json:"askId"`
-		Option string `json:"option"`
-		Answer string `json:"answer"`
-		Note   string `json:"note"`
-	}
-	if err := decodeJSONBody(r, &body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	actor := "web-ui"
-	if name := strings.TrimSpace(sess.DeviceName); name != "" {
-		actor = "web-ui:" + name
-	} else if keyID := strings.TrimSpace(sess.KeyID); keyID != "" {
-		actor = "web-ui:" + keyID
-	}
-	payload, err := json.Marshal(struct {
-		AskID      string `json:"askId,omitempty"`
-		Option     string `json:"option,omitempty"`
-		Answer     string `json:"answer,omitempty"`
-		Note       string `json:"note,omitempty"`
-		AnsweredBy string `json:"answeredBy"`
-	}{
-		AskID:      body.AskID,
-		Option:     body.Option,
-		Answer:     body.Answer,
-		Note:       body.Note,
-		AnsweredBy: actor,
-	})
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "编码请求失败")
-		return
-	}
-	target := "/ctl/v1/workflows/" + url.PathEscape(r.PathValue("id")) + "/reply"
-	s.proxyToDaemon(w, r, http.MethodPost, target, bytes.NewReader(payload), true)
 }
 
 func decodeJSONBody(r *http.Request, dst any) error {

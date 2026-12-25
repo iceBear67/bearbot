@@ -175,10 +175,10 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 - 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流并支持可选 `afterSeq` 查询参数按递增序号增量拉取（缓冲区淘汰或序号重置时返回全量事件并置 `reset: true`）；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
 - 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表支持按状态排序（按「运行中 → 已完成 → 失败（含超时/已停止/已取消）」分大类、分类内按时间倒序，默认进行中/已完成优先，可切换失败优先）、按时间排序（最新优先 / 最早优先）以及按工作流合并为可展开分组（汇总子代理数量、状态分布、轮次/工具/Token 统计并支持跳转工作流详情）；卡片展示定义名、状态徽标、恢复次数（大于 0 时）、所属工作流/阶段、轮次/工具/Token、耗时与开始时间；详情页展示模型、来源、超时、恢复次数、会话 id 与产物路径（由工作流派发时同时展示所属工作流标识并支持跳转），并在已完成、失败、超时或停止时提示主会话用 `subagent_resume` 继续（已完成状态提示需传入 `instruction`），页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
 
-#### 4.4 工作流实时数据与控制通路（`extensions/bearbot-workflow/` 与 `daemon/internal/workflow/`）
-- `bearbot-workflow` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），将 `started`、`resumed`、`phase_started`、`phase_completed`、`phase_failed`、`subagent_linked`、`ask_created`、`ask_resolved`、`log`、`completed`、`failed`、`timed_out`、`cancelled` 上报到 `POST /v1/workflows/event`（只允许 agent 状态的 `agent.sock` 请求），并订阅 `GET /v1/workflows/commands` 接收控制命令且通过 `POST /v1/workflows/commands/{commandId}/result` 回传同步结果。
-- daemon 的 `internal/workflow.Store` 保留最近 50 次工作流摘要（含 `waiting` 状态与 `pendingAsk`）、阶段明细、历史提问列表（最多 50 条）、关联子代理引用与最多 500 条带递增 `seq` 的事件，经 UI Hub 广播 `workflows` 与 `workflow:<workflowId>` 主题。
-- 控制接口：`GET /ctl/v1/workflows` 返回摘要列表，`GET /ctl/v1/workflows/{id}` 返回阶段明细、提问历史与事件流（支持 `afterSeq` 增量拉取），`POST /ctl/v1/workflows/{id}/reply` 与 `POST /ctl/v1/workflows/{id}/cancel` 经命令通道转发至 `bearbot-workflow` 并等待同步确认；Web UI 侧 `/ui/api/v1/workflows`、`/ui/api/v1/workflows/{id}`、`/ui/api/v1/workflows/{id}/reply`（由服务端自动注入当前已认证会话的管理员设备标识作为 `answeredBy`）与 `/ui/api/v1/workflows/{id}/cancel` 经统一认证与 Origin / `X-Bearbot-UI` 保护并设置 `no-store`，页面位于 `ui/web/src/pages/WorkflowsPage.tsx`，支持 `/ui/workflows/<workflowId>` 直达详情、与「子代理」详情页双向跳转，以及在线答复等待中的提问和取消运行/等待中的工作流。
+#### 4.4 工作流实时数据通路（`extensions/bearbot-workflow/` 与 `daemon/internal/workflow/`）
+- `bearbot-workflow` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），将 `started`、`resumed`、`phase_started`、`phase_completed`、`phase_failed`、`subagent_linked`、`log`、`completed`、`failed`、`timed_out`、`cancelled` 上报到 `POST /v1/workflows/event`（只允许 agent 状态的 `agent.sock` 请求）。
+- daemon 的 `internal/workflow.Store` 保留最近 50 次工作流摘要、阶段明细、关联子代理引用与最多 500 条带递增 `seq` 的事件，经 UI Hub 广播 `workflows` 与 `workflow:<workflowId>` 主题。
+- 控制接口：`GET /ctl/v1/workflows` 返回摘要列表，`GET /ctl/v1/workflows/{id}` 返回阶段明细与事件流并支持 `afterSeq` 增量拉取；Web UI 侧 `/ui/api/v1/workflows` 与 `/ui/api/v1/workflows/{id}` 经统一认证代理并设置 `no-store`，页面位于 `ui/web/src/pages/WorkflowsPage.tsx`，只读展示并与「子代理」详情页双向跳转。
 
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
 

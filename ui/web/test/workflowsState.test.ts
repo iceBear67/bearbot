@@ -23,84 +23,14 @@ function baseWorkflow(): WorkflowRun {
 }
 
 describe("WorkflowsPage state reducers", () => {
-  it("sorts waiting workflows first, then running, then finished, ordered newest first", () => {
+  it("sorts running workflows ahead of finished ones, ordered newest first", () => {
     const items: WorkflowSummary[] = [
       { ...baseWorkflow(), id: "done-new", status: "completed", startedAt: 500 },
       { ...baseWorkflow(), id: "run-old", status: "running", startedAt: 100 },
-      { ...baseWorkflow(), id: "wait-old", status: "waiting", startedAt: 50 },
       { ...baseWorkflow(), id: "done-old", status: "failed", startedAt: 200 },
       { ...baseWorkflow(), id: "run-new", status: "running", startedAt: 400 },
-      { ...baseWorkflow(), id: "wait-new", status: "waiting", startedAt: 300 },
     ];
-    expect(sortWorkflows(items).map((w) => w.id)).toEqual([
-      "wait-new",
-      "wait-old",
-      "run-new",
-      "run-old",
-      "done-new",
-      "done-old",
-    ]);
-  });
-
-  it("handles ask_created and ask_resolved transitions while keeping phases intact", () => {
-    let wf = applyWorkflowEvent(baseWorkflow(), {
-      workflowId: "wf-1",
-      ts: 1000,
-      seq: 1,
-      kind: "phase_started",
-      phaseKey: "deploy",
-      phase: "deploy",
-      phaseIndex: 0,
-    });
-    wf = applyWorkflowEvent(wf, {
-      workflowId: "wf-1",
-      ts: 1100,
-      seq: 2,
-      kind: "ask_created",
-      phaseKey: "deploy",
-      phase: "deploy",
-      askId: "a12345678",
-      question: "确认部署？",
-      options: [{ id: "yes", label: "确认" }, { id: "no", label: "取消" }],
-      context: "影响生产环境",
-      allowFreeText: false,
-      askedAt: 1100,
-      expiresAt: 61100,
-    });
-    expect(wf.status).toBe("waiting");
-    expect(wf.phases).toHaveLength(1);
-    expect(wf.phases[0].status).toBe("running");
-    expect(wf.pendingAsk).toMatchObject({
-      askId: "a12345678",
-      question: "确认部署？",
-      allowFreeText: false,
-    });
-
-    wf = applyWorkflowEvent(wf, {
-      workflowId: "wf-1",
-      ts: 1500,
-      seq: 3,
-      kind: "ask_resolved",
-      phaseKey: "deploy",
-      phase: "deploy",
-      askId: "a12345678",
-      question: "确认部署？",
-      askStatus: "answered",
-      answer: "确认",
-      selectedOption: { id: "yes", label: "确认" },
-      answeredBy: "web-ui:Mac",
-      answerSource: "web_ui",
-    });
-    expect(wf.status).toBe("running");
-    expect(wf.pendingAsk).toBeUndefined();
-    expect(wf.asks).toHaveLength(1);
-    expect(wf.asks?.[0]).toMatchObject({
-      askId: "a12345678",
-      status: "answered",
-      answer: "确认",
-      answeredBy: "web-ui:Mac",
-      source: "web_ui",
-    });
+    expect(sortWorkflows(items).map((w) => w.id)).toEqual(["run-new", "run-old", "done-new", "done-old"]);
   });
 
   it("handles phase upsert, subagent linking, phase failures, resume phase reset, and terminal statuses", () => {

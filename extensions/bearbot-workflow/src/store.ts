@@ -20,19 +20,18 @@ export const WORKFLOW_ARTIFACT_DIR = "workflow-out";
 const ARTIFACT_MAX_BYTES = 512 * 1024;
 export const MAX_STORED_LOGS = 200;
 
-export type WorkflowStatus = "running" | "waiting" | "completed" | "failed" | "timed_out" | "cancelled";
+export type WorkflowStatus = "running" | "completed" | "failed" | "timed_out" | "cancelled";
 export type WorkflowRole = "admin" | "member";
 export type PhaseStatus = "running" | "completed" | "failed" | "timed_out" | "cancelled";
 
 export type WorkflowAskTimeoutAction = "fail" | "default" | "return";
-export type WorkflowAskSource = "button" | "tool" | "web_ui" | "timeout";
+export type WorkflowAskSource = "tool" | "timeout";
 export type WorkflowAskStatus = "answered" | "timed_out" | "cancelled";
 
 export interface WorkflowAskOption {
   id: string;
   label: string;
   description?: string;
-  style?: "primary" | "danger";
 }
 
 export interface WorkflowAskSelectedOption {
@@ -41,33 +40,9 @@ export interface WorkflowAskSelectedOption {
   description?: string;
 }
 
-export interface WorkflowAskSentCard {
-  target: string;
-  ref: string;
-  platform?: string;
-}
-
-export interface WorkflowPendingAsk {
-  askId: string;
-  askKey: string;
-  phase?: string;
-  phaseKey?: string;
-  question: string;
-  options: WorkflowAskOption[];
-  context?: string;
-  allowFreeText: boolean;
-  onTimeout: WorkflowAskTimeoutAction;
-  defaultAnswer?: string;
-  askedAt: number;
-  expiresAt?: number;
-  sentCards?: WorkflowAskSentCard[];
-}
-
 export interface WorkflowAskRecord {
   askId: string;
-  askKey: string;
   phase?: string;
-  phaseKey?: string;
   question: string;
   options: WorkflowAskOption[];
   context?: string;
@@ -78,7 +53,6 @@ export interface WorkflowAskRecord {
   answer?: string;
   selectedOption?: WorkflowAskSelectedOption;
   note?: string;
-  answeredBy?: string;
   source?: WorkflowAskSource;
 }
 
@@ -157,7 +131,6 @@ export interface WorkflowRecord {
   result?: unknown;
   error?: string;
   abortedBy?: WorkflowAbortInfo;
-  pendingAsk?: WorkflowPendingAsk;
   asks?: WorkflowAskRecord[];
   memoryStores?: string[];
   artifactPath?: string;
@@ -165,7 +138,6 @@ export interface WorkflowRecord {
 
 const STATUS_LABELS: Record<string, string> = {
   running: "运行中",
-  waiting: "等待答复",
   completed: "已完成",
   failed: "失败",
   timed_out: "超时",
@@ -174,7 +146,6 @@ const STATUS_LABELS: Record<string, string> = {
 
 const WORKFLOW_STATUS_SCHEMA = Type.Union([
   Type.Literal("running"),
-  Type.Literal("waiting"),
   Type.Literal("completed"),
   Type.Literal("failed"),
   Type.Literal("timed_out"),
@@ -327,12 +298,10 @@ function parseAskOption(raw: unknown): WorkflowAskOption | null {
   const label = nonEmpty(v.label);
   if (!id || !label) return null;
   const description = nonEmpty(v.description);
-  const style = v.style === "primary" || v.style === "danger" ? v.style : undefined;
   return {
     id,
     label,
     ...(description ? { description } : {}),
-    ...(style ? { style } : {}),
   };
 }
 
@@ -346,71 +315,21 @@ function parseSelectedOption(raw: unknown): WorkflowAskSelectedOption | undefine
   return { id, label, ...(description ? { description } : {}) };
 }
 
-function parseSentCard(raw: unknown): WorkflowAskSentCard | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const v = raw as Record<string, unknown>;
-  const target = nonEmpty(v.target);
-  const ref = nonEmpty(v.ref);
-  if (!target || !ref) return null;
-  const platform = nonEmpty(v.platform);
-  return { target, ref, ...(platform ? { platform } : {}) };
-}
-
-function parsePendingAsk(raw: unknown): WorkflowPendingAsk | undefined {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const v = raw as Record<string, unknown>;
-  const askId = nonEmpty(v.askId);
-  const askKey = nonEmpty(v.askKey);
-  const question = nonEmpty(v.question);
-  if (!askId || !askKey || !question) return undefined;
-  const phase = nonEmpty(v.phase);
-  const phaseKey = nonEmpty(v.phaseKey);
-  const context = nonEmpty(v.context);
-  const defaultAnswer = optStr(v.defaultAnswer);
-  const expiresAt = optNum(v.expiresAt);
-  const onTimeout: WorkflowAskTimeoutAction =
-    v.onTimeout === "default" || v.onTimeout === "return" ? v.onTimeout : "fail";
-  const options = Array.isArray(v.options)
-    ? v.options.map(parseAskOption).filter((x): x is WorkflowAskOption => x !== null)
-    : [];
-  const sentCards = Array.isArray(v.sentCards)
-    ? v.sentCards.map(parseSentCard).filter((x): x is WorkflowAskSentCard => x !== null)
-    : [];
-  return {
-    askId,
-    askKey,
-    ...(phase ? { phase } : {}),
-    ...(phaseKey ? { phaseKey } : {}),
-    question,
-    options,
-    ...(context ? { context } : {}),
-    allowFreeText: v.allowFreeText !== false,
-    onTimeout,
-    ...(defaultAnswer !== undefined ? { defaultAnswer } : {}),
-    askedAt: numOr(v.askedAt),
-    ...(expiresAt !== undefined ? { expiresAt } : {}),
-    ...(sentCards.length > 0 ? { sentCards } : {}),
-  };
-}
-
 function parseAskRecord(raw: unknown): WorkflowAskRecord | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
   const v = raw as Record<string, unknown>;
   const askId = nonEmpty(v.askId);
-  const askKey = nonEmpty(v.askKey);
   const question = nonEmpty(v.question);
   const status = v.status === "answered" || v.status === "timed_out" || v.status === "cancelled" ? v.status : null;
-  if (!askId || !askKey || !question || !status) return null;
+  if (!askId || !question || !status) return null;
   const phase = nonEmpty(v.phase);
-  const phaseKey = nonEmpty(v.phaseKey);
   const context = nonEmpty(v.context);
   const expiresAt = optNum(v.expiresAt);
   const answer = optStr(v.answer);
   const selectedOption = parseSelectedOption(v.selectedOption);
   const note = nonEmpty(v.note);
-  const answeredBy = nonEmpty(v.answeredBy);
   const source: WorkflowAskSource | undefined =
-    v.source === "button" || v.source === "tool" || v.source === "web_ui" || v.source === "timeout"
+    v.source === "tool" || v.source === "timeout"
       ? v.source
       : undefined;
   const options = Array.isArray(v.options)
@@ -418,9 +337,7 @@ function parseAskRecord(raw: unknown): WorkflowAskRecord | null {
     : [];
   return {
     askId,
-    askKey,
     ...(phase ? { phase } : {}),
-    ...(phaseKey ? { phaseKey } : {}),
     question,
     options,
     ...(context ? { context } : {}),
@@ -431,7 +348,6 @@ function parseAskRecord(raw: unknown): WorkflowAskRecord | null {
     ...(answer !== undefined ? { answer } : {}),
     ...(selectedOption ? { selectedOption } : {}),
     ...(note ? { note } : {}),
-    ...(answeredBy ? { answeredBy } : {}),
     ...(source ? { source } : {}),
   };
 }
@@ -444,7 +360,6 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
   const error = optStr(v.error);
   const artifactPath = optStr(v.artifactPath);
   const abortedBy = parseAbortInfo(v.abortedBy);
-  const pendingAsk = parsePendingAsk(v.pendingAsk);
   const asks = Array.isArray(v.asks)
     ? v.asks.map(parseAskRecord).filter((x): x is WorkflowAskRecord => x !== null)
     : undefined;
@@ -477,7 +392,6 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
     ...(v.result !== undefined ? { result: v.result } : {}),
     ...(error !== undefined ? { error } : {}),
     ...(abortedBy ? { abortedBy } : {}),
-    ...(pendingAsk ? { pendingAsk } : {}),
     ...(asks && asks.length > 0 ? { asks } : {}),
     ...(memoryStores && memoryStores.length > 0 ? { memoryStores } : {}),
     ...(artifactPath !== undefined ? { artifactPath } : {}),
@@ -527,9 +441,6 @@ export const reconcileStaleWorkflows = (storeDir: string, activeIds: ReadonlySet
     (r) => staleCancelledWorkflow(r),
     (r) => writeWorkflowRecord(storeDir, r),
   );
-
-export const listWaitingWorkflows = (storeDir: string, activeIds: ReadonlySet<string>): WorkflowRecord[] =>
-  listWorkflowRecords(storeDir).filter((r) => r.status === "waiting" && !activeIds.has(r.workflowId));
 
 export function collectWorkflowRunIds(record: WorkflowRecord): string[] {
   const ids = new Set<string>();
@@ -599,7 +510,6 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
       const metaParts = [
         `状态：${item.status}`,
         ...(item.source ? [`来源：${item.source}`] : []),
-        ...(item.answeredBy ? [`答复者：${item.answeredBy}`] : []),
       ];
       lines.push(
         `### ${item.askId}${phasePart}`,

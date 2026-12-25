@@ -214,18 +214,6 @@ func (s *Server) AgentHandler() http.Handler {
 		}
 		return map[string]bool{"ok": true}, nil
 	}))
-	mux.HandleFunc("GET /v1/workflows/commands", s.gateRaw(agentOnly, s.workflowCommands))
-	mux.HandleFunc("POST /v1/workflows/commands/{commandId}/result", s.gate(agentOnly, func(r *http.Request, _ int) (any, error) {
-		commandID := r.PathValue("commandId")
-		if commandID == "" {
-			return nil, badRequest("缺少 commandId")
-		}
-		var res workflow.CommandResult
-		if err := decode(r.Body, &res); err != nil {
-			return nil, err
-		}
-		return map[string]bool{"ok": s.Workflows.CompleteCommand(commandID, res)}, nil
-	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("没有这个接口：%s %s", r.Method, r.URL.Path)})
 	})
@@ -251,29 +239,6 @@ func (s *Server) bridgeEvents(w http.ResponseWriter, r *http.Request, _ int) err
 		ack(out.err)
 		if out.err != nil {
 			s.Log.Info("bridge events connection ended", "err", out.err)
-			return nil
-		}
-	}
-}
-
-func (s *Server) workflowCommands(w http.ResponseWriter, r *http.Request, _ int) error {
-	sub := s.Workflows.SubscribeCommands()
-	if sub == nil {
-		return badRequest("工作流存储未初始化")
-	}
-	defer s.Workflows.UnsubscribeCommands(sub)
-	out := newStream(w)
-	if out.err = out.rc.Flush(); out.err != nil {
-		return nil
-	}
-	for {
-		cmd, ok := sub.Next(r.Context())
-		if !ok {
-			return nil
-		}
-		out.write(cmd)
-		if out.err != nil {
-			s.Log.Info("workflow commands connection ended", "err", out.err)
 			return nil
 		}
 	}

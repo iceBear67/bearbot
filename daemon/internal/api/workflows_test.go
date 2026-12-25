@@ -1,8 +1,6 @@
 package api
 
 import (
-	"bufio"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -165,86 +163,5 @@ func TestUIHandlerWorkflowEndpoints(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/workflows/bad%20id", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid id status = %d body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestUIAndAgentWorkflowCommandBridge(t *testing.T) {
-	s, _ := newAgentEventTestServer(t, wire.Starting)
-	agentSrv := httptest.NewServer(s.AgentHandler())
-	defer agentSrv.Close()
-	uiHandler := s.UIHandler()
-
-	// Without connected command stream, reply returns 503.
-	rec := httptest.NewRecorder()
-	uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ctl/v1/workflows/wf-1/reply", strings.NewReader(`{"answer":"yes"}`)))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("disconnected reply status = %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// Empty option and answer returns 400.
-	rec = httptest.NewRecorder()
-	uiHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ctl/v1/workflows/wf-1/reply", strings.NewReader(`{}`)))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("empty reply status = %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// Connect real HTTP stream to GET /v1/workflows/commands.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cmdReq, err := http.NewRequestWithContext(ctx, http.MethodGet, agentSrv.URL+"/v1/workflows/commands", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmdResp, err := agentSrv.Client().Do(cmdReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cmdResp.Body.Close()
-
-	// Respond to incoming commands via POST /v1/workflows/commands/{id}/result.
-	go func() {
-		scanner := bufio.NewScanner(cmdResp.Body)
-		for scanner.Scan() {
-			var cmd workflow.Command
-			if json.Unmarshal(scanner.Bytes(), &cmd) != nil {
-				continue
-			}
-			var payload string
-			if cmd.Action == "reply" && cmd.WorkflowID == "wf-1" {
-				payload = `{"ok":true,"data":{"workflowId":"wf-1","answer":"` + cmd.Answer + `","answeredBy":"` + cmd.AnsweredBy + `"}}`
-			} else if cmd.Action == "cancel" {
-				payload = `{"ok":false,"status":409,"error":"工作流已结束"}`
-			}
-			resp, postErr := agentSrv.Client().Post(
-				agentSrv.URL+"/v1/workflows/commands/"+cmd.CommandID+"/result",
-				"application/json",
-				strings.NewReader(payload),
-			)
-			if postErr == nil {
-				resp.Body.Close()
-			}
-		}
-	}()
-
-	// Successful reply roundtrip.
-	rec = httptest.NewRecorder()
-	uiHandler.ServeHTTP(rec, httptest.NewRequest(
-		http.MethodPost,
-		"/ctl/v1/workflows/wf-1/reply",
-		strings.NewReader(`{"askId":"a12345678","answer":"approve","answeredBy":"web-ui:Laptop"}`),
-	))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"answeredBy":"web-ui:Laptop"`) {
-		t.Fatalf("reply status = %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// Non-OK result maps exact HTTP status code (409).
-	rec = httptest.NewRecorder()
-	uiHandler.ServeHTTP(rec, httptest.NewRequest(
-		http.MethodPost,
-		"/ctl/v1/workflows/wf-1/cancel",
-		strings.NewReader(`{"reason":"stop"}`),
-	))
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "工作流已结束") {
-		t.Fatalf("cancel status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
