@@ -17,7 +17,7 @@ import {
   type OutboundMiddleware,
   useBearbot,
 } from "../../../sdk/index.ts";
-import { resolveAgentSocket } from "../../shared/daemon-socket.ts";
+import { resolveUIIngestSocket } from "../../shared/daemon-socket.ts";
 import { createTestScope, startExtensionSession, waitFor } from "../../shared/test-helpers.ts";
 import bearbotIm from "../index.ts";
 import { Bridge, getBridge, readConfig } from "../src/bridge.ts";
@@ -37,7 +37,10 @@ function setupTrialEnv() {
   mkdirSync(join(root, "agent"), { recursive: true });
   mkdirSync(join(root, "home"), { recursive: true });
   writeFileSync(join(workspace, "AGENTS.md"), "# 记忆\n");
-  scope.setEnvs(agentEnv(root, workspace, { BEARBOT_TRIAL: "1" }));
+  scope.setEnvs(agentEnv(root, workspace, {
+    BEARBOT_TRIAL: "1",
+    BEARBOT_UI_INGEST_SOCKET: join(root, "ui-ingest.sock"),
+  }));
   scope.addCleanup(() => {
     const store = globalThis as unknown as Record<symbol, Bridge | undefined>;
     store[BRIDGE_SYMBOL]?.close();
@@ -150,7 +153,8 @@ describe("useBearbot", () => {
     const bridge = getBridge(EXTENSION_DIR);
     expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
     expect(process.env.BEARBOT_GATEWAY_SOCKET).toBeUndefined();
-    expect(resolveAgentSocket()).toBe(bridge.config.agentSocket);
+    expect(process.env.BEARBOT_UI_INGEST_SOCKET).toBeUndefined();
+    expect(resolveUIIngestSocket()).toBe(bridge.config.uiIngestSocket);
     expect(bridge.middleware.list().map((entry) => [entry.owner.name, entry.order])).toEqual([["probe", 10], ["probe", 20]]);
     expect(bridge.middleware.list().map((entry) => entry.fn)).toEqual([early, late]);
     expect(bridge.subscribers.list()).toHaveLength(1);

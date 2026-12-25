@@ -137,7 +137,7 @@ describe("bearbot-telemetry TTFT capture and socket payloads in real pi", () => 
     );
 
     const env = agentEnv(root, workspace, {
-      BEARBOT_AGENT_SOCKET: agentSock,
+      BEARBOT_UI_INGEST_SOCKET: agentSock,
     });
     const proc = new RpcProcess(
       [
@@ -241,17 +241,16 @@ describe("bearbot-telemetry TTFT capture and socket payloads in real pi", () => 
 });
 
 describe("bearbot-telemetry gates, phase events, concurrency, compaction, and edge cases", () => {
-  test("disable gates skip registration when socket missing, BEARBOT_TRIAL=1, or BEARBOT_TELEMETRY_DISABLED=1", async () => {
+  test("disable gates skip registration when ingest socket missing or BEARBOT_TRIAL=1", async () => {
     const dir = scope.tempDir("bb-tel-gates-", true);
     const agentDir = join(dir, "agent");
     mkdirSync(agentDir, { recursive: true });
-    const sockPath = join(dir, "agent.sock");
+    const sockPath = join(dir, "ingest.sock");
     const posted = await startTelemetrySocket(sockPath);
 
     const cases: Array<Record<string, string | undefined>> = [
-      { BEARBOT_AGENT_SOCKET: undefined, BEARBOT_TRIAL: undefined, BEARBOT_TELEMETRY_DISABLED: undefined },
-      { BEARBOT_AGENT_SOCKET: sockPath, BEARBOT_TRIAL: "1", BEARBOT_TELEMETRY_DISABLED: undefined },
-      { BEARBOT_AGENT_SOCKET: sockPath, BEARBOT_TRIAL: undefined, BEARBOT_TELEMETRY_DISABLED: "1" },
+      { BEARBOT_UI_INGEST_SOCKET: undefined, BEARBOT_TRIAL: undefined },
+      { BEARBOT_UI_INGEST_SOCKET: sockPath, BEARBOT_TRIAL: "1" },
     ];
 
     for (const env of cases) {
@@ -288,9 +287,8 @@ describe("bearbot-telemetry gates, phase events, concurrency, compaction, and ed
     const posted = await startTelemetrySocket(sockPath);
 
     scope.setEnvs({
-      BEARBOT_AGENT_SOCKET: sockPath,
+      BEARBOT_UI_INGEST_SOCKET: sockPath,
       BEARBOT_TRIAL: undefined,
-      BEARBOT_TELEMETRY_DISABLED: undefined,
     });
 
     let llmStep = 0;

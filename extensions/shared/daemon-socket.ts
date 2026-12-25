@@ -5,15 +5,15 @@ const POST_TIMEOUT_MS = 3000;
 const WARN_THROTTLE_MS = 60_000;
 
 /**
- * 解析当前进程使用的 agent.sock 路径：
+ * 解析当前进程使用的 bearbot-ui 上报套接字（ingest.sock）路径：
  * bearbot-im 读取并清理环境变量后，由进程级 bridge 配置提供；
- * 独立加载扩展（例如单元测试）时读取 BEARBOT_AGENT_SOCKET。
+ * 独立加载扩展（例如单元测试）时读取 BEARBOT_UI_INGEST_SOCKET。
  */
-export function resolveAgentSocket(env: NodeJS.ProcessEnv = process.env): string {
-  const store = globalThis as unknown as Record<symbol, { config?: { agentSocket?: unknown } } | undefined>;
-  const fromBridge = store[BRIDGE_INSTANCE_KEY]?.config?.agentSocket;
+export function resolveUIIngestSocket(env: NodeJS.ProcessEnv = process.env): string {
+  const store = globalThis as unknown as Record<symbol, { config?: { uiIngestSocket?: unknown } } | undefined>;
+  const fromBridge = store[BRIDGE_INSTANCE_KEY]?.config?.uiIngestSocket;
   if (typeof fromBridge === "string" && fromBridge !== "") return fromBridge;
-  return env.BEARBOT_AGENT_SOCKET ?? "";
+  return env.BEARBOT_UI_INGEST_SOCKET ?? "";
 }
 
 export async function readResponseBody(res: IncomingMessage): Promise<string> {
@@ -80,8 +80,8 @@ interface KeyQueue {
   inFlight: boolean;
 }
 
-/** 面向 agent.sock 的 JSON 事件上报器：支持直接异步发送与按 key 串行保序队列，失败仅节流写 stderr。 */
-export class DaemonEventReporter {
+/** 面向 Unix 套接字的 JSON 事件上报器：支持直接异步发送与按 key 串行保序队列，失败仅节流写 stderr。 */
+export class UnixEventReporter {
   private lastWarnAt = 0;
   private readonly disabled: boolean;
   private readonly queues = new Map<string, KeyQueue>();

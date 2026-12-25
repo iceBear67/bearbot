@@ -36,7 +36,7 @@ export { BEARBOT_CLASSIFIER_CONNECT_EVENT };
 export type ActionListener = (event: Readonly<ActionEvent>) => void | Promise<void>;
 
 export interface BridgeConfig {
-  workspaceDir: string; workspaceReal: string; gatewaySocket: string; agentSocket: string;
+  workspaceDir: string; workspaceReal: string; gatewaySocket: string; agentSocket: string; uiIngestSocket: string;
   classifierModel: { provider: string; modelId: string }; classifierTimeoutMs: number; rulesMaxBytes: number;
   observeLimit: number; queuedSummaryAfter: number; holdWarnAfterMs: number;
   errorNotice: string; trial: boolean; extensionDir: string;
@@ -65,6 +65,7 @@ export function readConfig(env: NodeJS.ProcessEnv, extensionDir: string): Bridge
     workspaceDir, workspaceReal: realpathSync(workspaceDir),
     gatewaySocket: required(env, "BEARBOT_GATEWAY_SOCKET"),
     agentSocket: required(env, "BEARBOT_AGENT_SOCKET"),
+    uiIngestSocket: env.BEARBOT_UI_INGEST_SOCKET ?? "",
     classifierModel: { provider: model.slice(0, slash), modelId: model.slice(slash + 1) },
     classifierTimeoutMs: integer(env, "BEARBOT_CLASSIFIER_TIMEOUT", 1),
     rulesMaxBytes: integer(env, "BEARBOT_CLASSIFIER_RULES_MAX_BYTES", 0),
@@ -667,6 +668,7 @@ export function getBridge(extensionDir: string): Bridge {
     store[INSTANCE_KEY] = new Bridge(readConfig(process.env, extensionDir));
     delete process.env.BEARBOT_AGENT_SOCKET;
     delete process.env.BEARBOT_GATEWAY_SOCKET;
+    delete process.env.BEARBOT_UI_INGEST_SOCKET;
   }
   return store[INSTANCE_KEY];
 }

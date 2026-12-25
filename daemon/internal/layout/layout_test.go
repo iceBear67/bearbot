@@ -34,6 +34,7 @@ func TestProductionPaths(t *testing.T) {
 		"SysDir":                  "/bearbot/profile/bearbot",
 		"DaemonDir":               "/bearbot/profile/bearbot/daemon",
 		"GatewayDataDir":          "/bearbot/profile/bearbot/gateway",
+		"UIDataDir":               "/bearbot/profile/bearbot/ui",
 		"LogsDir":                 "/bearbot/profile/bearbot/logs",
 		"IncidentsDir":            "/bearbot/profile/bearbot/incidents",
 		"RecoverySessionsDir":     "/bearbot/profile/bearbot/recovery-sessions",
@@ -50,6 +51,8 @@ func TestProductionPaths(t *testing.T) {
 		"AdminSock":               "/run/bearbot/admin.sock",
 		"VaultCtlSock":            "/run/bearbot/vault-ctl.sock",
 		"UICtlSock":               "/run/bearbot/ui-ctl.sock",
+		"UIRunDir":                "/run/bearbot/ui",
+		"UIIngestSock":            "/run/bearbot/ui/ingest.sock",
 		"GatewayConfig":           "/run/bearbot/gateway.json",
 		"RecoveryAgentDir":        "/run/bearbot/recovery/agent",
 		"VaultDir":                "/run/bearbot/vault",
@@ -79,7 +82,7 @@ func TestProductionPaths(t *testing.T) {
 		"VaultRootCert":           "/usr/local/share/ca-certificates/bearbot-vault.crt",
 		"DefaultConfigFile":       "/bearbot/config/bearbot.toml",
 		"StateFile":               "/bearbot/profile/bearbot/daemon/state.json",
-		"TelemetryDB":             "/bearbot/profile/bearbot/daemon/telemetry.db",
+		"TelemetryDB":             "/bearbot/profile/bearbot/ui/telemetry.db",
 		"ClassifierTurnDir":       "/bearbot/profile/bearbot/daemon/classifier-turn",
 		"GatewayDB":               "/bearbot/profile/bearbot/gateway/gateway.db",
 		"ConsoleFilesDir":         "/bearbot/profile/bearbot/gateway/console-files",
@@ -187,7 +190,6 @@ func TestAgentEnvAndArgs(t *testing.T) {
 		"LANG=zh_CN.UTF-8",
 		"ANTHROPIC_API_KEY=sk-1",
 		"ZED=z",
-		"BEARBOT_TELEMETRY_DISABLED=1",
 	}
 	if got := p.AgentEnv(cfg); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("AgentEnv =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -682,13 +684,23 @@ func TestAgentEnvUIEnabledAndLookupUsersNonRoot(t *testing.T) {
 	}
 	cfg.UI.Enabled = false
 	envDisabled := e.Paths.AgentEnv(cfg)
-	if !slices.Contains(envDisabled, "BEARBOT_TELEMETRY_DISABLED=1") {
-		t.Fatalf("UI disabled env missing BEARBOT_TELEMETRY_DISABLED=1: %v", envDisabled)
+	if slices.Contains(envDisabled, "BEARBOT_UI_INGEST_SOCKET="+e.Paths.UIIngestSock) {
+		t.Fatalf("UI disabled env unexpectedly set BEARBOT_UI_INGEST_SOCKET: %v", envDisabled)
 	}
 	cfg.UI.Enabled = true
 	envEnabled := e.Paths.AgentEnv(cfg)
-	if slices.Contains(envEnabled, "BEARBOT_TELEMETRY_DISABLED=1") {
-		t.Fatalf("UI enabled env unexpectedly set BEARBOT_TELEMETRY_DISABLED=1: %v", envEnabled)
+	if !slices.Contains(envEnabled, "BEARBOT_UI_INGEST_SOCKET="+e.Paths.UIIngestSock) {
+		t.Fatalf("UI enabled env missing BEARBOT_UI_INGEST_SOCKET: %v", envEnabled)
+	}
+
+	rootDirs := e.Paths.UIDirs(false)
+	if len(rootDirs) != 2 || rootDirs[0].Path != e.Paths.UIDataDir || rootDirs[0].Mode != 0o700 ||
+		rootDirs[1].Path != e.Paths.UIRunDir || rootDirs[1].Mode != (os.ModeSetgid|0o710) {
+		t.Fatalf("UIDirs(false) = %+v", rootDirs)
+	}
+	rootlessDirs := e.Paths.UIDirs(true)
+	if len(rootlessDirs) != 2 || rootlessDirs[1].Mode != 0o700 {
+		t.Fatalf("UIDirs(true) = %+v", rootlessDirs)
 	}
 
 	if os.Geteuid() != 0 {

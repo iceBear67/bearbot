@@ -5,49 +5,62 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"testing"
 	"time"
 
-	"bearbot/ui/internal/ctlclient"
+	"bearbot/ui/internal/subagent"
 )
 
-func assertNoStoreResourceProxy(t *testing.T, resource, sampleID string, listBody, detailBody map[string]any) {
-	t.Helper()
-	var sawPath string
-	var sawDetailQuery string
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ctl/v1/"+resource, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, listBody)
-	})
-	mux.HandleFunc("GET /ctl/v1/"+resource+"/{id}", func(w http.ResponseWriter, r *http.Request) {
-		sawPath = r.URL.Path
-		sawDetailQuery = r.URL.RawQuery
-		writeJSON(w, http.StatusOK, detailBody)
-	})
-	sock := startTestDaemonCtl(t, mux)
-	srv := New(Options{BaseURL: "http://localhost:18080", SessionTTL: time.Hour, Ctl: ctlclient.New(sock)})
-	token, _ := srv.sessions.Create("pk-"+resource+"-test", "TestBrowser")
+func TestSubagentsRoutesAuthAndNoStoreLocal(t *testing.T) {
+	store := subagent.NewStore()
+	store.Apply(subagent.Event{RunID: "sa-123abc", TS: 100, Kind: "started", Agent: "worker", Task: "scan"})
+	store.Apply(subagent.Event{RunID: "sa-123abc", TS: 120, Kind: "text", Text: "step 1"})
+
+	srv := New(Options{BaseURL: "http://localhost:18080", SessionTTL: time.Hour, Subagents: store})
+	token, _ := srv.sessions.Create("pk-subagents-test", "TestBrowser")
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	unauth, err := http.Get(ts.URL + "/ui/api/v1/" + resource)
+	unauth, err := http.Get(ts.URL + "/ui/api/v1/subagents")
 	if err != nil {
 		t.Fatal(err)
 	}
 	unauth.Body.Close()
 	if unauth.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated %s list = %d, want 401", resource, unauth.StatusCode)
+		t.Fatalf("unauthenticated subagents list = %d, want 401", unauth.StatusCode)
 	}
 
 	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 	for _, tc := range []struct {
-		label    string
-		path     string
-		wantBody map[string]any
+		label string
+		path  string
+		check func(t *testing.T, body []byte)
 	}{
-		{"list", "/ui/api/v1/" + resource, listBody},
-		{"detail", "/ui/api/v1/" + resource + "/" + sampleID + "?afterSeq=42", detailBody},
+		{
+			label: "list",
+			path:  "/ui/api/v1/subagents",
+			check: func(t *testing.T, body []byte) {
+				var out struct {
+					Runs []subagent.Summary `json:"runs"`
+				}
+				if err := json.Unmarshal(body, &out); err != nil || len(out.Runs) != 1 || out.Runs[0].ID != "sa-123abc" {
+					t.Fatalf("list body = %s (%v)", body, err)
+				}
+			},
+		},
+		{
+			label: "detail",
+			path:  "/ui/api/v1/subagents/sa-123abc?afterSeq=1",
+			check: func(t *testing.T, body []byte) {
+				var out struct {
+					Run   subagent.Run `json:"run"`
+					Reset bool         `json:"reset"`
+				}
+				if err := json.Unmarshal(body, &out); err != nil || out.Reset || len(out.Run.Events) != 1 || out.Run.Events[0].Seq != 2 {
+					t.Fatalf("detail body = %s (%v)", body, err)
+				}
+			},
+		},
 	} {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
 		req.AddCookie(&http.Cookie{Name: "bbui_session", Value: token})
@@ -59,35 +72,14 @@ func assertNoStoreResourceProxy(t *testing.T, resource, sampleID string, listBod
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s %s = %d %s", resource, tc.label, resp.StatusCode, body)
+			t.Fatalf("subagents %s = %d %s", tc.label, resp.StatusCode, body)
 		}
 		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
-			t.Fatalf("%s %s Cache-Control = %q, want no-store", resource, tc.label, got)
+			t.Fatalf("subagents %s Cache-Control = %q, want no-store", tc.label, got)
 		}
 		if got := resp.Header.Get("Content-Encoding"); got != "" {
-			t.Fatalf("%s %s Content-Encoding = %q, want uncompressed", resource, tc.label, got)
+			t.Fatalf("subagents %s Content-Encoding = %q, want uncompressed", tc.label, got)
 		}
-		wantRaw, _ := json.Marshal(tc.wantBody)
-		var wantNorm, gotNorm any
-		_ = json.Unmarshal(wantRaw, &wantNorm)
-		if err := json.Unmarshal(body, &gotNorm); err != nil {
-			t.Fatalf("%s %s decode response: %v (%s)", resource, tc.label, err, body)
-		}
-		if !reflect.DeepEqual(gotNorm, wantNorm) {
-			t.Fatalf("%s %s body = %#v, want %#v", resource, tc.label, gotNorm, wantNorm)
-		}
+		tc.check(t, body)
 	}
-	if want := "/ctl/v1/" + resource + "/" + sampleID; sawPath != want {
-		t.Fatalf("daemon path = %q, want %q", sawPath, want)
-	}
-	if sawDetailQuery != "afterSeq=42" {
-		t.Fatalf("daemon detail query = %q, want afterSeq=42", sawDetailQuery)
-	}
-}
-
-func TestSubagentsRoutesAuthAndNoStoreProxy(t *testing.T) {
-	assertNoStoreResourceProxy(t, "subagents", "sa-123abc",
-		map[string]any{"runs": []map[string]any{{"id": "sa-1", "agent": "worker", "status": "running"}}},
-		map[string]any{"run": map[string]any{"id": "sa-123abc", "events": []any{}}},
-	)
 }

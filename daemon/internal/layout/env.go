@@ -86,8 +86,8 @@ func (p Paths) AgentEnv(cfg *config.Config) []string {
 		"BEARBOT_HOLD_WARN_AFTER=" + ms(cfg.Bridge.HoldWarnAfter),
 		"BEARBOT_ERROR_NOTICE=" + cfg.Bridge.ErrorNotice,
 	}, cfg.Agent.Env)
-	if !cfg.UI.Enabled {
-		env = append(env, "BEARBOT_TELEMETRY_DISABLED=1")
+	if cfg.UI.Enabled {
+		env = append(env, "BEARBOT_UI_INGEST_SOCKET="+p.UIIngestSock)
 	}
 	return env
 }

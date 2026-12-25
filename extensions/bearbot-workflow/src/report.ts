@@ -1,6 +1,6 @@
-import { DaemonEventReporter } from "../../shared/daemon-socket.ts";
+import { UnixEventReporter } from "../../shared/daemon-socket.ts";
 
-/** 工作流上报事件：与 daemon internal/workflow 的 JSON 字段保持一致。 */
+/** 工作流上报事件：与 ui/internal/workflow 的 JSON 字段保持一致。 */
 export interface WorkflowEvent {
   workflowId: string;
   ts: number;
@@ -44,12 +44,12 @@ export interface WorkflowEvent {
   totalTokens?: number;
 }
 
-/** 将工作流进度与阶段结果上报给 bearbotd；失败节流写入 stderr，不影响工作流运行。 */
+/** 将工作流进度与阶段结果上报给 bearbot-ui；失败节流写入 stderr，不影响工作流运行。 */
 export class WorkflowReporter {
-  private readonly reporter: DaemonEventReporter;
+  private readonly reporter: UnixEventReporter;
 
   constructor(socketPath: string, trial: boolean) {
-    this.reporter = new DaemonEventReporter(socketPath, "bearbot-workflow", trial);
+    this.reporter = new UnixEventReporter(socketPath, "bearbot-workflow", trial);
   }
 
   publish(event: WorkflowEvent): void {

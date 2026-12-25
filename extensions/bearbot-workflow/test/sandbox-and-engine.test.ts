@@ -31,7 +31,7 @@ const ACP_WORKER = fileURLToPath(new URL("./test-acp-worker.mjs", import.meta.ur
 const scope = createTestScope();
 afterEach(() => scope.cleanup());
 
-async function createHarness(options: { agentSocket?: string; maxWorkflows?: number } = {}) {
+async function createHarness(options: { uiIngestSocket?: string; maxWorkflows?: number } = {}) {
   const root = scope.tempDir("bb-wf-edge-", true);
   const workspace = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -59,7 +59,7 @@ async function createHarness(options: { agentSocket?: string; maxWorkflows?: num
     BEARBOT_WORKSPACE_DIR: workspace,
     BEARBOT_TRIAL: undefined,
     BEARBOT_WORKFLOW_MAX_RUNS: options.maxWorkflows === undefined ? undefined : String(options.maxWorkflows),
-    BEARBOT_AGENT_SOCKET: options.agentSocket,
+    BEARBOT_UI_INGEST_SOCKET: options.uiIngestSocket,
   });
 
   const tools = new Map<string, ToolDefinition>();
@@ -357,7 +357,7 @@ describe("Workflow engine timeouts, batching, steering, orphans, duplicate phase
         }),
     );
 
-    const h = await createHarness({ agentSocket: sockPath });
+    const h = await createHarness({ uiIngestSocket: sockPath });
 
     // Unit-check parseJsonFromText edge cases directly
     expect(() => parseJsonFromText("   ")).toThrow("收到空文本");

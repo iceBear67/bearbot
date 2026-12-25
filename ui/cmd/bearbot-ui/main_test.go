@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,6 +35,7 @@ func buildBearbotUIBinary(t *testing.T) string {
 func TestMainFlagValidationAndBindError(t *testing.T) {
 	bin := buildBearbotUIBinary(t)
 
+	uidStr := strconv.Itoa(os.Getuid())
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -46,20 +49,38 @@ func TestMainFlagValidationAndBindError(t *testing.T) {
 			wantText: "缺少 --ctl-sock 参数",
 		},
 		{
+			name:     "missing ingest-sock",
+			args:     []string{"--ctl-sock", "/tmp/x.sock"},
+			wantCode: 2,
+			wantText: "缺少 --ingest-sock 参数",
+		},
+		{
+			name:     "missing telemetry-db",
+			args:     []string{"--ctl-sock", "/tmp/x.sock", "--ingest-sock", "/tmp/in.sock"},
+			wantCode: 2,
+			wantText: "缺少 --telemetry-db 参数",
+		},
+		{
+			name:     "missing agent-uid",
+			args:     []string{"--ctl-sock", "/tmp/x.sock", "--ingest-sock", "/tmp/in.sock", "--telemetry-db", "/tmp/t.db"},
+			wantCode: 2,
+			wantText: "缺少或无效的 --agent-uid 参数",
+		},
+		{
 			name:     "zero session-ttl",
-			args:     []string{"--ctl-sock", "/tmp/x.sock", "--session-ttl", "0s"},
+			args:     []string{"--ctl-sock", "/tmp/x.sock", "--ingest-sock", "/tmp/in.sock", "--telemetry-db", "/tmp/t.db", "--agent-uid", uidStr, "--session-ttl", "0s"},
 			wantCode: 2,
 			wantText: "无效的 --session-ttl",
 		},
 		{
 			name:     "negative session-ttl",
-			args:     []string{"--ctl-sock", "/tmp/x.sock", "--session-ttl", "-5m"},
+			args:     []string{"--ctl-sock", "/tmp/x.sock", "--ingest-sock", "/tmp/in.sock", "--telemetry-db", "/tmp/t.db", "--agent-uid", uidStr, "--session-ttl", "-5m"},
 			wantCode: 2,
 			wantText: "无效的 --session-ttl",
 		},
 		{
 			name:     "invalid session-ttl",
-			args:     []string{"--ctl-sock", "/tmp/x.sock", "--session-ttl", "notaduration"},
+			args:     []string{"--ctl-sock", "/tmp/x.sock", "--ingest-sock", "/tmp/in.sock", "--telemetry-db", "/tmp/t.db", "--agent-uid", uidStr, "--session-ttl", "notaduration"},
 			wantCode: 2,
 			wantText: "无效的 --session-ttl",
 		},
@@ -90,8 +111,12 @@ func TestMainFlagValidationAndBindError(t *testing.T) {
 	}
 	defer occupied.Close()
 
+	tmp := t.TempDir()
 	cmd := exec.Command(bin,
-		"--ctl-sock", filepath.Join(t.TempDir(), "ctl.sock"),
+		"--ctl-sock", filepath.Join(tmp, "ctl.sock"),
+		"--ingest-sock", filepath.Join(tmp, "ingest.sock"),
+		"--telemetry-db", filepath.Join(tmp, "telemetry.db"),
+		"--agent-uid", uidStr,
 		"--listen", occupied.Addr().String(),
 	)
 	out, err := cmd.CombinedOutput()
@@ -151,7 +176,10 @@ func TestRunStartupEventPumpAndGracefulShutdown(t *testing.T) {
 		_, _ = io.WriteString(w, `{"id":"ch-main","deviceName":"MainTest"}`)
 	})
 
-	sock := filepath.Join(t.TempDir(), "ui-ctl.sock")
+	tmp := t.TempDir()
+	sock := filepath.Join(tmp, "ui-ctl.sock")
+	ingestSock := filepath.Join(tmp, "ingest.sock")
+	telemetryDB := filepath.Join(tmp, "telemetry.db")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -166,6 +194,9 @@ func TestRunStartupEventPumpAndGracefulShutdown(t *testing.T) {
 	const baseURL = "http://localhost:18080"
 	cmd := exec.Command(bin,
 		"--ctl-sock", sock,
+		"--ingest-sock", ingestSock,
+		"--telemetry-db", telemetryDB,
+		"--agent-uid", strconv.Itoa(os.Getuid()),
 		"--listen", "127.0.0.1:0",
 		"--base-url", baseURL,
 		"--session-ttl", "1h",
@@ -278,6 +309,40 @@ func TestRunStartupEventPumpAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("expected pushed daemon event, got (%q, %v)", evRaw, err)
 	}
 
+	// Post telemetry directly to ingest.sock and verify WebSocket broadcast + HTTP telemetry summary.
+	ingestClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", ingestSock)
+			},
+		},
+	}
+	defer ingestClient.CloseIdleConnections()
+	ingResp, err := ingestClient.Post("http://unix/v1/telemetry/usage", "application/json", strings.NewReader(`{"provider":"p","model":"m","inputTokens":70,"outputTokens":30}`))
+	if err != nil {
+		t.Fatalf("post ingest usage: %v", err)
+	}
+	ingResp.Body.Close()
+	if ingResp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest usage status = %d", ingResp.StatusCode)
+	}
+	_, telEvRaw, err := wsConn.Read(ctx)
+	if err != nil || !strings.Contains(string(telEvRaw), "telemetry_updated") {
+		t.Fatalf("expected telemetry_updated ws event, got (%q, %v)", telEvRaw, err)
+	}
+	sumReq, _ := http.NewRequest(http.MethodGet, "http://"+listenAddr+"/ui/api/v1/telemetry/summary", nil)
+	sumReq.AddCookie(sessionCookie)
+	sumResp, err := httpClient.Do(sumReq)
+	if err != nil {
+		t.Fatalf("get telemetry summary: %v", err)
+	}
+	sumBody, _ := io.ReadAll(sumResp.Body)
+	sumResp.Body.Close()
+	if sumResp.StatusCode != http.StatusOK || !strings.Contains(string(sumBody), `"totalTokens":100`) {
+		t.Fatalf("telemetry summary = %d %s", sumResp.StatusCode, sumBody)
+	}
+
 	// Send SIGINT -> active WS client must receive StatusGoingAway (1001) and process exits 0.
 	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatalf("send SIGINT: %v", err)
@@ -296,5 +361,8 @@ func TestRunStartupEventPumpAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("bearbot-ui did not exit promptly after SIGINT")
+	}
+	if _, err := os.Stat(ingestSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ingest.sock not unlinked after shutdown: %v", err)
 	}
 }

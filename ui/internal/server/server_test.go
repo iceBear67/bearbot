@@ -185,9 +185,9 @@ func TestRoutingRedirectCSRFAndWebSocketRevocation(t *testing.T) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": "running"})
 	})
 	var sawEscapedPaths []string
-	mux.HandleFunc("GET /ctl/v1/subagents/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /ctl/v1/incidents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		sawEscapedPaths = append(sawEscapedPaths, r.URL.EscapedPath())
-		writeJSONError(w, http.StatusBadRequest, "invalid subagent id")
+		writeJSONError(w, http.StatusBadRequest, "invalid incident id")
 	})
 	mux.HandleFunc("GET /ctl/v1/threads/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		sawEscapedPaths = append(sawEscapedPaths, r.URL.EscapedPath())
@@ -405,13 +405,25 @@ func TestRoutingRedirectCSRFAndWebSocketRevocation(t *testing.T) {
 		}
 	}
 
+	// Local subagent route rejects escaped-slash traversal directly with 400 without hitting daemon.
+	badSubReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/ui/api/v1/subagents/..%2Fevents", nil)
+	badSubReq.AddCookie(sessionCookie)
+	badSubResp, err := noRedirect.Do(badSubReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSubResp.Body.Close()
+	if badSubResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET /ui/api/v1/subagents/..%%2Fevents = %d, want 400", badSubResp.StatusCode)
+	}
+
 	// Escaped-slash traversal keeps %2F intact via EscapedPath() so daemon routes strictly inside the allowlisted resource, never /ctl/v1/events.
 	for _, tc := range []struct {
 		path           string
 		wantDaemonPath string
 		wantStatus     int
 	}{
-		{"/ui/api/v1/subagents/..%2Fevents", "/ctl/v1/subagents/..%2Fevents", http.StatusBadRequest},
+		{"/ui/api/v1/incidents/..%2Fevents", "/ctl/v1/incidents/..%2Fevents", http.StatusBadRequest},
 		{"/ui/api/v1/threads/..%2F..%2Fevents/messages", "/ctl/v1/threads/..%2F..%2Fevents/messages", http.StatusNotFound},
 	} {
 		before := len(sawEscapedPaths)

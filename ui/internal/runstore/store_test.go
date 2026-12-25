@@ -60,14 +60,12 @@ func TestListOrderingAndEviction(t *testing.T) {
 	addRun("run-early", true, 200)
 	addRun("done-new", false, 300)
 
-	// Running first, then terminal by StartedAt descending.
 	got := st.List()
 	ids := []string{got[0].ID, got[1].ID, got[2].ID}
 	if !slices.Equal(ids, []string{"run-early", "done-new", "done-old"}) {
 		t.Fatalf("List order = %v, want [run-early done-new done-old]", ids)
 	}
 
-	// Adding a 4th run evicts the oldest terminal run ("done-old"), NOT "run-early".
 	addRun("run-late", true, 400)
 	got = st.List()
 	ids = []string{got[0].ID, got[1].ID, got[2].ID}
@@ -75,7 +73,6 @@ func TestListOrderingAndEviction(t *testing.T) {
 		t.Fatalf("after 1st eviction = %v, want [run-late run-early done-new]", ids)
 	}
 
-	// Adding a 5th running run evicts the remaining terminal run ("done-new").
 	addRun("run-newest", true, 500)
 	got = st.List()
 	ids = []string{got[0].ID, got[1].ID, got[2].ID}
@@ -83,7 +80,6 @@ func TestListOrderingAndEviction(t *testing.T) {
 		t.Fatalf("after 2nd eviction = %v, want [run-newest run-late run-early]", ids)
 	}
 
-	// When all runs are running, eviction falls back to oldest running entry ("run-early").
 	addRun("run-fourth", true, 600)
 	got = st.List()
 	ids = []string{got[0].ID, got[1].ID, got[2].ID}
@@ -110,25 +106,21 @@ func TestEventLogReplaceAndGetAfterRingReset(t *testing.T) {
 		if e3.Seq != 2 || log.Len() != 2 {
 			t.Fatalf("append on mismatch failed: e3=%+v len=%d", e3, log.Len())
 		}
-		// Push ring past maxEvents=3 -> retains seq 3,4,5.
 		log.Append(testEvent{Kind: "m", Text: "3"})
 		log.Append(testEvent{Kind: "m", Text: "4"})
 		log.Append(testEvent{Kind: "m", Text: "5"})
 	})
 
-	// afterSeq=3 -> incremental seq 4,5 without reset.
 	inc, reset, ok := st.GetAfter("r1", 3)
 	if !ok || reset || len(inc.Events) != 2 || inc.Events[0].Seq != 4 || inc.Events[1].Seq != 5 {
 		t.Fatalf("GetAfter(3) = %+v reset=%v ok=%v", inc.Events, reset, ok)
 	}
 
-	// afterSeq=1 fell behind evicted seq 2 (oldest retained is 3, 3-1=2 > 1) -> reset=true with full ring [3,4,5].
 	evicted, reset, ok := st.GetAfter("r1", 1)
 	if !ok || !reset || len(evicted.Events) != 3 || evicted.Events[0].Seq != 3 {
 		t.Fatalf("GetAfter(1) = %+v reset=%v ok=%v", evicted.Events, reset, ok)
 	}
 
-	// afterSeq=99 > nextSeq -> reset=true.
 	ahead, reset, ok := st.GetAfter("r1", 99)
 	if !ok || !reset || len(ahead.Events) != 3 {
 		t.Fatalf("GetAfter(99) = %+v reset=%v ok=%v", ahead.Events, reset, ok)

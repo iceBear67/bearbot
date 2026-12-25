@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"bearbot/daemon/internal/runstore"
+	"bearbot/ui/internal/runstore"
 )
 
 const (

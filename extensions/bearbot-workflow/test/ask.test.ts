@@ -48,7 +48,7 @@ interface AskHarness {
 
 async function createAskHarness(options: {
   root?: string;
-  agentSocket?: string;
+  uiIngestSocket?: string;
 } = {}): Promise<AskHarness> {
   const root = options.root ?? scope.tempDir("bb-wf-ask-");
   const workspace = join(root, "workspace");
@@ -78,7 +78,7 @@ async function createAskHarness(options: {
   scope.setEnvs({
     PI_CODING_AGENT_DIR: agentDir,
     BEARBOT_WORKSPACE_DIR: workspace,
-    BEARBOT_AGENT_SOCKET: options.agentSocket,
+    BEARBOT_UI_INGEST_SOCKET: options.uiIngestSocket,
     BEARBOT_TRIAL: undefined,
   });
 
@@ -166,7 +166,7 @@ describe("bearbot-workflow in-process ask", () => {
     await listenServer(server, socketPath);
     scope.addCleanup(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-    const h = await createAskHarness({ root, agentSocket: socketPath });
+    const h = await createAskHarness({ root, uiIngestSocket: socketPath });
     try {
       h.triggerTurnStart("telegram:admin-chat", "admin");
       const started = await h.callTool("workflow_run", {

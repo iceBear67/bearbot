@@ -14,7 +14,7 @@ import {
   type WorkflowSubmitResult,
 } from "../../sdk/index.ts";
 import { BEARBOT_BEFORE_APPLY_EVENT, type BeforeApplyEvent } from "../shared/apply-guard.ts";
-import { resolveAgentSocket } from "../shared/daemon-socket.ts";
+import { resolveUIIngestSocket } from "../shared/daemon-socket.ts";
 import {
   createDiagnosticThrottle,
   errorDetail,
@@ -185,7 +185,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
   const trial = process.env.BEARBOT_TRIAL === "1";
   const bearbot = useBearbot(pi, { name: EXTENSION_NAME });
   const subagentBridge = useSubagentRuntime(pi, { name: EXTENSION_NAME });
-  const socketPath = resolveAgentSocket();
+  const socketPath = resolveUIIngestSocket();
   const reporter = new WorkflowReporter(socketPath, trial);
   const workflowSkillDir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "skills", "bearbot-workflow");
   const maxWorkflows = resolveMaxWorkflows();

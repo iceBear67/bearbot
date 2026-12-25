@@ -22,12 +22,9 @@ import (
 	"bearbot/daemon/internal/config"
 	"bearbot/daemon/internal/gateway"
 	"bearbot/daemon/internal/proc"
-	"bearbot/daemon/internal/subagent"
-	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/wire"
-	"bearbot/daemon/internal/workflow"
 )
 
 type PeerCredListener struct {
@@ -200,33 +197,6 @@ func (s *Server) vaultStatusPayload(withEnabled bool) any {
 	return res
 }
 
-func uiRunDetail[R any](s *Server, label string, valid func(string) bool, get func(string) (R, bool), getAfter func(string, int64) (R, bool, bool)) http.HandlerFunc {
-	return s.uiJSON(func(r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		if !valid(id) {
-			return nil, badRequest("%s id %q 不合法", label, id)
-		}
-		afterSeq, err := parseOptionalInt64Param(r.URL.Query().Get("afterSeq"))
-		if err != nil {
-			return nil, badRequest("afterSeq 必须是非负整数，收到 %q", r.URL.Query().Get("afterSeq"))
-		}
-		var (
-			run   R
-			reset bool
-			ok    bool
-		)
-		if afterSeq != nil {
-			run, reset, ok = getAfter(id, *afterSeq)
-		} else {
-			run, ok = get(id)
-		}
-		if !ok {
-			return nil, &ui.AuthError{Kind: ui.ErrNotFound, Msg: fmt.Sprintf("没有这个%s：%s", label, id)}
-		}
-		return map[string]any{"run": run, "reset": reset}, nil
-	})
-}
-
 func (s *Server) UIHandler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -293,22 +263,8 @@ func (s *Server) UIHandler() http.Handler {
 		return map[string]any{"revoked": true, "id": r.PathValue("id"), "name": name}, nil
 	}))
 
-	// --- Overview, Telemetry, Sysmon ---
+	// --- Overview & Sysmon ---
 	mux.HandleFunc("GET /ctl/v1/overview", s.uiJSON(s.uiOverview))
-	mux.HandleFunc("GET /ctl/v1/telemetry/summary", s.uiJSON(func(r *http.Request) (any, error) {
-		if s.Telemetry == nil {
-			return map[string]any{}, nil
-		}
-		start, end := parseOverviewDateRange(r)
-		sum, err := s.Telemetry.SummaryRange(time.Now(), start, end)
-		if err != nil {
-			if errors.Is(err, telemetry.ErrInvalidDateRange) {
-				return nil, badRequest("%s", err.Error())
-			}
-			return nil, err
-		}
-		return sum, nil
-	}))
 	mux.HandleFunc("GET /ctl/v1/sysmon", s.uiJSON(func(*http.Request) (any, error) {
 		if s.Sysmon == nil {
 			return map[string]any{"latest": nil, "history": []any{}}, nil
@@ -331,22 +287,14 @@ func (s *Server) UIHandler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		resp := map[string]any{
+		return map[string]any{
 			"status":      status,
 			"events":      page.Events,
 			"startOffset": page.StartOffset,
 			"nextOffset":  page.NextOffset,
 			"hasMore":     page.HasMore,
 			"reset":       page.Reset,
-		}
-		if q.Get("includeLive") != "0" || page.Reset {
-			var live any
-			if s.Live != nil {
-				live = s.Live.Snapshot()
-			}
-			resp["live"] = live
-		}
-		return resp, nil
+		}, nil
 	}))
 	mux.HandleFunc("POST /ctl/v1/session/action", uiTextDecode(s, func(_ *http.Request, b struct {
 		Action       string `json:"action"`
@@ -357,18 +305,6 @@ func (s *Server) UIHandler() http.Handler {
 	mux.HandleFunc("POST /ctl/v1/agent/restart", s.uiText(func(*http.Request) (string, error) {
 		return s.Sup.Restart()
 	}))
-
-	// --- Subagents ---
-	mux.HandleFunc("GET /ctl/v1/subagents", s.uiJSON(func(*http.Request) (any, error) {
-		return map[string]any{"runs": s.Subagents.List()}, nil
-	}))
-	mux.HandleFunc("GET /ctl/v1/subagents/{id}", uiRunDetail(s, "子代理", subagent.ValidID, s.Subagents.Get, s.Subagents.GetAfter))
-
-	// --- Workflows ---
-	mux.HandleFunc("GET /ctl/v1/workflows", s.uiJSON(func(*http.Request) (any, error) {
-		return map[string]any{"runs": s.Workflows.List()}, nil
-	}))
-	mux.HandleFunc("GET /ctl/v1/workflows/{id}", uiRunDetail(s, "工作流", workflow.ValidID, s.Workflows.Get, s.Workflows.GetAfter))
 
 	// --- Threads (via Gateway) ---
 	mux.HandleFunc("GET /ctl/v1/threads", s.uiJSON(func(r *http.Request) (any, error) {
@@ -399,12 +335,6 @@ func (s *Server) UIHandler() http.Handler {
 		var gwRes map[string]any
 		if err := s.Gateway.Call(s.Ctx, "threads.messages", params, &gwRes); err != nil {
 			return nil, err
-		}
-		if s.Telemetry != nil {
-			if turns, usages, err := s.Telemetry.ThreadMetrics(threadID, 100); err == nil {
-				gwRes["turns"] = turns
-				gwRes["usages"] = usages
-			}
 		}
 		return gwRes, nil
 	}))
@@ -770,31 +700,7 @@ func (s *Server) uiEventsStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func parseOverviewDateRange(r *http.Request) (string, string) {
-	q := r.URL.Query()
-	start := strings.TrimSpace(q.Get("start"))
-	end := strings.TrimSpace(q.Get("end"))
-	if start == "" && end == "" {
-		if single := strings.TrimSpace(q.Get("date")); single != "" {
-			return single, single
-		}
-	}
-	return start, end
-}
-
-func (s *Server) uiOverview(r *http.Request) (any, error) {
-	start, end := parseOverviewDateRange(r)
-	var telSummary any
-	if s.Telemetry != nil {
-		sum, err := s.Telemetry.SummaryRange(time.Now(), start, end)
-		if err != nil {
-			if errors.Is(err, telemetry.ErrInvalidDateRange) {
-				return nil, badRequest("%s", err.Error())
-			}
-			return nil, err
-		}
-		telSummary = sum
-	}
+func (s *Server) uiOverview(_ *http.Request) (any, error) {
 	agentStatus, err := s.Sup.Status(s.Ctx)
 	if err != nil {
 		return nil, err
@@ -829,10 +735,6 @@ func (s *Server) uiOverview(r *http.Request) (any, error) {
 	if s.UIRuntime != nil {
 		uiInfo = s.UIRuntime.Info()
 	}
-	var liveSnap any
-	if s.Live != nil {
-		liveSnap = s.Live.Snapshot()
-	}
 	var sysSnap any
 	if s.Sysmon != nil {
 		sysSnap = s.Sysmon.Snapshot()
@@ -844,8 +746,6 @@ func (s *Server) uiOverview(r *http.Request) (any, error) {
 		"threads":   threadStats,
 		"vault":     vaultInfo,
 		"ui":        uiInfo,
-		"telemetry": telSummary,
-		"live":      liveSnap,
 		"sysmon":    sysSnap,
 	}, nil
 }

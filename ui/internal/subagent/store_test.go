@@ -37,7 +37,6 @@ func TestStoreTracksLifecycleAndMergesStreaming(t *testing.T) {
 	if run.Result != "done" || run.Turns != 2 || run.ToolCalls != 1 || run.TotalTokens != 99 || run.EndedAt != 150 {
 		t.Fatalf("unexpected summary %+v", run.Summary)
 	}
-	// text 相邻事件应合并成一个事件条目，事件流包含 started、text、tool_start、tool_end、completed。
 	if len(run.Events) != 5 {
 		t.Fatalf("events = %d, want 5: %+v", len(run.Events), run.Events)
 	}
@@ -102,7 +101,6 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 	if !ok || summary.Status != "stopped" || !summary.Resumable || summary.Turns != 3 || summary.ToolCalls != 2 || summary.TotalTokens != 30 {
 		t.Fatalf("stopped summary = %+v ok=%v", summary, ok)
 	}
-	// 已完成的运行同样标记为可恢复，并支持继续恢复后再完成。
 	summary, _, ok = s.Apply(Event{RunID: "sa-r1", Kind: "completed", Summary: "阶段一完成", TS: 450, Turns: 4, ToolCalls: 2, TotalTokens: 40})
 	if !ok || summary.Status != "completed" || !summary.Resumable || summary.Result != "阶段一完成" {
 		t.Fatalf("completed summary = %+v ok=%v", summary, ok)
@@ -115,7 +113,6 @@ func TestStoreTracksTimeoutStopAndResume(t *testing.T) {
 	if !ok || summary.Status != "completed" || !summary.Resumable || summary.Result != "阶段二完成" || summary.ResumeCount != 2 {
 		t.Fatalf("second completed summary = %+v ok=%v", summary, ok)
 	}
-	// 恢复事件也能在 daemon 重启后为新仓库创建运行记录。
 	fresh := NewStore()
 	summary, _, ok = fresh.Apply(Event{RunID: "sa-r2", Kind: "resumed", Agent: "worker", Task: "继续", Origin: "telegram:1", ResumeCount: 1, TS: 500})
 	if !ok || summary.Status != "running" || summary.ID != "sa-r2" || summary.ResumeCount != 1 {
@@ -140,7 +137,6 @@ func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
 	if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "started", Agent: "worker", Task: "长任务", Origin: "telegram:1", TS: 100}); !ok {
 		t.Fatal("started event rejected")
 	}
-	// 注入超过 500 条事件，验证环形缓冲截断后 seq 仍由独立计数器递增，不会停在 maxEvents+1。
 	for i := 0; i < 505; i++ {
 		if _, _, ok := s.Apply(Event{RunID: "sa-ring", Kind: "tool_start", ToolName: "read", ToolCallID: "tc", ArgsSummary: "x", TS: int64(101 + i)}); !ok {
 			t.Fatalf("event %d rejected", i)
@@ -169,7 +165,6 @@ func TestStoreSeqStaysMonotonicAfterRingOverflow(t *testing.T) {
 	if first, last := run.Events[0].Seq, run.Events[len(run.Events)-1].Seq; first != 7 || last != 506 {
 		t.Fatalf("retained seq range = %d..%d, want 7..506", first, last)
 	}
-	// 截断后继续上报与恢复仍沿用同一计数器继续递增。
 	summary, applied, ok := s.Apply(Event{RunID: "sa-ring", Kind: "resumed", Agent: "worker", Task: "长任务", Origin: "telegram:1", ResumeCount: 1, TS: 1000})
 	if !ok || summary.Status != "running" || applied.Seq != 507 {
 		t.Fatalf("resumed summary = %+v applied=%+v ok=%v", summary, applied, ok)
@@ -269,13 +264,11 @@ func TestStoreGetAfterIncrementalAndReset(t *testing.T) {
 		t.Fatalf("GetAfter(4) reset=%v ok=%v events=%+v", reset, ok, run.Events)
 	}
 
-	// afterSeq 超过服务端 nextSeq（如进程重启后序号重新计数）时触发 reset。
 	run, reset, ok = s.GetAfter("sa-inc", 50)
 	if !ok || !reset || len(run.Events) != 4 {
 		t.Fatalf("GetAfter(50) reset=%v ok=%v len=%d", reset, ok, len(run.Events))
 	}
 
-	// 环形缓冲发生淘汰导致序号出现断层时触发 reset。
 	for i := 0; i < maxEvents+10; i++ {
 		s.Apply(Event{RunID: "sa-inc", Kind: "tool_start", ToolName: "read", TS: int64(200 + i)})
 	}

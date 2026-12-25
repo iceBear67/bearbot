@@ -30,14 +30,14 @@ icon: FolderOpen
 └── bearbot/                            root 0755
     ├── daemon/                         root 0700      state.json、classifier 回合记录
     ├── gateway/                        bearbot-gw 0700 gateway.db、控制台文件
+    ├── ui/                             bearbot-ui 0700 启用 Web UI 时创建，保存 telemetry.db（0600）
     ├── logs/                           root 0755      daemon.log、gateway.log、vault.log、ui.log
     │   ├── agent/                      root 0755      stderr.log、rpc-events.jsonl、classifier.jsonl、exits.jsonl
     │   └── recovery/                   root 0755      <故障id>.log
     ├── incidents/<故障id>/              root 0755      incident.json、report.md、attempts/<n>.md
     ├── recovery-sessions/              bearbot 0700   recovery 的 pi 会话文件
     ├── checks/<检查id>/                 root 0755      tsconfig.json、tsc.out、trial-stderr.log、report.json
-    ├── snapshots.git/                  root 0755      快照仓库
-    └── daemon/telemetry.db             root 0600      启用 Web UI 时的遥测数据库
+    └── snapshots.git/                  root 0755      快照仓库
 ```
 
 `agent/` 中不能使用 `extensions/`、`skills/`、`prompts/`、`mcp.json`、`AGENTS.md`、`SYSTEM.md`、`APPEND_SYSTEM.md` 等位置，位置检查发现它们时检查失败。

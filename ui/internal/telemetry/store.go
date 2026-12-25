@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"bearbot/daemon/internal/sqliteutil"
+	"bearbot/ui/internal/sqliteutil"
 )
 
 const (
@@ -105,18 +105,16 @@ type Summary struct {
 }
 
 type Store struct {
-	mu       sync.Mutex
-	db       *sql.DB
-	path     string
-	rootless bool
-	closed   bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	mu     sync.Mutex
+	db     *sql.DB
+	path   string
+	closed bool
+	stopCh chan struct{}
+	doneCh chan struct{}
 }
 
-func OpenStore(path string, rootless bool) (*Store, error) {
+func OpenStore(path string) (*Store, error) {
 	db, err := sqliteutil.Open(path, sqliteutil.Options{
-		Rootless:    rootless,
 		Synchronous: "NORMAL",
 		Label:       "遥测数据库",
 	}, initSchema)
@@ -124,11 +122,10 @@ func OpenStore(path string, rootless bool) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		db:       db,
-		path:     path,
-		rootless: rootless,
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		db:     db,
+		path:   path,
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 	}
 	_ = s.Cleanup(time.Now())
 	go s.cleanupLoop()
@@ -210,7 +207,7 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.db.Close()
-	_ = sqliteutil.HardenCompanions(s.path, s.rootless)
+	_ = sqliteutil.HardenCompanions(s.path)
 	return err
 }
 

@@ -52,6 +52,7 @@ export default function (pi: ExtensionAPI) {
         trusted: ctx.isProjectTrusted(),
         agentSocketEnv: process.env.BEARBOT_AGENT_SOCKET ?? null,
         gatewaySocketEnv: process.env.BEARBOT_GATEWAY_SOCKET ?? null,
+        uiIngestSocketEnv: process.env.BEARBOT_UI_INGEST_SOCKET ?? null,
       }), "info");
     },
   });
@@ -122,7 +123,10 @@ describe("bearbot-im in the real pi (trial mode)", () => {
   });
 
   test("starts, answers get_state and registers tools, skills and the trusted project extension", async () => {
-    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" }));
+    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, {
+      BEARBOT_TRIAL: "1",
+      BEARBOT_UI_INGEST_SOCKET: join(trusted.root, "ui-ingest.sock"),
+    }));
     const state = await pi.request("boot", { type: "get_state" });
     expect(state.success).toBe(true);
     const commands = commandNames(await pi.request("cmds", { type: "get_commands" }));
@@ -136,10 +140,14 @@ describe("bearbot-im in the real pi (trial mode)", () => {
     expect(results.trusted).toBe(true);
     expect(results.agentSocketEnv).toBeNull();
     expect(results.gatewaySocketEnv).toBeNull();
+    expect(results.uiIngestSocketEnv).toBeNull();
   }, 60_000);
 
   test("the SDK works in trial mode: flag set, registrations work, gateway methods throw", async () => {
-    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" }));
+    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, {
+      BEARBOT_TRIAL: "1",
+      BEARBOT_UI_INGEST_SOCKET: join(trusted.root, "ui-ingest.sock"),
+    }));
     await pi.request("boot", { type: "get_state" });
     const results = await probeResults(pi);
     expect(results).toMatchObject({
@@ -171,7 +179,10 @@ describe("bearbot-im in the real pi (trial mode)", () => {
   }, 60_000);
 
   test("input that bearbot-im did not start is handled and reported", async () => {
-    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, { BEARBOT_TRIAL: "1" }));
+    const pi = startPi(trusted.workspace, agentEnv(trusted.root, trusted.workspace, {
+      BEARBOT_TRIAL: "1",
+      BEARBOT_UI_INGEST_SOCKET: join(trusted.root, "ui-ingest.sock"),
+    }));
     await pi.request("boot", { type: "get_state" });
     const response = await pi.request("p", { type: "prompt", message: "你好" });
     expect(response).toMatchObject({ success: true, data: { disposition: "handled" } });

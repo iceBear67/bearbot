@@ -1,6 +1,6 @@
-import { DaemonEventReporter } from "../../shared/daemon-socket.ts";
+import { UnixEventReporter } from "../../shared/daemon-socket.ts";
 
-/** 子代理上报事件：与 daemon internal/subagent 的 JSON 字段保持一致（DESIGN 7.12 / 18）。 */
+/** 子代理上报事件：与 ui/internal/subagent 的 JSON 字段保持一致（DESIGN 7.12 / 18）。 */
 export interface SubagentEvent {
   runId: string;
   ts: number;
@@ -35,12 +35,12 @@ export interface SubagentEvent {
 const MAX_QUEUE_PER_RUN = 500;
 const isStreamKind = (kind?: string): boolean => kind === "thinking" || kind === "text";
 
-/** 把子代理进度与结果上报给 bearbotd；按 runId 串行发送保序，失败只节流写 stderr，绝不影响子代理执行。 */
+/** 把子代理进度与结果上报给 bearbot-ui；按 runId 串行发送保序，失败只节流写 stderr，绝不影响子代理执行。 */
 export class SubagentReporter {
-  private readonly reporter: DaemonEventReporter;
+  private readonly reporter: UnixEventReporter;
 
   constructor(socketPath: string, trial: boolean) {
-    this.reporter = new DaemonEventReporter(socketPath, "bearbot-subagent", trial);
+    this.reporter = new UnixEventReporter(socketPath, "bearbot-subagent", trial);
   }
 
   publish(event: SubagentEvent): void {

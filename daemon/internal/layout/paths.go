@@ -18,6 +18,7 @@ type Paths struct {
 	SysDir                  string `rel:"/bearbot/profile/bearbot"`
 	DaemonDir               string `rel:"/bearbot/profile/bearbot/daemon"`
 	GatewayDataDir          string `rel:"/bearbot/profile/bearbot/gateway"`
+	UIDataDir               string `rel:"/bearbot/profile/bearbot/ui"`
 	LogsDir                 string `rel:"/bearbot/profile/bearbot/logs"`
 	IncidentsDir            string `rel:"/bearbot/profile/bearbot/incidents"`
 	RecoverySessionsDir     string `rel:"/bearbot/profile/bearbot/recovery-sessions"`
@@ -34,6 +35,8 @@ type Paths struct {
 	AdminSock               string `rel:"/run/bearbot/admin.sock"`
 	VaultCtlSock            string `rel:"/run/bearbot/vault-ctl.sock"`
 	UICtlSock               string `rel:"/run/bearbot/ui-ctl.sock"`
+	UIRunDir                string `rel:"/run/bearbot/ui"`
+	UIIngestSock            string `rel:"/run/bearbot/ui/ingest.sock"`
 	GatewayConfig           string `rel:"/run/bearbot/gateway.json"`
 	RecoveryAgentDir        string `rel:"/run/bearbot/recovery/agent"`
 	VaultDir                string `rel:"/run/bearbot/vault"`
@@ -64,7 +67,7 @@ type Paths struct {
 	DefaultConfigFile       string `rel:"/bearbot/config/bearbot.toml"`
 	HooksDir                string `rel:"/bearbot/config/hooks"`
 	StateFile               string `rel:"/bearbot/profile/bearbot/daemon/state.json"`
-	TelemetryDB             string `rel:"/bearbot/profile/bearbot/daemon/telemetry.db"`
+	TelemetryDB             string `rel:"/bearbot/profile/bearbot/ui/telemetry.db"`
 	ClassifierTurnDir       string `rel:"/bearbot/profile/bearbot/daemon/classifier-turn"`
 	GatewayDB               string `rel:"/bearbot/profile/bearbot/gateway/gateway.db"`
 	ConsoleFilesDir         string `rel:"/bearbot/profile/bearbot/gateway/console-files"`

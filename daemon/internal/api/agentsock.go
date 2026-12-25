@@ -9,10 +9,7 @@ import (
 
 	"bearbot/daemon/internal/agent"
 	"bearbot/daemon/internal/state"
-	"bearbot/daemon/internal/subagent"
-	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/wire"
-	"bearbot/daemon/internal/workflow"
 )
 
 var (
@@ -142,77 +139,6 @@ func (s *Server) AgentHandler() http.Handler {
 	}))
 	mux.HandleFunc("POST /v1/recovery/report", gateJSON(s, repairOnly, func(_ int, rep wire.RecoveryReport) (any, error) {
 		return map[string]bool{"accepted": true}, s.Sup.RecoveryReport(rep)
-	}))
-	mux.HandleFunc("POST /v1/telemetry/usage", gateJSON(s, agentOnly, func(_ int, ev telemetry.UsageEvent) (any, error) {
-		if s.Telemetry != nil {
-			if err := s.Telemetry.RecordUsage(ev); err != nil {
-				return nil, err
-			}
-		}
-		if s.UIHub != nil {
-			s.UIHub.Publish("overview", map[string]any{"kind": "telemetry_updated"})
-		}
-		return map[string]bool{"ok": true}, nil
-	}))
-	mux.HandleFunc("POST /v1/telemetry/turn", gateJSON(s, agentOnly, func(_ int, m telemetry.TurnMetric) (any, error) {
-		if s.Telemetry != nil {
-			if err := s.Telemetry.RecordTurn(m); err != nil {
-				return nil, err
-			}
-		}
-		if s.UIHub != nil {
-			s.UIHub.Publish("overview", map[string]any{"kind": "turn_recorded", "threadId": m.ThreadID})
-		}
-		return map[string]bool{"ok": true}, nil
-	}))
-	mux.HandleFunc("POST /v1/telemetry/live", gateJSON(s, agentOnly, func(_ int, ev telemetry.LiveEvent) (any, error) {
-		if s.Live != nil {
-			ev = s.Live.Apply(ev)
-		}
-		if s.UIHub != nil {
-			s.UIHub.Publish("session", ev)
-			if ev.Kind == "state" || ev.Kind == "context" {
-				s.UIHub.Publish("overview", map[string]any{
-					"kind":          "session_meta",
-					"phase":         ev.Phase,
-					"provider":      ev.Provider,
-					"modelId":       ev.ModelID,
-					"thinkingLevel": ev.ThinkingLevel,
-				})
-			}
-		}
-		return map[string]bool{"ok": true}, nil
-	}))
-	mux.HandleFunc("POST /v1/subagents/event", gateJSON(s, agentOnly, func(_ int, ev subagent.Event) (any, error) {
-		if !subagent.ValidID(ev.RunID) {
-			return nil, badRequest("runId 不合法")
-		}
-		summary, applied, ok := s.Subagents.Apply(ev)
-		if !ok {
-			return nil, badRequest("无法应用子代理事件：%s %s", ev.RunID, ev.Kind)
-		}
-		if s.UIHub != nil {
-			s.UIHub.Publish("subagents", map[string]any{"kind": "update", "run": summary})
-			s.UIHub.Publish("subagent:"+applied.RunID, map[string]any{"kind": "event", "event": applied})
-		}
-		return map[string]bool{"ok": true}, nil
-	}))
-	mux.HandleFunc("POST /v1/workflows/event", gateJSON(s, agentOnly, func(_ int, ev workflow.Event) (any, error) {
-		if !workflow.ValidID(ev.WorkflowID) {
-			return nil, badRequest("workflowId 不合法")
-		}
-		summary, ok := s.Workflows.Apply(ev)
-		if !ok {
-			return nil, badRequest("无法应用工作流事件：%s %s", ev.WorkflowID, ev.Kind)
-		}
-		if run, found := s.Workflows.Get(ev.WorkflowID); found && len(run.Events) > 0 {
-			ev = run.Events[len(run.Events)-1]
-		}
-		if s.UIHub != nil {
-			s.UIHub.Publish("workflows", map[string]any{"kind": "update", "run": summary})
-			s.UIHub.Publish("workflow:"+ev.WorkflowID, map[string]any{"kind": "event", "event": ev})
-		}
-		return map[string]bool{"ok": true}, nil
 	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("没有这个接口：%s %s", r.Method, r.URL.Path)})

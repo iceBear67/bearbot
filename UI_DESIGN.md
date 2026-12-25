@@ -7,21 +7,21 @@
 ### 1. 配置、路径与预装扩展加载（`config/config.go`、`layout/paths.go`、`layout/users.go`、`layout/env.go`、`daemon/go.mod`）
 - **修改必要性**：
   - `config/config.go` 使用反射驱动结构体标签（`toml`、`dur`、`min`、`nonempty`）解析 `bearbot.toml` 并拒绝未知字段，需要在 `Config` 中新增 `UI` 配置段（`enabled`、`listen`、`base_url`、`passkey`、`rp_id`、`rp_name`、`session_ttl`、`login_token_ttl`）、在 `defaults()` 中设置默认值、在 `validate()` 中校验监听地址、端口冲突、`base_url` 与 WebAuthn 安全上下文条件、`rp_id` 域名合法性以及时长上下界。
-  - `layout/paths.go` 使用 `rel` 结构体标签统一管理运行时路径，需要新增 `UICtlSock`（`/run/bearbot/ui-ctl.sock`）、`UIBin`（`/usr/local/bin/bearbot-ui`）、`UILog`（`/bearbot/profile/bearbot/logs/ui.log`）、`UIAuthDB`（`/bearbot/config/ui-auth.db`）、`TelemetryDB`（`/bearbot/profile/bearbot/daemon/telemetry.db`）与 `BearbotTelemetryExt`（`/opt/bearbot/extensions/bearbot-telemetry`）。
+  - `layout/paths.go` 使用 `rel` 结构体标签统一管理运行时路径，新增 `UICtlSock`（`/run/bearbot/ui-ctl.sock`）、`UIRunDir`（`/run/bearbot/ui`）、`UIIngestSock`（`/run/bearbot/ui/ingest.sock`）、`UIDataDir`（`/bearbot/profile/bearbot/ui`）、`UIBin`（`/usr/local/bin/bearbot-ui`）、`UILog`（`/bearbot/profile/bearbot/logs/ui.log`）、`UIAuthDB`（`/bearbot/config/ui-auth.db`）、`TelemetryDB`（`/bearbot/profile/bearbot/ui/telemetry.db`）与 `BearbotTelemetryExt`（`/opt/bearbot/extensions/bearbot-telemetry`）。
   - `layout/users.go` 需要参考 `Vault` / `VaultExists` / `VaultGroup` 的模式，支持可选解析并校验独立用户 `bearbot-ui`（不归属于 `bearbot` 与 `bearbot-vault` 用户组，且 `Credential` 返回空附加组 `[]uint32{}`）。
-  - `layout/env.go` 的 `AgentArgs` 需要追加 `-e p.BearbotTelemetryExt` 以预装遥测插件（同步更新 `layout_test.go` 中的路径表与 `AgentArgs` 断言）。
-  - `daemon/go.mod` 引入成熟的 WebAuthn 协议库 `github.com/go-webauthn/webauthn`，由 `bearbotd` 统一完成 Passkey 注册与验证。
+  - `layout/env.go` 的 `AgentArgs` 追加 `-e p.BearbotTelemetryExt` 以预装遥测插件，`AgentEnv` 在 `[ui] enabled = true` 时注入 `BEARBOT_UI_INGEST_SOCKET=/run/bearbot/ui/ingest.sock`。
+  - `daemon/go.mod` 引入成熟的 WebAuthn 协议库 `github.com/go-webauthn/webauthn`，由 `bearbotd` 统一完成 Passkey 注册与验证；`ui/go.mod` 引入 `modernc.org/sqlite` 由 `bearbot-ui` 直接维护 `telemetry.db`。
 
 ### 2. 守护进程生命周期、CLI 子命令与管理输出（`cmd/bearbotd/main.go`、`api/adminsock.go`、`cli/cli.go`）
 - **修改必要性**：
-  - `bearbotd` 启动与停止流程位于 `cmd/bearbotd/main.go` 的 `serve` 函数中。启用 `[ui] enabled = true` 时，需要在 `serve` 中打开认证数据库 `ui-auth.db`（`root 0600`）与遥测数据库 `telemetry.db`（`root 0600`）、启动服务器资源定时采样器、监听 `/run/bearbot/ui-ctl.sock`、以 `bearbot-ui` 用户（`--rootless` 模式下以当前用户）启动并退避监管 `bearbot-ui`，在关闭阶段按顺序停止 `bearbot-ui` 与采样器。
+  - `bearbotd` 启动与停止流程位于 `cmd/bearbotd/main.go` 的 `serve` 函数中。启用 `[ui] enabled = true` 时，需要在 `serve` 中创建 `/bearbot/profile/bearbot/ui`（`bearbot-ui:bearbot-ui 0700`）与 `/run/bearbot/ui`（`bearbot-ui:bearbot 02710`，`--rootless` 模式下为 `0700`）、自动将旧路径 `/bearbot/profile/bearbot/daemon/telemetry.db` 迁移至 `/bearbot/profile/bearbot/ui/telemetry.db`、打开认证数据库 `ui-auth.db`（`root 0600`）、启动服务器资源定时采样器、监听 `/run/bearbot/ui-ctl.sock`、以 `bearbot-ui` 用户（`--rootless` 模式下以当前用户）启动并退避监管 `bearbot-ui`（传入 `--ctl-sock`、`--ingest-sock`、`--telemetry-db`、`--agent-uid`），在关闭阶段按顺序停止 `bearbot-ui` 与采样器。
   - 一次性令牌的提交批准仅允许通过命令行工具执行，因此在 `cli/cli.go` 新增 `bearbotd ui approve <token>`、`bearbotd ui passkey list` 与 `bearbotd ui passkey revoke <id>` 子命令，并在 `api/adminsock.go` 注册对应的 `/admin/v1/ui/...` 管理接口；同时在 `adminLogs` 中增加 `ui` 日志目标，在 `adminStatus` 中补充 UI 进程、访问地址与认证状态输出。
 
-### 3. 守护进程内部接口与通知分发（`api/api.go`、`api/agentsock.go`、`gateway/gateway.go`、新增 `api/uisock.go`）
+### 3. 守护进程内部接口与通知分发（`api/api.go`、`gateway/gateway.go`、新增 `api/uisock.go`）
 - **修改必要性**：
-  - `agent.sock`（`api/agentsock.go`）通过 `gateJSON(s, agentOnly, ...)` 新增遥测上报接口（`POST /v1/telemetry/usage`、`POST /v1/telemetry/turn`、`POST /v1/telemetry/live`），接收预装插件 `bearbot-telemetry` 上报的 Token 用量、阶段耗时与 pi 主会话实时状态。
   - `gateway/gateway.go` 的 `rpcHandler.Handle` 当前直接忽略 JSON-RPC 通知（`req.Notif`），且对每个普通请求均写入 `Info` 日志；为避免高频讨论串消息产生无效往返与日志刷屏，需要在 `gateway.go` 中增加通知分发回调，接收 gateway 发出的单向通知 `ui.threadEvent` 并直接广播到实时事件总线。
-  - 新增 `/run/bearbot/ui-ctl.sock`（`root:bearbot-ui 0660`，通过 `SO_PEERCRED` 校验对端 UID 与当前 `bearbot-ui` 子进程 PID），提供认证挑战与 WebAuthn 协议处理、结构化 JSON 查询、控制操作与实时事件流（NDJSON）。其中凭据部分更新直接调用 `vault.Manager.UpdateFields`，实时日志订阅直接调用 `proc.LogWriter.SubscribeTail(n)` 以保持并发更新安全与日志无漏行无重复。
+  - 新增 `/run/bearbot/ui-ctl.sock`（`root:bearbot-ui 0660`，通过 `SO_PEERCRED` 校验对端 UID 与当前 `bearbot-ui` 子进程 PID），提供认证挑战与 WebAuthn 协议处理、特权只读查询与控制操作、`recovery` 实时状态、以及实时事件流（NDJSON）。其中凭据部分更新直接调用 `vault.Manager.UpdateFields`，实时日志订阅直接调用 `proc.LogWriter.SubscribeTail(n)` 以保持并发更新安全与日志无漏行无重复。
+  - `agent.sock` 保持仅承载特权控制操作；`bearbot-telemetry`、`bearbot-subagent` 与 `bearbot-workflow` 通过 `bearbot-ui` 监听的 `/run/bearbot/ui/ingest.sock` 直接向 `bearbot-ui` 上报遥测、主会话实时态、子代理与工作流事件。
 
 ### 4. 只读结构化查询暴露（`vault/audit.go`、`vault/manager.go`、`incident/record.go`、`agent/ops.go`）
 - **修改必要性**：
@@ -51,16 +51,19 @@
 flowchart LR
     Browser["浏览器（React + WebSocket）"] <-->|"HTTP / WS (/ui, /ui/api/v1/ws)"| UI["bearbot-ui (UID 1003)"]
     CLI["bearbotd ui approve|passkey (root CLI)"] -->|"admin.sock (root 0600)"| Daemon["bearbotd (root)"]
-    UI <-->|"ui-ctl.sock (JSON + 事件流)"| Daemon
+    UI <-->|"ui-ctl.sock (特权接口 + 守护进程事件流)"| Daemon
     GW["gateway (bearbot-gw)"] <-->|"gateway-ctl.sock (JSON-RPC)"| Daemon
-    Agent["pi + bearbot-im + bearbot-telemetry + bearbot-subagent (bearbot)"] -->|"agent.sock (遥测 + 控制 + 子代理事件)"| Daemon
+    Agent["pi + bearbot-im / telemetry / subagent / workflow (bearbot)"] -->|"ui/ingest.sock (遥测 + 子代理 + 工作流事件)"| UI
+    Agent <-->|"agent.sock (特权控制)"| Daemon
+    Recovery["recovery pi (bearbot)"] <-->|"stdin/stdout RPC + agent.sock"| Daemon
     Vault["bearbot-vault (bearbot-vault)"] <-->|"vault-ctl.sock (JSON-RPC)"| Daemon
 ```
 
 权限与隔离规则：
 - `bearbotd` 在 root 模式下通过 `bearbotd __spawn` 启动 `bearbot-ui`，清除全部 Linux capabilities，设置 `setsid`，不附加 `bearbot` 或 `bearbot-vault` 用户组。
 - `bearbot-ui` 启动时执行 `RLIMIT_CORE = 0` 与 `PR_SET_DUMPABLE = 0`，禁止内存转储。
-- `bearbot-ui` 不直接读取 `/bearbot/config/`（包括 `ui-auth.db` 与 `vault.db`）、`/bearbot/workspace/`、`/bearbot/profile/`，全部认证校验、数据查询与控制操作均通过 `/run/bearbot/ui-ctl.sock` 完成（`/run/bearbot` 权限 `0771` 允许 `bearbot-ui` 遍历路径连接已知套接字），`bearbotd` 使用 `SO_PEERCRED` 校验对端 UID 与当前子进程 PID。
+- `bearbot-ui` 仅拥有专属目录 `/bearbot/profile/bearbot/ui`（`bearbot-ui:bearbot-ui 0700`，保存 `telemetry.db`）与 `/run/bearbot/ui`（`bearbot-ui:bearbot 02710`，rootless 为 `0700`，内含 `ingest.sock`）；`bearbot-ui` 无法读取 `/bearbot/config/`（包括 `ui-auth.db` 与 `vault.db`）、`/bearbot/profile/bearbot/daemon/`、`/bearbot/workspace/` 与 `/bearbot/profile/agent/`。
+- `bearbot-ui` 监听 `/run/bearbot/ui/ingest.sock`（权限 `0660`，依靠目录 `setgid` 继承 `bearbot` 组），并通过 `SO_PEERCRED` 校验对端 `ucred.Uid == agentUID`（仅接受 `bearbot` 用户上报可观测数据）；全部特权认证、凭据库、日志、快照、诊断、故障与 `recovery` 实时流均通过 `/run/bearbot/ui-ctl.sock` 由 `bearbotd` 执行（`SO_PEERCRED` 校验对端 UID 与当前子进程 PID）。
 - `bearbot-ui` 异常退出时，`bearbotd` 按 1 秒至 60 秒指数退避重启，不影响 `gateway`、`agent` 与 `bearbot-vault`。
 
 ### 2. 配置项（`bearbot.toml`）
@@ -135,7 +138,7 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 
 ### 4. 预装 Pi 遥测插件（`extensions/bearbot-telemetry/`）
 
-通过 `AgentArgs` 的 `-e /opt/bearbot/extensions/bearbot-telemetry` 自动预装到主 agent 进程中（不加载于 `trial` 与 `recovery`）；`[ui] enabled = false` 时 `AgentEnv` 设置 `BEARBOT_TELEMETRY_DISABLED=1`，扩展停止采集与上报。
+通过 `AgentArgs` 的 `-e /opt/bearbot/extensions/bearbot-telemetry` 自动预装到主 agent 进程中（不加载于 `trial` 与 `recovery`）；`[ui] enabled = true` 时 `AgentEnv` 设置 `BEARBOT_UI_INGEST_SOCKET=/run/bearbot/ui/ingest.sock`（`bearbot-im` 读取后立即从 `process.env` 中移除并通过进程级配置共享给遥测、子代理与工作流扩展），`[ui] enabled = false` 时未设置该变量，扩展停止采集与上报。
 
 #### 4.1 采集维度
 1. **模型与上下文使用**：
@@ -158,27 +161,27 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
    - 实时维护当前状态（`phase`: `idle` | `thinking` | `responding` | `tool_running` | `compacting`）、当前活动工具名称与参数摘要及已执行时长、思考文本流节流预览（最长 500 字符，每 200ms 节流合并一次避免高频刷写）、当前活跃 `threadId`、最近 100 条实时事件环形缓存（连续同类型且同 `threadId` 的 `thinking` / `text_delta` 事件直接覆盖上一条，不重复占用缓存名额）。
    - 状态变化时异步推送至 `POST /v1/telemetry/live`，上报失败时记录告警且绝不阻塞或影响 agent 正常回合执行。
 
-#### 4.2 守护进程侧持久化与聚合（`daemon/internal/telemetry/`）
-- 使用已引入的 `modernc.org/sqlite` 在 `/bearbot/profile/bearbot/daemon/telemetry.db`（WAL 模式，root 0600）保存两张表：
+#### 4.2 `bearbot-ui` 侧持久化与聚合（`ui/internal/telemetry/`）
+- 使用 `modernc.org/sqlite` 在 `/bearbot/profile/bearbot/ui/telemetry.db`（WAL 模式，`bearbot-ui 0600`）保存两张表；若旧路径 `/bearbot/profile/bearbot/daemon/telemetry.db` 存在且新路径不存在，`bearbotd` 在启动 `bearbot-ui` 前自动完成原子迁移与属主调整：
   - `usage_events`：`id`、`ts`（Unix 毫秒）、`date_local`（`YYYY-MM-DD`）、`provider`、`model`、`thinking_level`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost_usd`、`thread_id`。
   - `turn_metrics`：`id`、`ts`、`thread_id`、`channel_id`、`total_ms`、`model_ms`、`tool_ms`、`queue_wait_ms`、`classifier_ms`、`settle_ms`、`send_ms`、`tool_calls`、`status`。
-- 聚合查询接口（`GET /ctl/v1/overview` 与 `GET /ctl/v1/telemetry/summary`，支持可选查询参数 `date=YYYY-MM-DD` 或 `start=YYYY-MM-DD&end=YYYY-MM-DD`）直接提供：
+- 聚合查询接口（`GET /ui/api/v1/telemetry/summary` 由 `bearbot-ui` 本地直出；`GET /ui/api/v1/overview`、`GET /ui/api/v1/session` 与 `GET /ui/api/v1/threads/{id}/messages` 由 `bearbot-ui` 先请求 `bearbotd` 再合并本地遥测与 `LiveState` 数据；支持可选查询参数 `date=YYYY-MM-DD` 或 `start=YYYY-MM-DD&end=YYYY-MM-DD`）直接提供：
   - 所选单日或区间（`range`、`selected`）、今日（`today`）与 90 天留存累计（`total`）Token 总量、费用、消息数；
   - 按日堆叠统计（`input`、`output`、`cacheRead`、`cacheWrite`、`costUsd`、`messages`）：单日模式返回截至所选日期的 14 天窗口，多日区间返回区间内全部自然日；
   - 所选时段的 Token 构成占比；
   - 最近 200 个回合（显式指定日期/区间时限定于对应本地时间范围）各阶段耗时的 `p50` 与 `p90` 分位值，以及最近 20 个回合的阶段耗时明细（`recentTurns`，按时间升序排列）。
 - 定时清理：保留最近 90 天的明细记录。
 
-#### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `daemon/internal/subagent/`）
-- `bearbot-subagent` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），工具派发/恢复/停止立即返回；后台会话把 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 连同轮次/工具调用/Token、会话文件、产物路径、恢复次数与超时上报到 `POST /v1/subagents/event`（只允许 agent 状态的 `agent.sock` 请求）。
-- daemon 的 `internal/subagent.Store` 在内存中保留运行摘要、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、当前工具、轮次、工具调用数、Token 统计、会话文件/产物路径、恢复次数与最多 500 条事件（最多 50 次运行）；思考/文本事件存储为当前助手消息的累积正文，相邻同类事件替换合并，详情页一次读取即可还原完整步骤。`resumed` 事件把状态改回运行中并清空旧错误/结果，`completed`/`failed`/`timed_out`/`stopped` 均标记为可恢复。
-- 控制接口：`GET /ctl/v1/subagents` 返回摘要列表（运行中在前，其余按开始时间倒序），`GET /ctl/v1/subagents/{id}` 返回完整事件流并支持可选 `afterSeq` 查询参数按递增序号增量拉取（缓冲区淘汰或序号重置时返回全量事件并置 `reset: true`）；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404。Web UI 侧 `/ui/api/v1/subagents` 与 `/ui/api/v1/subagents/{id}` 经统一认证代理并设置 `no-store`，没有公开网络入口。
+#### 4.3 子代理实时数据通路（`extensions/bearbot-subagent/` 与 `ui/internal/subagent/`）
+- `bearbot-subagent` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），工具派发/恢复/停止立即返回；后台会话把 `started`、`resumed`、`thinking`、`text`、`tool_start`、`tool_end`、`completed`、`failed`、`timed_out`、`stopped` 连同轮次/工具调用/Token、会话文件、产物路径、恢复次数与超时直连上报到 `bearbot-ui` 的 `POST /v1/subagents/event`（`/run/bearbot/ui/ingest.sock`）。
+- `bearbot-ui` 的 `ui/internal/subagent.Store` 在内存中保留运行摘要、状态（运行中/已完成/失败/超时/已停止）、可恢复标记、当前工具、轮次、工具调用数、Token 统计、会话文件/产物路径、恢复次数与最多 500 条事件（最多 50 次运行）；思考/文本事件存储为当前助手消息的累积正文，相邻同类事件替换合并，详情页一次读取即可还原完整步骤。`resumed` 事件把状态改回运行中并清空旧错误/结果，`completed`/`failed`/`timed_out`/`stopped` 均标记为可恢复。
+- 查询接口：`GET /ui/api/v1/subagents` 与 `GET /ui/api/v1/subagents/{id}` 由 `bearbot-ui` 在统一认证保护下直接读取本地 `subagent.Store` 并设置 `Cache-Control: no-store`，支持可选 `afterSeq` 查询参数按递增序号增量拉取（缓冲区淘汰或序号重置时返回全量事件并置 `reset: true`）；id 必须匹配 `^[A-Za-z0-9._-]{1,100}$`，不存在返回 404，没有公开网络入口。
 - 界面效果（静态演示数据）：[子代理列表](docs/screenshots/subagents-list.png)、[子代理详情](docs/screenshots/subagents-detail.png)。页面位于 `ui/web/src/pages/SubagentsPage.tsx`，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 与 `StatusBadge`；列表支持按状态排序（按「运行中 → 已完成 → 失败（含超时/已停止/已取消）」分大类、分类内按时间倒序，默认进行中/已完成优先，可切换失败优先）、按时间排序（最新优先 / 最早优先）以及按工作流合并为可展开分组（汇总子代理数量、状态分布、轮次/工具/Token 统计并支持跳转工作流详情）；卡片展示定义名、状态徽标、恢复次数（大于 0 时）、所属工作流/阶段、轮次/工具/Token、耗时与开始时间；详情页展示模型、来源、超时、恢复次数、会话 id 与产物路径（由工作流派发时同时展示所属工作流标识并支持跳转），并在已完成、失败、超时或停止时提示主会话用 `subagent_resume` 继续（已完成状态提示需传入 `instruction`），页面本身只读（恢复/停止权限只属于主会话工具，受 classifier 检查）。
 
-#### 4.4 工作流实时数据通路（`extensions/bearbot-workflow/` 与 `daemon/internal/workflow/`）
-- `bearbot-workflow` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），将 `started`、`resumed`、`phase_started`、`phase_completed`、`phase_failed`、`subagent_linked`、`log`、`completed`、`failed`、`timed_out`、`cancelled` 上报到 `POST /v1/workflows/event`（只允许 agent 状态的 `agent.sock` 请求）。
-- daemon 的 `internal/workflow.Store` 保留最近 50 次工作流摘要、阶段明细、关联子代理引用与最多 500 条带递增 `seq` 的事件，经 UI Hub 广播 `workflows` 与 `workflow:<workflowId>` 主题。
-- 控制接口：`GET /ctl/v1/workflows` 返回摘要列表，`GET /ctl/v1/workflows/{id}` 返回阶段明细与事件流并支持 `afterSeq` 增量拉取；Web UI 侧 `/ui/api/v1/workflows` 与 `/ui/api/v1/workflows/{id}` 经统一认证代理并设置 `no-store`，页面位于 `ui/web/src/pages/WorkflowsPage.tsx`，只读展示并与「子代理」详情页双向跳转。
+#### 4.4 工作流实时数据通路（`extensions/bearbot-workflow/` 与 `ui/internal/workflow/`）
+- `bearbot-workflow` 随主 agent 预装（`AgentArgs` 与 `TrialArgs`），将 `started`、`resumed`、`phase_started`、`phase_completed`、`phase_failed`、`subagent_linked`、`log`、`completed`、`failed`、`timed_out`、`cancelled` 直连上报到 `bearbot-ui` 的 `POST /v1/workflows/event`（`/run/bearbot/ui/ingest.sock`）。
+- `bearbot-ui` 的 `ui/internal/workflow.Store` 保留最近 50 次工作流摘要、阶段明细、关联子代理引用与最多 500 条带递增 `seq` 的事件，直接通过 `WSHub` 广播 `workflows` 与 `workflow:<workflowId>` 主题。
+- 查询接口：`GET /ui/api/v1/workflows` 与 `GET /ui/api/v1/workflows/{id}` 由 `bearbot-ui` 在统一认证保护下直接读取本地 `workflow.Store` 并设置 `Cache-Control: no-store`，支持 `afterSeq` 增量拉取；页面位于 `ui/web/src/pages/WorkflowsPage.tsx`，只读展示并与「子代理」详情页双向跳转。
 
 ### 5. 服务器资源采集（`daemon/internal/sysmon/`）
 
@@ -220,36 +223,44 @@ Passkey 凭据持久化在 `/bearbot/config/ui-auth.db`（SQLite WAL，`root 060
 extensions/
 ├── bearbot-telemetry/
 │   ├── package.json
-│   └── index.ts                  # Pi 预装遥测插件：上下文用量、阶段耗时与主会话实时状态采集
-└── bearbot-subagent/
+│   └── index.ts                  # Pi 预装遥测插件：上下文用量、阶段耗时与主会话实时状态采集（直连 ingest.sock）
+├── bearbot-subagent/
+│   ├── package.json
+│   ├── index.ts                  # Pi 预装子代理扩展：subagent / subagent_list / subagent_resume / subagent_stop 工具
+│   └── src/                      # definitions.ts 定义解析、runner.ts 隔离会话与产物/超时、resume.ts 持久化与恢复、report.ts UI 上报
+└── bearbot-workflow/
     ├── package.json
-    ├── index.ts                  # Pi 预装子代理扩展：subagent / subagent_list / subagent_resume / subagent_stop 工具
-    └── src/                      # definitions.ts 定义解析、runner.ts 隔离会话与产物/超时、resume.ts 持久化与恢复、report.ts daemon 上报
+    ├── index.ts                  # Pi 预装工作流扩展：workflow_* 工具与沙盒编排
+    └── src/                      # sandbox.ts、engine.ts、store.ts、report.ts UI 上报
 
 daemon/internal/
-├── telemetry/
-│   ├── store.go                  # telemetry.db SQLite 读写与 14 天趋势 / p50-p90 聚合
-│   └── live.go                   # Pi 主会话实时状态与事件环形缓存
-├── subagent/
-│   └── store.go                  # 子代理运行摘要与事件流内存存储（最多 50 次 / 500 事件）
 ├── sysmon/
 │   └── sysmon.go                 # Linux /proc + cgroup + Statfs 服务器与多进程资源采样
 └── ui/
     ├── hub.go                    # 守护进程侧多主题实时事件总线（含 auth_revoked 广播）
     ├── store.go                  # ui-auth.db SQLite 持久化（user_handle 与 Passkey 凭据表）
     ├── auth.go                   # Passkey WebAuthn 协议校验与 CLI 一次性令牌挑战管理
-    └── runtime.go                # bearbot-ui 子进程启动与退避监管
+    └── runtime.go                # bearbot-ui 子进程启动、退避监管与旧 telemetry.db 自动迁移
 
 ui/
-├── go.mod                        # 独立 Go 模块 bearbot/ui（依赖 github.com/coder/websocket）
-├── cmd/bearbot-ui/main.go        # 进程入口
+├── go.mod                        # 独立 Go 模块 bearbot/ui（依赖 github.com/coder/websocket 与 modernc.org/sqlite）
+├── cmd/bearbot-ui/main.go        # 进程入口（同时监听浏览器 HTTP/WS 与 agent 上报 ingest.sock）
 ├── internal/
 │   ├── auth/session.go           # 内存会话表（关联 Passkey key_id）与 challenge/ceremony Cookie 绑定
 │   ├── ctlclient/client.go       # /run/bearbot/ui-ctl.sock HTTP 与流式事件客户端
+│   ├── sqliteutil/open.go        # 0600 WAL SQLite 打开与配套文件权限加固
+│   ├── runstore/store.go         # 通用有界运行记录与事件环形缓存
+│   ├── telemetry/
+│   │   ├── store.go              # telemetry.db SQLite 读写与 14 天趋势 / p50-p90 聚合
+│   │   └── live.go               # Pi 主会话实时状态与事件环形缓存
+│   ├── subagent/store.go         # 子代理运行摘要与事件流内存存储（最多 50 次 / 500 事件）
+│   ├── workflow/store.go         # 工作流运行摘要、阶段明细与事件流内存存储（最多 50 次 / 500 事件）
 │   └── server/
-│       ├── server.go             # / 重定向至 /ui、路由、鉴权、CSRF、安全响应头
+│       ├── server.go             # / 重定向至 /ui、路由、鉴权、CSRF、安全响应头与 agent_state 状态同步
+│       ├── ingest.go             # /run/bearbot/ui/ingest.sock 监听（SO_PEERCRED UID 校验）与事件接收广播
+│       ├── handlers_local.go     # 本地直出（telemetry/subagents/workflows）与守护进程响应聚合（overview/session/threads）
 │       ├── handlers_auth.go      # Passkey 登录/注册、CLI 令牌登录、Passkey 管理与登出
-│       ├── handlers_proxy.go     # REST API 代理
+│       ├── handlers_proxy.go     # 特权 REST API 代理
 │       ├── ws.go                 # 多路复用 WebSocket Hub、主题订阅与会话撤销断连
 │       ├── static.go             # //go:embed dist/* 托管 /ui 前端静态资源
 │       └── dist/                 # 前端构建产物（Vite base: "/ui/"）
@@ -292,7 +303,7 @@ ui/
      - 底部状态与控制胶囊条：实时活动状态（思考中 / 生成回复 / 执行工具 / 空闲与来源讨论串）、上下文窗口使用率进度条（已用 Token / 窗口上限）、系统与内部消息显隐开关，以及中止当前回合或手动刷新按钮；
      - 中间为主会话事件与工具调用时间线（合并历史会话 JSONL 与 WebSocket 实时推送）；`GET /ctl/v1/session` 基于字节偏移分页（`limit` 默认 40、上限 2000，前端首次拉取 40 条、向上加载更早历史与增量同步各 80 条；`maxBytes` 默认 1 MiB、上限 8 MiB；向后分页遇到单条超过 `maxBytes` 的大记录时按完整行读取至 16 MiB 单行上限，超限或损坏行则跳过并继续前翻，确保不会提前截断历史）；每条助手消息底部除模型、耗时与 Token/费用外，还展示首字延迟（`TTFT`）与输出速度（`tok/s`，存在 `bearbot-telemetry:timing` 时按扣除 TTFT 的解码耗时计算，缺少 TTFT 的历史消息按整体模型耗时计算；同一回合多轮工具调用合并为一条消息时汇总各次请求并支持悬停查看逐次明细）。
   4. **子代理（Subagents）**：卡片列表支持按状态排序（按「运行中 → 已完成 → 失败（含超时/已停止/已取消）」分大类、分类内按时间倒序，默认进行中/已完成优先，可切换失败优先）、按时间排序（最新优先 / 最早优先）与按工作流合并（将同一工作流派发的子代理折叠为可展开分组，汇总工作流状态、子代理数量与状态分布、累计轮次/工具/Token、耗时及工作流详情入口），单张卡片展示后台子代理定义名、状态徽标（运行中/已完成/失败/超时/已停止）、恢复次数（大于 0 时）、任务摘要、当前工具、轮次/工具调用/Token 与耗时；点击进入聊天式详情页并支持返回列表，复用主会话的 `AssistantMessageView`、`ToolCallCard`、`ThinkingBlock`、`UserMessageBubble` 组件展示任务、思考过程、工具调用与流式文本，详情元数据条显示模型、来源、超时、恢复次数、产物路径、会话 id 与（若属于工作流）所属工作流跳转入口，可恢复状态给出 `subagent_resume` 提示，通过 `subagents` / `subagent:<runId>` / `workflows` 主题实时刷新。
-  5. **工作流（Workflows）**：卡片列表优先置顶 `waiting` 工作流（显示待答复问题预览），其次 `running` 与已结束记录，展示工作流名称、状态、当前阶段、已完成/总阶段数、关联子代理数与耗时；详情页支持 `/ui/workflows/<workflowId>` 直达，处于 `waiting` 时展示主管提问交互面板（问题、上下文、预设选项选择、自由回复或补充说明输入、超时倒计时、提交答复与取消工作流），下方按阶段时间线展示每阶段状态、阶段产出、关联子代理跳转卡片、历史提问记录、脚本折叠查看、日志流、产物路径与 `workflow_resume` 恢复提示，通过 `workflows` / `workflow:<workflowId>` 主题实时刷新。
+  5. **工作流（Workflows）**：卡片列表置顶运行中的工作流，展示工作流名称、状态、当前阶段、已完成/总阶段数、关联子代理数与耗时；只读详情页按阶段时间线展示每阶段状态、阶段产出、关联子代理跳转卡片、脚本折叠查看、日志流、产物路径与 `workflow_resume` 恢复提示，通过 `workflows` / `workflow:<workflowId>` 主题实时刷新。
   5. **凭据库（Secrets）**：Vault 状态与快照同步版本、凭据列表与搜索、占位令牌一键复制、主机/路径/位置规则抽屉编辑、轮换/删除与限时自动隐藏的明文查看；使用审计支持按凭据分组与时间明细视图，时间明细按每页 20 条分页。
   6. **日志与审计（Audit & Logs）**：
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
@@ -308,6 +319,6 @@ ui/
   3. `extensions/`：`node_modules/.bin/tsc -p extensions/tsconfig.json` 覆盖 `bearbot-telemetry` 类型检查。
   4. `Dockerfile` 同步集成上述步骤与 `bearbot-ui` 用户。
 - **测试（全部使用真实组件）**：
-  1. Go 单元测试：`daemon/internal/telemetry`、`daemon/internal/sysmon`、`daemon/internal/ui`（含真实 ECDSA P-256 WebAuthn 认证器流程：CLI 注册令牌审批 -> Passkey 注册 -> Passkey 登录 -> 撤销 Passkey 后会话失效，以及 `passkey = false` 纯令牌登录）、`daemon/internal/config`、`daemon/internal/vault`、`daemon/internal/cli`、`ui/internal/auth`、`ui/internal/server`（含 `GET /` 返回 `307 /ui`）。
+  1. Go 单元测试：`ui/internal/telemetry`、`ui/internal/subagent`、`ui/internal/workflow`、`ui/internal/runstore`、`ui/internal/sqliteutil`、`ui/internal/auth`、`ui/internal/server`（含 `ingest.sock` 对端 UID 校验、本地聚合与 `GET /` 返回 `307 /ui`）、`daemon/internal/sysmon`、`daemon/internal/ui`（含真实 ECDSA P-256 WebAuthn 认证器流程：CLI 注册令牌审批 -> Passkey 注册 -> Passkey 登录 -> 撤销 Passkey 后会话失效、`passkey = false` 纯令牌登录，以及旧 `telemetry.db` 自动迁移）、`daemon/internal/config`、`daemon/internal/vault`、`daemon/internal/cli`。
   2. Gateway 测试：`gateway/test/` 覆盖 `threads.list` / `threads.messages` 查询与 `ui.threadEvent` 推送，并确认聊天入口不拦截或处理 `bbui-` 令牌。
   3. 端到端集成测试：`daemon/e2e/` 在 `--rootless` 模式下启动真实 `bearbotd` + `gateway` + `bearbot-ui` + `agent`，覆盖 `GET /` 临时重定向至 `/ui`、通过 `bearbotd ui approve` 完成新设备 Passkey 注册与免令牌二次登录、`bearbotd ui passkey list|revoke` 撤销会话、`passkey = false` 模式下每次 CLI 审批登录、WebSocket 订阅实时事件、遥测数据上报与图表聚合查询、讨论串查询、日志流、故障与诊断接口全流程。

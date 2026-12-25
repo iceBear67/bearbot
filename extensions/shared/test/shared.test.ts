@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, describe, expect, test } from "vitest";
-import { DaemonEventReporter, resolveAgentSocket, unixHttpRequest } from "../daemon-socket.ts";
+import { resolveUIIngestSocket, UnixEventReporter, unixHttpRequest } from "../daemon-socket.ts";
 import {
   checkRecordSchema,
   isSafeRecordId,
@@ -132,9 +132,9 @@ describe("daemon-socket", () => {
     slowGate.release?.();
   });
 
-  test("DaemonEventReporter 支持禁用、不可序列化忽略、按 key 保序、合并与 isDroppable 溢出淘汰", async () => {
+  test("UnixEventReporter 支持禁用、不可序列化忽略、按 key 保序、合并与 isDroppable 溢出淘汰", async () => {
     const dir = scope.tempDir("bb-shared-rep-");
-    const sockPath = join(dir, "agent.sock");
+    const sockPath = join(dir, "ingest.sock");
     const received: Array<{ path: string; body: Record<string, unknown> }> = [];
     let releaseFirst: (() => void) | null = null;
 
@@ -148,12 +148,12 @@ describe("daemon-socket", () => {
       respond(200, "{}");
     });
 
-    const disabledReporter = new DaemonEventReporter(sockPath, "disabled-test", true);
+    const disabledReporter = new UnixEventReporter(sockPath, "disabled-test", true);
     disabledReporter.post("/v1/evt", { ignored: true });
-    const emptySockReporter = new DaemonEventReporter("", "empty-test");
+    const emptySockReporter = new UnixEventReporter("", "empty-test");
     emptySockReporter.post("/v1/evt", { ignored: true });
 
-    const reporter = new DaemonEventReporter(sockPath, "shared-test");
+    const reporter = new UnixEventReporter(sockPath, "shared-test");
     const circular: Record<string, unknown> = {};
     circular.self = circular;
     reporter.post("/v1/evt", circular);
@@ -209,15 +209,15 @@ describe("daemon-socket", () => {
     expect(received.filter((r) => r.path === "/v1/q2").map((r) => r.body.seq)).toEqual([10, 12]);
   });
 
-  test("DaemonEventReporter 失败时 60 秒内节流写 stderr", async () => {
+  test("UnixEventReporter 失败时 60 秒内节流写 stderr", async () => {
     const dir = scope.tempDir("bb-shared-throttle-");
     const missingSock = join(dir, "missing.sock");
     const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
     const modulePath = join(REPO_ROOT, "extensions", "shared", "daemon-socket.ts");
 
     const script = `
-      import { DaemonEventReporter } from ${JSON.stringify(modulePath)};
-      const rep = new DaemonEventReporter(${JSON.stringify(missingSock)}, "throttle-label");
+      import { UnixEventReporter } from ${JSON.stringify(modulePath)};
+      const rep = new UnixEventReporter(${JSON.stringify(missingSock)}, "throttle-label");
       rep.post("/v1/one", { n: 1 }, { queueKey: "q" });
       rep.post("/v1/two", { n: 2 }, { queueKey: "q" });
       rep.post("/v1/three", { n: 3 }, { queueKey: "q" });
@@ -237,7 +237,7 @@ describe("daemon-socket", () => {
     expect(lines[0]).toContain("/v1/one");
   }, 15_000);
 
-  test("resolveAgentSocket 优先读取进程级 bridge 配置并支持环境变量回退", () => {
+  test("resolveUIIngestSocket 优先读取进程级 bridge 配置并支持环境变量回退", () => {
     const key = Symbol.for("bearbot-im.bridge");
     const store = globalThis as unknown as Record<symbol, unknown>;
     const prev = store[key];
@@ -247,12 +247,12 @@ describe("daemon-socket", () => {
     });
 
     delete store[key];
-    expect(resolveAgentSocket({ BEARBOT_AGENT_SOCKET: "/tmp/env-agent.sock" })).toBe("/tmp/env-agent.sock");
-    expect(resolveAgentSocket({})).toBe("");
+    expect(resolveUIIngestSocket({ BEARBOT_UI_INGEST_SOCKET: "/tmp/env-ingest.sock" })).toBe("/tmp/env-ingest.sock");
+    expect(resolveUIIngestSocket({})).toBe("");
 
-    store[key] = { config: { agentSocket: "/tmp/bridge-agent.sock" } };
-    expect(resolveAgentSocket({})).toBe("/tmp/bridge-agent.sock");
-    expect(resolveAgentSocket({ BEARBOT_AGENT_SOCKET: "/tmp/env-agent.sock" })).toBe("/tmp/bridge-agent.sock");
+    store[key] = { config: { uiIngestSocket: "/tmp/bridge-ingest.sock" } };
+    expect(resolveUIIngestSocket({})).toBe("/tmp/bridge-ingest.sock");
+    expect(resolveUIIngestSocket({ BEARBOT_UI_INGEST_SOCKET: "/tmp/env-ingest.sock" })).toBe("/tmp/bridge-ingest.sock");
   });
 });
 

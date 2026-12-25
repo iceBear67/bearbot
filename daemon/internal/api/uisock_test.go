@@ -29,7 +29,6 @@ import (
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
 	"bearbot/daemon/internal/sysmon"
-	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/testenv"
 	"bearbot/daemon/internal/ui"
 )
@@ -295,10 +294,6 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 	sup := agent.New(agent.Options{
 		Paths: e.Paths, Users: u, Config: cfg, Repo: repo, Gateway: gw, Logger: log, State: state.New(),
 	})
-	tel, err := telemetry.OpenStore(filepath.Join(t.TempDir(), "telemetry.db"), true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	authStore, err := ui.OpenAuthStore(filepath.Join(t.TempDir(), "auth.db"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +314,6 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 	t.Cleanup(func() {
 		mon.Stop()
 		_ = authStore.Close()
-		_ = tel.Close()
 		_ = gw.Stop(time.Second)
 		_ = sup.Close()
 	})
@@ -333,33 +327,35 @@ func TestUIHandlerTelemetrySnapshotsAdminsPasskeysDiagnosticsSysmon(t *testing.T
 	}
 
 	s := &Server{
-		Sup:       sup,
-		Gateway:   gw,
-		Telemetry: tel,
-		Sysmon:    mon,
-		UIHub:     hub,
-		UIAuth:    authMgr,
-		Paths:     e.Paths,
-		Config:    cfg,
-		Log:       log,
-		Ctx:       ctx,
+		Sup:     sup,
+		Gateway: gw,
+		Sysmon:  mon,
+		UIHub:   hub,
+		UIAuth:  authMgr,
+		Paths:   e.Paths,
+		Config:  cfg,
+		Log:     log,
+		Ctx:     ctx,
 	}
 	h := s.UIHandler()
 
-	// /ctl/v1/telemetry/summary invalid date range -> 400; valid -> 200.
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/telemetry/summary?start=2026-12-31&end=2026-01-01", nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid date range: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/telemetry/summary?date=2026-12-24", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"range"`) {
-		t.Fatalf("valid date range: status=%d body=%s", rec.Code, rec.Body.String())
+	// Migrated UI-local endpoints return 404 on daemon ui-ctl.sock.
+	for _, p := range []string{
+		"/ctl/v1/telemetry/summary",
+		"/ctl/v1/subagents",
+		"/ctl/v1/subagents/sa-1",
+		"/ctl/v1/workflows",
+		"/ctl/v1/workflows/wf-1",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d %s, want 404", p, rec.Code, rec.Body.String())
+		}
 	}
 
 	// /ctl/v1/snapshots/diff valid and invalid ref.
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ctl/v1/snapshots/diff?ref=apply/1", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "sample.ts") {
 		t.Fatalf("valid snapshot diff: status=%d body=%s", rec.Code, rec.Body.String())

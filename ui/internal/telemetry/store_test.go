@@ -10,7 +10,7 @@ import (
 
 func TestStoreSummaryAndCleanup(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "telemetry.db")
-	store, err := OpenStore(dbPath, true)
+	store, err := OpenStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,6 @@ func TestStoreSummaryAndCleanup(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Old event (> 90 days) should be pruned by Cleanup.
 	oldTime := now.AddDate(0, 0, -100)
 	if err := store.RecordUsage(UsageEvent{
 		TS: oldTime.UnixMilli(), DateLocal: oldTime.Local().Format("2006-01-02"), Provider: "anthropic", Model: "old",
@@ -95,7 +94,7 @@ func TestStoreSummaryAndCleanup(t *testing.T) {
 
 func TestStoreSummaryRange(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "telemetry-range.db")
-	store, err := OpenStore(dbPath, true)
+	store, err := OpenStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +122,6 @@ func TestStoreSummaryRange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single historical date: Selected = day1, Daily = 14 days ending day1, Latencies filtered to day1
 	single, err := store.SummaryRange(base, day1.Format("2006-01-02"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +139,6 @@ func TestStoreSummaryRange(t *testing.T) {
 		t.Fatalf("single latencies = %+v", single.Latencies)
 	}
 
-	// Multi-day range [day0 .. day1]: 4 days inclusive
 	ranged, err := store.SummaryRange(base, day0.Format("2006-01-02"), day1.Format("2006-01-02"))
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +156,6 @@ func TestStoreSummaryRange(t *testing.T) {
 		t.Fatalf("range latencies = %+v", ranged.Latencies)
 	}
 
-	// Invalid format and inverted bounds fail with ErrInvalidDateRange
 	if _, err := store.SummaryRange(base, "2026-6-1", ""); !errors.Is(err, ErrInvalidDateRange) {
 		t.Fatalf("bad format err = %v, want ErrInvalidDateRange", err)
 	}
@@ -254,18 +250,16 @@ func TestLiveStateStreamingAndTurnTools(t *testing.T) {
 
 func TestStoreRangeCapTurnCleanupAndPostClose(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "telemetry-edges.db")
-	store, err := OpenStore(dbPath, true)
+	store, err := OpenStore(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now()
-	// > 366 days range rejected with ErrInvalidDateRange.
 	if _, err := store.SummaryRange(now, "2024-01-01", "2026-01-01"); !errors.Is(err, ErrInvalidDateRange) {
 		t.Fatalf(">366d SummaryRange err = %v, want ErrInvalidDateRange", err)
 	}
 
-	// Cleanup deletes expired turn_metrics (> 90 days) while keeping recent ones.
 	oldTS := now.AddDate(0, 0, -100).UnixMilli()
 	if err := store.RecordTurn(TurnMetric{TS: oldTS, ThreadID: "t-clean", ChannelID: "t-clean", TotalMs: 111, Status: "completed"}); err != nil {
 		t.Fatal(err)
@@ -281,7 +275,6 @@ func TestStoreRangeCapTurnCleanupAndPostClose(t *testing.T) {
 		t.Fatalf("turns after cleanup = %+v, %v; want only recent turn (222ms)", turns, err)
 	}
 
-	// Close + double Close.
 	if err := store.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
 	}
@@ -289,7 +282,6 @@ func TestStoreRangeCapTurnCleanupAndPostClose(t *testing.T) {
 		t.Fatalf("second Close: %v", err)
 	}
 
-	// All post-Close operations return errors.
 	if err := store.RecordUsage(UsageEvent{Provider: "p", Model: "m"}); err == nil {
 		t.Fatal("RecordUsage after Close succeeded")
 	}
@@ -305,7 +297,6 @@ func TestStoreRangeCapTurnCleanupAndPostClose(t *testing.T) {
 	if _, _, err := store.ThreadMetrics("t-clean", 10); err == nil {
 		t.Fatal("ThreadMetrics after Close succeeded")
 	}
-	// Cleanup is a safe no-op after Close.
 	if err := store.Cleanup(now); err != nil {
 		t.Fatalf("Cleanup after Close = %v, want nil", err)
 	}
@@ -318,7 +309,6 @@ func TestLiveStateResetUnmatchedToolEndAndToolsCap(t *testing.T) {
 	live.Apply(LiveEvent{Kind: "text_delta", Text: "answering"})
 	live.Apply(LiveEvent{Kind: "tool_start", ToolCallID: "t0", ToolName: "bash"})
 
-	// Reset clears active turn fields and sets phase to idle.
 	live.Reset()
 	snap := live.Snapshot()
 	if snap.Phase != "idle" || snap.ActiveTool != nil || len(snap.TurnTools) != 0 ||
@@ -326,7 +316,6 @@ func TestLiveStateResetUnmatchedToolEndAndToolsCap(t *testing.T) {
 		t.Fatalf("snapshot after Reset = %+v", snap)
 	}
 
-	// Unmatched tool_end appends a completed TurnTool entry and transitions phase to thinking.
 	dur := int64(55)
 	isErr := true
 	live.Apply(LiveEvent{Kind: "tool_end", ToolCallID: "orphan-1", ToolName: "read", DurationMs: &dur, IsError: &isErr, ResultPreview: "ENOENT"})
@@ -335,7 +324,6 @@ func TestLiveStateResetUnmatchedToolEndAndToolsCap(t *testing.T) {
 		t.Fatalf("after unmatched tool_end = %+v", snap)
 	}
 
-	// TurnTools cap at liveTurnToolsCap (50): 60 distinct calls retain newest 50.
 	live.Reset()
 	for i := range 60 {
 		live.Apply(LiveEvent{Kind: "tool_start", ToolCallID: fmt.Sprintf("tc-%02d", i), ToolName: "bash"})

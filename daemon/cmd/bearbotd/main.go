@@ -27,14 +27,11 @@ import (
 	"bearbot/daemon/internal/proc"
 	"bearbot/daemon/internal/snapshot"
 	"bearbot/daemon/internal/state"
-	"bearbot/daemon/internal/subagent"
 	"bearbot/daemon/internal/sysmon"
-	"bearbot/daemon/internal/telemetry"
 	"bearbot/daemon/internal/ui"
 	"bearbot/daemon/internal/vault"
 	"bearbot/daemon/internal/vault/proto"
 	"bearbot/daemon/internal/wire"
-	"bearbot/daemon/internal/workflow"
 )
 
 type globals struct {
@@ -264,11 +261,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 	}
 
 	var (
-		telStore     *telemetry.Store
-		liveState    *telemetry.LiveState
 		recoveryLive *api.RecoveryLiveTracker
-		subagents    = subagent.NewStore()
-		workflows    = workflow.NewStore()
 		uiHub        *ui.Hub
 		uiAuthStore  *ui.AuthStore
 		uiAuthMgr    *ui.AuthManager
@@ -280,15 +273,16 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 		if err := users.ValidateUI(); err != nil {
 			return err
 		}
-		if telStore, err = telemetry.OpenStore(paths.TelemetryDB, users.Rootless); err != nil {
-			return err
-		}
-		defer func() {
-			if err := telStore.Close(); err != nil {
-				log.Error("close telemetry store", "err", err)
+		for _, d := range paths.UIDirs(users.Rootless) {
+			if _, err := layout.EnsureDir(d, users); err != nil {
+				return err
 			}
-		}()
-		liveState = telemetry.NewLiveState()
+		}
+		if migrated, err := ui.MigrateTelemetryDB(paths, users); err != nil {
+			return err
+		} else if migrated {
+			log.Info("migrated legacy telemetry database", "to", paths.TelemetryDB)
+		}
 		recoveryLive = api.NewRecoveryLiveTracker()
 		uiHub = ui.NewHub()
 		sup.SetOnRecoveryEvent(func(incidentID string, ev pirpc.Event) {
@@ -348,11 +342,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 		defer mon.Stop()
 
 		sup.SetOnStateChange(func(st wire.AgentState, reason string) {
-			if st != wire.Running && st != wire.Draining {
-				liveState.Reset()
-			}
 			uiHub.Publish("overview", map[string]any{"kind": "agent_state", "state": st, "reason": reason})
-			uiHub.Publish("session", map[string]any{"kind": "state", "phase": liveState.Snapshot().Phase, "agentState": st, "reason": reason})
 			if st == wire.Incident || st == wire.Repairing || st == wire.Resuming || st == wire.Maintenance || st == wire.Running {
 				uiHub.Publish("incidents", map[string]any{"kind": "agent_state", "state": st, "reason": reason})
 			}
@@ -384,7 +374,7 @@ func serve(baseCtx context.Context, paths layout.Paths, users *layout.Users, cfg
 
 	server := &api.Server{
 		Sup: sup, Gateway: gw, Vault: vaultRt,
-		Telemetry: telStore, Live: liveState, RecoveryLive: recoveryLive, Subagents: subagents, Workflows: workflows, Sysmon: mon,
+		RecoveryLive: recoveryLive, Sysmon: mon,
 		UIHub: uiHub, UIAuth: uiAuthMgr, UIRuntime: uiRt,
 		Users: users, Paths: paths, Config: cfg,
 		Log: log.With("component", "api"), DaemonLog: daemonLog, Ctx: baseCtx,

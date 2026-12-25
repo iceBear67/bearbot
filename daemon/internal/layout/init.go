@@ -49,6 +49,8 @@ const (
 	OwnerBearbot
 	OwnerGateway
 	OwnerRootGatewayGroup
+	OwnerUI
+	OwnerUIBearbotGroup
 )
 
 func (u *Users) IDs(o Owner) (uid, gid uint32) {
@@ -59,6 +61,10 @@ func (u *Users) IDs(o Owner) (uid, gid uint32) {
 		return u.Gateway.UID, u.Gateway.GID
 	case OwnerRootGatewayGroup:
 		return u.Root.UID, u.Gateway.GID
+	case OwnerUI:
+		return u.UI.UID, u.UI.GID
+	case OwnerUIBearbotGroup:
+		return u.UI.UID, u.BearbotGroup
 	default:
 		return u.Root.UID, u.Root.GID
 	}
@@ -92,6 +98,17 @@ func (p Paths) Dirs() []DirSpec {
 }
 
 func (p Paths) VenvDir() DirSpec { return DirSpec{p.PythonVenv, OwnerBearbot, 0o775} }
+
+func (p Paths) UIDirs(rootless bool) []DirSpec {
+	runMode := os.ModeSetgid | 0o710
+	if rootless {
+		runMode = 0o700
+	}
+	return []DirSpec{
+		{p.UIDataDir, OwnerUI, 0o700},
+		{p.UIRunDir, OwnerUIBearbotGroup, runMode},
+	}
+}
 
 type InitResult struct {
 	CreatedDirs                                []string

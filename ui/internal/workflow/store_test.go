@@ -10,7 +10,6 @@ import (
 func TestStoreLifecycleAndIncrementalFetch(t *testing.T) {
 	st := NewStore()
 
-	// 非法 ID 或首条事件不是 started/resumed/cancelled 时拒绝。
 	if _, ok := st.Apply(Event{WorkflowID: "../bad", Kind: "started"}); ok {
 		t.Fatal("invalid workflow id accepted")
 	}
@@ -63,8 +62,6 @@ func TestStoreLifecycleAndIncrementalFetch(t *testing.T) {
 func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 	st := NewStore()
 
-	// Start with workflow ArtifactPath set, then link a subagent with its own ArtifactPath ->
-	// subagent_linked must NOT overwrite the workflow's ArtifactPath.
 	st.Apply(Event{WorkflowID: "wf-s", TS: 100, Kind: "started", Name: "pipe", ArtifactPath: "workflow-out/wf-s.md"})
 	st.Apply(Event{WorkflowID: "wf-s", TS: 110, Kind: "phase_started", Phase: "build", PhaseKey: "build", PhaseIndex: 0})
 	st.Apply(Event{
@@ -84,7 +81,6 @@ func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 		t.Fatalf("phase after phase_failed = %+v", run.Phases[0])
 	}
 
-	// Terminal states failed, timed_out, cancelled all set Resumable=true.
 	for _, tc := range []struct {
 		id   string
 		kind string
@@ -100,7 +96,6 @@ func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 		}
 	}
 
-	// Resuming a failed workflow resets phases/error/resumable and increments ResumeCount.
 	resumed, ok := st.Apply(Event{WorkflowID: "wf-fail", TS: 300, Kind: "resumed"})
 	if !ok || resumed.Status != "running" || resumed.Resumable || resumed.Error != "" || resumed.EndedAt != 0 || resumed.ResumeCount != 1 {
 		t.Fatalf("resumed = %+v, ok=%v", resumed, ok)
@@ -110,7 +105,6 @@ func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 		t.Fatalf("phases not cleared on resume: %+v", runResumed.Phases)
 	}
 
-	// Deep copy isolation: mutating returned Run must not mutate Store state.
 	cp, _ := st.Get("wf-s")
 	cp.Phases[0].Status = "mutated"
 	cp.Phases[0].Subagents[0].Status = "mutated"
@@ -124,7 +118,6 @@ func TestStoreStatesResumedPhaseFailedSubagentArtifactAndLog(t *testing.T) {
 func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 	st := NewStore()
 
-	// Rune truncation on multi-byte UTF-8 strings.
 	longName := strings.Repeat("龙", metaFieldMaxLen+50)
 	longMsg := strings.Repeat("测", messageMaxLen+50)
 	longOut := strings.Repeat("出", phaseOutputMaxLen+50)
@@ -147,7 +140,6 @@ func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 		t.Fatalf("truncated event/phase lengths = msg:%d out:%d", len([]rune(run.Events[1].Message)), len([]rune(run.Phases[0].Output)))
 	}
 
-	// Ring overflow reset in GetAfter (> maxEvents = 500).
 	st.Apply(Event{WorkflowID: "wf-ring", TS: 10, Kind: "started", Name: "ring"})
 	for i := range maxEvents + 20 {
 		st.Apply(Event{WorkflowID: "wf-ring", TS: int64(20 + i), Kind: "log", Message: fmt.Sprintf("m-%d", i)})
@@ -157,7 +149,6 @@ func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 		t.Fatalf("ring overflow GetAfter(5) = len:%d reset:%v firstSeq:%d", len(overflow.Events), reset, overflow.Events[0].Seq)
 	}
 
-	// Eviction beyond maxRuns=50 evicts completed runs before running runs.
 	stEvict := NewStore()
 	stEvict.Apply(Event{WorkflowID: "wf-keep-running", TS: 1, Kind: "started"})
 	for i := range maxRuns + 5 {
@@ -172,7 +163,6 @@ func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 		t.Fatalf("list len after eviction = %d, want %d", len(stEvict.List()), maxRuns)
 	}
 
-	// Nil receiver safety.
 	var nilStore *Store
 	if _, ok := nilStore.Apply(Event{WorkflowID: "wf-nil", Kind: "started"}); ok {
 		t.Fatal("nil Apply returned true")

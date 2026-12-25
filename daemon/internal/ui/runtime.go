@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -128,6 +130,9 @@ func (r *Runtime) startChild() (*proc.Process, error) {
 	fmt.Fprintf(r.ulog, "=== bearbot-ui 启动于 %s ===\n", time.Now().Format(time.RFC3339))
 	args := []string{
 		"--ctl-sock", r.paths.UICtlSock,
+		"--ingest-sock", r.paths.UIIngestSock,
+		"--telemetry-db", r.paths.TelemetryDB,
+		"--agent-uid", strconv.FormatUint(uint64(r.users.Bearbot.UID), 10),
 		"--listen", r.cfg.UI.Listen,
 		"--base-url", r.cfg.UI.BaseURL,
 		"--session-ttl", r.cfg.UI.SessionTTL.String(),
@@ -146,6 +151,60 @@ func (r *Runtime) startChild() (*proc.Process, error) {
 	}
 	r.log.Info("bearbot-ui started", "pid", p.PID(), "listen", r.cfg.UI.Listen, "baseUrl", r.cfg.UI.BaseURL)
 	return p, nil
+}
+
+// MigrateTelemetryDB 将旧路径 /bearbot/profile/bearbot/daemon/telemetry.db（含 -wal/-shm）
+// 自动迁移至 /bearbot/profile/bearbot/ui/telemetry.db，并设置属主为 bearbot-ui 且权限为 0600。
+func MigrateTelemetryDB(paths layout.Paths, users *layout.Users) (bool, error) {
+	dst := paths.TelemetryDB
+	src := filepath.Join(paths.DaemonDir, "telemetry.db")
+	if dst == "" || src == "" || dst == src {
+		return false, nil
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("检查遥测数据库目标路径 %s 失败：%w", dst, err)
+	}
+	if info, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("检查旧遥测数据库 %s 失败：%w", src, err)
+	} else if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("旧遥测数据库 %s 不是普通文件", src)
+	}
+
+	suffixes := []string{"", "-wal", "-shm"}
+	existing := make([]string, 0, len(suffixes))
+	for _, sfx := range suffixes {
+		p := src + sfx
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("检查旧遥测数据库文件 %s 失败：%w", p, err)
+		}
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("旧遥测数据库文件 %s 不是普通文件", p)
+		}
+		existing = append(existing, sfx)
+	}
+
+	for _, sfx := range existing {
+		srcPath := src + sfx
+		dstPath := dst + sfx
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			return false, fmt.Errorf("迁移遥测数据库 %s -> %s 失败：%w", srcPath, dstPath, err)
+		}
+		if err := os.Chmod(dstPath, 0o600); err != nil {
+			return false, fmt.Errorf("修改遥测数据库 %s 权限失败：%w", dstPath, err)
+		}
+		if err := users.Chown(dstPath, users.UI); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (r *Runtime) termGrace() time.Duration {

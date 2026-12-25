@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/net/websocket"
+	_ "modernc.org/sqlite"
 
 	"bearbot/daemon/internal/testenv"
 )
@@ -211,7 +214,7 @@ func waitUIReady(baseURL string, uiLogPath string) error {
 	}
 }
 
-func startUIBed(t *testing.T, host string, passkey bool) (*bed, string, int) {
+func startUIBed(t *testing.T, host string, passkey bool, prepare ...func(*testenv.Env)) (*bed, string, int) {
 	t.Helper()
 	uiBin := sharedUIBinary(t)
 	var lastErr error
@@ -224,6 +227,9 @@ func startUIBed(t *testing.T, host string, passkey bool) (*bed, string, int) {
 			cfg.UIListen = fmt.Sprintf("127.0.0.1:%d", port)
 			cfg.UIBaseURL = baseURL
 			cfg.UIPasskey = passkey
+			for _, fn := range prepare {
+				fn(e)
+			}
 		})
 		b.startRunning(false)
 		err := waitUIReady(baseURL, b.env.Paths.UILog)
@@ -278,6 +284,31 @@ func assertSessionCookieAttributes(t *testing.T, hdr http.Header) {
 		}
 	}
 	t.Fatalf("missing bbui_session Set-Cookie header: %v", hdr.Values("Set-Cookie"))
+}
+
+func postUIIngest(t *testing.T, sockPath, path string, payload any) int {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Post("http://unix"+path, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("POST %s -> %s: %v", sockPath, path, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	return resp.StatusCode
 }
 
 func assertPeerCredRejected(t *testing.T, sockPath string) {
@@ -423,25 +454,52 @@ func TestWebUIPasskeyEndToEnd(t *testing.T) {
 		t.Fatalf("authenticated /auth/me = %+v (%s, %v)", meAuth, body, err)
 	}
 
-	// 4. Report telemetry via agent.sock and verify overview + telemetry summary + session endpoints
-	if code := b.call(http.MethodPost, "/v1/telemetry/usage", map[string]any{
+	// 4. Verify removed telemetry/subagent/workflow routes return 404 on agent.sock,
+	//    and report directly via bearbot-ui ingest.sock.
+	for _, removed := range []string{"/v1/telemetry/usage", "/v1/telemetry/turn", "/v1/telemetry/live", "/v1/subagents/event", "/v1/workflows/event"} {
+		if code := b.call(http.MethodPost, removed, map[string]any{}, nil); code != http.StatusNotFound {
+			t.Fatalf("agent.sock POST %s = %d, want 404", removed, code)
+		}
+	}
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/telemetry/usage", map[string]any{
 		"provider": "anthropic", "model": "claude-test", "thinkingLevel": "medium",
 		"inputTokens": 300, "outputTokens": 120, "cacheReadTokens": 50, "cacheWriteTokens": 30,
 		"costUsd": 0.008, "threadId": "console:main",
-	}, nil); code != 200 {
-		t.Fatalf("POST /v1/telemetry/usage = %d", code)
+	}); code != http.StatusOK {
+		t.Fatalf("ingest POST /v1/telemetry/usage = %d", code)
 	}
-	if code := b.call(http.MethodPost, "/v1/telemetry/turn", map[string]any{
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/telemetry/turn", map[string]any{
 		"threadId": "console:main", "channelId": "console:main",
 		"totalMs": 950, "modelMs": 600, "toolMs": 200, "queueWaitMs": 10, "classifierMs": 5, "settleMs": 15, "sendMs": 20,
 		"toolCalls": 1, "status": "completed",
-	}, nil); code != 200 {
-		t.Fatalf("POST /v1/telemetry/turn = %d", code)
+	}); code != http.StatusOK {
+		t.Fatalf("ingest POST /v1/telemetry/turn = %d", code)
+	}
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/subagents/event", map[string]any{
+		"runId": "sa-e2e", "ts": time.Now().UnixMilli(), "kind": "started", "agent": "worker", "task": "check", "origin": "console:main",
+	}); code != http.StatusOK {
+		t.Fatalf("ingest POST /v1/subagents/event = %d", code)
+	}
+	if code := postUIIngest(t, b.env.Paths.UIIngestSock, "/v1/workflows/event", map[string]any{
+		"workflowId": "wf-e2e", "ts": time.Now().UnixMilli(), "kind": "started", "name": "e2e-flow", "origin": "console:main",
+	}); code != http.StatusOK {
+		t.Fatalf("ingest POST /v1/workflows/event = %d", code)
+	}
+	if _, err := os.Stat(b.env.Paths.TelemetryDB); err != nil {
+		t.Fatalf("expected telemetry.db at %s: %v", b.env.Paths.TelemetryDB, err)
 	}
 
 	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), `"totalTokens":500`) {
 		t.Fatalf("overview = %d %s", code, body)
+	}
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/subagents", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"id":"sa-e2e"`) {
+		t.Fatalf("subagents = %d %s", code, body)
+	}
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/workflows", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"id":"wf-e2e"`) {
+		t.Fatalf("workflows = %d %s", code, body)
 	}
 
 	// Verify threads, session, incidents, snapshots, logs, diagnostics, admins payloads
@@ -638,5 +696,79 @@ func TestWebUITokenOnlyMode(t *testing.T) {
 	code, _, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/overview", nil)
 	if code != http.StatusOK {
 		t.Fatalf("authenticated overview in token mode = %d", code)
+	}
+}
+
+func TestWebUILegacyTelemetryMigration(t *testing.T) {
+	t.Parallel()
+	today := time.Now().Local().Format("2006-01-02")
+	nowMs := time.Now().UnixMilli()
+	var legacyPath string
+
+	b, baseURL, _ := startUIBed(t, "127.0.0.1", false, func(e *testenv.Env) {
+		if err := os.MkdirAll(e.Paths.DaemonDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath = filepath.Join(e.Paths.DaemonDir, "telemetry.db")
+		db, err := sql.Open("sqlite", legacyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`
+			CREATE TABLE usage_events (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				ts INTEGER NOT NULL,
+				date_local TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				model TEXT NOT NULL,
+				thinking_level TEXT NOT NULL,
+				input_tokens INTEGER NOT NULL,
+				output_tokens INTEGER NOT NULL,
+				cache_read_tokens INTEGER NOT NULL,
+				cache_write_tokens INTEGER NOT NULL,
+				total_tokens INTEGER NOT NULL,
+				cost_usd REAL NOT NULL,
+				thread_id TEXT NOT NULL
+			);
+			INSERT INTO usage_events (ts, date_local, provider, model, thinking_level, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, thread_id)
+			VALUES (?, ?, 'anthropic', 'claude-legacy', 'high', 700, 300, 0, 0, 1000, 0.02, 'console:main');
+		`, nowMs, today)
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if _, err := os.Lstat(legacyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy telemetry.db still present at %s: %v", legacyPath, err)
+	}
+	if _, err := os.Lstat(b.env.Paths.TelemetryDB); err != nil {
+		t.Fatalf("migrated telemetry.db missing at %s: %v", b.env.Paths.TelemetryDB, err)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	code, body, _ := uiDo(t, client, baseURL, http.MethodPost, baseURL+"/ui/api/v1/auth/token/challenge", []byte("{}"))
+	if code != http.StatusOK {
+		t.Fatalf("token challenge = %d %s", code, body)
+	}
+	var ch struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(body, &ch)
+	if _, _, exitCode := b.cli("ui", "approve", ch.Token); exitCode != 0 {
+		t.Fatalf("ui approve failed: %d", exitCode)
+	}
+	if code, body, _ := uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/auth/challenges/"+ch.ID+"/wait", nil); code != http.StatusOK {
+		t.Fatalf("token wait = %d %s", code, body)
+	}
+
+	code, body, _ = uiDo(t, client, baseURL, http.MethodGet, baseURL+"/ui/api/v1/telemetry/summary", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"totalTokens":1000`) {
+		t.Fatalf("migrated telemetry summary = %d %s", code, body)
 	}
 }

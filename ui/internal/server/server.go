@@ -13,12 +13,19 @@ import (
 
 	"bearbot/ui/internal/auth"
 	"bearbot/ui/internal/ctlclient"
+	"bearbot/ui/internal/subagent"
+	"bearbot/ui/internal/telemetry"
+	"bearbot/ui/internal/workflow"
 )
 
 type Options struct {
 	BaseURL    string
 	SessionTTL time.Duration
 	Ctl        *ctlclient.Client
+	Telemetry  *telemetry.Store
+	Live       *telemetry.LiveState
+	Subagents  *subagent.Store
+	Workflows  *workflow.Store
 	Logger     *log.Logger
 }
 
@@ -26,6 +33,10 @@ type Server struct {
 	baseURL      string
 	secureCookie bool
 	ctl          *ctlclient.Client
+	telemetry    *telemetry.Store
+	live         *telemetry.LiveState
+	subagents    *subagent.Store
+	workflows    *workflow.Store
 	sessions     *auth.SessionStore
 	hub          *WSHub
 	log          *log.Logger
@@ -38,10 +49,26 @@ func New(opts Options) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
+	live := opts.Live
+	if live == nil {
+		live = telemetry.NewLiveState()
+	}
+	subagents := opts.Subagents
+	if subagents == nil {
+		subagents = subagent.NewStore()
+	}
+	workflows := opts.Workflows
+	if workflows == nil {
+		workflows = workflow.NewStore()
+	}
 	s := &Server{
 		baseURL:      baseURL,
 		secureCookie: strings.HasPrefix(strings.ToLower(baseURL), "https://"),
 		ctl:          opts.Ctl,
+		telemetry:    opts.Telemetry,
+		live:         live,
+		subagents:    subagents,
+		workflows:    workflows,
 		sessions:     auth.NewSessionStore(opts.SessionTTL),
 		hub:          NewWSHub(opts.Ctl, logger),
 		log:          logger,
@@ -68,6 +95,26 @@ func (s *Server) HandleDaemonEvent(ev ctlclient.Event) {
 	}
 	if ev.Topic == "heartbeat" {
 		return
+	}
+	if ev.Topic == "overview" {
+		var payload struct {
+			Kind   string `json:"kind"`
+			State  string `json:"state"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(ev.Data, &payload) == nil && payload.Kind == "agent_state" {
+			if payload.State != "running" && payload.State != "draining" {
+				s.live.Reset()
+			}
+			s.hub.Broadcast(ev)
+			s.publishLocal("session", map[string]any{
+				"kind":       "state",
+				"phase":      s.live.Snapshot().Phase,
+				"agentState": payload.State,
+				"reason":     payload.Reason,
+			})
+			return
+		}
 	}
 	s.hub.Broadcast(ev)
 }
@@ -128,13 +175,23 @@ func (s *Server) buildHandler() http.Handler {
 		}
 	}
 
+	// Local observability and daemon-aggregated routes
+	apiMux.HandleFunc("GET /ui/api/v1/overview", protected(s.handleOverview))
+	apiMux.HandleFunc("GET /ui/api/v1/telemetry/summary", protected(s.handleTelemetrySummary))
+	apiMux.HandleFunc("GET /ui/api/v1/session", protected(s.handleSession))
+	apiMux.HandleFunc("GET /ui/api/v1/threads/{id}/messages", protected(s.handleThreadMessages))
+	apiMux.HandleFunc("GET /ui/api/v1/subagents", protected(s.handleSubagentsList))
+	apiMux.HandleFunc("GET /ui/api/v1/subagents/{id}", protected(s.handleSubagentDetail()))
+	apiMux.HandleFunc("GET /ui/api/v1/workflows", protected(s.handleWorkflowsList))
+	apiMux.HandleFunc("GET /ui/api/v1/workflows/{id}", protected(s.handleWorkflowDetail()))
+
 	standardProxy := protected(s.proxyPassThrough(false))
 	noStoreProxy := protected(s.proxyPassThrough(true))
 	for _, pat := range []string{
 		"GET /ui/api/v1/auth/passkeys", "DELETE /ui/api/v1/auth/passkeys/{id}",
-		"GET /ui/api/v1/overview", "GET /ui/api/v1/telemetry/summary", "GET /ui/api/v1/sysmon",
-		"GET /ui/api/v1/session", "POST /ui/api/v1/session/action", "POST /ui/api/v1/agent/restart",
-		"GET /ui/api/v1/threads", "GET /ui/api/v1/threads/{id}/messages", "PUT /ui/api/v1/threads/{id}/name",
+		"GET /ui/api/v1/sysmon",
+		"POST /ui/api/v1/session/action", "POST /ui/api/v1/agent/restart",
+		"GET /ui/api/v1/threads", "PUT /ui/api/v1/threads/{id}/name",
 		"GET /ui/api/v1/vault/status", "GET /ui/api/v1/vault/credentials", "POST /ui/api/v1/vault/credentials",
 		"PUT /ui/api/v1/vault/credentials/{name}", "POST /ui/api/v1/vault/credentials/{name}/rotate",
 		"DELETE /ui/api/v1/vault/credentials/{name}", "GET /ui/api/v1/vault/hosts", "POST /ui/api/v1/vault/hosts/clear",
@@ -149,8 +206,6 @@ func (s *Server) buildHandler() http.Handler {
 		apiMux.HandleFunc(pat, standardProxy)
 	}
 	for _, pat := range []string{
-		"GET /ui/api/v1/subagents", "GET /ui/api/v1/subagents/{id}",
-		"GET /ui/api/v1/workflows", "GET /ui/api/v1/workflows/{id}",
 		"POST /ui/api/v1/vault/credentials/{name}/reveal",
 		"POST /ui/api/v1/admins/token",
 	} {
