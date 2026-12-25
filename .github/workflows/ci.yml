@@ -12,7 +12,31 @@ permissions:
   contents: read
 
 jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          skip=false
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags=$(git tag --points-at "$GITHUB_SHA")
+            # GitHub's v* filter excludes tag names containing a slash.
+            if grep -Eq '^v[^/]*$' <<< "$tags"; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: check-tag
+    if: needs.check-tag.outputs.skip == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -59,6 +83,8 @@ jobs:
       - run: cd daemon && go test -count=1 -timeout 40m ./e2e/...
 
   privileged-tests:
+    needs: check-tag
+    if: needs.check-tag.outputs.skip == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -87,6 +113,8 @@ jobs:
             '
 
   image:
+    needs: check-tag
+    if: needs.check-tag.outputs.skip == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

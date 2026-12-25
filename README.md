@@ -35,6 +35,8 @@ docker build -t bearbot .
 
 推送 `v*` 标签（例如 `v1.2.3`）时，GitHub Actions（`.github/workflows/ci.yml`）先运行全部检查与镜像检查，通过后用默认参数构建 `linux/amd64` 与 `linux/arm64` 镜像，发布为 `ghcr.io/<所有者>/<仓库名>`，按语义化版本生成 `1.2.3`、`1.2` 标签；正式版标签（`v<主>.<次>.<修订>`，如 `v1.2.3`）另加 `latest`，nightly 标签（`v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`，如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 且不更新 `latest`，其他预发布标签（如 `v1.2.3-rc.1`）不更新 `latest`。`latest` 供默认生产部署使用，`latest-nightly` 用于跟踪 nightly 构建。
 
+发布时，在本地为 `main` 的最新提交创建标签（例如 `git tag v1.2.3 main`），再用 `git push --atomic origin main v1.2.3` 同时推送分支和标签。GitHub Actions 会创建两次工作流运行。`main` 的前置检查发现该提交已有 `v*` 标签时，会跳过重复的测试和镜像检查，由标签工作流执行完整检查和发布。单独推送标签时，已经开始的测试会继续运行。
+
 ## 快速上手（Getting Started）
 
 bearbot 支持三种运行与调试方式：
