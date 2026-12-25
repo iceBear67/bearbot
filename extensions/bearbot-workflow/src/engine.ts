@@ -3,6 +3,7 @@ import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { truncateTail } from "@earendil-works/pi-coding-agent";
+import type { WorkflowSandboxMethodContext, WorkflowSandboxPhaseInfo } from "../../../sdk/index.ts";
 import {
   ConcurrencyLimiter,
   errorMessage,
@@ -29,6 +30,11 @@ import {
   type SandboxAskResult,
 } from "./ask.ts";
 import {
+  formatCustomMethodLabel,
+  sanitizeCustomMethodResult,
+  type WorkflowCustomMethodEntry,
+} from "./custom-methods.ts";
+import {
   DEFAULT_MEMORY_LIMIT,
   DEFAULT_SLICE_TIMEOUT_MS,
   DEFAULT_STACK_SIZE,
@@ -39,6 +45,7 @@ import {
   type PhaseSubagentSnapshot,
   type ResumeInput,
   type ResumeOptionsInput,
+  type SandboxCustomMethodBinding,
   type SandboxSubagentResult,
   type SandboxSubagentTaskHandle,
   type SpawnAllOptionsInput,
@@ -203,6 +210,7 @@ export interface WorkflowRunInit {
   /** 进程重启后因收到答复或默认超时自动继续等待中的工作流：不递增 resumeCount 且沿用剩余总超时。 */
   resumeFromWaiting?: boolean;
   fromPhase?: string;
+  customMethods?: readonly WorkflowCustomMethodEntry[];
   sandboxOptions?: {
     memoryLimit?: number;
     maxStackSize?: number;
@@ -229,6 +237,7 @@ export class WorkflowRun {
   private readonly onSettled: ((workflowId: string) => void) | null;
   private readonly onAskCreated: ((info: WorkflowAskCreatedInfo) => void) | null;
   private readonly onAskSettled: ((info: WorkflowAskSettledInfo) => void) | null;
+  private readonly customMethods: readonly WorkflowCustomMethodEntry[];
   private readonly sandboxOptions: WorkflowRunInit["sandboxOptions"];
   private readonly abortController = new AbortController();
   private readonly concurrencyLimiter: ConcurrencyLimiter;
@@ -265,6 +274,7 @@ export class WorkflowRun {
     this.onSettled = init.onSettled ?? null;
     this.onAskCreated = init.onAskCreated ?? null;
     this.onAskSettled = init.onAskSettled ?? null;
+    this.customMethods = init.customMethods ? init.customMethods.slice() : [];
     this.sandboxOptions = init.sandboxOptions;
     this.resumeFromWaiting = init.resumeFromWaiting === true;
     this.concurrencyLimiter = new ConcurrencyLimiter(init.maxConcurrency);
@@ -367,6 +377,7 @@ export class WorkflowRun {
         store: (storeName) => toMemoryBindings(this.memory.store(storeName)),
         stores: () => this.memory.stores(),
       },
+      customMethods: this.buildCustomMethodBindings("workflow"),
       agents: async (): Promise<SubagentBridgeDefinition[]> => this.scope.listDefinitions(rec.cwd).agents,
       runPhase: (name, options, executor) => this.runPhase(name, options, executor),
       ask: (request) => this.askSupervisor(request),
@@ -545,6 +556,55 @@ export class WorkflowRun {
       this.scope.stop(request.runId, reasonText);
     });
     return { alreadyStopping: false };
+  }
+
+  private buildCustomMethodBindings(
+    scopeTarget: "workflow" | "phase",
+    explicitPhase?: { info: WorkflowSandboxPhaseInfo; signal: AbortSignal },
+  ): SandboxCustomMethodBinding[] {
+    if (this.customMethods.length === 0) return [];
+    const bindings: SandboxCustomMethodBinding[] = [];
+    for (const entry of this.customMethods) {
+      if (scopeTarget === "workflow" && entry.scope === "phase") continue;
+      if (scopeTarget === "phase" && entry.scope === "workflow") continue;
+      const label = formatCustomMethodLabel(entry);
+      bindings.push({
+        ...(entry.namespace === undefined ? {} : { namespace: entry.namespace }),
+        name: entry.name,
+        invoke: (args: unknown[]) => {
+          if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
+          const phaseInfo: WorkflowSandboxPhaseInfo | null = explicitPhase
+            ? explicitPhase.info
+            : (this.activePhase
+              ? { name: this.activePhase.name, key: this.activePhase.key, index: this.activePhase.index }
+              : null);
+          const signal = explicitPhase?.signal ?? this.activePhaseSignal ?? this.abortController.signal;
+          const methodCtx: WorkflowSandboxMethodContext = {
+            workflowId: this.record.workflowId,
+            workflowName: this.record.name,
+            origin: this.record.origin,
+            role: this.record.role ?? "member",
+            cwd: this.record.cwd,
+            workspaceDir: this.workspaceDir,
+            phase: phaseInfo ? Object.freeze({ ...phaseInfo }) : null,
+            signal,
+            log: (level, message, data) => this.appendLog(level, message, data, phaseInfo?.name),
+          };
+          const raw = entry.execute(methodCtx, ...args);
+          if (
+            (typeof raw === "object" || typeof raw === "function") &&
+            raw !== null &&
+            typeof (raw as { then?: unknown }).then === "function"
+          ) {
+            return Promise.resolve(raw as PromiseLike<unknown>).then((resolved) =>
+              sanitizeCustomMethodResult(resolved, label),
+            );
+          }
+          return sanitizeCustomMethodResult(raw, label);
+        },
+      });
+    }
+    return bindings;
   }
 
   private clearTimer(): void {
@@ -1200,6 +1260,7 @@ export class WorkflowRun {
         clear: () => { phaseMemoryStore.clear(); },
       },
       signal: phaseSignal,
+      customMethods: this.buildCustomMethodBindings("phase", { info: { name, key, index }, signal: phaseSignal }),
       isActive: () => phaseActive,
       spawn: (spec) => spawnOne(spec),
       start: (spec) => startOne(spec),

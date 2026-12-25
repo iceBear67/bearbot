@@ -84,6 +84,10 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `await p.ask(request)` | 在当前阶段内向主管提问并等待答复（同 `wf.ask`，自动关联当前阶段并受阶段超时约束，阶段保持 `running` 且不中断已启动子代理） |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
 
+### 扩展注册的自定义沙盒方法
+
+其他扩展可通过 `/opt/bearbot/sdk/index.ts` 的 `registerWorkflowMethod(pi, definition)` 向 `wf` 或阶段对象 `p` 注入额外的只读同步/异步方法（例如 `wf.<name>(...)`、`wf.<namespace>.<name>(...)` 或 `p.<name>(...)`，注册用法见技能 `bearbot-extension-dev` 第 7 节）。当存在已注册方法时，主会话系统提示中的 `<workflow_custom_methods>` 段落会列出当前可用的调用路径、签名、说明与所属扩展；传入参数与返回值均须可 JSON 序列化。
+
 ### 向主管提问：`wf.ask(request)` / `p.ask(request)` 参数与返回值
 
 当工作流中途需要方案决策、高风险操作确认或补充约束时，直接调用 `await wf.ask(...)` 或 `await p.ask(...)`，无需抛异常走 `workflow_resume`：

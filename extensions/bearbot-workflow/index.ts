@@ -4,8 +4,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
+  BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT,
   BEARBOT_WORKFLOW_SUBMIT_EVENT,
   useBearbot,
+  type WorkflowSandboxMethodRegisterEvent,
   type WorkflowSubmitEvent,
   type WorkflowSubmitHandle,
   type WorkflowSubmitRequest,
@@ -42,6 +44,7 @@ import {
   type AskReplyInput,
 } from "./src/ask.ts";
 import { WorkflowCommandClient, type WorkflowDaemonCommand, type WorkflowDaemonCommandResult } from "./src/commands.ts";
+import { formatCustomMethodsPromptSection, WorkflowCustomMethodRegistry } from "./src/custom-methods.ts";
 import {
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_SUBAGENTS,
@@ -224,6 +227,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
   const maxWorkflows = resolveMaxWorkflows();
   const running = new Map<string, WorkflowRun>();
   const detachedWaiting = new Map<string, DetachedWaitingEntry>();
+  const customMethods = new WorkflowCustomMethodRegistry();
   let pendingSubmits = 0;
   let sessionCtx: ExtensionContext | null = null;
   let sessionClosed = false;
@@ -606,6 +610,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       maxConcurrency: Math.min(updatedRec.maxConcurrency, runtime.maxConcurrent),
       resumeRecord: updatedRec,
       resumeFromWaiting: true,
+      customMethods: customMethods.snapshot(),
     });
     running.set(nextRun.workflowId, nextRun);
     void nextRun.start();
@@ -845,6 +850,15 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     };
   });
 
+  pi.on("before_agent_start", (event, ctx) => {
+    if (trial || isSubagentSessionId(ctx.sessionManager.getSessionId())) return undefined;
+    const section = formatCustomMethodsPromptSection(customMethods.snapshot());
+    if (section !== null) {
+      event.systemPromptOptions.sections.workflow_custom_methods = section;
+    }
+    return undefined;
+  });
+
   const notifyCompletion = (completion: WorkflowCompletion): void => {
     const origin = notifyOrigin(completion.origin);
     if (origin === "") {
@@ -950,12 +964,30 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         timeoutMs,
         maxSubagents,
         maxConcurrency,
+        customMethods: customMethods.snapshot(),
       });
       running.set(run.workflowId, run);
       const done = run.start();
       return { run, done, name, ...(defaultModel === undefined ? {} : { defaultModel }), timeoutMs, maxSubagents, maxConcurrency };
     });
   };
+
+  pi.events.on(BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT, (raw: unknown) => {
+    const ev = raw as Partial<WorkflowSandboxMethodRegisterEvent> | null | undefined;
+    if (!ev || typeof ev !== "object" || typeof ev.accept !== "function" || typeof ev.reject !== "function") {
+      reportDiagnostic("收到格式不正确的 bearbot-workflow:register-method 请求");
+      return;
+    }
+    if (ev.apiVersion !== 1) {
+      ev.reject(new Error(`bearbot-workflow:register-method 不支持的 API 版本：${String(ev.apiVersion)}（支持 1）`));
+      return;
+    }
+    try {
+      ev.accept(customMethods.register(ev.definition));
+    } catch (error) {
+      ev.reject(error instanceof Error ? error : new Error(errorMessage(error)));
+    }
+  });
 
   pi.events.on(BEARBOT_WORKFLOW_SUBMIT_EVENT, (raw: unknown) => {
     const ev = raw as Partial<WorkflowSubmitEvent> | null | undefined;
@@ -1224,6 +1256,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
           maxConcurrency: Math.min(baseRecord.maxConcurrency, runtime.maxConcurrent),
           resumeRecord: baseRecord,
           ...(params.fromPhase === undefined ? {} : { fromPhase: params.fromPhase }),
+          customMethods: customMethods.snapshot(),
         });
         running.set(nextRun.workflowId, nextRun);
         void nextRun.start();
@@ -1341,5 +1374,6 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
     detachedWaiting.clear();
     for (const run of [...running.values()]) run.shutdown();
     running.clear();
+    customMethods.clear();
   });
 }

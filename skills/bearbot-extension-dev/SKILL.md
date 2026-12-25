@@ -195,6 +195,47 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
+### 向工作流沙箱注册自定义方法（`bearbot-workflow:register-method`）
+
+扩展可以通过 `/opt/bearbot/sdk/index.ts` 导出的 `registerWorkflowMethod(pi, definition)` 向 `bearbot-workflow` 的 QuickJS 沙箱注册自定义同步或异步方法（底层经 `pi.events` 发送 `bearbot-workflow:register-method` 事件），返回幂等取消注册函数 `Unsubscribe`：
+
+- `definition` 字段：
+  - `extension`（必填，1–64 字符）：扩展名，用于冲突提示、模型说明以及命名空间归属校验。
+  - `name`（必填，合法 JavaScript 标识符，1–64 字符）：方法名；不可使用原型保留属性（如 `__proto__`、`constructor`、`then`）或覆盖 `wf` / `p` 内置属性。
+  - `namespace`（可选，合法 JavaScript 标识符）：省略时直接挂在 `wf.<name>` / `p.<name>`；提供时挂在只读命名空间对象 `wf.<namespace>.<name>` / `p.<namespace>.<name>` 下。同一命名空间仅允许同一 `extension` 注册多个方法。
+  - `scope`（可选，默认 `"workflow"`）：`"workflow"` 挂在 `wf` 上，`"phase"` 挂在阶段对象 `p` 上（阶段结束后禁止调用），`"both"` 同时挂在 `wf` 与 `p` 上。
+  - `signature` / `description`（可选）：方法调用签名与简短用途说明，自动通过主会话 `before_agent_start` 的 `workflow_custom_methods` 系统提示段落展示给编写工作流脚本的模型。
+  - `execute(ctx, ...args)`（必填）：宿主实现函数，同步返回或返回 Promise；返回值须为 `undefined` 或可 JSON 序列化数据。`ctx` 包含只读的 `workflowId`、`workflowName`、`origin`、`role`（`"admin" | "member"`）、`cwd`、`workspaceDir`、`phase`（`{ name, key, index } | null`）、`signal`（`AbortSignal`，工作流中止或活动阶段超时时触发）与 `log(level, message, data?)`。
+- 注册规则与安全要求：
+  - 正常模式与试运行（`BEARBOT_TRIAL=1`）均执行参数与冲突校验，非法名称或重名冲突会在调用处同步抛出错误，以便 `bearbot_check` 提前发现。
+  - 涉及敏感或管理员专属动作时，在 `execute` 内先检查 `ctx.role === "admin"` 与 `ctx.signal`，不要假定所有工作流均由管理员发起（程序化提交的工作流 `role` 固定为 `"member"`）。
+  - 建议在工厂函数或 `session_start` 中注册；`session_shutdown` 时 `bearbot-workflow` 会自动清空注册表。
+
+```ts
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerWorkflowMethod } from "/opt/bearbot/sdk/index.ts";
+
+export default function (pi: ExtensionAPI) {
+  registerWorkflowMethod(pi, {
+    extension: "http-helper",
+    namespace: "http",
+    name: "getJson",
+    scope: "workflow",
+    signature: "(url: string) => Promise<unknown>",
+    description: "按 URL 发起只读 GET 请求并返回解析后的 JSON",
+    async execute(ctx, url) {
+      if (typeof url !== "string" || !url.startsWith("https://")) {
+        throw new Error("url 必须以 https:// 开头");
+      }
+      const res = await fetch(url, { signal: ctx.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      ctx.log("info", `已请求 ${url}`);
+      return await res.json();
+    },
+  });
+}
+```
+
 ## 8. 会让 agent 进程无法启动或退出的写法
 
 ### 启动失败

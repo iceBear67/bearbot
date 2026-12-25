@@ -1670,6 +1670,7 @@ gateway 通知 message
 - **子代理主动中止工作流（`workflow_abort`）**：工作流启动或恢复的每个子代理同时获得 `workflow_abort({ reason, details? })` 工具。遇到无法自行解决的阻塞性异常或需要主管介入的严重问题时，子代理调用该工具立即停止同工作流其余运行中与排队中的子代理，在当前工具响应发出后的下一事件循环周期中止沙箱并停止发起中止的子代理（不可被脚本中的 `try/catch` 或 `allowFailure: true` 绕过）。工作流以 `failed` 终态结束并保留已完成阶段检查点供 `workflow_resume` 恢复，持久化 `abortedBy`（`runId`、`agent`、`phase`、`reason`、`details?`、`ts`）至运行记录、工作区产物与 `WorkflowSubmitResult`，并通过 `bearbot.prompt()` 向主管发送明确标注子代理主动中止与异常详情的通知。
 - **与 `bearbot-subagent` 集成及并发配额**：通过 `bearbot-subagent:connect` 获取按 `workflowId` 隔离的 `ScopedSubagentController`（支持 `injectedTools`、`promptAppendix` 与 `stopAll(..., { exceptRunId })`），工作流编排属于高特权行为（`workflow_run`/`workflow_cancel`/`workflow_resume` 不在 classifier 内置放行名单中），其作用域内派发与恢复的子代理统一以 `admin` 权限运行，写入 `workflowId`/`workflowPhase` 到运行记录与 `/v1/subagents/event`，不单独触发主会话通知，并接入 `bearbot-subagent` 全局并发槽位队列（默认 8，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 32）；单工作流默认 `maxConcurrency` 为 4、`maxSubagents` 为 32（硬上限 64）、总超时 5 小时（`BEARBOT_WORKFLOW_TIMEOUT_MS` 可覆盖），同时运行工作流上限默认 4（`BEARBOT_WORKFLOW_MAX_RUNS` 可配，在异步语法校验前通过 `pendingSubmits` 同步预占名额防止并发突破）。`bearbot-subagent` 在 `subagent` 与 `subagent_list` 工具上通过 `prepareLoadout` 缓存父会话当前可调用工具集合，使非工具上下文提交的工作流也能正常解析并继承父会话扩展与 MCP 工具。
 - **程序化提交（`bearbot-workflow:submit`）**：工厂函数在 `pi.events` 上监听 `bearbot-workflow:submit`（常量 `BEARBOT_WORKFLOW_SUBMIT_EVENT`、类型与无状态辅助函数 `submitWorkflow(pi, request)` 导出在 `/opt/bearbot/sdk/index.ts`），供中间件、订阅者、按钮回调与定时任务把多阶段编排从主会话回路卸载到后台执行。监听函数校验 `apiVersion === 1` 后同步调用载荷中的 `accept(promise)` 交回异步提交结果，调用方在 `emit` 返回后即可立即区分未加载与异步校验失败，且不会产生 `extension_error`。程序化提交复用 `session_start` 捕获的 `ExtensionContext`（`session_start` 之前、`session_shutdown` 之后与试运行中均拒绝），与 `workflow_run` 共享 `running` 表与 `maxWorkflows` 配额，返回 `{ workflowId, done, cancel(reason?) }` 句柄；`origin` 仅使用请求显式传入值（省略为空字符串，绝不继承主会话的 `lastOrigin`），记录 `role` 固定为 `member`，终态照常持久化记录、写入工作区产物并上报 Web UI，但**不**自动调用 `bearbot.prompt()` 唤醒主会话，由调用方等待 `handle.done` 后自行通过 `bearbot.post()` 或 `bearbot.prompt()` 处理。
+- **扩展注册自定义沙盒方法（`bearbot-workflow:register-method`、`src/custom-methods.ts`）**：工厂函数在 `pi.events` 上监听 `bearbot-workflow:register-method`（常量 `BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT`、类型与辅助函数 `registerWorkflowMethod(pi, definition)` 导出在 `/opt/bearbot/sdk/index.ts`），供其他扩展向 QuickJS 沙箱注入自定义同步或异步宿主方法并同步返回幂等取消注册函数 `Unsubscribe`。注册项包含 `extension`（扩展名，1–64 字符）、`name`（合法 JS 标识符，1–64 字符）、可选 `namespace`（合法 JS 标识符；提供时挂载为只读子对象 `wf.<namespace>.<name>` / `p.<namespace>.<name>`，省略时直接挂载为 `wf.<name>` / `p.<name>`）、可选 `scope`（`"workflow"` 默认 / `"phase"` / `"both"`）、可选 `description` / `signature` 与 `execute(ctx, ...args)`。注册表在正常模式与试运行（`BEARBOT_TRIAL=1`）下均同步执行严格校验：禁止原型保留属性与 `then`、禁止覆盖 `wf`/`p` 内置属性、禁止同作用域或重叠作用域下的同名方法、禁止顶层方法名与命名空间冲突、禁止跨扩展占用同一命名空间，失败时通过 `reject(error)` 在调用方同步抛出错误且不产生 `extension_error`。工作流启动、恢复（`workflow_resume`）与重启后恢复等待状态均快照当前已注册方法；调用时向 `execute` 传入含 `workflowId`、`workflowName`、`origin`、`role`、`cwd`、`workspaceDir`、`phase`、`signal`（活动阶段超时或工作流中止均触发）与 `log(level, message, data?)` 的只读上下文，参数由 `vm.dump` 转换，返回值允许 `undefined` 或可 JSON 序列化数据（不可序列化或循环引用时报错），异步 Promise 直接挂接回调桥接进 QuickJS 微任务队列并在虚拟机释放后忽略迟到结算。主会话非试运行回合在 `before_agent_start` 中将已注册方法摘要写入 `event.systemPromptOptions.sections.workflow_custom_methods`（无注册方法或子代理会话不注入）；`session_shutdown` 时清空注册表。
 - **持久化、检查点恢复与产物（`src/store.ts`）**：运行状态原子写入 `<agentDir>/workflow-runs/<workflowId>.json`（0600）；工作流通过 `bearbot.onTurnStart` 记录当前回合角色（`admin` 外均按 `member`），`workflow_run` 用启动时角色、`workflow_resume` 用恢复时角色写入记录 `role`（旧记录缺省或非法时回落 `member`）。终态将完整阶段报告写入 `<workspace>/workflow-out/<workflowId>.md`（0644，上限 512 KiB），完成、失败或超时时通过 `bearbot.prompt({ role: <记录中的 role>, origin, text })` 唤醒主会话（手动取消与 `session_shutdown` 不发通知）。`workflow_resume` 支持按已完成阶段检查点跳过执行并复用产出、传入修正后的 `script` 或通过 `fromPhase` 指定从某阶段重跑；`session_start` 将崩溃遗留的 `running` 工作流收敛为可恢复的 `cancelled`。扩展同时监听 `pi.events` 上的 `bearbot:before-apply`：当存在运行中工作流或提交校验中的 `pendingSubmits` 时，`force` 为 `false` 则调用 `reject` 列出运行中工作流并提示等待结束或安排重启后恢复（`workflow_cancel` / `workflow_resume`），`force` 为 `true` 则调用 `warn` 提醒将被中止的运行标识。
 - **事件上报与 Web UI**：通过 `POST /v1/workflows/event`（`agent.sock`）上报含 `ask_created`/`ask_resolved` 在内的工作流事件至 daemon `internal/workflow.Store`（保留最近 50 次运行、最多 500 条带递增 `seq` 事件及最多 50 条提问记录，`waiting` 与 `running` 均视为活跃运行），经 UI Hub 广播 `workflows` 与 `workflow:<id>` 主题，供 `/ctl/v1/workflows`、`/ctl/v1/workflows/{id}` 与 Web UI 「工作流」页面展示并与「子代理」页面双向跳转；Web UI 同时支持经 `/ui/api/v1/workflows/{id}/reply` 与 `/ui/api/v1/workflows/{id}/cancel` 答复等待中的提问或取消工作流。
 
@@ -1851,6 +1852,45 @@ export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
 export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
 
+export const BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT = "bearbot-workflow:register-method";
+
+export type WorkflowSandboxMethodScope = "workflow" | "phase" | "both";
+
+export interface WorkflowSandboxPhaseInfo {
+  readonly name: string;
+  readonly key: string;
+  readonly index: number;
+}
+
+export interface WorkflowSandboxMethodContext {
+  readonly workflowId: string;
+  readonly workflowName: string;
+  readonly origin: string;
+  readonly role: "admin" | "member";
+  readonly cwd: string;
+  readonly workspaceDir: string;
+  readonly phase: WorkflowSandboxPhaseInfo | null;
+  readonly signal: AbortSignal;
+  log(level: "info" | "warn" | "error", message: string, data?: unknown): void;
+}
+
+export interface WorkflowSandboxMethodDefinition {
+  extension: string;
+  namespace?: string;
+  name: string;
+  scope?: WorkflowSandboxMethodScope;
+  description?: string;
+  signature?: string;
+  execute(ctx: WorkflowSandboxMethodContext, ...args: unknown[]): unknown | Promise<unknown>;
+}
+
+export interface WorkflowSandboxMethodRegisterEvent {
+  apiVersion: 1;
+  definition: WorkflowSandboxMethodDefinition;
+  accept(unsubscribe: Unsubscribe): void;
+  reject(error: Error): void;
+}
+
 export interface WorkflowSubmitRequest {
   name: string;
   script: string;
@@ -1888,6 +1928,7 @@ export interface WorkflowSubmitEvent extends WorkflowSubmitRequest {
 
 export function useBearbot(pi: ExtensionAPI, options: { name: string }): BearbotApi;
 export function submitWorkflow(pi: ExtensionAPI, request: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle>;
+export function registerWorkflowMethod(pi: ExtensionAPI, definition: WorkflowSandboxMethodDefinition): Unsubscribe;
 ```
 
 各方法的行为：

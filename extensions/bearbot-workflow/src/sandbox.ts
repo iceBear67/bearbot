@@ -152,6 +152,12 @@ export interface SandboxSubagentTaskHandle extends Pick<SandboxSubagentResult, "
 
 export type PhaseSubagentSnapshot = Omit<PhaseSubagentRef, "startedAt" | "endedAt">;
 
+export interface SandboxCustomMethodBinding {
+  readonly namespace?: string;
+  readonly name: string;
+  invoke(args: unknown[]): unknown | Promise<unknown>;
+}
+
 export interface PhaseHostBindings {
   readonly name: string;
   readonly key: string;
@@ -159,6 +165,7 @@ export interface PhaseHostBindings {
   readonly previousRuns: readonly PhaseSubagentSnapshot[];
   readonly memory: MemoryStoreHostBindings;
   readonly signal: AbortSignal;
+  readonly customMethods?: readonly SandboxCustomMethodBinding[];
   isActive(): boolean;
   spawn(spec: SpawnSpecInput): Promise<SandboxSubagentResult>;
   start(spec: SpawnSpecInput): Promise<SandboxSubagentTaskHandle>;
@@ -175,6 +182,7 @@ export interface WorkflowHostBindings {
   readonly input: unknown;
   readonly model: string | null;
   readonly memory: WorkflowMemoryHostBindings;
+  readonly customMethods?: readonly SandboxCustomMethodBinding[];
   agents(): Promise<SubagentBridgeDefinition[]>;
   runPhase(
     name: string,
@@ -291,25 +299,74 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
   const dumpOpt = <T>(h?: JSValueHandle): T | undefined => (h && !h.isUndefined ? (vm.dump(h) as T) : undefined);
   const dumpRaw = (h?: JSValueHandle): unknown => (h && !h.isUndefined ? vm.dump(h) : undefined);
 
-  const bridgeAsync = <T>(run: () => Promise<T>, toHandle?: (value: T) => JSValueHandle): JSValueHandle => {
+  const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function";
+
+  const bridgePromise = <T>(promise: PromiseLike<T>, toHandle?: (value: T) => JSValueHandle): JSValueHandle => {
     const deferred = vm.newPromise();
-    Promise.resolve()
-      .then(run)
-      .then(
-        (value) => {
-          if (disposed) return;
+    Promise.resolve(promise).then(
+      (value) => {
+        if (disposed) return;
+        try {
           const handle = toHandle ? toHandle(value) : vm.hostToHandle(value);
           try { deferred.resolve(handle); } finally { handle.dispose(); }
-          pumpJobs();
-        },
-        (error) => {
-          if (disposed) return;
+        } catch (error) {
           const errHandle = vm.newError(toError(error));
           try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
-          pumpJobs();
-        },
-      );
+        }
+        pumpJobs();
+      },
+      (error) => {
+        if (disposed) return;
+        const errHandle = vm.newError(toError(error));
+        try { deferred.reject(errHandle); } finally { errHandle.dispose(); }
+        pumpJobs();
+      },
+    );
     return deferred.handle;
+  };
+
+  const bridgeAsync = <T>(run: () => Promise<T>, toHandle?: (value: T) => JSValueHandle): JSValueHandle =>
+    bridgePromise(Promise.resolve().then(run), toHandle);
+
+  const mountCustomMethods = (
+    target: JSValueHandle,
+    prefix: string,
+    methods: readonly SandboxCustomMethodBinding[] | undefined,
+    opts: {
+      ephemeral?: { escape<T extends JSValueHandle>(handle: T): T; bag: JSValueHandle[] };
+      guard?: () => void;
+    } = {},
+  ): void => {
+    if (!methods || methods.length === 0) return;
+    const namespaces = new Map<string, JSValueHandle>();
+    for (const method of methods) {
+      const fnName = method.namespace ? `${prefix}.${method.namespace}.${method.name}` : `${prefix}.${method.name}`;
+      const impl = (...args: JSValueHandle[]): JSValueHandle => {
+        opts.guard?.();
+        const dumped = args.map((arg) => (arg.isUndefined ? undefined : vm.dump(arg)));
+        const raw = method.invoke(dumped);
+        if (isPromiseLike(raw)) return bridgePromise(raw);
+        return vm.hostToHandle(raw);
+      };
+      const fnHandle = opts.ephemeral
+        ? opts.ephemeral.escape(vm.newEphemeralFunction(impl))
+        : vm.newFunction(fnName, impl);
+      if (opts.ephemeral) opts.ephemeral.bag.push(fnHandle);
+      if (method.namespace) {
+        let nsObj = namespaces.get(method.namespace);
+        if (!nsObj) {
+          nsObj = vm.newObject();
+          namespaces.set(method.namespace, nsObj);
+          target.defineProp(method.namespace, nsObj, READONLY_PROP);
+        }
+        nsObj.defineProp(method.name, fnHandle, READONLY_PROP);
+      } else {
+        target.defineProp(method.name, fnHandle, READONLY_PROP);
+      }
+    }
   };
 
   const awaitVmPromise = async (handle: JSValueHandle, abortSignal?: AbortSignal, abortFallback?: string): Promise<unknown> => {
@@ -462,6 +519,10 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
           ask: askFn,
           log: logFn,
         });
+        mountCustomMethods(obj, "p", phaseHost.customMethods, {
+          ephemeral: { escape: (h) => scope.escape(h), bag: phaseFns },
+          guard: ensureActive,
+        });
         return {
           obj,
           cleanup: () => { if (!disposed) for (const fn of phaseFns) fn.dispose(); },
@@ -565,6 +626,7 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
           return vm.undefined;
         }),
       });
+      mountCustomMethods(wfObj, "wf", host.customMethods);
       vm.defineProp(vm.global, "wf", wfObj, READONLY_PROP);
 
       const consoleObj = vm.newObject();

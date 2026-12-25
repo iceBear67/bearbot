@@ -151,6 +151,45 @@ export const BEARBOT_CONNECT_EVENT = "bearbot:connect";
 
 export const BEARBOT_WORKFLOW_SUBMIT_EVENT = "bearbot-workflow:submit";
 
+export const BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT = "bearbot-workflow:register-method";
+
+export type WorkflowSandboxMethodScope = "workflow" | "phase" | "both";
+
+export interface WorkflowSandboxPhaseInfo {
+  readonly name: string;
+  readonly key: string;
+  readonly index: number;
+}
+
+export interface WorkflowSandboxMethodContext {
+  readonly workflowId: string;
+  readonly workflowName: string;
+  readonly origin: string;
+  readonly role: "admin" | "member";
+  readonly cwd: string;
+  readonly workspaceDir: string;
+  readonly phase: WorkflowSandboxPhaseInfo | null;
+  readonly signal: AbortSignal;
+  log(level: "info" | "warn" | "error", message: string, data?: unknown): void;
+}
+
+export interface WorkflowSandboxMethodDefinition {
+  extension: string;
+  namespace?: string;
+  name: string;
+  scope?: WorkflowSandboxMethodScope;
+  description?: string;
+  signature?: string;
+  execute(ctx: WorkflowSandboxMethodContext, ...args: unknown[]): unknown | Promise<unknown>;
+}
+
+export interface WorkflowSandboxMethodRegisterEvent {
+  apiVersion: 1;
+  definition: WorkflowSandboxMethodDefinition;
+  accept(unsubscribe: Unsubscribe): void;
+  reject(error: Error): void;
+}
+
 export interface WorkflowSubmitRequest {
   name: string;
   script: string;
@@ -211,6 +250,30 @@ export async function submitWorkflow(
     throw new Error("bearbot-workflow 未加载");
   }
   return await accepted;
+}
+
+export function registerWorkflowMethod(
+  pi: ExtensionAPI,
+  definition: WorkflowSandboxMethodDefinition,
+): Unsubscribe {
+  let unsubscribe: Unsubscribe | undefined;
+  let rejected: Error | undefined;
+  const event: WorkflowSandboxMethodRegisterEvent = {
+    apiVersion: 1,
+    definition,
+    accept: (fn: Unsubscribe) => {
+      if (unsubscribe === undefined && rejected === undefined) unsubscribe = fn;
+    },
+    reject: (error: Error) => {
+      if (unsubscribe === undefined && rejected === undefined) rejected = error;
+    },
+  };
+  pi.events.emit(BEARBOT_WORKFLOW_REGISTER_METHOD_EVENT, event);
+  if (rejected !== undefined) throw rejected;
+  if (unsubscribe === undefined) {
+    throw new Error("bearbot-workflow 未加载");
+  }
+  return unsubscribe;
 }
 
 const NOT_LOADED = "bearbot-im 未加载";

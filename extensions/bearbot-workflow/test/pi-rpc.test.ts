@@ -116,4 +116,74 @@ export default function (pi: ExtensionAPI) {
     expect(result.error).toContain("试运行中不能启动工作流");
     expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
   }, 60_000);
+
+  test("workspace extension can register and unregister custom workflow sandbox methods in real pi", async () => {
+    const sdkPath = join(REPO, "sdk", "index.ts");
+    const registerProbe = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerWorkflowMethod } from ${JSON.stringify(sdkPath)};
+
+export default function (pi: ExtensionAPI) {
+  const unsub = registerWorkflowMethod(pi, {
+    extension: "rpc-custom-probe",
+    namespace: "probe",
+    name: "ping",
+    description: "测试自定义沙盒方法",
+    execute: () => "pong",
+  });
+
+  pi.registerCommand("regprobe", {
+    description: "probe bearbot-workflow:register-method conflict and unsubscribe",
+    handler: async (_args, ctx) => {
+      let conflictErr = "";
+      try {
+        registerWorkflowMethod(pi, {
+          extension: "rpc-custom-probe",
+          namespace: "probe",
+          name: "ping",
+          execute: () => "dup",
+        });
+      } catch (error) {
+        conflictErr = error instanceof Error ? error.message : String(error);
+      }
+      unsub();
+      const unsub2 = registerWorkflowMethod(pi, {
+        extension: "rpc-custom-probe",
+        namespace: "probe",
+        name: "ping",
+        execute: () => "pong2",
+      });
+      unsub2();
+      ctx.ui.notify(JSON.stringify({ ok: true, conflictErr }), "info");
+    },
+  });
+}
+`;
+    const layout = piLayout("bb-workflow-reg-rpc-", { "register-probe.ts": registerProbe });
+    const env = agentEnv(layout.root, layout.workspace, { BEARBOT_TRIAL: "1" });
+    const proc = new RpcProcess(
+      [
+        "--no-session",
+        "--tools",
+        "+grep,+find,+ls",
+        "-e",
+        IM_EXTENSION_DIR,
+        "-e",
+        SUBAGENT_EXTENSION_DIR,
+        "-e",
+        WORKFLOW_EXTENSION_DIR,
+      ],
+      { cwd: layout.workspace, env },
+    );
+    running.push(proc);
+    const state = await proc.request("boot", { type: "get_state" });
+    expect(state.success).toBe(true);
+    const before = proc.notifications().length;
+    const response = await proc.request("probe", { type: "prompt", message: "/regprobe" });
+    expect(response.success).toBe(true);
+    const message = await proc.waitFor(() => proc.notifications()[before], "regprobe 结果");
+    const result = JSON.parse(message) as { ok: boolean; conflictErr: string };
+    expect(result.ok).toBe(true);
+    expect(result.conflictErr).toContain("probe.ping 已被扩展 rpc-custom-probe 注册");
+    expect(proc.records.some((record) => record.type === "extension_error")).toBe(false);
+  }, 60_000);
 });
