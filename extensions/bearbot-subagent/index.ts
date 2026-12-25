@@ -29,6 +29,7 @@ import {
   type SubagentBridgeCompletion,
   type SubagentBridgeHandle,
   type SubagentConnectRequest,
+  type SubagentInjectedTool,
   type SubagentRuntimeApi,
   type SubagentRuntimeContext,
 } from "../shared/subagent-bridge.ts";
@@ -288,9 +289,10 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     defaultModel?: string;
     origin?: string;
     signal?: AbortSignal;
+    injectedTools?: readonly SubagentInjectedTool[];
+    promptAppendix?: string;
     waitSlot: (signal?: AbortSignal) => Promise<void>;
     onFinished: (completion: SubagentBridgeCompletion) => void;
-    assertOwner?: (runId: string, recordWorkflowId?: string) => void;
   }
 
   const startSpawn = async (
@@ -355,6 +357,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         reporter,
         onComplete: wf ? () => {} : enqueueCompletion,
         ...(wf ? { onFinished: wf.onFinished, workflow: { id: wf.workflowId, phase: wf.phase } } : {}),
+        ...(wf?.injectedTools && wf.injectedTools.length > 0 ? { injectedTools: wf.injectedTools } : {}),
+        ...(wf?.promptAppendix ? { promptAppendix: wf.promptAppendix } : {}),
         onSettled: releaseSettledRun,
         timeoutMs,
         role,
@@ -390,7 +394,6 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         : `找不到可恢复的子代理：${ref}（需要 runId、sessionId 或保留的 subagent- 会话文件路径）${resumableHint(sessionDir)}`);
     }
     let record = found.record;
-    wf?.assertOwner?.(record.runId, record.workflowId);
     if (running.has(record.runId)) throw new Error(`子代理 ${record.runId} 正在运行中，不需要恢复`);
     if (record.status === "completed" && (!params.instruction || params.instruction.trim() === "")) {
       throw new Error(`子代理 ${record.runId} 已完成，继续执行必须提供非空 instruction 说明后续要求`);
@@ -464,12 +467,14 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         reporter,
         onComplete: wf ? () => {} : enqueueCompletion,
         ...(wf ? { onFinished: wf.onFinished, workflow: { id: wf.workflowId, phase: wf.phase } } : {}),
+        ...(wf?.injectedTools && wf.injectedTools.length > 0 ? { injectedTools: wf.injectedTools } : {}),
+        ...(wf?.promptAppendix ? { promptAppendix: wf.promptAppendix } : {}),
         onSettled: releaseSettledRun,
         timeoutMs,
         role,
         resumeRecord: record,
         ...(opened ? { sessionManager: opened } : {}),
-        prompt: buildResumePrompt(record, params.instruction),
+        prompt: buildResumePrompt(record, params.instruction, wf?.promptAppendix),
         ...(params.instruction === undefined ? {} : { resumeInstruction: params.instruction }),
       });
       running.set(run.runId, run);
@@ -732,6 +737,8 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
           defaultModel: req.defaultModel,
           origin: req.origin,
           signal: req.signal,
+          ...(req.injectedTools ? { injectedTools: req.injectedTools } : {}),
+          ...(req.promptAppendix ? { promptAppendix: req.promptAppendix } : {}),
           waitSlot,
           onFinished: (c) => { activeRuns.delete(c.runId); resolveDone(c); },
         });
@@ -745,13 +752,10 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
           defaultModel: req.defaultModel,
           origin: req.origin,
           signal: req.signal,
+          ...(req.injectedTools ? { injectedTools: req.injectedTools } : {}),
+          ...(req.promptAppendix ? { promptAppendix: req.promptAppendix } : {}),
           waitSlot,
           onFinished: (c) => { activeRuns.delete(c.runId); resolveDone(c); },
-          assertOwner: (runId, recWorkflowId) => {
-            if (!ownedRuns.has(runId) && recWorkflowId !== workflowId) {
-              throw new Error(`工作流 ${workflowId} 无权恢复不属于本工作流的子代理：${runId}`);
-            }
-          },
         });
         return wrapHandle(run, agent, toolNames, timeoutMs, done, modelRef);
       },
@@ -769,11 +773,15 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
         if (!ownedRuns.has(runId)) throw new Error(`工作流 ${workflowId} 无权操作非本工作流派发的子代理：${runId}`);
         activeRuns.get(runId)?.stop("stopped", reason ?? "工作流请求停止子代理");
       },
-      stopAll: (reason?: string) => {
+      stopAll: (reason?: string, options?: { exceptRunId?: string }) => {
         const err = new Error(reason ?? "工作流已中止");
         for (const ctl of [...pendingControllers]) if (!ctl.signal.aborted) ctl.abort(err);
         pendingControllers.clear();
-        for (const run of [...activeRuns.values()]) run.stop("stopped", reason ?? "工作流已中止");
+        const except = options?.exceptRunId ? normalizeId(options.exceptRunId) : null;
+        for (const [id, run] of [...activeRuns.entries()]) {
+          if (except !== null && id === except) continue;
+          run.stop("stopped", reason ?? "工作流已中止");
+        }
       },
       owns: (rawRunId: string) => ownedRuns.has(normalizeId(rawRunId)),
     };

@@ -54,7 +54,7 @@ ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`b
 
 ## 模型优先级（`pi` 后端）
 
-1. 单次调用参数 `model`（`subagent`、`subagent_resume`、工作流内 `p.spawn` / `p.start` / `p.spawnAll` / `p.resume`）
+1. 单次调用参数 `model`（`subagent`、`subagent_resume`、工作流内 `p.spawn` / `p.start` / `p.spawnAll` / `p.resume` / `p.startResume`）
 2. 工作流默认 `model`（`workflow_run` / `workflow_resume` 的 `model` 参数）
 3. 子代理定义 frontmatter 的 `model`
 4. 主会话当前选择的模型

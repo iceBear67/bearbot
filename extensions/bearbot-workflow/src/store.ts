@@ -29,6 +29,7 @@ export interface PhaseSubagentRef {
   agent: string;
   label?: string;
   model?: string;
+  memoryStore?: string;
   status: SubagentBridgeStatus;
   artifactPath?: string;
   summaryPreview?: string;
@@ -40,6 +41,15 @@ export interface PhaseSubagentRef {
   resumeCount: number;
   startedAt: number;
   endedAt?: number;
+}
+
+export interface WorkflowAbortInfo {
+  runId: string;
+  agent: string;
+  phase: string;
+  reason: string;
+  details?: string;
+  ts: number;
 }
 
 export interface PhaseRecord {
@@ -88,6 +98,8 @@ export interface WorkflowRecord {
   logs: WorkflowLogEntry[];
   result?: unknown;
   error?: string;
+  abortedBy?: WorkflowAbortInfo;
+  memoryStores?: string[];
   artifactPath?: string;
 }
 
@@ -164,6 +176,7 @@ function parseSubagentRef(raw: unknown): PhaseSubagentRef | null {
   const v = raw as Record<string, unknown>;
   const label = nonEmpty(v.label);
   const model = nonEmpty(v.model);
+  const memoryStore = nonEmpty(v.memoryStore);
   const artifactPath = nonEmpty(v.artifactPath);
   const summaryPreview = optStr(v.summaryPreview);
   const error = optStr(v.error);
@@ -173,6 +186,7 @@ function parseSubagentRef(raw: unknown): PhaseSubagentRef | null {
     agent: raw.agent,
     ...(label ? { label } : {}),
     ...(model ? { model } : {}),
+    ...(memoryStore ? { memoryStore } : {}),
     status: raw.status,
     ...(artifactPath ? { artifactPath } : {}),
     ...(summaryPreview !== undefined ? { summaryPreview } : {}),
@@ -217,6 +231,25 @@ function parseLogEntry(raw: unknown): WorkflowLogEntry | null {
   };
 }
 
+function parseAbortInfo(raw: unknown): WorkflowAbortInfo | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const v = raw as Record<string, unknown>;
+  const runId = nonEmpty(v.runId);
+  const agent = nonEmpty(v.agent);
+  const phase = optStr(v.phase);
+  const reason = nonEmpty(v.reason);
+  if (!runId || !agent || phase === undefined || !reason) return undefined;
+  const details = nonEmpty(v.details);
+  return {
+    runId,
+    agent,
+    phase,
+    reason,
+    ...(details ? { details } : {}),
+    ts: numOr(v.ts),
+  };
+}
+
 function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
   if (!checkRecordSchema(WorkflowHeaderSchema, raw) || !safeWorkflowId(raw.workflowId)) return null;
   const v = raw as Record<string, unknown>;
@@ -224,6 +257,10 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
   const endedAt = optNum(v.endedAt);
   const error = optStr(v.error);
   const artifactPath = optStr(v.artifactPath);
+  const abortedBy = parseAbortInfo(v.abortedBy);
+  const memoryStores = Array.isArray(v.memoryStores)
+    ? v.memoryStores.filter((item): item is string => typeof item === "string" && item !== "")
+    : undefined;
   return {
     workflowId: raw.workflowId,
     name: raw.name,
@@ -249,6 +286,8 @@ function parseWorkflowRecord(raw: unknown): WorkflowRecord | null {
     logs: Array.isArray(v.logs) ? v.logs.map(parseLogEntry).filter((x): x is WorkflowLogEntry => x !== null).slice(-MAX_STORED_LOGS) : [],
     ...(v.result !== undefined ? { result: v.result } : {}),
     ...(error !== undefined ? { error } : {}),
+    ...(abortedBy ? { abortedBy } : {}),
+    ...(memoryStores && memoryStores.length > 0 ? { memoryStores } : {}),
     ...(artifactPath !== undefined ? { artifactPath } : {}),
   };
 }
@@ -308,11 +347,12 @@ export function collectWorkflowRunIds(record: WorkflowRecord): string[] {
 export function formatPhaseSubagentLine(sa: PhaseSubagentRef, includeStats: boolean): string {
   const label = sa.label ? ` [${sa.label}]` : "";
   const modelPart = sa.model ? `，模型：${sa.model}` : "";
+  const memoryPart = sa.memoryStore && sa.memoryStore !== "default" ? `，记忆：${sa.memoryStore}` : "";
   const artifact = sa.artifactPath ? `，产物：${sa.artifactPath}` : "";
   if (includeStats) {
-    return `- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${modelPart}${artifact}）`;
+    return `- ${sa.runId}（${sa.agent}${label}）：${sa.status}（${sa.turns} 轮，${sa.toolCalls} 次工具调用${modelPart}${memoryPart}${artifact}）`;
   }
-  return `  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${modelPart}${artifact}`;
+  return `  - 子代理 ${sa.runId}（${sa.agent}${label}）：${sa.status}${modelPart}${memoryPart}${artifact}`;
 }
 
 function formatJsonBlock(value: unknown, maxBytes: number): string {
@@ -337,6 +377,7 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
     `- 结束：${new Date(record.endedAt ?? record.updatedAt).toISOString()}`,
     `- 统计：${record.phases.length} 个阶段，${record.subagentCount} 次子代理调用，${record.turns} 轮，${record.toolCalls} 次工具调用，${record.totalTokens} tokens`,
     `- 恢复次数：${record.resumeCount}`,
+    ...(record.memoryStores && record.memoryStores.length > 0 ? [`- 共享记忆存储：${record.memoryStores.join(", ")}`] : []),
     "",
     "## 阶段详情",
     "",
@@ -352,6 +393,16 @@ export function writeWorkflowArtifact(workspaceDir: string, record: WorkflowReco
       if (phase.error) lines.push(`错误：${phase.error}`, "");
       if (phase.output !== undefined) lines.push("阶段产出：", "```json", formatJsonBlock(phase.output, 32 * 1024), "```", "");
     }
+  }
+  if (record.abortedBy) {
+    lines.push(
+      "## 子代理主动中止",
+      "",
+      `- 发起子代理：${record.abortedBy.agent}（${record.abortedBy.runId}，阶段：${record.abortedBy.phase}）`,
+      `- 中止原因：${record.abortedBy.reason}`,
+      ...(record.abortedBy.details ? ["", "详情：", "", record.abortedBy.details] : []),
+      "",
+    );
   }
   lines.push(
     ...(record.status === "completed"

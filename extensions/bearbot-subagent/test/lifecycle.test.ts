@@ -462,9 +462,10 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
     expect(scopeA.owns(runA.runId)).toBe(true);
     expect(scopeB.owns(runA.runId)).toBe(false);
 
-    // Cross-workflow steer/stop rejected
+    // Cross-workflow steer/stop rejected, and resuming a still-running subagent is rejected
     await expect(scopeB.steer(runA.runId, "hijack")).rejects.toThrow("工作流 wf-B 无权操作非本工作流派发的子代理");
     expect(() => scopeB.stop(runA.runId)).toThrow("工作流 wf-B 无权操作非本工作流派发的子代理");
+    await expect(scopeB.resume({ runId: runA.runId, phase: "p2", ctx: h.toolCtx() })).rejects.toThrow("正在运行中，不需要恢复");
 
     // Queue a waiter in scopeB (blocked on maxConcurrent=1), then cancel it via scopeB.stopAll()
     const queuedB = scopeB.spawn({ agent: "acp-fast", task: "B 等待槽位", phase: "p1", ctx: h.toolCtx() });
@@ -472,10 +473,13 @@ describe("bearbot-subagent index.ts guards, resume validation, and workflow scop
     scopeB.stopAll("取消 B");
     await expect(queuedB).rejects.toThrow("取消 B");
 
-    // Stop A and verify scopeB cannot resume A's stopped run
+    // Stop A and verify scopeB can resume A's stopped run by runId
     scopeA.stopAll("结束 A");
     const doneA = await runA.done;
     expect(doneA.status).toBe("stopped");
-    await expect(scopeB.resume({ runId: runA.runId, phase: "p2", ctx: h.toolCtx() })).rejects.toThrow("工作流 wf-B 无权恢复不属于本工作流的子代理");
+    const resumedByB = await scopeB.resume({ runId: runA.runId, phase: "p2", ctx: h.toolCtx(), instruction: "继续执行" });
+    expect(scopeB.owns(resumedByB.runId)).toBe(true);
+    scopeB.stopAll("结束恢复");
+    await resumedByB.done;
   }, 30_000);
 });

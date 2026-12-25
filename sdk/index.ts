@@ -167,6 +167,14 @@ export interface WorkflowSubmitResult {
   status: "completed" | "failed" | "timed_out" | "cancelled";
   result?: unknown;
   error?: string;
+  abortedBy?: {
+    runId: string;
+    agent: string;
+    phase: string;
+    reason: string;
+    details?: string;
+    ts: number;
+  };
   artifactPath: string;
   resumable: boolean;
   subagentCount: number;

@@ -12,6 +12,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { modelRuntimeOptions } from "../../shared/runtime-utils.ts";
+import type { SubagentInjectedTool } from "../../shared/subagent-bridge.ts";
 import {
   createSubagentClassifierCheck,
   summarizeArgs,
@@ -124,6 +125,35 @@ export function inheritedCustomTools(
     } as unknown as ToolDefinition));
 }
 
+function wrapInjectedPiTools(
+  injectedTools: readonly SubagentInjectedTool[] | undefined,
+  meta: { runId: string; agent: string; phase: string },
+  existingNames: ReadonlySet<string>,
+): ToolDefinition[] {
+  if (!injectedTools || injectedTools.length === 0) return [];
+  const tools: ToolDefinition[] = [];
+  for (const tool of injectedTools) {
+    if (existingNames.has(tool.name) || FORBIDDEN_SUBAGENT_TOOLS.includes(tool.name as never)) continue;
+    tools.push({
+      name: tool.name,
+      label: tool.label,
+      description: tool.description,
+      ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
+      ...(tool.promptGuidelines ? { promptGuidelines: [...tool.promptGuidelines] } : {}),
+      parameters: tool.parameters,
+      execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+        const res = await tool.execute(params ?? {}, signal ?? new AbortController().signal, meta);
+        if (res.isError) {
+          const text = res.content.map((c) => c.text).join("\n").trim() || `工具 ${tool.name} 执行失败`;
+          throw new Error(text);
+        }
+        return { content: res.content, details: res.details };
+      },
+    } as unknown as ToolDefinition);
+  }
+  return tools;
+}
+
 /** 同进程 pi AgentSession 执行后端。 */
 export const piSubagentBackend: SubagentBackend = {
   start(toolNames: string[], ctx: SubagentBackendContext): SubagentBackendHandle {
@@ -166,6 +196,13 @@ export const piSubagentBackend: SubagentBackend = {
           process.stderr.write(`bearbot-subagent：定义 ${ctx.def.name} 引用的技能不存在：${missingSkills.join(", ")}\n`);
         }
         const effectiveThinking = resolveSubagentThinking(ctx.def, ctx.deps.thinkingLevel);
+        const inherited = inheritedCustomTools(ctx.deps.parentTools, toolNames);
+        const injected = wrapInjectedPiTools(
+          ctx.injectedTools,
+          { runId: ctx.runId, agent: ctx.def.name, phase: ctx.workflowPhase ?? "" },
+          new Set([...toolNames, ...inherited.map((t) => t.name)]),
+        );
+        const effectiveTools = [...new Set([...toolNames, ...injected.map((t) => t.name)])];
         const created = await createAgentSession({
           cwd: ctx.deps.cwd,
           ...(ctx.deps.agentDir ? { agentDir: ctx.deps.agentDir } : {}),
@@ -173,8 +210,8 @@ export const piSubagentBackend: SubagentBackend = {
           model: ctx.deps.model,
           ...(effectiveThinking !== undefined ? { thinkingLevel: effectiveThinking } : {}),
           ...(await modelRuntimeOptions(ctx.deps.modelRegistry, ctx.deps.model.provider)),
-          tools: toolNames,
-          customTools: inheritedCustomTools(ctx.deps.parentTools, toolNames),
+          tools: effectiveTools,
+          customTools: [...inherited, ...injected],
           excludeTools: [...FORBIDDEN_SUBAGENT_TOOLS],
           resourceLoader: loader,
         });

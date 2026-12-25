@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fileURLToPath } from "node:url";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { errorMessage } from "../../shared/runtime-utils.ts";
+import type { SubagentInjectedTool, SubagentInjectedToolMeta } from "../../shared/subagent-bridge.ts";
 import { CONTACT_SUPERVISOR_TOOL, type SubagentDefinition } from "./definitions.ts";
 import type { AcpMcpServerDeclaration } from "./acp.ts";
 
@@ -50,6 +51,9 @@ export interface AcpHostToolCallbacks {
     args: Record<string, unknown>,
     signal: AbortSignal,
   ) => Promise<{ block?: boolean; reason?: string } | undefined>;
+  injectedTools?: readonly SubagentInjectedTool[];
+  injectedToolMeta?: SubagentInjectedToolMeta;
+  redactText?: (text: string) => string;
 }
 
 export interface AcpMcpServerSelectionOptions {
@@ -86,6 +90,17 @@ function extractResultContent(result: unknown): McpContent[] {
   }
   return content;
 }
+
+const redactValue = (value: unknown, redact: (text: string) => string): unknown => {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, redact));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = redactValue(v, redact);
+    return out;
+  }
+  return value;
+};
 
 export function createAcpHostTools(
   def: SubagentDefinition,
@@ -139,6 +154,30 @@ export function createAcpHostTools(
         }
       },
     });
+  }
+  if (callbacks.injectedTools && callbacks.injectedTools.length > 0) {
+    const seen = new Set(tools.map((t) => t.name));
+    const meta = callbacks.injectedToolMeta ?? { runId: "", agent: def.name, phase: "" };
+    const redact = callbacks.redactText;
+    for (const injected of callbacks.injectedTools) {
+      if (seen.has(injected.name)) continue;
+      seen.add(injected.name);
+      tools.push({
+        name: injected.name,
+        description: injected.description,
+        inputSchema: toInputSchema(injected.parameters),
+        async execute(args, signal) {
+          try {
+            const safeArgs = redact ? (redactValue(args, redact) as Record<string, unknown>) : args;
+            const res = await injected.execute(safeArgs, signal, meta);
+            const content: McpContent[] = res.content.length > 0 ? res.content : [{ type: "text", text: "" }];
+            return { content, ...(res.isError ? { isError: true } : {}) };
+          } catch (error) {
+            return toolError(signal.aborted ? "工具调用已中止" : `工具执行失败：${errorMessage(error)}`);
+          }
+        },
+      });
+    }
   }
   return tools;
 }

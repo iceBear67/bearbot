@@ -33,7 +33,7 @@ const mcpRpc = async (server, id, method, params) => {
   return payload.result;
 };
 
-const invokeHostTool = async (mcpServers, toolName) => {
+const invokeHostTool = async (mcpServers, toolName, toolArgs = {}) => {
   const server = Array.isArray(mcpServers) ? mcpServers.find((s) => s && s.type === "http" && typeof s.url === "string") : null;
   if (!server) throw new Error("no HTTP MCP server declared");
   await mcpRpc(server, 1, "initialize", {
@@ -51,7 +51,7 @@ const invokeHostTool = async (mcpServers, toolName) => {
   if (!names.includes(toolName)) {
     throw new Error(`tool ${toolName} not in tools/list: [${names.join(",")}]`);
   }
-  const called = await mcpRpc(server, 3, "tools/call", { name: toolName, arguments: {} });
+  const called = await mcpRpc(server, 3, "tools/call", { name: toolName, arguments: toolArgs });
   const text = Array.isArray(called?.content)
     ? called.content.map((p) => (p?.type === "text" ? p.text : "")).join("")
     : "";
@@ -164,10 +164,11 @@ rl.on("line", (line) => {
         });
         return;
       }
-      const callToolMatch = text.match(/\[CALL_TOOL:([A-Za-z0-9_:-]+)\]/);
+      const callToolMatch = text.match(/\[CALL_TOOL:([A-Za-z0-9_:-]+)(?::(\{[\s\S]*?\}))?\]/);
       if (callToolMatch) {
         try {
-          const outcome = await invokeHostTool(state.mcpServers, callToolMatch[1]);
+          const toolArgs = callToolMatch[2] ? JSON.parse(callToolMatch[2]) : {};
+          const outcome = await invokeHostTool(state.mcpServers, callToolMatch[1], toolArgs);
           emitText(JSON.stringify({ listed: outcome.names, tool: callToolMatch[1], result: outcome.text, isError: outcome.isError }));
           send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
         } catch (err) {

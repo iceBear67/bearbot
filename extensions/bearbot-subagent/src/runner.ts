@@ -20,6 +20,7 @@ import {
   parsePositiveInt,
   resolveNotificationOrigin as resolveNotifyOriginShared,
 } from "../../shared/runtime-utils.ts";
+import type { SubagentInjectedTool } from "../../shared/subagent-bridge.ts";
 import { isSubagentSessionId, subagentSessionId } from "../../shared/subagent-session.ts";
 import { acpSubagentBackend } from "./acp-backend.ts";
 import { truncateText, type SubagentBackend, type SubagentBackendHandle } from "./backend.ts";
@@ -97,6 +98,8 @@ export interface SubagentRunInit {
   attachedFiles?: string[];
   role?: SubagentRole;
   workflow?: { id: string; phase: string };
+  injectedTools?: readonly SubagentInjectedTool[];
+  promptAppendix?: string;
   resumeRecord?: RunRecord;
   sessionManager?: SessionManager;
   prompt?: string;
@@ -190,8 +193,15 @@ export function writeRunArtifact(
   return writeWorkspaceArtifact(workspaceDir, info.artifactRel, lines.join("\n"));
 }
 
-function buildPrompt(def: SubagentDefinition, task: string, runId: string, attachedFiles: readonly string[]): string {
+function buildPrompt(
+  def: SubagentDefinition,
+  task: string,
+  runId: string,
+  attachedFiles: readonly string[],
+  promptAppendix?: string,
+): string {
   const attached = def.transport === "acp" ? [] : formatAttachedFilesBlock(attachedFiles);
+  const appendix = promptAppendix?.trim() ?? "";
   return [
     `<subagent-task run-id="${runId}" agent="${def.name}">`,
     task,
@@ -199,6 +209,7 @@ function buildPrompt(def: SubagentDefinition, task: string, runId: string, attac
     "",
     "这是独立的后台子代理任务。请直接完成并给出最终结果；不要派发其他子代理。",
     ...(attached.length === 0 ? [] : ["", ...attached]),
+    ...(appendix === "" ? [] : ["", appendix]),
   ].join("\n");
 }
 
@@ -222,6 +233,8 @@ export class SubagentRun {
   private readonly onSettled: ((runId: string) => void) | null;
   private readonly sessionManager: SessionManager | null;
   private readonly promptText: string;
+  private readonly promptAppendix: string | undefined;
+  private readonly injectedTools: readonly SubagentInjectedTool[];
   private readonly resumeRecord: RunRecord | null;
   private readonly resumeInstruction: string | null;
   private readonly abortController = new AbortController();
@@ -296,7 +309,9 @@ export class SubagentRun {
       ...(workflowId ? { workflowId } : {}),
       ...(workflowPhase ? { workflowPhase } : {}),
     };
-    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId, this.attachedFiles);
+    this.promptAppendix = init.promptAppendix?.trim() ? init.promptAppendix.trim() : undefined;
+    this.injectedTools = init.injectedTools ? [...init.injectedTools] : [];
+    this.promptText = init.prompt ?? buildPrompt(init.def, init.task, this.runId, this.attachedFiles, this.promptAppendix);
   }
 
   start(toolNames: string[]): void {
@@ -333,6 +348,9 @@ export class SubagentRun {
       deps: this.deps,
       attachedFiles: this.attachedFiles,
       promptText: this.promptText,
+      ...(this.promptAppendix ? { promptAppendix: this.promptAppendix } : {}),
+      ...(this.injectedTools.length > 0 ? { injectedTools: this.injectedTools } : {}),
+      ...(this.record.workflowPhase ? { workflowPhase: this.record.workflowPhase } : {}),
       sessionManager: this.sessionManager,
       resumeRecord: this.resumeRecord,
       resumeInstruction: this.resumeInstruction,

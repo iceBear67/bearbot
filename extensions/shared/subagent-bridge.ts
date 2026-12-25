@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
 import { useEventRuntime } from "./runtime-utils.ts";
 
 export interface SubagentRuntimeContext {
@@ -60,6 +61,33 @@ export interface SubagentWorkflowMeta {
   phase: string;
 }
 
+export interface SubagentInjectedToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: boolean;
+  details?: unknown;
+}
+
+export interface SubagentInjectedToolMeta {
+  readonly runId: string;
+  readonly agent: string;
+  readonly phase: string;
+}
+
+/** 工作流等宿主作用域动态注入到单个子代理运行中的工具，同时支持 pi 与 ACP 后端。 */
+export interface SubagentInjectedTool {
+  readonly name: string;
+  readonly label: string;
+  readonly description: string;
+  readonly promptSnippet?: string;
+  readonly promptGuidelines?: readonly string[];
+  readonly parameters: TSchema;
+  execute(
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    meta: SubagentInjectedToolMeta,
+  ): Promise<SubagentInjectedToolResult>;
+}
+
 export interface SubagentBridgeSpawnRequest {
   agent: string;
   task: string;
@@ -71,6 +99,8 @@ export interface SubagentBridgeSpawnRequest {
   defaultModel?: string;
   timeoutMs?: number;
   extraTools?: readonly string[];
+  injectedTools?: readonly SubagentInjectedTool[];
+  promptAppendix?: string;
   origin?: string;
   signal?: AbortSignal;
 }
@@ -85,6 +115,8 @@ export interface SubagentBridgeResumeRequest {
   /** 工作流级默认模型（高于定义模型与主会话模型；ACP 后端忽略）。 */
   defaultModel?: string;
   timeoutMs?: number;
+  injectedTools?: readonly SubagentInjectedTool[];
+  promptAppendix?: string;
   origin?: string;
   signal?: AbortSignal;
 }
@@ -109,7 +141,7 @@ export interface ScopedSubagentController {
   resume(req: SubagentBridgeResumeRequest): Promise<SubagentBridgeHandle>;
   steer(runId: string, message: string): Promise<void>;
   stop(runId: string, reason?: string): void;
-  stopAll(reason?: string): void;
+  stopAll(reason?: string, options?: { exceptRunId?: string }): void;
   owns(runId: string): boolean;
 }
 

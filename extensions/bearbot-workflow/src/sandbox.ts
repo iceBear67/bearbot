@@ -84,6 +84,7 @@ function readJsErrorHandle(vm: QuickJS, handle: JSValueHandle): Error {
 export interface PhaseOptionsInput {
   timeoutMs?: number;
   maxSubagents?: number;
+  memoryStore?: string;
 }
 
 export interface SpawnSpecInput {
@@ -93,6 +94,7 @@ export interface SpawnSpecInput {
   model?: string;
   timeoutMs?: number;
   extraTools?: string[];
+  memoryStore?: string;
   allowFailure?: boolean;
 }
 
@@ -106,6 +108,27 @@ export interface ResumeOptionsInput {
   model?: string;
   timeoutMs?: number;
   allowFailure?: boolean;
+}
+
+export type ResumeInput = string | ResumeOptionsInput;
+
+export interface MemoryStoreHostBindings {
+  readonly name: string;
+  read(): string;
+  append(text: string): string;
+  write(text: string): string;
+  clear(): void;
+}
+
+export interface WorkflowMemoryHostBindings {
+  currentName(): string;
+  read(): string;
+  append(text: string): string;
+  write(text: string): string;
+  clear(): void;
+  use(storeName: string): MemoryStoreHostBindings;
+  store(storeName: string): MemoryStoreHostBindings;
+  stores(): string[];
 }
 
 export interface SandboxSubagentResult
@@ -133,12 +156,14 @@ export interface PhaseHostBindings {
   readonly key: string;
   readonly index: number;
   readonly previousRuns: readonly PhaseSubagentSnapshot[];
+  readonly memory: MemoryStoreHostBindings;
   readonly signal: AbortSignal;
   isActive(): boolean;
   spawn(spec: SpawnSpecInput): Promise<SandboxSubagentResult>;
   start(spec: SpawnSpecInput): Promise<SandboxSubagentTaskHandle>;
   spawnAll(specs: SpawnSpecInput[], options?: SpawnAllOptionsInput): Promise<SandboxSubagentResult[]>;
-  resume(runId: string, options?: ResumeOptionsInput): Promise<SandboxSubagentResult>;
+  resume(runId: string, promptOrOptions?: ResumeInput): Promise<SandboxSubagentResult>;
+  startResume(runId: string, promptOrOptions?: ResumeInput): Promise<SandboxSubagentTaskHandle>;
   log(message: string, data?: unknown): void;
 }
 
@@ -147,6 +172,7 @@ export interface WorkflowHostBindings {
   readonly name: string;
   readonly input: unknown;
   readonly model: string | null;
+  readonly memory: WorkflowMemoryHostBindings;
   agents(): Promise<SubagentBridgeDefinition[]>;
   runPhase(
     name: string,
@@ -260,6 +286,7 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
 
   const dumpStr = (h?: JSValueHandle): string => (h ? String(vm.dump(h) ?? "") : "");
   const dumpOpt = <T>(h?: JSValueHandle): T | undefined => (h && !h.isUndefined ? (vm.dump(h) as T) : undefined);
+  const dumpRaw = (h?: JSValueHandle): unknown => (h && !h.isUndefined ? vm.dump(h) : undefined);
 
   const bridgeAsync = <T>(run: () => Promise<T>, toHandle?: (value: T) => JSValueHandle): JSValueHandle => {
     const deferred = vm.newPromise();
@@ -310,6 +337,41 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
 
   const retainedHandles: JSValueHandle[] = [];
 
+  const buildMemoryStoreObject = (
+    store: MemoryStoreHostBindings,
+    fnBag: JSValueHandle[],
+    guard?: () => void,
+  ): JSValueHandle =>
+    vm.withScope((scope) => {
+      const obj = scope.escape(vm.newObject());
+      const readFn = scope.escape(vm.newEphemeralFunction(() => {
+        guard?.();
+        return vm.newString(store.read());
+      }));
+      const appendFn = scope.escape(vm.newEphemeralFunction((textHandle?: JSValueHandle) => {
+        guard?.();
+        return vm.newString(store.append(dumpRaw(textHandle) as string));
+      }));
+      const writeFn = scope.escape(vm.newEphemeralFunction((textHandle?: JSValueHandle) => {
+        guard?.();
+        return vm.newString(store.write(dumpRaw(textHandle) as string));
+      }));
+      const clearFn = scope.escape(vm.newEphemeralFunction(() => {
+        guard?.();
+        store.clear();
+        return vm.undefined;
+      }));
+      defineReadonly(obj, {
+        name: vm.newString(store.name),
+        read: readFn,
+        append: appendFn,
+        write: writeFn,
+        clear: clearFn,
+      });
+      fnBag.push(readFn, appendFn, writeFn, clearFn);
+      return obj;
+    });
+
   const buildTaskHandleObject = (handle: SandboxSubagentTaskHandle): JSValueHandle =>
     vm.withScope((scope) => {
       const obj = scope.escape(vm.newObject());
@@ -339,51 +401,67 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
     const ensureActive = (): void => {
       if (!phaseHost.isActive()) throw new Error(`阶段 ${phaseHost.name} 已结束，不能在阶段外调用其方法`);
     };
-    return vm.withScope((scope) => {
-      const obj = scope.escape(vm.newObject());
-      const spawnFn = scope.escape(vm.newEphemeralFunction((specHandle?: JSValueHandle) => {
-        const spec = (specHandle ? vm.dump(specHandle) : undefined) as SpawnSpecInput;
-        return bridgeAsync(async () => { ensureActive(); return await phaseHost.spawn(spec); });
-      }));
-      const startFn = scope.escape(vm.newEphemeralFunction((specHandle?: JSValueHandle) => {
-        const spec = (specHandle ? vm.dump(specHandle) : undefined) as SpawnSpecInput;
-        return bridgeAsync(
-          async () => { ensureActive(); return await phaseHost.start(spec); },
-          buildTaskHandleObject,
-        );
-      }));
-      const spawnAllFn = scope.escape(vm.newEphemeralFunction((specsHandle?: JSValueHandle, optsHandle?: JSValueHandle) => {
-        const specs = (specsHandle ? vm.dump(specsHandle) : undefined) as SpawnSpecInput[];
-        const opts = dumpOpt<SpawnAllOptionsInput>(optsHandle);
-        return bridgeAsync(async () => { ensureActive(); return await phaseHost.spawnAll(specs, opts); });
-      }));
-      const resumeFn = scope.escape(vm.newEphemeralFunction((runIdHandle?: JSValueHandle, optsHandle?: JSValueHandle) => {
-        const runId = dumpStr(runIdHandle);
-        const opts = dumpOpt<ResumeOptionsInput>(optsHandle);
-        return bridgeAsync(async () => { ensureActive(); return await phaseHost.resume(runId, opts); });
-      }));
-      const logFn = scope.escape(vm.newEphemeralFunction((msg?: JSValueHandle, data?: JSValueHandle) => {
-        ensureActive();
-        phaseHost.log(dumpStr(msg), dumpOpt(data));
-        return vm.undefined;
-      }));
-      defineReadonly(obj, {
-        name: vm.newString(phaseHost.name),
-        key: vm.newString(phaseHost.key),
-        index: vm.newNumber(phaseHost.index),
-        previousRuns: vm.hostToHandle(phaseHost.previousRuns),
-        spawn: spawnFn,
-        start: startFn,
-        spawnAll: spawnAllFn,
-        resume: resumeFn,
-        log: logFn,
+    const phaseFns: JSValueHandle[] = [];
+    const memoryObj = buildMemoryStoreObject(phaseHost.memory, phaseFns, ensureActive);
+    try {
+      return vm.withScope((scope) => {
+        const obj = scope.escape(vm.newObject());
+        const spawnFn = scope.escape(vm.newEphemeralFunction((specHandle?: JSValueHandle) => {
+          const spec = (specHandle ? vm.dump(specHandle) : undefined) as SpawnSpecInput;
+          return bridgeAsync(async () => { ensureActive(); return await phaseHost.spawn(spec); });
+        }));
+        const startFn = scope.escape(vm.newEphemeralFunction((specHandle?: JSValueHandle) => {
+          const spec = (specHandle ? vm.dump(specHandle) : undefined) as SpawnSpecInput;
+          return bridgeAsync(
+            async () => { ensureActive(); return await phaseHost.start(spec); },
+            buildTaskHandleObject,
+          );
+        }));
+        const spawnAllFn = scope.escape(vm.newEphemeralFunction((specsHandle?: JSValueHandle, optsHandle?: JSValueHandle) => {
+          const specs = (specsHandle ? vm.dump(specsHandle) : undefined) as SpawnSpecInput[];
+          const opts = dumpOpt<SpawnAllOptionsInput>(optsHandle);
+          return bridgeAsync(async () => { ensureActive(); return await phaseHost.spawnAll(specs, opts); });
+        }));
+        const resumeFn = scope.escape(vm.newEphemeralFunction((runIdHandle?: JSValueHandle, optsHandle?: JSValueHandle) => {
+          const runId = dumpStr(runIdHandle);
+          const opts = dumpOpt<ResumeInput>(optsHandle);
+          return bridgeAsync(async () => { ensureActive(); return await phaseHost.resume(runId, opts); });
+        }));
+        const startResumeFn = scope.escape(vm.newEphemeralFunction((runIdHandle?: JSValueHandle, optsHandle?: JSValueHandle) => {
+          const runId = dumpStr(runIdHandle);
+          const opts = dumpOpt<ResumeInput>(optsHandle);
+          return bridgeAsync(
+            async () => { ensureActive(); return await phaseHost.startResume(runId, opts); },
+            buildTaskHandleObject,
+          );
+        }));
+        const logFn = scope.escape(vm.newEphemeralFunction((msg?: JSValueHandle, data?: JSValueHandle) => {
+          ensureActive();
+          phaseHost.log(dumpStr(msg), dumpOpt(data));
+          return vm.undefined;
+        }));
+        phaseFns.push(spawnFn, startFn, spawnAllFn, resumeFn, startResumeFn, logFn);
+        defineReadonly(obj, {
+          name: vm.newString(phaseHost.name),
+          key: vm.newString(phaseHost.key),
+          index: vm.newNumber(phaseHost.index),
+          previousRuns: vm.hostToHandle(phaseHost.previousRuns),
+          memory: memoryObj,
+          spawn: spawnFn,
+          start: startFn,
+          spawnAll: spawnAllFn,
+          resume: resumeFn,
+          startResume: startResumeFn,
+          log: logFn,
+        });
+        return {
+          obj,
+          cleanup: () => { if (!disposed) for (const fn of phaseFns) fn.dispose(); },
+        };
       });
-      const phaseFns = [spawnFn, startFn, spawnAllFn, resumeFn, logFn];
-      return {
-        obj,
-        cleanup: () => { if (!disposed) for (const fn of phaseFns) fn.dispose(); },
-      };
-    });
+    } finally {
+      memoryObj.dispose();
+    }
   };
 
   const onAbort = (): void => triggerFatal(toError(signal.reason ?? new Error("工作流已取消")));
@@ -391,12 +469,44 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
 
   try {
     vm.withScope(() => {
+      const memoryObj = vm.newObject();
+      defineReadonly(memoryObj, {
+        read: vm.newFunction("wf.memory.read", () => vm.newString(host.memory.read())),
+        append: vm.newFunction("wf.memory.append", (textHandle?: JSValueHandle) =>
+          vm.newString(host.memory.append(dumpRaw(textHandle) as string)),
+        ),
+        write: vm.newFunction("wf.memory.write", (textHandle?: JSValueHandle) =>
+          vm.newString(host.memory.write(dumpRaw(textHandle) as string)),
+        ),
+        clear: vm.newFunction("wf.memory.clear", () => { host.memory.clear(); return vm.undefined; }),
+        use: vm.newFunction("wf.memory.use", (nameHandle?: JSValueHandle) =>
+          buildMemoryStoreObject(host.memory.use(dumpRaw(nameHandle) as string), retainedHandles),
+        ),
+        store: vm.newFunction("wf.memory.store", (nameHandle?: JSValueHandle) =>
+          buildMemoryStoreObject(host.memory.store(dumpRaw(nameHandle) as string), retainedHandles),
+        ),
+        stores: vm.newFunction("wf.memory.stores", () => vm.hostToHandle(host.memory.stores())),
+      });
+      const defineGetter = runSlice(() => vm.evalCode(
+        "(obj, key, getter) => Object.defineProperty(obj, key, { get: getter, enumerable: true, configurable: false })",
+        "memory.js",
+        EvalFlags.STRICT,
+      ));
+      runSlice(() => vm.callFunction(
+        defineGetter,
+        vm.undefined,
+        memoryObj,
+        vm.newString("name"),
+        vm.newFunction("wf.memory.name", () => vm.newString(host.memory.currentName())),
+      ));
+
       const wfObj = vm.newObject();
       defineReadonly(wfObj, {
         id: vm.newString(host.id),
         name: vm.newString(host.name),
         input: vm.hostToHandle(host.input === undefined ? null : host.input),
         model: host.model === null ? vm.null : vm.newString(host.model),
+        memory: memoryObj,
         agents: vm.newFunction("wf.agents", () => bridgeAsync(() => host.agents())),
         phase: vm.newFunction("wf.phase", (...args: JSValueHandle[]) => {
           const name = args[0]?.isString ? args[0].toString() : dumpStr(args[0]);

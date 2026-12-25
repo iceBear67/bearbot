@@ -1,5 +1,6 @@
 import type { SessionManager, ToolCallEventResult, ToolInfo } from "@earendil-works/pi-coding-agent";
 import type { ClassifierVerdict, SubagentRole } from "../../shared/classifier-bridge.ts";
+import type { SubagentInjectedTool } from "../../shared/subagent-bridge.ts";
 import type { SubagentDefinition } from "./definitions.ts";
 import type { SubagentEvent } from "./report.ts";
 import type { RunRecord } from "./resume.ts";
@@ -26,6 +27,9 @@ export interface SubagentBackendContext {
   readonly deps: SubagentRunDeps;
   readonly attachedFiles: readonly string[];
   readonly promptText: string;
+  readonly promptAppendix?: string;
+  readonly injectedTools?: readonly SubagentInjectedTool[];
+  readonly workflowPhase?: string;
   readonly sessionManager: SessionManager | null;
   readonly resumeRecord: RunRecord | null;
   readonly resumeInstruction: string | null;

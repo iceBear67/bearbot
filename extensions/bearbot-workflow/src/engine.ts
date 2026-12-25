@@ -21,9 +21,11 @@ import {
   DEFAULT_SLICE_TIMEOUT_MS,
   DEFAULT_STACK_SIZE,
   executeWorkflowScript,
+  type MemoryStoreHostBindings,
   type PhaseHostBindings,
   type PhaseOptionsInput,
   type PhaseSubagentSnapshot,
+  type ResumeInput,
   type ResumeOptionsInput,
   type SandboxSubagentResult,
   type SandboxSubagentTaskHandle,
@@ -31,6 +33,7 @@ import {
   type SpawnSpecInput,
   type WorkflowHostBindings,
 } from "./sandbox.ts";
+import { WorkflowMemoryManager, type WorkflowMemoryStore } from "./memory.ts";
 import type { WorkflowEvent, WorkflowReporter } from "./report.ts";
 import {
   collectWorkflowRunIds,
@@ -41,10 +44,16 @@ import {
   writeWorkflowRecord,
   type PhaseRecord,
   type PhaseSubagentRef,
+  type WorkflowAbortInfo,
   type WorkflowRecord,
   type WorkflowRole,
   type WorkflowStatus,
 } from "./store.ts";
+import {
+  buildWorkflowContextAppendix,
+  createWorkflowSubagentTools,
+  type WorkflowAbortRequest,
+} from "./workflow-tools.ts";
 
 export { parsePositiveInt, formatTimeout as formatWorkflowTimeout };
 
@@ -132,6 +141,7 @@ export interface WorkflowCompletion {
   artifactPath: string;
   result?: unknown;
   error?: string;
+  abortedBy?: WorkflowAbortInfo;
 }
 
 export interface WorkflowRunInit {
@@ -179,9 +189,11 @@ export class WorkflowRun {
   private readonly checkpointByKey = new Map<string, PhaseRecord>();
   private readonly phaseOccurrence = new Map<string, number>();
   private readonly allowedArtifacts = new Set<string>();
+  private readonly memory: WorkflowMemoryManager;
   private activePhase: PhaseRecord | null = null;
-  private stopKind: "timed_out" | "cancelled" | null = null;
+  private stopKind: "timed_out" | "cancelled" | "aborted" | null = null;
   private stopReason: string | null = null;
+  private abortInfo: WorkflowAbortInfo | null = null;
   private timeoutTimer: NodeJS.Timeout | null = null;
   private completed = false;
   private disposed = false;
@@ -228,6 +240,7 @@ export class WorkflowRun {
 
     const seedRunIds = init.resumeRecord ? collectWorkflowRunIds(init.resumeRecord) : [];
     this.scope = init.scopeFactory(workflowId, seedRunIds);
+    this.memory = new WorkflowMemoryManager(init.storeDir, workflowId);
 
     if (init.resumeRecord) {
       let cut = false;
@@ -260,11 +273,29 @@ export class WorkflowRun {
     }, rec.timeoutMs);
     this.timeoutTimer.unref?.();
 
+    const toMemoryBindings = (store: WorkflowMemoryStore): MemoryStoreHostBindings => ({
+      name: store.name,
+      read: () => store.read(),
+      append: (text) => store.append(text),
+      write: (text) => store.write(text),
+      clear: () => { store.clear(); },
+    });
+
     const host: WorkflowHostBindings = {
       id: rec.workflowId,
       name: rec.name,
       input: rec.input,
       model: rec.model ?? null,
+      memory: {
+        currentName: () => this.memory.currentName,
+        read: () => this.memory.current().read(),
+        append: (text) => this.memory.current().append(text),
+        write: (text) => this.memory.current().write(text),
+        clear: () => { this.memory.current().clear(); },
+        use: (storeName) => toMemoryBindings(this.memory.use(storeName)),
+        store: (storeName) => toMemoryBindings(this.memory.store(storeName)),
+        stores: () => this.memory.stores(),
+      },
       agents: async (): Promise<SubagentBridgeDefinition[]> => this.scope.listDefinitions(rec.cwd).agents,
       runPhase: (name, options, executor) => this.runPhase(name, options, executor),
       parseJson: (text) => parseJsonFromText(text),
@@ -273,6 +304,9 @@ export class WorkflowRun {
       sleep: (ms) => this.sleep(ms),
       log: (level, message, data) => this.appendLog(level, message, data, this.activePhase?.name),
     };
+
+    const terminalStatusOf = (kind: "timed_out" | "cancelled" | "aborted"): Exclude<WorkflowStatus, "running"> =>
+      kind === "aborted" ? "failed" : kind;
 
     this.donePromise = executeWorkflowScript({
       script: rec.script,
@@ -284,7 +318,7 @@ export class WorkflowRun {
     }).then(
       (rawResult) => {
         if (this.stopKind !== null) {
-          return this.finish(this.stopKind, {
+          return this.finish(terminalStatusOf(this.stopKind), {
             error: this.stopReason ?? "工作流已中止",
             notify: !this.disposed && this.stopKind !== "cancelled",
           });
@@ -297,9 +331,10 @@ export class WorkflowRun {
         }
       },
       (error: unknown) => {
-        const finalStatus: Exclude<WorkflowStatus, "running"> = this.stopKind ?? "failed";
+        const finalStatus: Exclude<WorkflowStatus, "running"> =
+          this.stopKind !== null ? terminalStatusOf(this.stopKind) : "failed";
         const message = this.stopKind !== null ? (this.stopReason ?? errorMessage(error)) : errorMessage(error);
-        return this.finish(finalStatus, { error: message, notify: !this.disposed && finalStatus !== "cancelled" });
+        return this.finish(finalStatus, { error: message, notify: !this.disposed && this.stopKind !== "cancelled" });
       },
     );
     return this.donePromise;
@@ -339,6 +374,32 @@ export class WorkflowRun {
     }
     if (!this.abortController.signal.aborted) this.abortController.abort(new Error(reason));
     this.scope.stopAll(reason);
+  }
+
+  private abortFromSubagent(request: WorkflowAbortRequest): { alreadyStopping: boolean } {
+    if (this.completed || this.stopKind !== null) return { alreadyStopping: true };
+    const reasonText = [
+      `子代理 ${request.agent}（${request.runId}，阶段：${request.phase}）主动中止了工作流：${request.reason}`,
+      ...(request.details ? [`详情：${request.details}`] : []),
+    ].join("\n");
+    this.stopKind = "aborted";
+    this.stopReason = reasonText;
+    this.abortInfo = {
+      runId: request.runId,
+      agent: request.agent,
+      phase: request.phase,
+      reason: request.reason,
+      ...(request.details === undefined ? {} : { details: request.details }),
+      ts: Date.now(),
+    };
+    this.appendLog("error", reasonText, undefined, request.phase);
+    // 先立即停止其余子代理与排队任务；待发起中止的本次工具响应发送完成后再中止沙箱并停止该子代理。
+    this.scope.stopAll(reasonText, { exceptRunId: request.runId });
+    setImmediate(() => {
+      if (!this.abortController.signal.aborted) this.abortController.abort(new Error(reasonText));
+      this.scope.stop(request.runId, reasonText);
+    });
+    return { alreadyStopping: false };
   }
 
   private clearTimer(): void {
@@ -430,6 +491,7 @@ export class WorkflowRun {
     executor: (phase: PhaseHostBindings) => Promise<unknown>,
   ): Promise<unknown> {
     const rec = this.record;
+    if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
     const name = rawName.trim();
     if (name === "") throw new Error("wf.phase 的阶段名称不能为空");
     if (this.activePhase !== null) throw new Error(`不支持在阶段 ${this.activePhase.name} 内部嵌套阶段 ${name}`);
@@ -442,6 +504,9 @@ export class WorkflowRun {
     if (options?.maxSubagents !== undefined && phaseMaxSubagents === null) {
       throw new Error(`阶段 ${name} 的 maxSubagents 必须是正整数`);
     }
+    const phaseMemoryStore = options?.memoryStore !== undefined
+      ? this.memory.store(options.memoryStore)
+      : this.memory.current();
 
     const occurrence = (this.phaseOccurrence.get(name) ?? 0) + 1;
     this.phaseOccurrence.set(name, occurrence);
@@ -541,12 +606,14 @@ export class WorkflowRun {
       handle: SubagentBridgeHandle,
       label: string | undefined,
       allowFailure: boolean,
+      memoryStoreName: string,
     ): SandboxSubagentTaskHandle => {
       const ref: PhaseSubagentRef = {
         runId: handle.runId,
         agent: handle.agent,
         ...(label ? { label } : {}),
         ...(handle.model ? { model: handle.model } : {}),
+        memoryStore: memoryStoreName,
         status: "running",
         resumable: false,
         turns: 0,
@@ -624,12 +691,28 @@ export class WorkflowRun {
       return model.trim();
     };
 
+    const buildSubagentInjection = (memStore: WorkflowMemoryStore) => ({
+      injectedTools: createWorkflowSubagentTools({
+        phase: key,
+        memoryStore: memStore,
+        onAbort: (req) => this.abortFromSubagent(req),
+      }),
+      promptAppendix: buildWorkflowContextAppendix({
+        workflowId: rec.workflowId,
+        phase: key,
+        memoryStore: memStore,
+      }),
+    });
+
     const startOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentTaskHandle> => {
+      if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
       if (typeof spec !== "object" || spec === null) throw new Error("spawn 参数必须是对象：{ agent, task, ... }");
       if (typeof spec.agent !== "string" || spec.agent.trim() === "") throw new Error("spawn 需要非空字符串 agent");
       if (typeof spec.task !== "string" || spec.task.trim() === "") throw new Error("spawn 需要非空字符串 task");
       const callModel = parseOptionalModel(spec.model, "spawn");
       const label = typeof spec.label === "string" && spec.label.trim() !== "" ? spec.label.trim() : undefined;
+      const memStore = spec.memoryStore !== undefined ? this.memory.store(spec.memoryStore) : phaseMemoryStore;
+      const injection = buildSubagentInjection(memStore);
       const combined = batchSignal ? AbortSignal.any([phaseSignal, batchSignal]) : phaseSignal;
       const handle = await withSubagentQuota(() =>
         this.scope.spawn({
@@ -642,10 +725,12 @@ export class WorkflowRun {
           ...(rec.model === undefined ? {} : { defaultModel: rec.model }),
           ...(spec.timeoutMs === undefined ? {} : { timeoutMs: spec.timeoutMs }),
           ...(spec.extraTools === undefined ? {} : { extraTools: spec.extraTools }),
+          injectedTools: injection.injectedTools,
+          promptAppendix: injection.promptAppendix,
           signal: combined,
         }),
       );
-      return trackHandle(handle, label, spec.allowFailure === true);
+      return trackHandle(handle, label, spec.allowFailure === true, memStore.name);
     };
 
     const spawnOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentResult> => {
@@ -653,27 +738,42 @@ export class WorkflowRun {
       return await this.concurrencyLimiter.run(combined, async () => (await startOne(spec, batchSignal)).wait());
     };
 
-    const resumeOne = async (runId: string, opts?: ResumeOptionsInput): Promise<SandboxSubagentResult> => {
+    const parseResumeInput = (promptOrOpts: ResumeInput | undefined): ResumeOptionsInput => {
+      if (promptOrOpts === undefined) return {};
+      if (typeof promptOrOpts === "string") return { instruction: promptOrOpts };
+      if (typeof promptOrOpts === "object" && promptOrOpts !== null && !Array.isArray(promptOrOpts)) {
+        return promptOrOpts;
+      }
+      throw new Error("resume 参数必须是提示词字符串或配置对象");
+    };
+
+    const startResumeOne = async (runId: string, promptOrOpts?: ResumeInput): Promise<SandboxSubagentTaskHandle> => {
+      if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
       const trimmed = runId.trim();
       if (trimmed === "") throw new Error("phase.resume 需要非空 runId");
-      const callModel = parseOptionalModel(opts?.model, "phase.resume");
-      return await this.concurrencyLimiter.run(phaseSignal, async () => {
-        const handle = await withSubagentQuota(() =>
-          this.scope.resume({
-            runId: trimmed,
-            phase: key,
-            ctx: this.ctx,
-            origin: rec.origin,
-            ...(opts?.instruction === undefined ? {} : { instruction: opts.instruction }),
-            ...(callModel === undefined ? {} : { model: callModel }),
-            ...(rec.model === undefined ? {} : { defaultModel: rec.model }),
-            ...(opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
-            signal: phaseSignal,
-          }),
-        );
-        return await trackHandle(handle, `resume:${trimmed}`, opts?.allowFailure === true).wait();
-      });
+      const opts = parseResumeInput(promptOrOpts);
+      const callModel = parseOptionalModel(opts.model, "phase.resume");
+      const injection = buildSubagentInjection(phaseMemoryStore);
+      const handle = await withSubagentQuota(() =>
+        this.scope.resume({
+          runId: trimmed,
+          phase: key,
+          ctx: this.ctx,
+          origin: rec.origin,
+          ...(opts.instruction === undefined ? {} : { instruction: opts.instruction }),
+          ...(callModel === undefined ? {} : { model: callModel }),
+          ...(rec.model === undefined ? {} : { defaultModel: rec.model }),
+          ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+          injectedTools: injection.injectedTools,
+          promptAppendix: injection.promptAppendix,
+          signal: phaseSignal,
+        }),
+      );
+      return trackHandle(handle, `resume:${trimmed}`, opts.allowFailure === true, phaseMemoryStore.name);
     };
+
+    const resumeOne = async (runId: string, promptOrOpts?: ResumeInput): Promise<SandboxSubagentResult> =>
+      await this.concurrencyLimiter.run(phaseSignal, async () => (await startResumeOne(runId, promptOrOpts)).wait());
 
     const spawnAll = async (specs: SpawnSpecInput[], opts?: SpawnAllOptionsInput): Promise<SandboxSubagentResult[]> => {
       if (!Array.isArray(specs)) throw new Error("phase.spawnAll 的第一个参数必须是数组");
@@ -730,12 +830,20 @@ export class WorkflowRun {
       key,
       index,
       previousRuns,
+      memory: {
+        name: phaseMemoryStore.name,
+        read: () => phaseMemoryStore.read(),
+        append: (text) => phaseMemoryStore.append(text),
+        write: (text) => phaseMemoryStore.write(text),
+        clear: () => { phaseMemoryStore.clear(); },
+      },
       signal: phaseSignal,
       isActive: () => phaseActive,
       spawn: (spec) => spawnOne(spec),
       start: (spec) => startOne(spec),
       spawnAll: (specs, opts) => spawnAll(specs, opts),
-      resume: (runId, opts) => resumeOne(runId, opts),
+      resume: (runId, promptOrOpts) => resumeOne(runId, promptOrOpts),
+      startResume: (runId, promptOrOpts) => startResumeOne(runId, promptOrOpts),
       log: (message, data) => this.appendLog("info", message, data, name),
     };
 
@@ -762,9 +870,15 @@ export class WorkflowRun {
       return output;
     } catch (error) {
       const errMsg = errorMessage(error);
-      for (const handle of activePhaseHandles.values()) handle.stop(`阶段 ${name} 异常结束：${errMsg}`);
+      const deferredAbortRunId = this.stopKind === "aborted" ? this.abortInfo?.runId : undefined;
+      for (const [id, handle] of activePhaseHandles.entries()) {
+        if (deferredAbortRunId && id === deferredAbortRunId) continue;
+        handle.stop(`阶段 ${name} 异常结束：${errMsg}`);
+      }
       activePhaseHandles.clear();
-      phaseRecord.status = phaseTimedOut ? "timed_out" : (this.stopKind ?? "failed");
+      phaseRecord.status = phaseTimedOut
+        ? "timed_out"
+        : (this.stopKind === "aborted" ? "failed" : (this.stopKind ?? "failed"));
       phaseRecord.endedAt = Date.now();
       phaseRecord.error = errMsg;
       this.persist();
@@ -788,6 +902,8 @@ export class WorkflowRun {
       ...this.record,
       updatedAt: now,
       ...(this.record.status !== "running" ? { endedAt: now } : {}),
+      ...(this.abortInfo ? { abortedBy: { ...this.abortInfo } } : {}),
+      memoryStores: this.memory.stores(),
       phases: this.record.phases.map((p) => ({ ...p, subagents: p.subagents.map((sa) => ({ ...sa })) })),
       logs: this.record.logs.map((l) => ({ ...l })),
     };
@@ -856,6 +972,7 @@ export class WorkflowRun {
       artifactPath: writtenArtifact ?? "",
       ...(info.result === undefined ? {} : { result: info.result }),
       ...(info.error === undefined ? {} : { error: info.error }),
+      ...(this.abortInfo ? { abortedBy: { ...this.abortInfo } } : {}),
     };
 
     this.finalCompletion = completion;
@@ -884,6 +1001,12 @@ export function formatWorkflowCompletionPrompt(c: WorkflowCompletion): string {
     const raw = c.result === undefined ? "（无返回值）" : (typeof c.result === "string" ? c.result : JSON.stringify(c.result, null, 2));
     const truncated = truncateUtf8(raw, NOTIFY_RESULT_MAX_BYTES);
     lines.push(`最终结果：\n${truncated.content}${truncated.truncated ? "\n（结果过长，已截断）" : ""}`);
+  } else if (c.abortedBy) {
+    lines.push(
+      `子代理主动中止：${c.abortedBy.agent}（${c.abortedBy.runId}，阶段：${c.abortedBy.phase}）`,
+      `中止原因：${c.abortedBy.reason}`,
+      ...(c.abortedBy.details ? [`异常详情：\n${truncateUtf8(c.abortedBy.details, NOTIFY_RESULT_MAX_BYTES).content}`] : []),
+    );
   } else {
     lines.push(`错误：${c.error ?? "未知错误"}`);
   }

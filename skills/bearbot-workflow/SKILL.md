@@ -56,8 +56,9 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `wf.name` | 工作流名称 |
 | `wf.input` | `workflow_run` 传入的初始输入（未传时为 `null`） |
 | `wf.model` | 当前工作流的默认模型（规范化的 `<provider>/<modelId>`；未设置时为 `null`） |
+| `wf.memory` | 默认纯文本共享记忆存储（名称 `"default"`，持久化并随 `workflow_resume` 保留），提供 `name`（当前默认存储名）、`read()`、`append(text)`、`write(text)`、`clear()`、`use(storeName)`（切换默认存储并返回句柄）、`store(storeName)`（获取指定存储句柄，不切换默认存储）、`stores()`（列出存储名） |
 | `await wf.agents()` | 返回当前可用子代理定义公开摘要数组（`name`、`description`、`model`、`transport`、`tools`、`denyTools`、`timeoutMs` 等） |
-| `await wf.phase(name, [options], async (p) => { ... })` | 执行一个命名阶段并保存检查点。`options` 可选 `{ timeoutMs?, maxSubagents? }`。同名阶段多次执行时，阶段键 `p.key` 自动编号为 `name`、`name#2`、`name#3`…… |
+| `await wf.phase(name, [options], async (p) => { ... })` | 执行一个命名阶段并保存检查点。`options` 可选 `{ timeoutMs?, maxSubagents?, memoryStore? }`。同名阶段多次执行时，阶段键 `p.key` 自动编号为 `name`、`name#2`、`name#3`…… |
 | `wf.parseJson(text)` | 从纯 JSON、Markdown 代码块（` ```json ... ``` `）或混排文本中提取并解析 JSON，失败抛出错误 |
 | `wf.truncate(text, maxChars)` | 按字符数截断文本，便于控制传给下一阶段子代理的上下文长度 |
 | `await wf.readArtifact(artifactPath, { offset?, maxBytes? })` | 分段读取本工作流已产生子代理的产物文件（`subagent-out/<runId>.md`），返回 `{ content, truncated }`；单次 `maxBytes` 默认 `64 KiB`、上限 `128 KiB`；拒绝读取非本工作流子代理产物路径 |
@@ -72,10 +73,12 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `p.key` | 阶段检查点键（首次出现等于 `p.name`，重复出现为 `${p.name}#2` 等） |
 | `p.index` | 当前阶段序号（从 `0` 开始） |
 | `p.previousRuns` | 仅在恢复未完成阶段时非空：上次该阶段已运行的子代理快照数组（含 `runId`、`agent`、`label`、`status`、`artifactPath`、`summaryPreview`、`error`、`resumable`、`turns`、`toolCalls`、`totalTokens`、`resumeCount`） |
+| `p.memory` | 本阶段绑定的共享记忆存储句柄（`name`、`read()`、`append(text)`、`write(text)`、`clear()`），优先使用阶段 `options.memoryStore`，否则继承工作流当前默认存储 |
 | `await p.spawn(spec)` | 派发单个子代理并等待结束，返回 `SubagentResult` |
 | `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
 | `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
-| `await p.resume(runId, { instruction?, model?, timeoutMs?, allowFailure? })` | 恢复本工作流先前的子代理（支持 `completed`、`failed`、`timed_out`、`stopped`；`completed` 状态需传非空 `instruction` 基于原上下文继续）并等待结束，不能操作其他工作流或独立派发的子代理 |
+| `await p.resume(runId, promptOrOpts?)` | 阻塞恢复指定子代理（支持直接传入提示词字符串，或对象 `{ instruction?, model?, timeoutMs?, allowFailure? }`；支持恢复本工作流或其他已结束/失败/超时/停止的子代理，运行中子代理拒绝恢复；`completed` 状态需传非空提示词；自动继承当前阶段共享记忆） |
+| `await p.startResume(runId, promptOrOpts?)` | 非阻塞恢复指定子代理并返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`，阶段结束时未等待的句柄自动停止 |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
 
 ### `spec` 与 `SubagentResult` 结构
@@ -90,9 +93,20 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
   model: "openai/gpt-5",     // 可选：按次覆盖 pi 后端模型（<provider>/<modelId> 或唯一 <modelId>）；ACP 子代理显式传此项会报错
   timeoutMs: 600000,         // 可选：覆盖本次子代理超时（毫秒）
   extraTools: ["mcp:docs"],  // 可选：按次追加允许工具，仍受定义 denyTools 与禁止工具约束
+  memoryStore: "branch-a",   // 可选：覆盖本次子代理绑定的共享记忆存储名（不填则继承阶段或工作流默认存储）
   allowFailure: false        // 可选：默认 false（子代理未 completed 时抛错）；设为 true 时返回 ok: false 的结果对象供脚本自行分支处理
 }
 ```
+
+### 工作流子代理内置工具（共享记忆与工作流中止）
+
+由工作流启动或恢复的所有子代理（`pi` 与 `acp` 后端均支持）都会自动附带 `<workflow-context>` 提示并注入以下三个工具：
+
+- `workflow_memory_read({})`：读取当前绑定共享记忆存储中的全部文本，方便查看其他子代理做过的决定与失败尝试，避免反复试错循环。
+- `workflow_memory_write({ content, mode?: "append" | "replace" })`：写入当前绑定共享记忆存储。默认 `append` 模式自动附带时间戳与代理标识小节头，避免覆盖其他子代理记录；`replace` 模式整篇替换（传空字符串可清空）。子代理只能读写宿主绑定给自己的单个存储，无法越权访问其他隔离存储。
+- `workflow_abort({ reason, details? })`：遇到无法自行解决的阻塞性异常、前提矛盾或需要主管介入决策时，立即中止整个当前工作流、停止同工作流的其他运行中与排队中子代理（不可被脚本 `try/catch` 或 `allowFailure: true` 绕过），保留已完成阶段检查点并将异常原因与详情反馈给主管。
+
+共享记忆存储按 `workflowId` 隔离，默认存在 `"default"`，每个存储以纯文本文件保存在 `<agentDir>/workflow-runs/<workflowId>.memory/<storeName>.md`（单工作流最多 32 个存储、单存储上限 `256 KiB`），`workflow_resume` 恢复后保留已有内容。存储解析优先级为：`单次 spec.memoryStore` > `阶段 options.memoryStore` > `工作流当前默认存储（wf.memory.use(...)，初始为 "default"）`。
 
 模型选择优先级（仅 `pi` 后端）：`单次 spec.model / resume.model` > `workflow_run.model`（工作流默认模型） > `子代理定义 frontmatter model` > `主会话当前模型`。ACP 后端子代理自动忽略工作流默认 `model`，单次显式传入 `model` 时报错。
 

@@ -153,7 +153,7 @@ timeoutMs: 7200000
 ## 6. 外部 ACP 子代理要点
 
 - **进程与环境变量隔离**：`command` 与 `args` 直接按参数数组启动（`shell: false`），不经过 shell 解析；子进程只继承安全基线环境变量（如 `PATH`、`HOME`、`USER`、locale、`TZ`、`TMPDIR`、`TERM`、`XDG_*` 与证书路径）再叠加定义 `env`，不透传主进程的其他变量。
-- **敏感值脱敏**：长度不少于 4 个字符的定义 `env` 值与内部桥接令牌会在 stderr、错误消息、流式事件、摘要、产物与 `contact_supervisor` 消息中自动脱敏；敏感凭据请放在 `env` 或外部代理自身配置里，不要写进 `command` 或 `args`。
+- **敏感值脱敏**：长度不少于 4 个字符的定义 `env` 值与内部桥接令牌会在 stderr、错误消息、流式事件、摘要、产物、`contact_supervisor` 消息以及工作流注入工具（`workflow_memory_write`、`workflow_abort`）的入参中自动脱敏；敏感凭据请放在 `env` 或外部代理自身配置里，不要写进 `command` 或 `args`。
 - **`contact_supervisor`**：ACP 子代理可随时调用此宿主工具向主会话发送非阻塞进度或提问消息（使用该运行/父回合的角色送达：`admin` 或 `member`）；主会话收到后可按需汇报管理员，或使用 `subagent_steer`（运行中）/ `subagent_resume`（结束后）回复指示。
 - **后台免交互**：ACP 权限请求在后台自动选择 `allow_once`（其次 `allow_always`）；需要交互式 `authenticate` 的外部代理无法在后台认证，会直接报错。
 

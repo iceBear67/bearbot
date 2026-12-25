@@ -250,15 +250,18 @@ function formatResumeXml(
 export function buildResumePrompt(
   record: Pick<RunRecord, "runId" | "agent" | "task" | "attachedFiles" | "backend"> & { status?: SubagentStatus },
   instruction?: string,
+  promptAppendix?: string,
 ): string {
   const body = record.status === "completed"
     ? "上一次任务已经完成，现在基于当前会话已保留的上下文、工作目录与已有改动继续处理后续要求。请直接延续已有上下文完成下面的后续要求，不要重复已经完成的工作，最后给出完整结果。"
     : "这是对上一次中断运行的继续。请先依据会话中已有的消息与工具结果确认已经完成了哪些步骤，保留已有上下文、工作目录与已完成的改动，不要重复已经完成的步骤；直接从上次停下的位置继续完成剩余工作，最后给出完整结果。";
-  return formatResumeXml(record, body, {
+  const base = formatResumeXml(record, body, {
     extra: instruction?.trim() ?? "",
     // ACP 后端的恢复提示同样不带 attachedFiles，交给环境变量处理
     attached: record.backend === "acp" ? [] : formatAttachedFilesBlock(record.attachedFiles ?? []),
   });
+  const appendix = promptAppendix?.trim() ?? "";
+  return appendix === "" ? base : `${base}\n\n${appendix}`;
 }
 
 /** ACP 无法恢复原会话（agent 不支持 session/load 与 session/resume）时的新会话继续指令。 */
@@ -266,17 +269,20 @@ export function buildAcpFreshResumePrompt(
   record: Pick<RunRecord, "runId" | "agent" | "task"> & { status?: SubagentStatus; artifactPath?: string },
   instruction?: string,
   fallbackReason?: string,
+  promptAppendix?: string,
 ): string {
   const completed = record.status === "completed";
   const body = completed
     ? "上一次任务已经完成，但原 ACP 会话无法恢复（当前 ACP agent 不支持 session/load 或 session/resume、恢复请求失败，或上次运行尚未建立会话），已在同一工作目录新建 ACP 会话。请先检查磁盘上已有的改动与上下文文件，不要重复已经完成的工作；基于已有成果继续完成下面的后续要求并给出完整结果。"
     : "原 ACP 会话无法恢复（当前 ACP agent 不支持 session/load 或 session/resume、恢复请求失败，或上次运行尚未建立会话），已在同一工作目录新建 ACP 会话。请先检查磁盘上已完成的改动与上下文文件，保留已有工作，不要重复已经完成的步骤；继续完成原任务并给出完整结果。";
-  return formatResumeXml(record, body, {
+  const base = formatResumeXml(record, body, {
     fallback: true,
     artifact: completed ? (record.artifactPath?.trim() ?? "") : "",
     reason: fallbackReason?.trim() ?? "",
     extra: instruction?.trim() ?? "",
   });
+  const appendix = promptAppendix?.trim() ?? "";
+  return appendix === "" ? base : `${base}\n\n${appendix}`;
 }
 
 /** 用于测试：验证文件头是否属于子代理会话。 */

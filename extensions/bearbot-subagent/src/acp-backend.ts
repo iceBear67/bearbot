@@ -184,6 +184,13 @@ export const acpSubagentBackend: SubagentBackend = {
           ...(checkClassifier
             ? { beforeHostToolCall: (toolName, args, signal) => checkClassifier({ toolName, input: args, cwd: sessionCwd, nested: false, signal }) }
             : {}),
+          ...(ctx.injectedTools && ctx.injectedTools.length > 0
+            ? {
+                injectedTools: ctx.injectedTools,
+                injectedToolMeta: { runId: ctx.runId, agent: def.name, phase: ctx.workflowPhase ?? "" },
+                redactText: redact,
+              }
+            : {}),
         });
         toolset = new AcpHostToolset(hostTools, ctx.runId);
         await toolset.start();
@@ -235,7 +242,12 @@ export const acpSubagentBackend: SubagentBackend = {
           }
           if (!resumed) {
             acpSessionId = await client.newSession(sessionParams, undefined, ctx.signal);
-            promptText = buildAcpFreshResumePrompt(record, ctx.resumeInstruction ?? undefined, errors.length > 0 ? errors.join("; ") : undefined);
+            promptText = buildAcpFreshResumePrompt(
+              record,
+              ctx.resumeInstruction ?? undefined,
+              errors.length > 0 ? errors.join("; ") : undefined,
+              ctx.promptAppendix,
+            );
           }
         } else {
           acpSessionId = await client.newSession(sessionParams, undefined, ctx.signal);
