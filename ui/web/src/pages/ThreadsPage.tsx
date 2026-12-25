@@ -19,9 +19,27 @@ const MESSAGE_INITIAL_LIMIT = 20;
 const MESSAGE_INCREMENTAL_LIMIT = 40;
 const SEARCH_DEBOUNCE_MS = 250;
 
+const THREAD_LIST_SKELETONS = [
+  { titleW: "w-28", previewW: "w-4/5" },
+  { titleW: "w-36", previewW: "w-3/4" },
+  { titleW: "w-24", previewW: "w-5/6" },
+  { titleW: "w-32", previewW: "w-2/3" },
+  { titleW: "w-28", previewW: "w-4/5" },
+  { titleW: "w-20", previewW: "w-3/5" },
+] as const;
+
+const MESSAGE_SKELETONS: Array<{ out: boolean; boxW: string; lines: string[]; withMetric?: boolean }> = [
+  { out: false, boxW: "w-72 max-w-[82%]", lines: ["w-full", "w-3/4"] },
+  { out: true, boxW: "w-80 max-w-[82%]", lines: ["w-full", "w-5/6", "w-2/3"], withMetric: true },
+  { out: false, boxW: "w-60 max-w-[75%]", lines: ["w-4/5"] },
+  { out: true, boxW: "w-72 max-w-[80%]", lines: ["w-full", "w-1/2"], withMetric: true },
+  { out: false, boxW: "w-80 max-w-[84%]", lines: ["w-full", "w-11/12", "w-3/5"] },
+];
+
 export const ThreadsPage: React.FC = () => {
   const { t } = useI18n();
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [loadingThreads, setLoadingThreads] = useState(true);
   const [threadLimit, setThreadLimit] = useState(THREAD_LIST_INITIAL_LIMIT);
   const [hasMoreThreads, setHasMoreThreads] = useState(false);
   const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
@@ -33,6 +51,7 @@ export const ThreadsPage: React.FC = () => {
   const [msgSearch, setMsgSearch] = useState("");
   const debouncedMsgSearch = useDebouncedValue(msgSearch, SEARCH_DEBOUNCE_MS);
   const [messages, setMessages] = useState<ThreadMessage[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [turns, setTurns] = useState<TurnMetric[]>([]);
   const [usages, setUsages] = useState<UsageEvent[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -44,6 +63,7 @@ export const ThreadsPage: React.FC = () => {
 
   const loadReqIdRef = useRef(0);
   const threadsReqIdRef = useRef(0);
+  const loadingMoreThreadsRef = useRef(false);
   const lastSeqRef = useRef<Record<string, number>>({});
 
   const scroll = useAutoFollowScroll<HTMLDivElement>({
@@ -57,8 +77,10 @@ export const ThreadsPage: React.FC = () => {
   }, [debouncedThreadSearch]);
 
   const loadThreads = useCallback(
-    async (limit = threadLimit) => {
+    async (limit = threadLimit, silent = false) => {
       const reqId = ++threadsReqIdRef.current;
+      const isAppend = loadingMoreThreadsRef.current;
+      if (!silent && !isAppend) setLoadingThreads(true);
       try {
         const q = debouncedThreadSearch.trim() ? `&search=${encodeURIComponent(debouncedThreadSearch.trim())}` : "";
         const res = await apiRequest<{ totalThreads?: number; threads: ThreadSummary[] }>(`/threads?limit=${limit}${q}`);
@@ -81,7 +103,9 @@ export const ThreadsPage: React.FC = () => {
         setError(errMsg(e));
       } finally {
         if (reqId === threadsReqIdRef.current) {
+          loadingMoreThreadsRef.current = false;
           setLoadingMoreThreads(false);
+          setLoadingThreads(false);
         }
       }
     },
@@ -90,14 +114,25 @@ export const ThreadsPage: React.FC = () => {
 
   const handleLoadMoreThreads = () => {
     if (loadingMoreThreads || !hasMoreThreads) return;
+    loadingMoreThreadsRef.current = true;
     setLoadingMoreThreads(true);
     setThreadLimit((prev) => Math.min(500, prev + THREAD_LIST_STEP));
   };
 
-  const loadMessages = useCallback(async (threadId: string, search = "", before?: number) => {
+  const loadMessages = useCallback(async (threadId: string, search = "", before?: number, silent = false) => {
     const reqId = ++loadReqIdRef.current;
-    if (before === undefined) enableAutoFollow();
-    else disableAutoFollow();
+    if (before === undefined) {
+      enableAutoFollow();
+      if (!silent) {
+        setLoadingMessages(true);
+        setMessages([]);
+        setTurns([]);
+        setUsages([]);
+        setHasMore(false);
+      }
+    } else {
+      disableAutoFollow();
+    }
     try {
       const limit = before === undefined ? MESSAGE_INITIAL_LIMIT : MESSAGE_INCREMENTAL_LIMIT;
       const params = new URLSearchParams({ limit: String(limit) });
@@ -129,6 +164,10 @@ export const ThreadsPage: React.FC = () => {
     } catch (e) {
       if (reqId !== loadReqIdRef.current) return;
       setError(errMsg(e));
+    } finally {
+      if (reqId === loadReqIdRef.current && before === undefined) {
+        setLoadingMessages(false);
+      }
     }
   }, [enableAutoFollow, disableAutoFollow, captureScrollPosition]);
 
@@ -138,15 +177,23 @@ export const ThreadsPage: React.FC = () => {
 
   useEffect(() => {
     setEditingName(false);
-    if (!selectedId) return;
+    if (!selectedId) {
+      loadReqIdRef.current += 1;
+      setLoadingMessages(false);
+      setMessages([]);
+      setTurns([]);
+      setUsages([]);
+      setHasMore(false);
+      return;
+    }
     setUnread((prev) => ({ ...prev, [selectedId]: false }));
     void loadMessages(selectedId, debouncedMsgSearch);
   }, [selectedId, debouncedMsgSearch, loadMessages]);
 
   useWSReconnect(
     useCallback(() => {
-      void loadThreads(threadLimit);
-      if (selectedId) void loadMessages(selectedId, debouncedMsgSearch);
+      void loadThreads(threadLimit, true);
+      if (selectedId) void loadMessages(selectedId, debouncedMsgSearch, undefined, true);
     }, [loadThreads, loadMessages, selectedId, debouncedMsgSearch, threadLimit]),
   );
 
@@ -238,6 +285,7 @@ export const ThreadsPage: React.FC = () => {
   };
 
   const showMobileDetail = mobileView === "detail" && selectedId !== null;
+  const showMessagesSkeleton = loadingMessages || (loadingThreads && !selectedId);
 
   return (
     <div className="flex h-full min-h-0 flex-1 gap-4 overflow-hidden">
@@ -256,7 +304,27 @@ export const ThreadsPage: React.FC = () => {
           />
         </div>
         <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
-          {threads.length === 0 ? (
+          {loadingThreads ? (
+            <div role="status" aria-label={t("common.loading")} className="space-y-1.5">
+              {THREAD_LIST_SKELETONS.map((sk, idx) => (
+                <div
+                  key={idx}
+                  aria-hidden="true"
+                  className="animate-pulse rounded-2xl bg-md-surface-container/70 px-3.5 py-3"
+                >
+                  <div className="flex items-center gap-2">
+                    <div className="h-4 w-11 shrink-0 rounded-full bg-md-surface-container-highest" />
+                    <div className={`h-3.5 rounded-full bg-md-surface-container-highest ${sk.titleW}`} />
+                  </div>
+                  <div className={`mt-2.5 h-3 rounded-full bg-md-surface-container-high ${sk.previewW}`} />
+                  <div className="mt-2.5 flex items-center justify-between gap-2">
+                    <div className="h-2.5 w-20 rounded-full bg-md-surface-container-high" />
+                    <div className="h-2.5 w-12 rounded-full bg-md-surface-container-high" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : threads.length === 0 ? (
             <div className="p-8 text-center text-xs text-md-on-surface-variant">{t("threads.empty")}</div>
           ) : (
             threads.map((th) => {
@@ -298,7 +366,7 @@ export const ThreadsPage: React.FC = () => {
               );
             })
           )}
-          {hasMoreThreads && (
+          {!loadingThreads && hasMoreThreads && (
             <div className="p-2 text-center">
               <Button
                 variant="tonal"
@@ -371,6 +439,11 @@ export const ThreadsPage: React.FC = () => {
                       onClick={() => setEditingName(false)}
                     />
                   </form>
+                ) : loadingThreads && !selectedId ? (
+                  <div aria-hidden="true" className="flex animate-pulse items-center gap-2">
+                    <div className="h-5 w-12 rounded-full bg-md-surface-container-highest" />
+                    <div className="h-4 w-36 rounded-full bg-md-surface-container-highest" />
+                  </div>
                 ) : (
                   <>
                     <h2 className="truncate text-sm font-semibold text-md-on-surface">
@@ -411,7 +484,7 @@ export const ThreadsPage: React.FC = () => {
         <div className="relative flex min-h-0 flex-1 flex-col">
           <div ref={scroll.scrollRef} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
             <div ref={scroll.contentRef} className="space-y-3.5">
-              {hasMore && (
+              {!showMessagesSkeleton && hasMore && (
                 <div className="text-center">
                   <Button
                     variant="tonal"
@@ -426,7 +499,44 @@ export const ThreadsPage: React.FC = () => {
                 </div>
               )}
 
-              {messages.length === 0 ? (
+              {showMessagesSkeleton ? (
+                <div role="status" aria-label={t("common.loading")} className="space-y-4">
+                  {MESSAGE_SKELETONS.map((sk, idx) => (
+                    <div
+                      key={idx}
+                      aria-hidden="true"
+                      className={`flex animate-pulse flex-col ${sk.out ? "items-end" : "items-start"}`}
+                    >
+                      <div className="mb-1.5 flex items-center gap-2">
+                        <div className="h-3 w-16 rounded-full bg-md-surface-container-highest" />
+                        <div className="h-2.5 w-24 rounded-full bg-md-surface-container-high" />
+                      </div>
+                      <div
+                        className={`${sk.boxW} space-y-2 px-4 py-3 ${
+                          sk.out
+                            ? "rounded-[22px] rounded-tr-md bg-md-primary-container/70"
+                            : "rounded-[22px] rounded-tl-md bg-md-surface-container-high"
+                        }`}
+                      >
+                        {sk.lines.map((lineW, lineIdx) => (
+                          <div
+                            key={lineIdx}
+                            className={`h-3.5 rounded-full ${lineW} ${
+                              sk.out ? "bg-md-on-primary-container/15" : "bg-md-surface-container-highest"
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      {sk.withMetric && (
+                        <div className="mt-1.5 flex items-center gap-1.5">
+                          <div className="h-5 w-32 rounded-full bg-md-surface-container" />
+                          <div className="h-5 w-16 rounded-full bg-md-surface-container" />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : messages.length === 0 ? (
                 <div className="py-12 text-center text-xs text-md-on-surface-variant">{t("threads.noMessages")}</div>
               ) : (
                 messages.map((m) => {
@@ -490,7 +600,7 @@ export const ThreadsPage: React.FC = () => {
           </div>
 
           <ScrollToBottomButton
-            visible={!scroll.atBottom && messages.length > 0}
+            visible={!scroll.atBottom && messages.length > 0 && !showMessagesSkeleton}
             onClick={() => scroll.scrollToBottom("smooth")}
           />
         </div>

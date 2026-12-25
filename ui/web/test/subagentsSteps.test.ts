@@ -217,35 +217,50 @@ describe("SubagentsPage state reducers and helpers", () => {
 
   it("sorts entries by status and time and formats timeout / resumable / elapsed helpers", () => {
     const entries = [
-      { id: "c", status: "completed", startedAt: 300, lastEventAt: 350 },
+      { id: "c1", status: "completed", startedAt: 250, lastEventAt: 300 },
+      { id: "c2", status: "completed", startedAt: 350, lastEventAt: 380 },
       { id: "r1", status: "running", startedAt: 100, lastEventAt: 150 },
-      { id: "f", status: "failed", startedAt: 200, lastEventAt: 250 },
+      { id: "f1", status: "failed", startedAt: 200, lastEventAt: 250 },
+      { id: "t1", status: "timed_out", startedAt: 500, lastEventAt: 520 },
+      { id: "s1", status: "stopped", startedAt: 300, lastEventAt: 320 },
       { id: "r2", status: "running", startedAt: 400, lastEventAt: 450 },
     ];
 
     expect([...entries].sort((a, b) => compareEntries(a, b, "status", "asc")).map((e) => e.id)).toEqual([
       "r2",
       "r1",
-      "f",
-      "c",
+      "c2",
+      "c1",
+      "t1",
+      "s1",
+      "f1",
     ]);
     expect([...entries].sort((a, b) => compareEntries(a, b, "status", "desc")).map((e) => e.id)).toEqual([
-      "c",
-      "f",
+      "t1",
+      "s1",
+      "f1",
+      "c2",
+      "c1",
       "r2",
       "r1",
     ]);
     expect([...entries].sort((a, b) => compareEntries(a, b, "time", "desc")).map((e) => e.id)).toEqual([
+      "t1",
       "r2",
-      "c",
-      "f",
+      "c2",
+      "s1",
+      "c1",
+      "f1",
       "r1",
     ]);
     expect([...entries].sort((a, b) => compareEntries(a, b, "time", "asc")).map((e) => e.id)).toEqual([
       "r1",
-      "f",
-      "c",
+      "f1",
+      "c1",
+      "s1",
+      "c2",
       "r2",
+      "t1",
     ]);
 
     expect(formatTimeoutLabel(5 * 3600000)).toBe("5 小时");

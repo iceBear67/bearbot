@@ -113,11 +113,11 @@ func TestReadSessionJSONLPagePaginationAndIncremental(t *testing.T) {
 	requireEventIDs(t, pPrev2, "e1,e2")
 }
 
-func TestReadSessionJSONLPageByteWindowAndOversizedFallback(t *testing.T) {
+func TestReadSessionJSONLPageByteWindowAndOversizedLines(t *testing.T) {
 	dir := t.TempDir()
 
-	// 1. Multiple ~20 KiB lines: 64 KiB window cuts across line 2, returning complete lines 3..5,
-	//    and before=startOffset seamlessly loads lines 1..2.
+	// 1. Multiple ~20 KiB lines with 64 KiB MaxBytes: window cuts across line 2,
+	//    returning complete lines 3..5, and before=startOffset seamlessly loads lines 1..2.
 	sid1 := "bearbot-20261222-win1"
 	pad20K := strings.Repeat("a", 20*1024)
 	var b strings.Builder
@@ -128,52 +128,123 @@ func TestReadSessionJSONLPageByteWindowAndOversizedFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pTail := mustReadPage(t, dir, sid1, SessionEventsQuery{Limit: 20})
+	pTail := mustReadPage(t, dir, sid1, SessionEventsQuery{Limit: 20, MaxBytes: 64 * 1024})
 	if !pTail.Reset || !pTail.HasMore || pTail.StartOffset <= 0 {
 		t.Fatalf("64KiB tail metadata = %+v", pTail)
 	}
 	requireEventIDs(t, pTail, "k3,k4,k5")
 
-	pEarlier := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 20, Before: int64Ptr(pTail.StartOffset)})
+	pEarlier := mustReadPage(t, dir, sid1, SessionEventsQuery{SessionID: sid1, Limit: 20, MaxBytes: 64 * 1024, Before: int64Ptr(pTail.StartOffset)})
 	if pEarlier.Reset || pEarlier.HasMore || pEarlier.StartOffset != 0 {
 		t.Fatalf("64KiB earlier metadata = %+v", pEarlier)
 	}
 	requireEventIDs(t, pEarlier, "k1,k2")
 
-	// 2. Oversized trailing line (>64 KiB) leaves no complete JSON in the last 64 KiB ->
-	//    returns empty events (WebSocket-only fallback) with nextOffset at EOF,
-	//    and picks up subsequent small entries via incremental after.
+	// 2. Oversized line (>MaxBytes, <=SessionEventsMaxLineBytes) does NOT stop pagination:
+	//    tail returns trailing small line, first before returns the oversized line with HasMore=true,
+	//    and second before continues seamlessly to earlier lines all the way to BOF.
 	sid2 := "bearbot-20261222-big"
 	f2 := filepath.Join(dir, sid2+".jsonl")
-	bigContent := fmt.Sprintf(`{"id":"b1","text":"small"}`+"\n"+`{"id":"b2","text":"%s"}`+"\n", strings.Repeat("b", 100*1024))
+	bigLine := fmt.Sprintf(`{"id":"b2","text":"%s"}`+"\n", strings.Repeat("b", 100*1024))
+	bigContent := `{"id":"b1","text":"small"}` + "\n" + bigLine + `{"id":"b3","text":"after-big"}` + "\n"
 	if err := os.WriteFile(f2, []byte(bigContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pBig := mustReadPage(t, dir, sid2, SessionEventsQuery{Limit: 20})
-	if !pBig.Reset || pBig.HasMore || pBig.StartOffset != 0 || len(pBig.Events) != 0 || pBig.NextOffset != int64(len(bigContent)) {
-		t.Fatalf("oversized trailing line = %+v, want empty reset fallback at %d", pBig, len(bigContent))
+	pBigTail := mustReadPage(t, dir, sid2, SessionEventsQuery{Limit: 20, MaxBytes: 64 * 1024})
+	if !pBigTail.Reset || !pBigTail.HasMore || pBigTail.StartOffset <= 0 {
+		t.Fatalf("oversized middle tail = %+v", pBigTail)
+	}
+	requireEventIDs(t, pBigTail, "b3")
+
+	pBigMid := mustReadPage(t, dir, sid2, SessionEventsQuery{SessionID: sid2, Limit: 20, MaxBytes: 64 * 1024, Before: int64Ptr(pBigTail.StartOffset)})
+	if pBigMid.Reset || !pBigMid.HasMore || pBigMid.StartOffset <= 0 {
+		t.Fatalf("oversized middle page = %+v", pBigMid)
+	}
+	requireEventIDs(t, pBigMid, "b2")
+
+	pBigHead := mustReadPage(t, dir, sid2, SessionEventsQuery{SessionID: sid2, Limit: 20, MaxBytes: 64 * 1024, Before: int64Ptr(pBigMid.StartOffset)})
+	if pBigHead.Reset || pBigHead.HasMore || pBigHead.StartOffset != 0 {
+		t.Fatalf("oversized head page = %+v", pBigHead)
+	}
+	requireEventIDs(t, pBigHead, "b1")
+
+	// 3. Oversized trailing line at EOF returns that line with HasMore=true and picks up subsequent appends.
+	sid2b := "bearbot-20261222-big-eof"
+	f2b := filepath.Join(dir, sid2b+".jsonl")
+	bigEOFContent := `{"id":"e1","text":"small"}` + "\n" + bigLine
+	if err := os.WriteFile(f2b, []byte(bigEOFContent), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	appendFile(t, f2, `{"id":"b3","text":"after-big"}`+"\n")
-	pAfterBig := mustReadPage(t, dir, sid2, SessionEventsQuery{SessionID: sid2, Limit: 20, After: int64Ptr(pBig.NextOffset)})
+	pBigEOF := mustReadPage(t, dir, sid2b, SessionEventsQuery{Limit: 20, MaxBytes: 64 * 1024})
+	if !pBigEOF.Reset || !pBigEOF.HasMore || pBigEOF.StartOffset <= 0 || pBigEOF.NextOffset != int64(len(bigEOFContent)) {
+		t.Fatalf("oversized trailing line = %+v", pBigEOF)
+	}
+	requireEventIDs(t, pBigEOF, "b2")
+
+	pBigEOFPrev := mustReadPage(t, dir, sid2b, SessionEventsQuery{SessionID: sid2b, Limit: 20, MaxBytes: 64 * 1024, Before: int64Ptr(pBigEOF.StartOffset)})
+	if pBigEOFPrev.Reset || pBigEOFPrev.HasMore || pBigEOFPrev.StartOffset != 0 {
+		t.Fatalf("oversized trailing prev = %+v", pBigEOFPrev)
+	}
+	requireEventIDs(t, pBigEOFPrev, "e1")
+
+	appendFile(t, f2b, `{"id":"e3","text":"after-big"}`+"\n")
+	pAfterBig := mustReadPage(t, dir, sid2b, SessionEventsQuery{SessionID: sid2b, Limit: 20, MaxBytes: 64 * 1024, After: int64Ptr(pBigEOF.NextOffset)})
 	if pAfterBig.Reset {
 		t.Fatalf("unexpected reset after oversized line: %+v", pAfterBig)
 	}
-	requireEventIDs(t, pAfterBig, "b3")
+	requireEventIDs(t, pAfterBig, "e3")
 
-	// 3. Incremental after with >64 KiB delta triggers reset capped to SessionEventsDefaultLimit (20)
+	// 4. Oversized invalid JSON line (>MaxBytes) is skipped rather than cutting off earlier valid lines.
+	sidInvalid := "bearbot-20261222-invalid-big"
+	invalidContent := `{"id":"v1"}` + "\n" + strings.Repeat("x", 100*1024) + "\n" + `{"id":"v2"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, sidInvalid+".jsonl"), []byte(invalidContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pInvTail := mustReadPage(t, dir, sidInvalid, SessionEventsQuery{Limit: 20, MaxBytes: 64 * 1024})
+	requireEventIDs(t, pInvTail, "v2")
+	if !pInvTail.HasMore {
+		t.Fatalf("invalid big tail expected HasMore=true: %+v", pInvTail)
+	}
+	pInvPrev := mustReadPage(t, dir, sidInvalid, SessionEventsQuery{SessionID: sidInvalid, Limit: 20, MaxBytes: 64 * 1024, Before: int64Ptr(pInvTail.StartOffset)})
+	if pInvPrev.Reset || pInvPrev.HasMore || pInvPrev.StartOffset != 0 {
+		t.Fatalf("invalid big prev = %+v", pInvPrev)
+	}
+	requireEventIDs(t, pInvPrev, "v1")
+
+	// 5. Oversized incomplete trailing line at EOF rewinds NextOffset to its start while still loading earlier lines.
+	sidPartialBig := "bearbot-20261222-partial-big"
+	fPartialBig := filepath.Join(dir, sidPartialBig+".jsonl")
+	prefix := `{"id":"p1"}` + "\n"
+	partialLine := `{"id":"p2","text":"` + strings.Repeat("z", 100*1024)
+	if err := os.WriteFile(fPartialBig, []byte(prefix+partialLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pPartial := mustReadPage(t, dir, sidPartialBig, SessionEventsQuery{Limit: 20, MaxBytes: 64 * 1024})
+	if !pPartial.Reset || pPartial.HasMore || pPartial.NextOffset != int64(len(prefix)) {
+		t.Fatalf("oversized partial = %+v, want nextOffset=%d", pPartial, len(prefix))
+	}
+	requireEventIDs(t, pPartial, "p1")
+	appendFile(t, fPartialBig, `"}`+"\n")
+	pPartialDone := mustReadPage(t, dir, sidPartialBig, SessionEventsQuery{SessionID: sidPartialBig, Limit: 20, MaxBytes: 256 * 1024, After: int64Ptr(pPartial.NextOffset)})
+	if pPartialDone.Reset {
+		t.Fatalf("unexpected reset completing oversized partial: %+v", pPartialDone)
+	}
+	requireEventIDs(t, pPartialDone, "p2")
+
+	// 6. Incremental after with >MaxBytes delta triggers reset capped to SessionEventsDefaultLimit
 	sid3 := "bearbot-20261222-inc-overflow"
 	var b3 strings.Builder
 	pad3K := strings.Repeat("c", 3*1024)
-	for i := 1; i <= 30; i++ {
+	for i := 1; i <= 50; i++ {
 		fmt.Fprintf(&b3, `{"id":"c%d","text":"%s"}`+"\n", i, pad3K)
 	}
 	if err := os.WriteFile(filepath.Join(dir, sid3+".jsonl"), []byte(b3.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pIncOverflow := mustReadPage(t, dir, sid3, SessionEventsQuery{SessionID: sid3, Limit: 40, After: int64Ptr(0)})
+	pIncOverflow := mustReadPage(t, dir, sid3, SessionEventsQuery{SessionID: sid3, Limit: 80, MaxBytes: 64 * 1024, After: int64Ptr(0)})
 	if !pIncOverflow.Reset || !pIncOverflow.HasMore || len(pIncOverflow.Events) > SessionEventsDefaultLimit || len(pIncOverflow.Events) == 0 {
 		t.Fatalf("incremental byte overflow = %+v", pIncOverflow)
 	}

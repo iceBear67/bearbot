@@ -32,6 +32,7 @@ export interface UseJsonlLiveSessionOptions<TRaw, TMeta> {
   mergeMeta?: (prev: TMeta, next: TMeta) => TMeta;
   wsTopic: string | null;
   initialLimit: number;
+  earlierLimit?: number;
   incrementalLimit: number;
   debounceMs?: number;
   onResetScroll?: () => void;
@@ -47,6 +48,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
   mergeMeta,
   wsTopic,
   initialLimit,
+  earlierLimit,
   incrementalLimit,
   debounceMs = 260,
   onResetScroll,
@@ -211,7 +213,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
     setLoadingMore(true);
     callbacksRef.current.onStartLoadEarlier?.();
     try {
-      const params = new URLSearchParams({ limit: String(initialLimit), before: String(reqBefore), includeLive: "0" });
+      const params = new URLSearchParams({ limit: String(earlierLimit ?? initialLimit), before: String(reqBefore), includeLive: "0" });
       if (reqSessionId) params.set("sessionId", reqSessionId);
 
       const raw = await apiRequest<TRaw>(callbacksRef.current.buildUrl(key, params));
@@ -248,7 +250,7 @@ export function useJsonlLiveSession<TRaw, TMeta>({
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [initialLimit, applyReset]);
+  }, [earlierLimit, initialLimit, applyReset]);
 
   useEffect(() => {
     targetKeyRef.current = targetKey;

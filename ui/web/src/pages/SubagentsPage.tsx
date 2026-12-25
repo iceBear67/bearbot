@@ -66,17 +66,17 @@ type SubagentListEntry = { kind: "run"; run: SubagentSummary } | WorkflowGroupEn
 
 const STATUS_RANK: Record<string, number> = {
   running: 0,
-  failed: 1,
+  completed: 1,
+  failed: 2,
   timed_out: 2,
-  stopped: 3,
-  cancelled: 3,
-  completed: 4,
+  stopped: 2,
+  cancelled: 2,
 };
 
 export function compareEntries(a: SortableEntry, b: SortableEntry, sortBy: SortBy, sortDir: SortDir): number {
   if (sortBy === "status") {
-    const rankA = STATUS_RANK[a.status] ?? 5;
-    const rankB = STATUS_RANK[b.status] ?? 5;
+    const rankA = STATUS_RANK[a.status] ?? 3;
+    const rankB = STATUS_RANK[b.status] ?? 3;
     if (rankA !== rankB) {
       return sortDir === "asc" ? rankA - rankB : rankB - rankA;
     }
@@ -525,17 +525,6 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               <span className="inline-flex items-center gap-1 rounded-full bg-md-warning-container px-2 py-0.5 font-mono text-md-on-warning-container">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 {run.currentTool}
-              </span>
-            )}
-            {resumableStatus(run) && run.status !== "running" && (
-              <span
-                className={
-                  run.status === "completed"
-                    ? "rounded-full bg-md-secondary-container px-2 py-0.5 text-md-on-secondary-container"
-                    : "rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container"
-                }
-              >
-                {run.status === "completed" ? t("subagent.canContinue") : t("subagent.resumable")}
               </span>
             )}
             {(run.resumeCount ?? 0) > 0 && <span>{t("subagent.resumedTimes", { count: run.resumeCount ?? 0 })}</span>}

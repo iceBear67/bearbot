@@ -8,10 +8,11 @@ import (
 )
 
 const (
-	SessionEventsDefaultLimit    = 20
+	SessionEventsDefaultLimit    = 40
 	SessionEventsMaxLimit        = 2000
-	SessionEventsDefaultMaxBytes = 64 * 1024
-	SessionEventsMaxBytes        = 1024 * 1024
+	SessionEventsDefaultMaxBytes = 1024 * 1024
+	SessionEventsMaxBytes        = 8 * 1024 * 1024
+	SessionEventsMaxLineBytes    = 16 * 1024 * 1024
 )
 
 type SessionEventsQuery struct {
@@ -169,18 +170,70 @@ func readJSONLBackward(f *os.File, endOffset int64, limit int, maxBytes int64) (
 	if endOffset <= 0 {
 		return []json.RawMessage{}, 0, 0, nil
 	}
+	curEnd := endOffset
+	nextOffset := endOffset
+	atInitialEnd := true
+
+	for curEnd > 0 {
+		out, startOff, windowNextOff, windowStart, firstNL, err := readJSONLBackwardWindow(f, curEnd, limit, maxBytes)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if atInitialEnd {
+			nextOffset = windowNextOff
+		}
+		if len(out) > 0 || windowStart == 0 {
+			return out, startOff, nextOffset, nil
+		}
+
+		// The maxBytes window before curEnd had no complete valid JSON line (e.g. a single
+		// line larger than maxBytes, or blank/invalid lines spanning > maxBytes). Locate the
+		// full line cut by windowStart so backward pagination never stops prematurely.
+		hasNL := firstNL >= 0
+		contentEnd := curEnd
+		if hasNL {
+			contentEnd = windowStart + int64(firstNL)
+		}
+		lineStart, err := findLineStartBackward(f, windowStart)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		lineLen := contentEnd - lineStart
+		if lineLen > 0 && lineLen <= SessionEventsMaxLineBytes {
+			raw := make([]byte, lineLen)
+			if _, err := f.ReadAt(raw, lineStart); err != nil {
+				return nil, 0, 0, err
+			}
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				return []json.RawMessage{json.RawMessage(bytes.Clone(trimmed))}, lineStart, nextOffset, nil
+			}
+			if atInitialEnd && !hasNL && len(trimmed) > 0 {
+				nextOffset = lineStart
+			}
+		} else if atInitialEnd && !hasNL && lineLen > SessionEventsMaxLineBytes {
+			nextOffset = lineStart
+		}
+		curEnd = lineStart
+		atInitialEnd = false
+	}
+	return []json.RawMessage{}, 0, nextOffset, nil
+}
+
+func readJSONLBackwardWindow(f *os.File, endOffset int64, limit int, maxBytes int64) ([]json.RawMessage, int64, int64, int64, int, error) {
 	windowSize := min(endOffset, maxBytes)
 	windowStart := endOffset - windowSize
 	buf := make([]byte, windowSize)
 	if _, err := f.ReadAt(buf, windowStart); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, -1, err
 	}
 
 	left := 0
+	firstNL := -1
 	if windowStart > 0 {
-		firstNL := bytes.IndexByte(buf, '\n')
+		firstNL = bytes.IndexByte(buf, '\n')
 		if firstNL < 0 {
-			return []json.RawMessage{}, 0, endOffset, nil
+			return []json.RawMessage{}, 0, endOffset, windowStart, -1, nil
 		}
 		left = firstNL + 1
 	}
@@ -226,7 +279,24 @@ func readJSONLBackward(f *os.File, endOffset int64, limit int, maxBytes int64) (
 	if len(rev) > 0 && (len(rev) == limit || windowStart > 0) {
 		startOffset = rev[len(rev)-1].start
 	}
-	return out, startOffset, nextOffset, nil
+	return out, startOffset, nextOffset, windowStart, firstNL, nil
+}
+
+func findLineStartBackward(f *os.File, pos int64) (int64, error) {
+	const chunkSize int64 = 64 * 1024
+	buf := make([]byte, chunkSize)
+	for pos > 0 {
+		n := min(pos, chunkSize)
+		start := pos - n
+		if _, err := f.ReadAt(buf[:n], start); err != nil {
+			return 0, err
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			return start + int64(idx) + 1, nil
+		}
+		pos = start
+	}
+	return 0, nil
 }
 
 func readJSONLForward(f *os.File, after, fileSize int64, limit int, maxBytes int64) ([]json.RawMessage, int64, bool, error) {

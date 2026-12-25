@@ -49,8 +49,9 @@ interface SessionResponse {
   reset: boolean;
 }
 
-const INITIAL_LIMIT = 20;
-const INCREMENTAL_LIMIT = 40;
+const INITIAL_LIMIT = 40;
+const EARLIER_LIMIT = 80;
+const INCREMENTAL_LIMIT = 80;
 
 export const SessionPage: React.FC = () => {
   const { t, locale } = useI18n();
@@ -78,6 +79,7 @@ export const SessionPage: React.FC = () => {
     }),
     wsTopic: "session",
     initialLimit: INITIAL_LIMIT,
+    earlierLimit: EARLIER_LIMIT,
     incrementalLimit: INCREMENTAL_LIMIT,
     onResetScroll: () => scroll.enableAutoFollow(),
     onStartLoadEarlier: () => scroll.disableAutoFollow(),
