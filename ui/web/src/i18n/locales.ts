@@ -1,7 +1,7 @@
-export type Locale = "zh-CN" | "en-US";
+import { DEFAULT_LOCALE, type Locale } from "./types";
 
+export { DEFAULT_LOCALE, type Locale };
 export const SUPPORTED_LOCALES: Locale[] = ["zh-CN", "en-US"];
-export const DEFAULT_LOCALE: Locale = "zh-CN";
 export const LOCALE_STORAGE_KEY = "bearbot-ui-locale";
 
 export const LOCALE_LABELS: Record<Locale, string> = {

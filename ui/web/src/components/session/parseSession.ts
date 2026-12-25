@@ -1,4 +1,4 @@
-import { tCurrent } from "../../i18n";
+import { tCurrent } from "../../i18n/translate";
 
 export interface SessionImage {
   data: string;

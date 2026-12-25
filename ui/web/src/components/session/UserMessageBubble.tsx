@@ -105,7 +105,7 @@ export const UserMessageBubble: React.FC<UserMessageBubbleProps> = ({ item, stre
                         turn.contexts.length > 0 ? t("user.contexts", { count: turn.contexts.length }) : "",
                       ]
                         .filter(Boolean)
-                        .join(", "),
+                        .join(t("user.contextSeparator")),
                     })}
                   </span>
                   {showContext ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}

@@ -794,7 +794,7 @@ export const SubagentsPage: React.FC<SubagentsPageProps> = ({
               )}
               {selected.endedAt && <span>{t("subagent.ended")}{formatTime(selected.endedAt)}</span>}
               {selected.timeoutMs && <span>{t("subagent.timeout")}{formatTimeoutLabel(selected.timeoutMs)}</span>}
-              {(selected.resumeCount ?? 0) > 0 && <span>{t("subagent.resumed")}{selected.resumeCount}</span>}
+              {(selected.resumeCount ?? 0) > 0 && <span>{t("subagent.resumed", { count: selected.resumeCount ?? 0 })}</span>}
               {selected.artifactPath && (
                 <span className="break-all">
                   {t("subagent.artifact")}<span className="font-mono">{selected.artifactPath}</span>

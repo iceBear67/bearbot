@@ -8,6 +8,28 @@ const PRECACHE_URLS = [
   "/ui/icons/apple-touch-icon.png",
 ];
 
+function detectOfflineLocale(req) {
+  const acceptLanguage = req.headers.get("Accept-Language") || "";
+  const headerLangs = acceptLanguage
+    .split(",")
+    .map((part) => part.split(";")[0].trim())
+    .filter(Boolean);
+  const nav = typeof self !== "undefined" && self.navigator ? self.navigator : null;
+  const navLangs =
+    nav && nav.languages && nav.languages.length > 0
+      ? nav.languages
+      : nav && nav.language
+        ? [nav.language]
+        : [];
+  const languages = headerLangs.length > 0 ? headerLangs : navLangs;
+  for (let i = 0; i < languages.length; i++) {
+    const lang = String(languages[i]).toLowerCase();
+    if (lang.startsWith("zh")) return "zh-CN";
+    if (lang.length > 0) return "en-US";
+  }
+  return "zh-CN";
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
@@ -80,11 +102,10 @@ self.addEventListener("fetch", (event) => {
             const fallback = (await caches.match("/ui/")) || (await caches.match("/ui"));
             if (fallback) return fallback;
           }
-          const acceptLanguage = (req.headers.get("Accept-Language") || "").toLowerCase();
-          const english = acceptLanguage.length > 0 && !acceptLanguage.split(",").some((part) => part.trim().startsWith("zh"));
-          const fallbackText = english
-            ? "Offline and no cached content available. Check your network connection and try again."
-            : "离线且暂无缓存，请检查网络连接后重试。";
+          const fallbackText =
+            detectOfflineLocale(req) === "en-US"
+              ? "Offline and no cached content available. Check your network connection and try again."
+              : "离线且暂无缓存，请检查网络连接后重试。";
           return new Response(fallbackText, {
             status: 503,
             headers: { "Content-Type": "text/plain; charset=utf-8" },

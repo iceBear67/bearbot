@@ -98,7 +98,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   });
 
-  function loadSW() {
+  function loadSW(opts?: { languages?: string[] }) {
     const listeners = new Map<string, (ev: unknown) => void>();
     let skipWaitingCalled = false;
     let clientsClaimCalled = false;
@@ -124,6 +124,7 @@ describe("public/sw.js caching and API bypass rules", () => {
     const store = createMemoryCacheStorage(origin, fetchBasic);
     const selfObj: Record<string, unknown> = {
       location: { origin },
+      ...(opts?.languages ? { navigator: { languages: opts.languages, language: opts.languages[0] } } : {}),
       addEventListener(type: string, fn: (ev: unknown) => void) {
         listeners.set(type, fn);
       },
@@ -235,17 +236,34 @@ describe("public/sw.js caching and API bypass rules", () => {
     serverOnline = true;
   });
 
-  it("uses English offline fallback for English Accept-Language requests", async () => {
+  it("uses navigator.languages and primary Accept-Language tag for offline fallback", async () => {
     serverOnline = false;
-    const sw = loadSW();
-    const req = new Request(`${origin}/ui/overview`, {
-      headers: { "Accept-Language": "en-US,en;q=0.9" },
-    });
-    Object.defineProperty(req, "mode", { value: "navigate" });
-    const resp = await sw.dispatchFetch(req)!;
-    expect(resp.status).toBe(503);
-    expect(await resp.text()).toContain("Offline");
-    serverOnline = true;
+    try {
+      const enNavSw = loadSW({ languages: ["en-US", "zh-CN"] });
+      const navReq = new Request(`${origin}/ui/overview`);
+      Object.defineProperty(navReq, "mode", { value: "navigate" });
+      const enNavResp = await enNavSw.dispatchFetch(navReq)!;
+      expect(enNavResp.status).toBe(503);
+      expect(await enNavResp.text()).toContain("Offline");
+
+      const zhNavSw = loadSW({ languages: ["zh-CN", "en-US"] });
+      const zhNavReq = new Request(`${origin}/ui/overview`);
+      Object.defineProperty(zhNavReq, "mode", { value: "navigate" });
+      const zhNavResp = await zhNavSw.dispatchFetch(zhNavReq)!;
+      expect(zhNavResp.status).toBe(503);
+      expect(await zhNavResp.text()).toContain("离线");
+
+      const headerSw = loadSW();
+      const headerReq = new Request(`${origin}/ui/overview`, {
+        headers: { "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.5" },
+      });
+      Object.defineProperty(headerReq, "mode", { value: "navigate" });
+      const headerResp = await headerSw.dispatchFetch(headerReq)!;
+      expect(headerResp.status).toBe(503);
+      expect(await headerResp.text()).toContain("Offline");
+    } finally {
+      serverOnline = true;
+    }
   });
 });
 

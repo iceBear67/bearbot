@@ -1,4 +1,4 @@
-import { DEFAULT_LOCALE, type Locale } from "./locales";
+import { DEFAULT_LOCALE, type Locale } from "./types";
 import { enUSMessages, zhCNMessages, type MessageKey } from "./messages";
 
 export type MessageParams = Record<string, string | number>;
