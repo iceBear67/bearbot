@@ -184,8 +184,8 @@ const choice = await p.ask({
 ### 并发与配额
 
 - 工作流内部子代理共享 `bearbot-subagent` 的全局并发名额（默认 `8`，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 `32`）。名额用尽时，子代理按请求顺序排队等待。
-- `p.spawn`、`p.start`、`p.spawnAll` 的每个任务、`p.resume` 和 `p.startResume` 共用单个工作流的 `maxConcurrency`（默认 `4`）。每次派发或恢复占用一个名额，启动失败或子代理运行结束时释放。获得任务句柄或调用 `stop()` 后，仍需等到该子代理实际结束才会释放名额，无需调用 `wait()`。
-- 阶段返回、抛出异常、超时或工作流取消时，该阶段仍在排队的请求都会取消，仍在运行的子代理会被停止。总派发次数受 `maxSubagents`（默认 `32`，上限 `64`）限制，单阶段可用 `{ maxSubagents }` 进一步收紧。
+- `p.spawn`、`p.start`、`p.spawnAll` 的每个任务、`p.resume` 和 `p.startResume` 共用单个工作流的 `maxConcurrency`（默认 `4`）。每次派发或恢复占用一个名额，启动失败或子代理运行结束时释放。获得任务句柄后无需调用 `wait()`，后续脚本可以直接等待名额释放。`stop()` 会等待子代理停止并写入结果，然后返回；其他脚本无需再次调用 `wait()` 即可读到 `stopped`。
+- 阶段返回、抛出异常、超时或工作流取消时，该阶段仍在排队的请求都会取消，仍在运行的子代理会被停止，阶段等待这些子代理结算并记录终态后再完成。总派发次数受 `maxSubagents`（默认 `32`，上限 `64`）限制，单阶段可用 `{ maxSubagents }` 进一步收紧。
 - 主会话同时运行的工作流数量默认上限为 `4`（环境变量 `BEARBOT_WORKFLOW_MAX_RUNS` 可配，硬上限 `16`）。
 
 ## 5. 编排范例

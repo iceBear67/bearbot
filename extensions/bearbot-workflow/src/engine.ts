@@ -872,9 +872,9 @@ export class WorkflowRun {
         activePhaseHandles.delete(handle.runId);
         this.concurrencyLimiter.release();
       };
-      void handle.done.then(release, release);
       if (signal.aborted) {
         handle.stop(errorMessage(signal.reason));
+        this.concurrencyLimiter.release();
         signal.throwIfAborted();
       }
       const ref: PhaseSubagentRef = {
@@ -935,6 +935,8 @@ export class WorkflowRun {
         }));
         return toSandboxResult(completion, label);
       });
+      // Keep the slot and active handle until the completion status is recorded and persisted.
+      void settledResult.then(release, release);
 
       return {
         runId: handle.runId,
@@ -949,7 +951,10 @@ export class WorkflowRun {
           return res;
         },
         steer: async (message: string) => { await handle.steer(message); },
-        stop: async (reason?: string) => { handle.stop(reason ?? `阶段 ${name} 请求停止子代理`); },
+        stop: async (reason?: string) => {
+          handle.stop(reason ?? `阶段 ${name} 请求停止子代理`);
+          await Promise.allSettled([handle.done]);
+        },
       };
     };
 
@@ -1114,8 +1119,10 @@ export class WorkflowRun {
       if (activePhaseHandles.size > 0) {
         const orphanIds = [...activePhaseHandles.keys()];
         this.appendLog("warn", `阶段 ${name} 返回时仍有未等待的子代理（${orphanIds.join(", ")}），已自动停止`, undefined, name);
-        for (const handle of activePhaseHandles.values()) handle.stop(`阶段 ${name} 已结束，自动停止未等待的子代理`);
+        const stoppingHandles = [...activePhaseHandles.values()];
+        for (const handle of stoppingHandles) handle.stop(`阶段 ${name} 已结束，自动停止未等待的子代理`);
         activePhaseHandles.clear();
+        await Promise.allSettled(stoppingHandles.map((handle) => handle.done));
       }
       phaseRecord.status = "completed";
       phaseRecord.endedAt = Date.now();
@@ -1132,11 +1139,14 @@ export class WorkflowRun {
     } catch (error) {
       const errMsg = errorMessage(error);
       const deferredAbortRunId = this.stopKind === "aborted" ? this.abortInfo?.runId : undefined;
+      const stoppingHandles: SubagentBridgeHandle[] = [];
       for (const [id, handle] of activePhaseHandles.entries()) {
         if (deferredAbortRunId && id === deferredAbortRunId) continue;
         handle.stop(`阶段 ${name} 异常结束：${errMsg}`);
+        stoppingHandles.push(handle);
       }
       activePhaseHandles.clear();
+      await Promise.allSettled(stoppingHandles.map((handle) => handle.done));
       phaseRecord.status = phaseTimedOut
         ? "timed_out"
         : (this.stopKind === "aborted" ? "failed" : (this.stopKind ?? "failed"));
