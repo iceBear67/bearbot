@@ -9,6 +9,10 @@ import type {
   InboundMessage, InboundMiddleware, OutboundMiddleware, OutboundReply, UserProfile,
 } from "../../../sdk/index.ts";
 import {
+  BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT,
+  type AdminNotifyRuntimeApi,
+} from "../../shared/admin-notify-bridge.ts";
+import {
   BEARBOT_CLASSIFIER_CONNECT_EVENT,
   type ClassifierRuntimeApi,
   type SubagentClassifierContext,
@@ -32,7 +36,7 @@ import { RollbackState, rollbackReminder, rollbackTurnBody } from "./rollback.ts
 import { assertNotTrial, parseTrialFlag } from "./trial.ts";
 
 export const CONNECT_EVENT = "bearbot:connect";
-export { BEARBOT_CLASSIFIER_CONNECT_EVENT };
+export { BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT, BEARBOT_CLASSIFIER_CONNECT_EVENT };
 export type ActionListener = (event: Readonly<ActionEvent>) => void | Promise<void>;
 
 export interface BridgeConfig {
@@ -467,19 +471,26 @@ export class Bridge {
     for (const record of this.pendingAdminNotices.splice(0)) this.notifyAdmins(record);
   }
 
+  private async resolveAdminTargets(errors?: string[]): Promise<string[]> {
+    if (!this.admins?.length) return [];
+    const targets = new Set<string>();
+    for (const admin of this.admins) {
+      try {
+        const { target } = await this.gateway.request<{ target: string | null }>("origin", { requesters: [admin], thread: null });
+        if (target !== null) targets.add(target);
+      } catch (e) {
+        errors?.push(`查询管理员 ${admin} 的回复目标失败：${errorMessage(e)}`);
+      }
+    }
+    return [...targets];
+  }
+
   private notifyAdmins(record: DiagnosticRecord): void {
     if (!this.admins?.length) { this.pendingAdminNotices.push(record); return; }
-    const admins = this.admins;
     const text = formatAdminNotice(record);
     (async () => {
-      const targets = new Set<string>();
       const errors: string[] = [];
-      for (const admin of admins) {
-        try {
-          const { target } = await this.gateway.request<{ target: string | null }>("origin", { requesters: [admin], thread: null });
-          if (target !== null) targets.add(target);
-        } catch (e) { errors.push(`查询管理员 ${admin} 的回复目标失败：${errorMessage(e)}`); }
-      }
+      const targets = await this.resolveAdminTargets(errors);
       for (const target of targets) {
         try { await this.gateway.post({ target, markdown: text }); }
         catch (e) { errors.push(`发送到 ${target} 失败：${errorMessage(e)}`); }
@@ -535,6 +546,21 @@ export class Bridge {
       generation, data, CONNECT_EVENT, "API 版本",
       (name) => `扩展 ${name} 使用的 bearbot API 已经失效（会话已替换）：请在 session_shutdown 中停止定时器与其他后台工作`,
       (name, live) => this.createApi(generation, name, live),
+    );
+  }
+
+  connectAdminNotify(generation: number, data: unknown): void {
+    this.handleConnect<AdminNotifyRuntimeApi>(
+      generation, data, BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT, "admin notify API 版本",
+      (name) => `扩展 ${name} 使用的 admin notify API 已经失效（会话已替换）：请在 session_shutdown 中停止后台工作`,
+      (_name, live) => ({
+        apiVersion: 1,
+        resolveAdminTargets: async () => {
+          live();
+          if (this.config.trial || !this.gateway.connected) return [];
+          return await this.resolveAdminTargets();
+        },
+      }),
     );
   }
 

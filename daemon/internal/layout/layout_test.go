@@ -686,9 +686,16 @@ func TestAgentEnvUIEnabledAndLookupUsersNonRoot(t *testing.T) {
 		t.Fatalf("UI disabled env missing BEARBOT_TELEMETRY_DISABLED=1: %v", envDisabled)
 	}
 	cfg.UI.Enabled = true
+	cfg.UI.BaseURL = "https://ui.example.com"
 	envEnabled := e.Paths.AgentEnv(cfg)
 	if slices.Contains(envEnabled, "BEARBOT_TELEMETRY_DISABLED=1") {
 		t.Fatalf("UI enabled env unexpectedly set BEARBOT_TELEMETRY_DISABLED=1: %v", envEnabled)
+	}
+	if !slices.Contains(envEnabled, "BEARBOT_UI_URL=https://ui.example.com") {
+		t.Fatalf("UI enabled env missing BEARBOT_UI_URL: %v", envEnabled)
+	}
+	if slices.Contains(envDisabled, "BEARBOT_UI_URL=https://ui.example.com") {
+		t.Fatalf("UI disabled env unexpectedly set BEARBOT_UI_URL: %v", envDisabled)
 	}
 
 	if os.Geteuid() != 0 {

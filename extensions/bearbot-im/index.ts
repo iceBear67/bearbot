@@ -2,7 +2,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { BEARBOT_CLASSIFIER_CONNECT_EVENT, CONNECT_EVENT, getBridge } from "./src/bridge.ts";
+import { BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT, BEARBOT_CLASSIFIER_CONNECT_EVENT, CONNECT_EVENT, getBridge } from "./src/bridge.ts";
 import { compactSession } from "./src/compaction.ts";
 import { registerTools } from "./src/tools.ts";
 
@@ -17,6 +17,7 @@ export default function bearbotIm(pi: ExtensionAPI): void {
   const generation = bridge.attach();
 
   pi.events.on(CONNECT_EVENT, (data) => bridge.connectExtension(generation, data));
+  pi.events.on(BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT, (data) => bridge.connectAdminNotify(generation, data));
   pi.events.on(BEARBOT_CLASSIFIER_CONNECT_EVENT, (data) => bridge.connectClassifier(generation, data));
   pi.on("project_trust", (event) => bridge.projectTrust(event.cwd));
   pi.on("resources_discover", () => ({ skillPaths: bridge.skillPaths }));

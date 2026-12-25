@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Bot, Code2, GitBranch, RefreshCw } from "lucide-react";
+import { ArrowLeft, Bot, Code2, GitBranch, MessageCircleQuestion, RefreshCw, Send, XCircle } from "lucide-react";
 import { Button, LoadingIndicator } from "material/react";
-import { apiRequest, formatNumber, formatTime } from "../api/client";
-import type { WorkflowEvent, WorkflowPhase, WorkflowRun, WorkflowSummary } from "../api/types";
+import { apiRequest, formatMs, formatNumber, formatTime } from "../api/client";
+import type { WorkflowAskRecord, WorkflowEvent, WorkflowPhase, WorkflowRun, WorkflowSummary } from "../api/types";
 import { useWSTopic, type WSEvent } from "../api/ws";
 import { AlertBanner } from "../components/AlertBanner";
 import { StatusBadge } from "../components/Badges";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { iconHtml } from "../components/iconHtml";
 import { useNowTick } from "../components/session/useNowTick";
 import { TonalCard } from "../components/TonalCard";
@@ -13,11 +14,13 @@ import { errMsg } from "../hooks/errMsg";
 import { cardActivateProps, compareSeqEvents, formatElapsed, useRunDetailStream } from "../hooks/useRunDetailStream";
 import { useI18n } from "../i18n";
 
+const statusRank = (status: WorkflowSummary["status"]): number =>
+  status === "waiting" ? 0 : status === "running" ? 1 : 2;
+
 export const sortWorkflows = (items: WorkflowSummary[]): WorkflowSummary[] =>
   [...items].sort((a, b) => {
-    const ar = a.status === "running";
-    const br = b.status === "running";
-    if (ar !== br) return ar ? -1 : 1;
+    const diff = statusRank(a.status) - statusRank(b.status);
+    if (diff !== 0) return diff;
     return (b.startedAt ?? 0) - (a.startedAt ?? 0);
   });
 
@@ -32,6 +35,7 @@ export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): Work
       : [...run.events.slice(-499), event].sort(compareSeqEvents);
 
   const phases: WorkflowPhase[] = run.phases.map((p) => ({ ...p, subagents: [...p.subagents] }));
+  const asks: WorkflowAskRecord[] = [...(run.asks ?? [])];
   const upsertPhase = (): WorkflowPhase => {
     const key = event.phaseKey || event.phase || "phase";
     const found = phases.find((p) => p.key === key);
@@ -48,7 +52,7 @@ export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): Work
     return created;
   };
 
-  const next: WorkflowRun = { ...run, phases, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
+  const next: WorkflowRun = { ...run, phases, asks, events, lastEventAt: event.ts || Date.now(), eventCount: events.length };
   for (const k of WF_TRUTHY_KEYS) {
     if (event[k]) next[k] = event[k];
   }
@@ -58,7 +62,16 @@ export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): Work
   }
 
   if (event.kind === "started" || event.kind === "resumed") {
-    Object.assign(next, { status: "running", endedAt: undefined, error: undefined, result: undefined, resumable: false, currentPhase: undefined, phases: [] });
+    Object.assign(next, {
+      status: "running",
+      endedAt: undefined,
+      error: undefined,
+      result: undefined,
+      resumable: false,
+      currentPhase: undefined,
+      pendingAsk: undefined,
+      phases: [],
+    });
   } else if (event.kind === "phase_started") {
     const ph = upsertPhase();
     Object.assign(ph, { status: "running", endedAt: undefined, error: undefined });
@@ -85,11 +98,53 @@ export function applyWorkflowEvent(run: WorkflowRun, event: WorkflowEvent): Work
     };
     if (idx >= 0) ph.subagents[idx] = rec;
     else ph.subagents.push(rec);
+  } else if (event.kind === "ask_created") {
+    next.status = "waiting";
+    next.pendingAsk = {
+      askId: event.askId || "",
+      askKey: event.askKey,
+      phase: event.phase,
+      phaseKey: event.phaseKey,
+      question: event.question || "",
+      options: event.options ? [...event.options] : [],
+      context: event.context,
+      allowFreeText: event.allowFreeText !== false,
+      askedAt: event.askedAt || event.ts || Date.now(),
+      expiresAt: event.expiresAt,
+    };
+  } else if (event.kind === "ask_resolved") {
+    const prevPending = next.pendingAsk;
+    if (prevPending && (!event.askId || prevPending.askId === event.askId)) {
+      next.pendingAsk = undefined;
+    }
+    if (next.status === "waiting") next.status = "running";
+    if (event.askId) {
+      const rec: WorkflowAskRecord = {
+        askId: event.askId,
+        askKey: event.askKey,
+        phase: event.phase ?? prevPending?.phase,
+        phaseKey: event.phaseKey ?? prevPending?.phaseKey,
+        question: event.question || prevPending?.question || "",
+        status: event.askStatus || "answered",
+        askedAt: prevPending?.askedAt,
+        answeredAt: event.ts || Date.now(),
+        answer: event.answer,
+        selectedOption: event.selectedOption,
+        note: event.note,
+        answeredBy: event.answeredBy,
+        source: event.answerSource,
+      };
+      const existingAskIdx = asks.findIndex((a) => a.askId === rec.askId);
+      if (existingAskIdx >= 0) asks[existingAskIdx] = rec;
+      else asks.push(rec);
+      if (asks.length > 50) asks.splice(0, asks.length - 50);
+    }
   } else if (event.kind === "completed" || event.kind === "failed" || event.kind === "timed_out" || event.kind === "cancelled") {
     Object.assign(next, {
       status: event.kind,
       endedAt: event.ts || Date.now(),
       currentPhase: undefined,
+      pendingAsk: undefined,
       resumable: event.resumable ?? event.kind !== "completed",
     });
     if (event.result !== undefined) next.result = event.result;
@@ -118,13 +173,27 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
   const [selectedId, setSelectedId] = useState<string | null>(initialWorkflowId ?? null);
   const [showScript, setShowScript] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState("");
+  const [submittingReply, setSubmittingReply] = useState(false);
+  const [replyErr, setReplyErr] = useState<string | null>(null);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const selectWorkflow = useCallback((id: string | null) => {
+    setSelectedId(id);
+    const targetUrl = id ? `/ui/workflows/${encodeURIComponent(id)}` : "/ui/workflows";
+    if (window.location.pathname !== targetUrl) {
+      window.history.replaceState(null, "", targetUrl);
+    }
+  }, []);
 
   useEffect(() => {
     if (initialWorkflowId) {
-      setSelectedId(initialWorkflowId);
+      selectWorkflow(initialWorkflowId);
       onConsumedInitial?.();
     }
-  }, [initialWorkflowId, onConsumedInitial]);
+  }, [initialWorkflowId, onConsumedInitial, selectWorkflow]);
 
   const loadList = useCallback(async () => {
     try {
@@ -142,7 +211,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
     wsPrefix: "workflow",
     eventRunId: (ev) => ev.workflowId,
     eventKey: (ev) => (ev.seq !== undefined ? `seq:${ev.seq}` : `${ev.ts}:${ev.kind}`),
-    normalize: (run) => ({ ...run, phases: run.phases ?? [], events: run.events ?? [] }),
+    normalize: (run) => ({ ...run, phases: run.phases ?? [], asks: run.asks ?? [], events: run.events ?? [] }),
     applyEvent: applyWorkflowEvent,
     onListRefresh: () => void loadList(),
     onSelectChange: (id) => {
@@ -181,6 +250,74 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
     [detail?.events],
   );
 
+  const pendingAsk = detail?.status === "waiting" ? detail.pendingAsk : undefined;
+  const activeAskId = pendingAsk?.askId ?? null;
+
+  useEffect(() => {
+    setSelectedOptionId(null);
+    setReplyText("");
+    setReplyErr(null);
+  }, [activeAskId, selectedId]);
+
+  const handleSubmitReply = async () => {
+    if (!detail || !pendingAsk) return;
+    const trimmed = replyText.trim();
+    if (!selectedOptionId && trimmed === "") {
+      setReplyErr(t("workflow.askReplyRequired"));
+      return;
+    }
+    if (!selectedOptionId && !pendingAsk.allowFreeText) {
+      setReplyErr(t("workflow.askOptionOnlyHint"));
+      return;
+    }
+    setSubmittingReply(true);
+    setReplyErr(null);
+    try {
+      await apiRequest(`/workflows/${encodeURIComponent(detail.id)}/reply`, {
+        method: "POST",
+        body: JSON.stringify({
+          askId: pendingAsk.askId,
+          ...(selectedOptionId ? { option: selectedOptionId } : {}),
+          ...(selectedOptionId ? (trimmed ? { note: trimmed } : {}) : { answer: trimmed }),
+        }),
+      });
+      setSelectedOptionId(null);
+      setReplyText("");
+      void loadList();
+      void loadDetail(detail.id, true, true);
+    } catch (e) {
+      setReplyErr(errMsg(e));
+    } finally {
+      setSubmittingReply(false);
+    }
+  };
+
+  const handleCancelWorkflow = async () => {
+    if (!detail) return;
+    setCancelling(true);
+    setReplyErr(null);
+    try {
+      await apiRequest(`/workflows/${encodeURIComponent(detail.id)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({ reason: "在 Web UI 中手动取消" }),
+      });
+      setCancelOpen(false);
+      void loadList();
+      void loadDetail(detail.id, true, true);
+    } catch (e) {
+      setReplyErr(errMsg(e));
+      setCancelOpen(false);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const askStatusLabel = (status: WorkflowAskRecord["status"]): string => {
+    if (status === "answered") return t("workflow.askStatusAnswered");
+    if (status === "timed_out") return t("workflow.askStatusTimedOut");
+    return t("workflow.askStatusCancelled");
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-md-surface">
       {/* Header */}
@@ -191,7 +328,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
               variant="text"
               size="sm"
               icon={iconHtml(ArrowLeft, 15)}
-              onClick={() => setSelectedId(null)}
+              onClick={() => selectWorkflow(null)}
             >
               {t("workflow.back")}
             </Button>
@@ -212,6 +349,16 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {detail && (detail.status === "running" || detail.status === "waiting") && (
+            <Button
+              variant="tonal"
+              size="sm"
+              icon={iconHtml(XCircle, 14)}
+              onClick={() => setCancelOpen(true)}
+            >
+              {t("workflow.cancel")}
+            </Button>
+          )}
           {detail?.script && (
             <Button
               variant="tonal"
@@ -255,7 +402,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                   key={run.id}
                   tone="container"
                   interactive
-                  {...cardActivateProps(() => setSelectedId(run.id))}
+                  {...cardActivateProps(() => selectWorkflow(run.id))}
                   className="w-full"
                 >
                   <div className="flex h-full flex-col gap-2.5 text-left">
@@ -266,6 +413,14 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                       </span>
                       <StatusBadge value={run.status} />
                     </div>
+                    {run.status === "waiting" && run.pendingAsk && (
+                      <div className="flex items-start gap-1.5 rounded-xl bg-md-warning-container/70 px-2.5 py-1.5 text-xs text-md-on-warning-container">
+                        <MessageCircleQuestion className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span className="line-clamp-2">
+                          {t("workflow.waitingPreview", { question: run.pendingAsk.question })}
+                        </span>
+                      </div>
+                    )}
                     <div className="text-xs text-md-on-surface-variant">
                       {run.currentPhase
                         ? t("workflow.currentPhase", { phase: run.currentPhase, done: run.completedPhases, total: run.phaseCount })
@@ -276,7 +431,7 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                       <span>{t("subagent.turns", { count: run.turns })}</span>
                       <span>{t("subagent.tools", { count: run.toolCalls })}</span>
                       <span>{formatNumber(run.totalTokens)} tokens</span>
-                      {run.resumable && run.status !== "running" && (
+                      {run.resumable && run.status !== "running" && run.status !== "waiting" && (
                         <span className="rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container">
                           {t("workflow.resumable")}
                         </span>
@@ -331,6 +486,121 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
             </div>
           ) : (
             <div className="flex-1 space-y-4 overflow-y-auto p-4">
+              {pendingAsk && (
+                <TonalCard tone="container" padding="md" className="rounded-2xl! border border-md-warning/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-md-on-surface">
+                      <MessageCircleQuestion className="h-4 w-4 shrink-0 text-md-warning" />
+                      <span>{t("workflow.askTitle")}</span>
+                      {pendingAsk.phase && (
+                        <span className="rounded-full bg-md-surface-container-highest px-2 py-0.5 text-[11px] font-normal text-md-on-surface-variant">
+                          {t("workflow.askPhase", { phase: pendingAsk.phase })}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 font-mono text-[11px] text-md-on-surface-variant">
+                      <span>{pendingAsk.askId}</span>
+                      {pendingAsk.expiresAt && pendingAsk.expiresAt > 0 && (
+                        <span className="rounded-full bg-md-warning-container px-2 py-0.5 text-md-on-warning-container">
+                          {pendingAsk.expiresAt > nowMs
+                            ? t("workflow.askExpiresIn", { time: formatMs(pendingAsk.expiresAt - nowMs) })
+                            : t("workflow.askExpired")}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 whitespace-pre-wrap break-words text-sm leading-relaxed text-md-on-surface">
+                    {pendingAsk.question}
+                  </div>
+
+                  {pendingAsk.context && (
+                    <div className="mt-3">
+                      <div className="mb-1 text-[11px] font-medium text-md-on-surface-variant">
+                        {t("workflow.askContext")}
+                      </div>
+                      <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-md-surface-container-highest/60 p-3 font-mono text-xs leading-relaxed text-md-on-surface">
+                        {pendingAsk.context}
+                      </pre>
+                    </div>
+                  )}
+
+                  {pendingAsk.options.length > 0 && (
+                    <div className="mt-3 space-y-2">
+                      <div className="text-[11px] font-medium text-md-on-surface-variant">
+                        {t("workflow.askOptions")}
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {pendingAsk.options.map((opt) => {
+                          const active = selectedOptionId === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={submittingReply}
+                              onClick={() => {
+                                setSelectedOptionId(active ? null : opt.id);
+                                setReplyErr(null);
+                              }}
+                              className={`flex flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition ${
+                                active
+                                  ? "border-md-primary bg-md-primary-container/60 text-md-on-primary-container"
+                                  : "border-md-outline-variant/60 bg-md-surface-container-low text-md-on-surface hover:bg-md-surface-container-high"
+                              }`}
+                            >
+                              <span className="text-xs font-semibold">{opt.label}</span>
+                              {opt.description && (
+                                <span className="text-[11px] opacity-80">{opt.description}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {(pendingAsk.allowFreeText || selectedOptionId !== null) && (
+                    <div className="mt-3">
+                      <label className="mb-1 block text-[11px] font-medium text-md-on-surface-variant">
+                        {selectedOptionId ? t("workflow.askNoteLabel") : t("workflow.askFreeTextLabel")}
+                      </label>
+                      <textarea
+                        rows={3}
+                        disabled={submittingReply}
+                        value={replyText}
+                        onChange={(e) => {
+                          setReplyText(e.target.value);
+                          setReplyErr(null);
+                        }}
+                        placeholder={selectedOptionId ? t("workflow.askNotePlaceholder") : t("workflow.askFreeTextPlaceholder")}
+                        className="w-full rounded-xl border border-md-outline-variant/70 bg-md-surface-container-low px-3 py-2 text-xs text-md-on-surface placeholder:text-md-on-surface-variant/60 focus:border-md-primary focus:outline-none"
+                      />
+                    </div>
+                  )}
+
+                  {!pendingAsk.allowFreeText && !selectedOptionId && (
+                    <div className="mt-2 text-[11px] text-md-on-surface-variant">
+                      {t("workflow.askOptionOnlyHint")}
+                    </div>
+                  )}
+
+                  {replyErr && <AlertBanner className="mt-3 px-3 py-2 text-xs">{replyErr}</AlertBanner>}
+
+                  <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      variant="filled"
+                      size="sm"
+                      disabled={submittingReply || (!selectedOptionId && (!pendingAsk.allowFreeText || replyText.trim() === ""))}
+                      loading={submittingReply}
+                      icon={iconHtml(Send, 14)}
+                      onClick={() => void handleSubmitReply()}
+                    >
+                      {submittingReply ? t("workflow.askSubmitting") : t("workflow.askSubmit")}
+                    </Button>
+                  </div>
+                </TonalCard>
+              )}
+
               {showScript && detail?.script && (
                 <TonalCard tone="low" padding="md" className="rounded-2xl!">
                   <div className="mb-2 text-xs font-semibold text-md-on-surface">{t("workflow.script")}</div>
@@ -440,6 +710,43 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
                 )}
               </div>
 
+              {(detail?.asks?.length ?? 0) > 0 && (
+                <TonalCard tone="low" padding="md" className="rounded-2xl!">
+                  <div className="mb-2 text-xs font-semibold text-md-on-surface">
+                    {t("workflow.askHistory", { count: detail!.asks!.length })}
+                  </div>
+                  <div className="space-y-2.5">
+                    {detail!.asks!.map((item) => (
+                      <div
+                        key={item.askId}
+                        className="rounded-xl border border-md-outline-variant/50 bg-md-surface-container-highest/30 px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-md-on-surface-variant">
+                          <span className="font-mono">
+                            {item.askId}
+                            {item.phase ? ` · ${item.phase}` : ""}
+                          </span>
+                          <span>
+                            {askStatusLabel(item.status)}
+                            {item.source ? ` · ${item.source}` : ""}
+                            {item.answeredBy ? ` · ${item.answeredBy}` : ""}
+                            {item.answeredAt ? ` · ${formatTime(item.answeredAt)}` : ""}
+                          </span>
+                        </div>
+                        <div className="mt-1 font-medium text-md-on-surface">{item.question}</div>
+                        {(item.selectedOption || item.answer) && (
+                          <div className="mt-1 text-md-on-surface-variant">
+                            <span className="font-medium text-md-on-surface">{t("workflow.askAnswerLabel")}</span>
+                            <span>{item.selectedOption ? item.selectedOption.label : item.answer}</span>
+                            {item.note && <span className="ml-1.5 opacity-85">（{item.note}）</span>}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </TonalCard>
+              )}
+
               {logEvents.length > 0 && (
                 <TonalCard tone="low" padding="md" className="rounded-2xl!">
                   <div className="mb-2 text-xs font-semibold text-md-on-surface">{t("workflow.logs", { count: logEvents.length })}</div>
@@ -458,6 +765,16 @@ export const WorkflowsPage: React.FC<WorkflowsPageProps> = ({
           )}
         </div>
       )}
+      <ConfirmModal
+        open={cancelOpen}
+        title={t("workflow.cancelConfirmTitle")}
+        description={t("workflow.cancelConfirmDesc", { name: detail?.name || detail?.id || "" })}
+        confirmLabel={cancelling ? t("workflow.cancelling") : t("workflow.cancel")}
+        danger
+        busy={cancelling}
+        onConfirm={() => void handleCancelWorkflow()}
+        onCancel={() => setCancelOpen(false)}
+      />
     </div>
   );
 };

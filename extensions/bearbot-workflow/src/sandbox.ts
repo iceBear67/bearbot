@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { EvalFlags, Intrinsics, JSException, QuickJS, type JSValueHandle, type QuickJSOptions } from "quickjs-wasi";
 import type { SubagentBridgeCompletion, SubagentBridgeDefinition } from "../../shared/subagent-bridge.ts";
+import type { AskRequestInput, SandboxAskResult } from "./ask.ts";
 import type { PhaseSubagentRef } from "./store.ts";
 
 export const MAX_SCRIPT_BYTES = 64 * 1024;
@@ -164,6 +165,7 @@ export interface PhaseHostBindings {
   spawnAll(specs: SpawnSpecInput[], options?: SpawnAllOptionsInput): Promise<SandboxSubagentResult[]>;
   resume(runId: string, promptOrOptions?: ResumeInput): Promise<SandboxSubagentResult>;
   startResume(runId: string, promptOrOptions?: ResumeInput): Promise<SandboxSubagentTaskHandle>;
+  ask(request: AskRequestInput): Promise<SandboxAskResult>;
   log(message: string, data?: unknown): void;
 }
 
@@ -179,6 +181,7 @@ export interface WorkflowHostBindings {
     options: PhaseOptionsInput | undefined,
     executor: (phase: PhaseHostBindings) => Promise<unknown>,
   ): Promise<unknown>;
+  ask(request: AskRequestInput): Promise<SandboxAskResult>;
   parseJson(text: string): unknown;
   truncate(text: string, maxChars: number): string;
   readArtifact(artifactPath: string, options?: { offset?: number; maxBytes?: number }): Promise<{ content: string; truncated: boolean }>;
@@ -435,12 +438,16 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
             buildTaskHandleObject,
           );
         }));
+        const askFn = scope.escape(vm.newEphemeralFunction((reqHandle?: JSValueHandle) => {
+          const req = (reqHandle ? vm.dump(reqHandle) : undefined) as AskRequestInput;
+          return bridgeAsync(async () => { ensureActive(); return await phaseHost.ask(req); });
+        }));
         const logFn = scope.escape(vm.newEphemeralFunction((msg?: JSValueHandle, data?: JSValueHandle) => {
           ensureActive();
           phaseHost.log(dumpStr(msg), dumpOpt(data));
           return vm.undefined;
         }));
-        phaseFns.push(spawnFn, startFn, spawnAllFn, resumeFn, startResumeFn, logFn);
+        phaseFns.push(spawnFn, startFn, spawnAllFn, resumeFn, startResumeFn, askFn, logFn);
         defineReadonly(obj, {
           name: vm.newString(phaseHost.name),
           key: vm.newString(phaseHost.key),
@@ -452,6 +459,7 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
           spawnAll: spawnAllFn,
           resume: resumeFn,
           startResume: startResumeFn,
+          ask: askFn,
           log: logFn,
         });
         return {
@@ -534,6 +542,10 @@ export async function executeWorkflowScript(options: SandboxRunOptions): Promise
               if (!disposed) fnDup.dispose();
             }
           });
+        }),
+        ask: vm.newFunction("wf.ask", (reqHandle?: JSValueHandle) => {
+          const req = (reqHandle ? vm.dump(reqHandle) : undefined) as AskRequestInput;
+          return bridgeAsync(() => host.ask(req));
         }),
         parseJson: vm.newFunction("wf.parseJson", (text?: JSValueHandle) => vm.hostToHandle(host.parseJson(dumpStr(text)))),
         truncate: vm.newFunction("wf.truncate", (text?: JSValueHandle, max?: JSValueHandle) =>

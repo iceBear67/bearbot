@@ -1,6 +1,9 @@
 package workflow
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -185,5 +188,104 @@ func TestStoreTruncationRingOverflowEvictionAndNilReceiver(t *testing.T) {
 	}
 	if _, _, ok := nilStore.GetAfter("wf-nil", 0); ok {
 		t.Fatal("nil GetAfter returned true")
+	}
+}
+
+func TestStoreAskEventsAndCommandBroker(t *testing.T) {
+	st := NewStore()
+	allowFree := false
+	st.Apply(Event{WorkflowID: "wf-ask", TS: 100, Kind: "started", Name: "approval"})
+	st.Apply(Event{WorkflowID: "wf-ask", TS: 110, Kind: "phase_started", Phase: "deploy", PhaseKey: "deploy", PhaseIndex: 0})
+	sum, ok := st.Apply(Event{
+		WorkflowID:    "wf-ask",
+		TS:            120,
+		Kind:          "ask_created",
+		Phase:         "deploy",
+		PhaseKey:      "deploy",
+		AskID:         "a11223344",
+		AskKey:        "deploy:ask#1",
+		Question:      "确认发布？",
+		Options:       []AskOption{{ID: "yes", Label: "确认"}, {ID: "no", Label: "取消"}},
+		Context:       "release v1.2",
+		AllowFreeText: &allowFree,
+		AskedAt:       120,
+		ExpiresAt:     60120,
+	})
+	if !ok || sum.Status != "waiting" || sum.PendingAsk == nil || sum.PendingAsk.AskID != "a11223344" || sum.PendingAsk.AllowFreeText {
+		t.Fatalf("ask_created summary = %+v, ok=%v", sum, ok)
+	}
+
+	// Waiting workflows must not be evicted before terminal workflows.
+	for i := range maxRuns + 5 {
+		id := fmt.Sprintf("wf-term-%03d", i)
+		st.Apply(Event{WorkflowID: id, TS: int64(200 + i), Kind: "started"})
+		st.Apply(Event{WorkflowID: id, TS: int64(300 + i), Kind: "completed"})
+	}
+	if _, found := st.Get("wf-ask"); !found {
+		t.Fatal("waiting workflow was evicted instead of terminal workflows")
+	}
+
+	sum, ok = st.Apply(Event{
+		WorkflowID:     "wf-ask",
+		TS:             200,
+		Kind:           "ask_resolved",
+		Phase:          "deploy",
+		PhaseKey:       "deploy",
+		AskID:          "a11223344",
+		AskKey:         "deploy:ask#1",
+		Question:       "确认发布？",
+		AskStatus:      "answered",
+		Answer:         "确认",
+		SelectedOption: &AskSelectedOption{ID: "yes", Label: "确认"},
+		AnsweredBy:     "web-ui:Mac",
+		AnswerSource:   "web_ui",
+	})
+	if !ok || sum.Status != "running" || sum.PendingAsk != nil {
+		t.Fatalf("ask_resolved summary = %+v, ok=%v", sum, ok)
+	}
+	run, found := st.Get("wf-ask")
+	if !found || len(run.Asks) != 1 || run.Asks[0].Answer != "确认" || run.Asks[0].AnsweredBy != "web-ui:Mac" {
+		t.Fatalf("resolved asks = %+v", run.Asks)
+	}
+
+	// CommandBroker: disconnected returns ErrAgentDisconnected.
+	if _, err := st.DispatchCommand(context.Background(), Command{Action: "reply", WorkflowID: "wf-ask"}); !errors.Is(err, ErrAgentDisconnected) {
+		t.Fatalf("disconnected dispatch err = %v, want ErrAgentDisconnected", err)
+	}
+
+	// CommandBroker: subscribed agent receives command and completes synchronously.
+	sub := st.SubscribeCommands()
+	defer st.UnsubscribeCommands(sub)
+	doneCh := make(chan CommandResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := st.DispatchCommand(context.Background(), Command{
+			Action:     "reply",
+			WorkflowID: "wf-ask",
+			AskID:      "a11223344",
+			Option:     "yes",
+			AnsweredBy: "web-ui:Mac",
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		doneCh <- res
+	}()
+
+	cmd, ok := sub.Next(context.Background())
+	if !ok || cmd.CommandID == "" || cmd.Action != "reply" || cmd.Option != "yes" {
+		t.Fatalf("received cmd = %+v, ok=%v", cmd, ok)
+	}
+	if !st.CompleteCommand(cmd.CommandID, CommandResult{OK: true, Data: json.RawMessage(`{"workflowId":"wf-ask"}`)}) {
+		t.Fatal("CompleteCommand returned false")
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("dispatch err: %v", err)
+	case res := <-doneCh:
+		if !res.OK || string(res.Data) != `{"workflowId":"wf-ask"}` {
+			t.Fatalf("dispatch result = %+v", res)
+		}
 	}
 }

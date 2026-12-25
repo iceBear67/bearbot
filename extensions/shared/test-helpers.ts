@@ -21,11 +21,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   BEARBOT_CONNECT_EVENT,
+  type ActionEvent,
   type BearbotApi,
   type BearbotConnectRequest,
   type PromptRequest,
   type TurnInfo,
 } from "../../sdk/index.ts";
+import {
+  BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT,
+  type AdminNotifyRuntimeApi,
+} from "./admin-notify-bridge.ts";
 import {
   BEARBOT_CLASSIFIER_CONNECT_EVENT,
   type ClassifierConnectRequest,
@@ -353,21 +358,32 @@ export function captureTools(tools: Map<string, ToolDefinition>, factory: Extens
 export function createBearbotHarness(options: {
   workspace: string;
   trial?: boolean;
-  isAdmin?: () => boolean;
+  isAdmin?: (identity: string) => boolean;
+  adminTargets?: string[];
   classifier?: "disabled" | ClassifierRuntimeApi;
   setup?: (pi: ExtensionAPI) => void;
 }) {
   const prompts: PromptRequest[] = [];
+  const posts: Array<{ target: string; message: { markdown?: string; files?: string[]; card?: unknown; replyTo?: string }; ref: string }> = [];
+  const edits: Array<{ ref: string; message: { markdown?: string; card?: unknown } }> = [];
   const diagnostics: Array<{ level: "error" | "warning"; message: string; detail?: string }> = [];
+  const actionListeners: Array<(event: Readonly<ActionEvent>) => void | Promise<void>> = [];
   const turnStartListeners: Array<(turn: TurnInfo) => void> = [];
   const turnEndListeners: Array<(turn: TurnInfo, result: { text: string; aborted: boolean; error?: string }) => void> = [];
+  let postSeq = 0;
 
   const api: BearbotApi = {
     apiVersion: 1,
     workspace: { dir: options.workspace },
     trial: options.trial === true,
     onMessage: () => () => {},
-    onAction: () => () => {},
+    onAction: (listener) => {
+      actionListeners.push(listener);
+      return () => {
+        const idx = actionListeners.indexOf(listener);
+        if (idx >= 0) actionListeners.splice(idx, 1);
+      };
+    },
     onTurnStart: (listener) => {
       turnStartListeners.push(listener);
       return () => {
@@ -386,16 +402,25 @@ export function createBearbotHarness(options: {
     use: () => () => {},
     useOutbound: () => () => {},
     prompt: async (req) => { prompts.push(req); },
-    post: async () => ({ ref: "test|1", held: false }),
-    edit: async () => {},
+    post: async (target, message) => {
+      const ref = `${target}|msg-${++postSeq}`;
+      posts.push({ target, message, ref });
+      return { ref, held: false };
+    },
+    edit: async (ref, message) => { edits.push({ ref, message }); },
     delete: async () => {},
     react: async () => {},
     history: async () => [],
     user: async () => null,
     avatar: async () => null,
     bindings: () => [],
-    isAdmin: () => (options.isAdmin ? options.isAdmin() : true),
+    isAdmin: (identity) => (options.isAdmin ? options.isAdmin(identity) : true),
     diagnostic: (entry) => { diagnostics.push(entry); },
+  };
+
+  const adminNotifyApi: AdminNotifyRuntimeApi = {
+    apiVersion: 1,
+    resolveAdminTargets: async () => [...(options.adminTargets ?? [])],
   };
 
   const classifierApi: ClassifierRuntimeApi | undefined =
@@ -412,6 +437,9 @@ export function createBearbotHarness(options: {
     pi.events.on(BEARBOT_CONNECT_EVENT, (raw: unknown) => {
       (raw as BearbotConnectRequest).resolve(api);
     });
+    pi.events.on(BEARBOT_ADMIN_NOTIFY_CONNECT_EVENT, (raw: unknown) => {
+      (raw as { resolve(api: AdminNotifyRuntimeApi): void }).resolve(adminNotifyApi);
+    });
     if (classifierApi) {
       pi.events.on(BEARBOT_CLASSIFIER_CONNECT_EVENT, (raw: unknown) => {
         (raw as ClassifierConnectRequest).resolve(classifierApi);
@@ -423,7 +451,12 @@ export function createBearbotHarness(options: {
   return {
     factory,
     prompts,
+    posts,
+    edits,
     diagnostics,
+    async triggerAction(event: ActionEvent): Promise<void> {
+      for (const fn of [...actionListeners]) await fn(event);
+    },
     triggerTurnStart(turn: TurnInfo): void {
       for (const fn of turnStartListeners) fn(turn);
     },

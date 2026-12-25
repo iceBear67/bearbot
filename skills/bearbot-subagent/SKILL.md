@@ -128,7 +128,7 @@ timeoutMs: 7200000
    - `acp` 后端不继承父会话工具，也不补默认只读集合（远程 ACP 代理自带文件与 shell 能力）；宿主只把 `tools` 与 `extraTools` 中声明的宿主侧扩展/MCP 工具经原生 ACP `mcpServers` 暴露给外部代理，并自动跳过 pi 内建工具（`read`、`write`、`bash`、`grep`、`find`、`ls`、`edit`、`powershell`），最后始终追加 `contact_supervisor`。
 3. **永远禁止的工具**：无论定义、`inheritTools` 或 `extraTools` 如何声明，子代理一律无法获得以下工具：
    - `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`subagent_steer`
-   - `workflow_run`、`workflow_list`、`workflow_status`、`workflow_cancel`、`workflow_resume`
+   - `workflow_run`、`workflow_list`、`workflow_status`、`workflow_reply`、`workflow_cancel`、`workflow_resume`
    - `codemode`、`tool_search`
 4. **按次追加仅单次生效**：`subagent` 的 `extraTools` 只对本次派发生效；`subagent_resume` 恢复时按当前同名定义的工具配置重新解析，不保留上次的 `extraTools`。
 

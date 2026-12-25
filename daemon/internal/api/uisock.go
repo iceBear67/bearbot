@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -369,6 +370,43 @@ func (s *Server) UIHandler() http.Handler {
 		return map[string]any{"runs": s.Workflows.List()}, nil
 	}))
 	mux.HandleFunc("GET /ctl/v1/workflows/{id}", uiRunDetail(s, "工作流", workflow.ValidID, s.Workflows.Get, s.Workflows.GetAfter))
+	mux.HandleFunc("POST /ctl/v1/workflows/{id}/reply", uiDecode(s, func(r *http.Request, b struct {
+		AskID      string `json:"askId"`
+		Option     string `json:"option"`
+		Answer     string `json:"answer"`
+		Note       string `json:"note"`
+		AnsweredBy string `json:"answeredBy"`
+	}) (any, error) {
+		id := r.PathValue("id")
+		if !workflow.ValidID(id) {
+			return nil, badRequest("工作流 id %q 不合法", id)
+		}
+		if strings.TrimSpace(b.Option) == "" && strings.TrimSpace(b.Answer) == "" {
+			return nil, badRequest("请提供 option 或 answer 进行答复")
+		}
+		return s.dispatchWorkflowCommand(r.Context(), workflow.Command{
+			Action:     "reply",
+			WorkflowID: id,
+			AskID:      strings.TrimSpace(b.AskID),
+			Option:     b.Option,
+			Answer:     b.Answer,
+			Note:       b.Note,
+			AnsweredBy: strings.TrimSpace(b.AnsweredBy),
+		})
+	}))
+	mux.HandleFunc("POST /ctl/v1/workflows/{id}/cancel", uiDecode(s, func(r *http.Request, b struct {
+		Reason string `json:"reason"`
+	}) (any, error) {
+		id := r.PathValue("id")
+		if !workflow.ValidID(id) {
+			return nil, badRequest("工作流 id %q 不合法", id)
+		}
+		return s.dispatchWorkflowCommand(r.Context(), workflow.Command{
+			Action:     "cancel",
+			WorkflowID: id,
+			Reason:     strings.TrimSpace(b.Reason),
+		})
+	}))
 
 	// --- Threads (via Gateway) ---
 	mux.HandleFunc("GET /ctl/v1/threads", s.uiJSON(func(r *http.Request) (any, error) {
@@ -929,6 +967,38 @@ func parseIntParam(raw string, def, minVal, maxVal int) int {
 		return def
 	}
 	return max(minVal, min(n, maxVal))
+}
+
+func (s *Server) dispatchWorkflowCommand(ctx context.Context, cmd workflow.Command) (any, error) {
+	if s.Workflows == nil {
+		return nil, httpErr(http.StatusServiceUnavailable, "工作流存储未初始化")
+	}
+	res, err := s.Workflows.DispatchCommand(ctx, cmd)
+	if err != nil {
+		switch {
+		case errors.Is(err, workflow.ErrAgentDisconnected):
+			return nil, httpErr(http.StatusServiceUnavailable, "%s", err.Error())
+		case errors.Is(err, workflow.ErrCommandTimeout):
+			return nil, httpErr(http.StatusGatewayTimeout, "%s", err.Error())
+		default:
+			return nil, err
+		}
+	}
+	if !res.OK {
+		status := res.Status
+		if status < 400 || status >= 600 {
+			status = http.StatusBadRequest
+		}
+		msg := res.Error
+		if msg == "" {
+			msg = "工作流控制命令执行失败"
+		}
+		return nil, httpErr(status, "%s", msg)
+	}
+	if len(res.Data) > 0 && json.Valid(res.Data) {
+		return res.Data, nil
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 func parseOptionalInt64Param(raw string) (*int64, error) {

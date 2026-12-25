@@ -371,16 +371,59 @@ export interface WorkflowPhase {
   subagents: WorkflowSubagentRef[];
 }
 
+export interface WorkflowAskOption {
+  id: string;
+  label: string;
+  description?: string;
+  style?: "primary" | "danger";
+}
+
+export interface WorkflowAskSelectedOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface WorkflowPendingAsk {
+  askId: string;
+  askKey?: string;
+  phase?: string;
+  phaseKey?: string;
+  question: string;
+  options: WorkflowAskOption[];
+  context?: string;
+  allowFreeText: boolean;
+  askedAt: number;
+  expiresAt?: number;
+}
+
+export interface WorkflowAskRecord {
+  askId: string;
+  askKey?: string;
+  phase?: string;
+  phaseKey?: string;
+  question: string;
+  status: "answered" | "timed_out" | "cancelled";
+  askedAt?: number;
+  answeredAt: number;
+  answer?: string;
+  selectedOption?: WorkflowAskSelectedOption;
+  note?: string;
+  answeredBy?: string;
+  source?: string;
+}
+
 export interface WorkflowSummary {
   id: string;
   name: string;
   origin: string;
   model?: string;
-  status: "running" | "completed" | "failed" | "timed_out" | "cancelled";
+  status: "running" | "waiting" | "completed" | "failed" | "timed_out" | "cancelled";
   startedAt: number;
   endedAt?: number;
   lastEventAt: number;
   currentPhase?: string;
+  pendingAsk?: WorkflowPendingAsk;
   phaseCount: number;
   completedPhases: number;
   subagentCount: number;
@@ -426,6 +469,8 @@ export interface WorkflowEvent
     | "phase_completed"
     | "phase_failed"
     | "subagent_linked"
+    | "ask_created"
+    | "ask_resolved"
     | "log"
     | "completed"
     | "failed"
@@ -441,6 +486,20 @@ export interface WorkflowEvent
   agent?: string;
   label?: string;
   subagentStatus?: string;
+  askId?: string;
+  askKey?: string;
+  question?: string;
+  options?: WorkflowAskOption[];
+  context?: string;
+  allowFreeText?: boolean;
+  askedAt?: number;
+  expiresAt?: number;
+  askStatus?: "answered" | "timed_out" | "cancelled";
+  answer?: string;
+  selectedOption?: WorkflowAskSelectedOption;
+  note?: string;
+  answeredBy?: string;
+  answerSource?: string;
   message?: string;
   seq?: number;
 }
@@ -448,5 +507,6 @@ export interface WorkflowEvent
 export interface WorkflowRun extends WorkflowSummary {
   script?: string;
   phases: WorkflowPhase[];
+  asks?: WorkflowAskRecord[];
   events: WorkflowEvent[];
 }

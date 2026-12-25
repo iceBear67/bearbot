@@ -28,6 +28,7 @@ export const FORBIDDEN_SUBAGENT_TOOLS = [
   "workflow_status",
   "workflow_cancel",
   "workflow_resume",
+  "workflow_reply",
   "codemode",
   "tool_search",
 ] as const;

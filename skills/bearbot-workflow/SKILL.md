@@ -23,8 +23,9 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 |---|---|---|
 | `workflow_run` | 启动新工作流 | `name`（必填，1–80 字符）、`script`（必填，JS 异步函数体）、`input?`（可 JSON 序列化初始输入）、`model?`（本工作流内 `pi` 后端子代理的默认模型，格式 `<provider>/<modelId>` 或唯一 `<modelId>`，启动前同步校验）、`timeoutMs?`（总超时毫秒，默认 5 小时 `18000000`）、`maxSubagents?`（默认 32，硬上限 64）、`maxConcurrency?`（默认 4，不超过全局子代理并发上限） |
 | `workflow_list` | 列出运行中与最近保留的最多 20 条工作流 | 无 |
-| `workflow_status` | 查看单个工作流的阶段明细、默认模型、关联子代理、最近日志、错误与产物路径 | `workflowId` |
-| `workflow_cancel` | 取消运行中的工作流并停止其运行中及排队中的子代理 | `workflowId`、`reason?` |
+| `workflow_status` | 查看单个工作流的阶段明细、当前待答复提问、历史提问记录、默认模型、关联子代理、最近日志、错误与产物路径 | `workflowId` |
+| `workflow_reply` | 答复处于 `waiting` 状态的工作流提问并让工作流从暂停点继续执行（仅管理员回合可调用） | `workflowId`、`askId?`、`option?`（预设选项 `id` / `label` / 1-based 序号）、`answer?`（自由文本或补充说明）、`note?` |
+| `workflow_cancel` | 取消运行中或等待答复的工作流并停止其运行中及排队中的子代理 | `workflowId`、`reason?` |
 | `workflow_resume` | 基于已完成阶段检查点恢复失败、超时或已取消的工作流 | `workflowId`、`script?`（可选修正后的新脚本）、`fromPhase?`（清除该阶段及之后检查点并从该阶段重跑）、`model?`（可选覆盖原工作流默认模型；省略时沿用原记录）、`timeoutMs?` |
 
 子代理会话内禁止调用以上全部工具，不能递归启动或操作工作流。
@@ -59,6 +60,7 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `wf.memory` | 默认纯文本共享记忆存储（名称 `"default"`，持久化并随 `workflow_resume` 保留），提供 `name`（当前默认存储名）、`read()`、`append(text)`、`write(text)`、`clear()`、`use(storeName)`（切换默认存储并返回句柄）、`store(storeName)`（获取指定存储句柄，不切换默认存储）、`stores()`（列出存储名） |
 | `await wf.agents()` | 返回当前可用子代理定义公开摘要数组（`name`、`description`、`model`、`transport`、`tools`、`denyTools`、`timeoutMs` 等） |
 | `await wf.phase(name, [options], async (p) => { ... })` | 执行一个命名阶段并保存检查点。`options` 可选 `{ timeoutMs?, maxSubagents?, memoryStore? }`。同名阶段多次执行时，阶段键 `p.key` 自动编号为 `name`、`name#2`、`name#3`…… |
+| `await wf.ask(request)` | 向主管（管理员）主动提问并挂起等待答复；工作流进入 `waiting` 状态（不注册新阶段，等待时间计入运行时间，保留已启动子代理与检查点），收到答复后返回 `AskResult` |
 | `wf.parseJson(text)` | 从纯 JSON、Markdown 代码块（` ```json ... ``` `）或混排文本中提取并解析 JSON，失败抛出错误 |
 | `wf.truncate(text, maxChars)` | 按字符数截断文本，便于控制传给下一阶段子代理的上下文长度 |
 | `await wf.readArtifact(artifactPath, { offset?, maxBytes? })` | 分段读取本工作流已产生子代理的产物文件（`subagent-out/<runId>.md`），返回 `{ content, truncated }`；单次 `maxBytes` 默认 `64 KiB`、上限 `128 KiB`；拒绝读取非本工作流子代理产物路径 |
@@ -79,7 +81,51 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
 | `await p.resume(runId, promptOrOpts?)` | 阻塞恢复指定子代理（支持直接传入提示词字符串，或对象 `{ instruction?, model?, timeoutMs?, allowFailure? }`；支持恢复本工作流或其他已结束/失败/超时/停止的子代理，运行中子代理拒绝恢复；`completed` 状态需传非空提示词；自动继承当前阶段共享记忆） |
 | `await p.startResume(runId, promptOrOpts?)` | 非阻塞恢复指定子代理并返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`，阶段结束时未等待的句柄自动停止 |
+| `await p.ask(request)` | 在当前阶段内向主管提问并等待答复（同 `wf.ask`，自动关联当前阶段并受阶段超时约束，阶段保持 `running` 且不中断已启动子代理） |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
+
+### 向主管提问：`wf.ask(request)` / `p.ask(request)` 参数与返回值
+
+当工作流中途需要方案决策、高风险操作确认或补充约束时，直接调用 `await wf.ask(...)` 或 `await p.ask(...)`，无需抛异常走 `workflow_resume`：
+
+```js
+const choice = await p.ask({
+  question: "检测到两种可行方案，选哪个？",       // 必填（最多 2000 字符）
+  options: [                                       // 可选（最多 12 项；支持字符串或对象）
+    { id: "opt-a", label: "方案 A", description: "改动小", style: "primary" },
+    { id: "opt-b", label: "方案 B", description: "统一重构" },
+  ],
+  context: "当前影响 3 个模块...",                 // 可选（最多 8000 字符）
+  allowFreeText: true,                             // 可选，默认 true；false 时须匹配预设选项
+  timeoutMs: 1800000,                              // 可选：本次提问独立超时（毫秒）
+  onTimeout: "fail",                               // 可选："fail"（默认抛错）| "default"（返回 defaultAnswer）| "return"（返回 timedOut: true）
+  defaultAnswer: "opt-a",                          // onTimeout 为 "default" 时必填
+  key: "deploy-confirm",                           // 可选：自定义稳定检查点键（用于重启重放缓存匹配）
+  wakeSupervisor: false,                           // 可选：仅 admin 回合工作流生效；为 true 时除卡片外额外唤醒一次主会话
+});
+```
+
+返回的 `AskResult` 对象：
+
+```js
+{
+  askId: "a1b2c3d4",
+  answered: true,             // 正常答复为 true；超时回退时为 false
+  timedOut: false,
+  answer: "方案 A",           // 选中选项时为选项 label，否则为自由文本
+  selectedOption: { id: "opt-a", label: "方案 A", description: "改动小" },
+  note: "补充说明...",        // 选中选项时若附带补充说明则填充
+  answeredBy: "telegram:123", // 或 "web-ui:<设备名>"、"main-session"
+  source: "button",           // "button" | "tool" | "web_ui" | "timeout"
+  answeredAt: 1735000000000
+}
+```
+
+权限、通知与持久化规则：
+- 同一时刻单个工作流仅允许存在一个待答复提问。
+- `admin` 回合发起的工作流将交互卡片推送到当前来源会话（无来源时推给管理员通知会话），支持点击按钮、前往 Web UI 工作流页或由主会话调用 `workflow_reply` 答复；默认直接发卡片不占用模型回合，同时在下一次 `admin` 回合上下文中附带待答复摘要便于口头回复。
+- 非 `admin` 回合或程序化提交发起的工作流仅向管理员通知会话与 Web UI 推送提问，不发给普通成员且不唤醒 `admin` 回合；按钮点击与 `workflow_reply` 均强制校验管理员身份。
+- 等待状态持久化到磁盘；agent 重启后仍可在 `workflow_status`、原聊天卡片与 Web UI 中查看并答复或按超时策略自动收敛，答复后自动续跑并复用已完成阶段检查点与该次答复缓存，不重复提问。
 
 ### `spec` 与 `SubagentResult` 结构
 

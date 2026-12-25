@@ -2,6 +2,7 @@
 package workflow
 
 import (
+	"context"
 	"time"
 
 	"bearbot/daemon/internal/runstore"
@@ -10,6 +11,8 @@ import (
 const (
 	maxRuns           = runstore.DefaultMaxRuns
 	maxEvents         = runstore.DefaultMaxEvents
+	maxAsks           = 50
+	maxAskOptions     = 12
 	metaFieldMaxLen   = 200
 	pathFieldMaxLen   = 1000
 	scriptMaxLen      = 65536
@@ -17,14 +20,64 @@ const (
 	resultMaxLen      = 16000
 	errorMaxLen       = 4000
 	messageMaxLen     = 2000
+	askQuestionMaxLen = 2000
+	askContextMaxLen  = 8000
+	askAnswerMaxLen   = 8000
+	askDescMaxLen     = 300
 	IDPattern         = runstore.IDPattern
 )
 
 var validKinds = map[string]bool{
 	"started": true, "resumed": true,
 	"phase_started": true, "phase_completed": true, "phase_failed": true,
-	"subagent_linked": true, "log": true,
+	"subagent_linked": true, "ask_created": true, "ask_resolved": true, "log": true,
 	"completed": true, "failed": true, "timed_out": true, "cancelled": true,
+}
+
+// AskOption 是工作流提问中的一个预设选项。
+type AskOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Style       string `json:"style,omitempty"`
+}
+
+// AskSelectedOption 是答复中命中的预设选项摘要。
+type AskSelectedOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// PendingAsk 是工作流当前正在等待主管答复的问题详情。
+type PendingAsk struct {
+	AskID         string      `json:"askId"`
+	AskKey        string      `json:"askKey,omitempty"`
+	Phase         string      `json:"phase,omitempty"`
+	PhaseKey      string      `json:"phaseKey,omitempty"`
+	Question      string      `json:"question"`
+	Options       []AskOption `json:"options"`
+	Context       string      `json:"context,omitempty"`
+	AllowFreeText bool        `json:"allowFreeText"`
+	AskedAt       int64       `json:"askedAt"`
+	ExpiresAt     int64       `json:"expiresAt,omitempty"`
+}
+
+// AskRecord 是工作流已解决的提问与答复历史条目。
+type AskRecord struct {
+	AskID          string             `json:"askId"`
+	AskKey         string             `json:"askKey,omitempty"`
+	Phase          string             `json:"phase,omitempty"`
+	PhaseKey       string             `json:"phaseKey,omitempty"`
+	Question       string             `json:"question"`
+	Status         string             `json:"status"` // answered | timed_out | cancelled
+	AskedAt        int64              `json:"askedAt,omitempty"`
+	AnsweredAt     int64              `json:"answeredAt"`
+	Answer         string             `json:"answer,omitempty"`
+	SelectedOption *AskSelectedOption `json:"selectedOption,omitempty"`
+	Note           string             `json:"note,omitempty"`
+	AnsweredBy     string             `json:"answeredBy,omitempty"`
+	Source         string             `json:"source,omitempty"`
 }
 
 // ValidID 判断 workflowId 是否合法。
@@ -32,36 +85,50 @@ func ValidID(id string) bool { return runstore.ValidID(id) }
 
 // Event 是扩展上报的单条工作流事件（与 extensions/bearbot-workflow/src/report.ts 一致）。
 type Event struct {
-	WorkflowID     string `json:"workflowId"`
-	TS             int64  `json:"ts"`
-	Kind           string `json:"kind"`
-	Name           string `json:"name,omitempty"`
-	Origin         string `json:"origin,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Script         string `json:"script,omitempty"`
-	Phase          string `json:"phase,omitempty"`
-	PhaseKey       string `json:"phaseKey,omitempty"`
-	PhaseIndex     int    `json:"phaseIndex,omitempty"`
-	PhaseStatus    string `json:"phaseStatus,omitempty"`
-	PhaseOutput    string `json:"phaseOutput,omitempty"`
-	RunID          string `json:"runId,omitempty"`
-	Agent          string `json:"agent,omitempty"`
-	Label          string `json:"label,omitempty"`
-	SubagentStatus string `json:"subagentStatus,omitempty"`
-	ArtifactPath   string `json:"artifactPath,omitempty"`
-	Message        string `json:"message,omitempty"`
-	Level          string `json:"level,omitempty"`
-	Result         string `json:"result,omitempty"`
-	Error          string `json:"error,omitempty"`
-	ResumeCount    int    `json:"resumeCount,omitempty"`
-	Resumable      bool   `json:"resumable,omitempty"`
-	TimeoutMs      int64  `json:"timeoutMs,omitempty"`
-	MaxSubagents   int    `json:"maxSubagents,omitempty"`
-	SubagentCount  int    `json:"subagentCount,omitempty"`
-	Turns          int    `json:"turns,omitempty"`
-	ToolCalls      int    `json:"toolCalls,omitempty"`
-	TotalTokens    int64  `json:"totalTokens,omitempty"`
-	Seq            int64  `json:"seq,omitempty"`
+	WorkflowID     string             `json:"workflowId"`
+	TS             int64              `json:"ts"`
+	Kind           string             `json:"kind"`
+	Name           string             `json:"name,omitempty"`
+	Origin         string             `json:"origin,omitempty"`
+	Model          string             `json:"model,omitempty"`
+	Script         string             `json:"script,omitempty"`
+	Phase          string             `json:"phase,omitempty"`
+	PhaseKey       string             `json:"phaseKey,omitempty"`
+	PhaseIndex     int                `json:"phaseIndex,omitempty"`
+	PhaseStatus    string             `json:"phaseStatus,omitempty"`
+	PhaseOutput    string             `json:"phaseOutput,omitempty"`
+	RunID          string             `json:"runId,omitempty"`
+	Agent          string             `json:"agent,omitempty"`
+	Label          string             `json:"label,omitempty"`
+	SubagentStatus string             `json:"subagentStatus,omitempty"`
+	ArtifactPath   string             `json:"artifactPath,omitempty"`
+	AskID          string             `json:"askId,omitempty"`
+	AskKey         string             `json:"askKey,omitempty"`
+	Question       string             `json:"question,omitempty"`
+	Options        []AskOption        `json:"options,omitempty"`
+	Context        string             `json:"context,omitempty"`
+	AllowFreeText  *bool              `json:"allowFreeText,omitempty"`
+	AskedAt        int64              `json:"askedAt,omitempty"`
+	ExpiresAt      int64              `json:"expiresAt,omitempty"`
+	AskStatus      string             `json:"askStatus,omitempty"`
+	Answer         string             `json:"answer,omitempty"`
+	SelectedOption *AskSelectedOption `json:"selectedOption,omitempty"`
+	Note           string             `json:"note,omitempty"`
+	AnsweredBy     string             `json:"answeredBy,omitempty"`
+	AnswerSource   string             `json:"answerSource,omitempty"`
+	Message        string             `json:"message,omitempty"`
+	Level          string             `json:"level,omitempty"`
+	Result         string             `json:"result,omitempty"`
+	Error          string             `json:"error,omitempty"`
+	ResumeCount    int                `json:"resumeCount,omitempty"`
+	Resumable      bool               `json:"resumable,omitempty"`
+	TimeoutMs      int64              `json:"timeoutMs,omitempty"`
+	MaxSubagents   int                `json:"maxSubagents,omitempty"`
+	SubagentCount  int                `json:"subagentCount,omitempty"`
+	Turns          int                `json:"turns,omitempty"`
+	ToolCalls      int                `json:"toolCalls,omitempty"`
+	TotalTokens    int64              `json:"totalTokens,omitempty"`
+	Seq            int64              `json:"seq,omitempty"`
 }
 
 // SubagentRef 是阶段内关联的子代理摘要。
@@ -90,42 +157,45 @@ type Phase struct {
 
 // Summary 是列表接口与 WebSocket 列表广播使用的轻量工作流摘要。
 type Summary struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Origin          string `json:"origin"`
-	Model           string `json:"model,omitempty"`
-	Status          string `json:"status"` // running | completed | failed | timed_out | cancelled
-	StartedAt       int64  `json:"startedAt"`
-	EndedAt         int64  `json:"endedAt,omitempty"`
-	LastEventAt     int64  `json:"lastEventAt"`
-	CurrentPhase    string `json:"currentPhase,omitempty"`
-	PhaseCount      int    `json:"phaseCount"`
-	CompletedPhases int    `json:"completedPhases"`
-	SubagentCount   int    `json:"subagentCount"`
-	MaxSubagents    int    `json:"maxSubagents,omitempty"`
-	Turns           int    `json:"turns"`
-	ToolCalls       int    `json:"toolCalls"`
-	TotalTokens     int64  `json:"totalTokens"`
-	Result          string `json:"result,omitempty"`
-	Error           string `json:"error,omitempty"`
-	ArtifactPath    string `json:"artifactPath,omitempty"`
-	ResumeCount     int    `json:"resumeCount,omitempty"`
-	Resumable       bool   `json:"resumable,omitempty"`
-	TimeoutMs       int64  `json:"timeoutMs,omitempty"`
-	EventCount      int    `json:"eventCount"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Origin          string      `json:"origin"`
+	Model           string      `json:"model,omitempty"`
+	Status          string      `json:"status"` // running | waiting | completed | failed | timed_out | cancelled
+	StartedAt       int64       `json:"startedAt"`
+	EndedAt         int64       `json:"endedAt,omitempty"`
+	LastEventAt     int64       `json:"lastEventAt"`
+	CurrentPhase    string      `json:"currentPhase,omitempty"`
+	PendingAsk      *PendingAsk `json:"pendingAsk,omitempty"`
+	PhaseCount      int         `json:"phaseCount"`
+	CompletedPhases int         `json:"completedPhases"`
+	SubagentCount   int         `json:"subagentCount"`
+	MaxSubagents    int         `json:"maxSubagents,omitempty"`
+	Turns           int         `json:"turns"`
+	ToolCalls       int         `json:"toolCalls"`
+	TotalTokens     int64       `json:"totalTokens"`
+	Result          string      `json:"result,omitempty"`
+	Error           string      `json:"error,omitempty"`
+	ArtifactPath    string      `json:"artifactPath,omitempty"`
+	ResumeCount     int         `json:"resumeCount,omitempty"`
+	Resumable       bool        `json:"resumable,omitempty"`
+	TimeoutMs       int64       `json:"timeoutMs,omitempty"`
+	EventCount      int         `json:"eventCount"`
 }
 
 // Run 是带阶段列表、脚本与完整事件流的详情。
 type Run struct {
 	Summary
-	Script string  `json:"script,omitempty"`
-	Phases []Phase `json:"phases"`
-	Events []Event `json:"events"`
+	Script string      `json:"script,omitempty"`
+	Phases []Phase     `json:"phases"`
+	Asks   []AskRecord `json:"asks,omitempty"`
+	Events []Event     `json:"events"`
 }
 
 // Store 保存当前进程内最近的工作流运行。
 type Store struct {
-	rs *runstore.RunStore[Summary, Event, Run]
+	rs     *runstore.RunStore[Summary, Event, Run]
+	broker *commandBroker
 }
 
 func NewStore() *Store {
@@ -133,18 +203,53 @@ func NewStore() *Store {
 		rs: runstore.New(runstore.Spec[Summary, Event, Run]{
 			MaxRuns:     maxRuns,
 			MaxEvents:   maxEvents,
-			Summary:     func(r *Run) Summary { return r.Summary },
-			IsRunning:   func(s Summary) bool { return s.Status == "running" },
+			Summary:     func(r *Run) Summary { return cloneSummary(r.Summary) },
+			IsRunning:   func(s Summary) bool { return s.Status == "running" || s.Status == "waiting" },
 			StartedAt:   func(s Summary) int64 { return s.StartedAt },
 			EventSeq:    func(e Event) int64 { return e.Seq },
 			SetEventSeq: func(e *Event, seq int64) { e.Seq = seq },
 			CloneRun: func(r Run, evs []Event) Run {
+				r.Summary = cloneSummary(r.Summary)
 				r.Phases = clonePhases(r.Phases)
+				r.Asks = cloneAsks(r.Asks)
 				r.Events = evs
 				return r
 			},
 		}),
+		broker: newCommandBroker(),
 	}
+}
+
+// SubscribeCommands 订阅发往 bearbot-workflow 的控制命令流。
+func (s *Store) SubscribeCommands() *CommandSubscription {
+	if s == nil || s.broker == nil {
+		return nil
+	}
+	return s.broker.subscribe()
+}
+
+// UnsubscribeCommands 取消订阅控制命令流。
+func (s *Store) UnsubscribeCommands(sub *CommandSubscription) {
+	if s == nil || s.broker == nil || sub == nil {
+		return
+	}
+	s.broker.unsubscribe(sub)
+}
+
+// DispatchCommand 向在线的 bearbot-workflow 派发一条控制命令并等待同步结果。
+func (s *Store) DispatchCommand(ctx context.Context, cmd Command) (CommandResult, error) {
+	if s == nil || s.broker == nil {
+		return CommandResult{}, ErrAgentDisconnected
+	}
+	return s.broker.dispatch(ctx, cmd)
+}
+
+// CompleteCommand 由 agent 回调某条控制命令的执行结果。
+func (s *Store) CompleteCommand(commandID string, res CommandResult) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	return s.broker.complete(commandID, res)
 }
 
 // Apply 合并一条工作流事件并返回更新后的摘要；非法事件返回 false。
@@ -189,6 +294,7 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 			switch ev.Kind {
 			case "started", "resumed":
 				run.Status, run.EndedAt, run.Result, run.Error, run.Resumable, run.CurrentPhase = "running", 0, "", "", false, ""
+				run.PendingAsk = nil
 				run.Phases = []Phase{}
 				if ev.Kind == "resumed" && run.ResumeCount == 0 {
 					run.ResumeCount++
@@ -222,8 +328,76 @@ func (s *Store) Apply(ev Event) (Summary, bool) {
 				if ev.RunID != "" {
 					upsertSubagentRef(ph, ev)
 				}
+			case "ask_created":
+				allowFree := true
+				if ev.AllowFreeText != nil {
+					allowFree = *ev.AllowFreeText
+				}
+				askedAt := ev.AskedAt
+				if askedAt <= 0 {
+					askedAt = ev.TS
+				}
+				opts := make([]AskOption, len(ev.Options))
+				copy(opts, ev.Options)
+				run.Status = "waiting"
+				run.PendingAsk = &PendingAsk{
+					AskID:         ev.AskID,
+					AskKey:        ev.AskKey,
+					Phase:         ev.Phase,
+					PhaseKey:      ev.PhaseKey,
+					Question:      ev.Question,
+					Options:       opts,
+					Context:       ev.Context,
+					AllowFreeText: allowFree,
+					AskedAt:       askedAt,
+					ExpiresAt:     ev.ExpiresAt,
+				}
+			case "ask_resolved":
+				var askedAt int64
+				question := ev.Question
+				if run.PendingAsk != nil && (ev.AskID == "" || run.PendingAsk.AskID == ev.AskID) {
+					askedAt = run.PendingAsk.AskedAt
+					if question == "" {
+						question = run.PendingAsk.Question
+					}
+					run.PendingAsk = nil
+				}
+				if run.Status == "waiting" {
+					run.Status = "running"
+				}
+				if ev.AskID != "" {
+					status := ev.AskStatus
+					if status == "" {
+						status = "answered"
+					}
+					var sel *AskSelectedOption
+					if ev.SelectedOption != nil {
+						cp := *ev.SelectedOption
+						sel = &cp
+					}
+					rec := AskRecord{
+						AskID:          ev.AskID,
+						AskKey:         ev.AskKey,
+						Phase:          ev.Phase,
+						PhaseKey:       ev.PhaseKey,
+						Question:       question,
+						Status:         status,
+						AskedAt:        askedAt,
+						AnsweredAt:     ev.TS,
+						Answer:         ev.Answer,
+						SelectedOption: sel,
+						Note:           ev.Note,
+						AnsweredBy:     ev.AnsweredBy,
+						Source:         ev.AnswerSource,
+					}
+					run.Asks = append(run.Asks, rec)
+					if len(run.Asks) > maxAsks {
+						run.Asks = append([]AskRecord(nil), run.Asks[len(run.Asks)-maxAsks:]...)
+					}
+				}
 			case "completed", "failed", "timed_out", "cancelled":
 				run.Status, run.EndedAt, run.CurrentPhase = ev.Kind, ev.TS, ""
+				run.PendingAsk = nil
 				run.Resumable = ev.Kind != "completed"
 				if ev.Kind == "completed" {
 					setNonEmpty(&run.Result, ev.Result)
@@ -336,10 +510,67 @@ func truncateEvent(ev Event) Event {
 	ev.Label = runstore.TruncateRunes(ev.Label, metaFieldMaxLen)
 	ev.SubagentStatus = runstore.TruncateRunes(ev.SubagentStatus, metaFieldMaxLen)
 	ev.ArtifactPath = runstore.TruncateRunes(ev.ArtifactPath, pathFieldMaxLen)
+	ev.AskID = runstore.TruncateRunes(ev.AskID, metaFieldMaxLen)
+	ev.AskKey = runstore.TruncateRunes(ev.AskKey, metaFieldMaxLen)
+	ev.Question = runstore.TruncateRunes(ev.Question, askQuestionMaxLen)
+	ev.Context = runstore.TruncateRunes(ev.Context, askContextMaxLen)
+	ev.AskStatus = runstore.TruncateRunes(ev.AskStatus, metaFieldMaxLen)
+	ev.Answer = runstore.TruncateRunes(ev.Answer, askAnswerMaxLen)
+	ev.Note = runstore.TruncateRunes(ev.Note, askAnswerMaxLen)
+	ev.AnsweredBy = runstore.TruncateRunes(ev.AnsweredBy, metaFieldMaxLen)
+	ev.AnswerSource = runstore.TruncateRunes(ev.AnswerSource, metaFieldMaxLen)
+	if len(ev.Options) > 0 {
+		n := min(len(ev.Options), maxAskOptions)
+		opts := make([]AskOption, n)
+		for i := 0; i < n; i++ {
+			opts[i] = AskOption{
+				ID:          runstore.TruncateRunes(ev.Options[i].ID, metaFieldMaxLen),
+				Label:       runstore.TruncateRunes(ev.Options[i].Label, metaFieldMaxLen),
+				Description: runstore.TruncateRunes(ev.Options[i].Description, askDescMaxLen),
+				Style:       runstore.TruncateRunes(ev.Options[i].Style, metaFieldMaxLen),
+			}
+		}
+		ev.Options = opts
+	}
+	if ev.SelectedOption != nil {
+		ev.SelectedOption = &AskSelectedOption{
+			ID:          runstore.TruncateRunes(ev.SelectedOption.ID, metaFieldMaxLen),
+			Label:       runstore.TruncateRunes(ev.SelectedOption.Label, metaFieldMaxLen),
+			Description: runstore.TruncateRunes(ev.SelectedOption.Description, askDescMaxLen),
+		}
+	}
 	ev.Message = runstore.TruncateRunes(ev.Message, messageMaxLen)
 	ev.Result = runstore.TruncateRunes(ev.Result, resultMaxLen)
 	ev.Error = runstore.TruncateRunes(ev.Error, errorMaxLen)
 	return ev
+}
+
+func cloneSummary(s Summary) Summary {
+	if s.PendingAsk != nil {
+		cp := *s.PendingAsk
+		cp.Options = append([]AskOption(nil), s.PendingAsk.Options...)
+		if cp.Options == nil {
+			cp.Options = []AskOption{}
+		}
+		s.PendingAsk = &cp
+	}
+	return s
+}
+
+func cloneAsks(asks []AskRecord) []AskRecord {
+	if len(asks) == 0 {
+		return nil
+	}
+	out := make([]AskRecord, len(asks))
+	for i, a := range asks {
+		cp := a
+		if a.SelectedOption != nil {
+			sel := *a.SelectedOption
+			cp.SelectedOption = &sel
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func clonePhases(phases []Phase) []Phase {

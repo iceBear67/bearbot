@@ -18,18 +18,22 @@ import { SubagentsPage } from "./pages/SubagentsPage";
 import { ThreadsPage } from "./pages/ThreadsPage";
 import { WorkflowsPage } from "./pages/WorkflowsPage";
 
-function pageFromLocation(): PageId {
-  const path = window.location.pathname.replace(/^\/ui\/?/, "").split("/")[0];
-  return isPageId(path) ? path : "overview";
+function routeFromLocation(): { page: PageId; workflowId: string | null } {
+  const parts = window.location.pathname.replace(/^\/ui\/?/, "").split("/").filter(Boolean);
+  const first = parts[0] ?? "";
+  const page: PageId = isPageId(first) ? first : "overview";
+  const workflowId = page === "workflows" && parts[1] ? decodeURIComponent(parts[1]) : null;
+  return { page, workflowId };
 }
 
 export const App: React.FC = () => {
   const { t } = useI18n();
+  const initialRoute = routeFromLocation();
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [me, setMe] = useState<AuthMe | null>(null);
-  const [page, setPage] = useState<PageId>(pageFromLocation);
+  const [page, setPage] = useState<PageId>(initialRoute.page);
   const [targetSubagentId, setTargetSubagentId] = useState<string | null>(null);
-  const [targetWorkflowId, setTargetWorkflowId] = useState<string | null>(null);
+  const [targetWorkflowId, setTargetWorkflowId] = useState<string | null>(initialRoute.workflowId);
   const [agentState, setAgentState] = useState("starting");
   const [bootErr, setBootErr] = useState<string | null>(null);
   const wsStatus = useWSStatus();
@@ -95,7 +99,11 @@ export const App: React.FC = () => {
   useWSTopic(me?.authenticated ? "overview" : null, onAgentStateEvent);
 
   useEffect(() => {
-    const onPop = () => setPage(pageFromLocation());
+    const onPop = () => {
+      const next = routeFromLocation();
+      setPage(next.page);
+      if (next.workflowId) setTargetWorkflowId(next.workflowId);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);

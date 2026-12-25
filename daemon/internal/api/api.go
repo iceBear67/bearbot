@@ -80,13 +80,21 @@ func NewHTTPServer(h http.Handler, log *slog.Logger) *http.Server {
 
 type (
 	requestError struct{ msg string }
-	idBody       struct {
+	statusError  struct {
+		status int
+		msg    string
+	}
+	idBody struct {
 		ID string `json:"id"`
 	}
 )
 
 func (e *requestError) Error() string             { return e.msg }
+func (e *statusError) Error() string              { return e.msg }
 func badRequest(format string, args ...any) error { return &requestError{fmt.Sprintf(format, args...)} }
+func httpErr(status int, format string, args ...any) error {
+	return &statusError{status: status, msg: fmt.Sprintf(format, args...)}
+}
 
 func decodeStrict(data []byte, v any) error {
 	trimmed := bytes.TrimSpace(data)
@@ -110,11 +118,14 @@ func decode(r io.Reader, v any) error {
 }
 
 func statusOf(err error) int {
+	var st *statusError
 	var se *agent.StateError
 	var ue *agent.UserError
 	var ce *agent.ConflictError
 	var re *requestError
 	switch {
+	case errors.As(err, &st):
+		return st.status
 	case errors.As(err, &se), errors.As(err, &ce):
 		return http.StatusConflict
 	case errors.As(err, &ue), errors.As(err, &re):

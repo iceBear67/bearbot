@@ -88,6 +88,8 @@ func (p Paths) AgentEnv(cfg *config.Config) []string {
 	}, cfg.Agent.Env)
 	if !cfg.UI.Enabled {
 		env = append(env, "BEARBOT_TELEMETRY_DISABLED=1")
+	} else if cfg.UI.BaseURL != "" {
+		env = append(env, "BEARBOT_UI_URL="+cfg.UI.BaseURL)
 	}
 	return env
 }
