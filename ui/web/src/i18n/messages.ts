@@ -98,6 +98,7 @@ const zhCN = {
   "diff.empty": "没有文件差异",
 
   "error.http": "请求失败（HTTP {status}）",
+  "error.daemonResponseTooLarge": "守护进程响应体超过 32 MiB，无法显示。",
   "duration.zero": "0秒",
   "duration.days": "{d}天 {h}时 {m}分",
   "duration.hours": "{h}时 {m}分",
@@ -730,6 +731,7 @@ export const enUSMessages: Record<MessageKey, string> = {
   "diff.empty": "No file differences",
 
   "error.http": "Request failed (HTTP {status})",
+  "error.daemonResponseTooLarge": "The daemon response exceeds 32 MiB and cannot be displayed.",
   "duration.zero": "0s",
   "duration.days": "{d}d {h}h {m}m",
   "duration.hours": "{h}h {m}m",

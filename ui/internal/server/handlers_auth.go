@@ -52,7 +52,7 @@ func (s *Server) callDaemonJSON(w http.ResponseWriter, r *http.Request, method, 
 	status, raw, err := s.ctl.DoJSON(r.Context(), method, path, body, out)
 	if err != nil {
 		if r.Context().Err() == nil {
-			writeJSONError(w, http.StatusBadGateway, "无法连接 bearbotd："+err.Error())
+			writeDaemonError(w, err)
 		}
 		return nil, false
 	}

@@ -6,6 +6,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { afterEach, describe, expect, test } from "vitest";
 import { submitWorkflow, type WorkflowSubmitHandle, type WorkflowSubmitRequest } from "../../../sdk/index.ts";
 import bearbotIm from "../../bearbot-im/index.ts";
+import { agentEnv } from "../../bearbot-im/test/helpers.ts";
 import bearbotSubagent from "../../bearbot-subagent/index.ts";
 import { resolveUIIngestSocket } from "../../shared/daemon-socket.ts";
 import {
@@ -93,6 +94,179 @@ async function createHarness(options: { uiIngestSocket?: string; maxWorkflows?: 
     submit: (req: WorkflowSubmitRequest): Promise<WorkflowSubmitHandle> => submitWorkflow(callerPi, req),
   };
 }
+
+describe("workflow maxConcurrency with pi subagents", () => {
+  async function startSession() {
+    const root = scope.tempDir("bb-wf-limit-", true);
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    mkdirSync(join(workspace, ".pi", "agents"), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(workspace, ".pi", "agents", "reader.md"),
+      "---\nname: reader\ndescription: 阅读工作区文件\ntools: read\n---\n阅读指定文件。\n");
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+      providers: { testprovider: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "invalid-key", models: [{ id: "unreachable" }] } },
+    }));
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+      defaultProvider: "testprovider", defaultModel: "unreachable", retry: { enabled: false },
+    }));
+    scope.setEnvs({ ...agentEnv(root, workspace), BEARBOT_TRIAL: undefined, BEARBOT_SUBAGENT_MAX_CONCURRENT: "4" });
+    const bridgeKey = Symbol.for("bearbot-im.bridge");
+    const previous = Object.getOwnPropertyDescriptor(globalThis, bridgeKey);
+    Reflect.deleteProperty(globalThis, bridgeKey);
+    scope.addCleanup(() => {
+      if (previous) Object.defineProperty(globalThis, bridgeKey, previous);
+      else Reflect.deleteProperty(globalThis, bridgeKey);
+    });
+    let caller!: ExtensionAPI;
+    const { session, errors } = await startExtensionSession({
+      cwd: workspace,
+      agentDir,
+      scope,
+      extensionFactories: [
+        { name: "bearbot-im", factory: bearbotIm },
+        { name: "bearbot-subagent", factory: bearbotSubagent },
+        { name: "bearbot-workflow", factory: bearbotWorkflow },
+        { name: "caller", factory: (pi) => { caller = pi; } },
+      ],
+    });
+    scope.addCleanup(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    });
+    expect(errors).toEqual([]);
+    return { caller, storeDir: workflowStoreDir(agentDir, workspace) };
+  }
+
+  test("rejects oversized subagent timeouts on dispatch and resume without consuming quota", async () => {
+    const { caller, storeDir } = await startSession();
+    scope.setEnv("BEARBOT_SUBAGENT_TIMEOUT_MS", "2147483648");
+    const run = await submitWorkflow(caller, {
+      name: "subagent-timer-limit",
+      maxSubagents: 2,
+      script: `
+        return await wf.phase("read", async (p) => {
+          const spec = { agent: "reader", task: "阅读 README.md", allowFailure: true };
+          const valid = { timeoutMs: 2147483647, allowFailure: true };
+          const seed = await p.spawn({ ...spec, ...valid });
+          const rejected = [];
+          for (const launch of [
+            () => p.start({ ...spec, timeoutMs: 2147483648 }),
+            () => p.spawn(spec),
+            () => p.startResume(seed.runId, { timeoutMs: 2147483648 }),
+            () => p.resume(seed.runId),
+          ]) {
+            try { await launch(); } catch (error) { rejected.push(String(error)); }
+          }
+          const resumed = await p.resume(seed.runId, valid);
+          return { rejected, resumeCount: resumed.resumeCount };
+        });
+      `,
+    });
+    const done = await run.done;
+    expect(done.status, done.error).toBe("completed");
+    const explicit = expect.stringMatching(/timeoutMs.*2147483647/);
+    const env = expect.stringMatching(/BEARBOT_SUBAGENT_TIMEOUT_MS.*2147483647/);
+    expect(done.result).toEqual({ rejected: [explicit, env, explicit, env], resumeCount: 1 });
+    expect(readWorkflowRecord(storeDir, run.workflowId)?.subagentCount).toBe(2);
+  }, 30_000);
+
+  test("shares one slot across starts, resumes and batches until completion, independently of wait()", async () => {
+    const { caller, storeDir } = await startSession();
+    const run = await submitWorkflow(caller, {
+      name: "mixed-dispatch",
+      maxConcurrency: 1,
+      maxSubagents: 6,
+      script: `
+        return await wf.phase("mixed", async (p) => {
+          const spec = { agent: "reader", task: "阅读 README.md", allowFailure: true };
+          const [invalid] = await Promise.allSettled([p.start({ ...spec, agent: "missing" })]);
+          const seed = await p.spawn(spec);
+          const first = await p.start(spec);
+          const retry = await p.startResume(seed.runId, { allowFailure: true });
+          const next = await p.start(spec);
+          const [batch, resumed] = await Promise.all([
+            p.spawnAll([spec], { concurrency: 2 }),
+            p.resume(seed.runId, { allowFailure: true }),
+          ]);
+          const results = await Promise.all([first.wait(), first.wait(), retry.wait(), next.wait()]);
+          return { invalid: String(invalid.reason), statuses: [...results, ...batch, resumed].map(r => r.status) };
+        });
+      `,
+    });
+    const done = await run.done;
+    expect(done.status, done.error).toBe("completed");
+    expect(done.result).toEqual({ invalid: expect.stringContaining("missing"), statuses: Array(6).fill("failed") });
+    expect(done.subagentCount).toBe(6);
+    const refs = readWorkflowRecord(storeDir, run.workflowId)!.phases[0].subagents;
+    expect(refs).toHaveLength(6);
+    expect(refs.filter(r => r.runId === refs[0].runId).map(r => r.resumeCount)).toEqual([0, 1, 2]);
+    for (let i = 1; i < refs.length; i++) {
+      expect(refs[i - 1].endedAt).toBeLessThanOrEqual(refs[i].startedAt);
+    }
+  }, 30_000);
+
+  test("allows two simultaneous starts and reuses their slots after stop without waiting on the handles", async () => {
+    const { caller, storeDir } = await startSession();
+    const run = await submitWorkflow(caller, {
+      name: "stop-and-reuse",
+      maxConcurrency: 2,
+      script: `
+        return await wf.phase("stop", async (p) => {
+          const spec = { agent: "reader", task: "阅读 README.md", allowFailure: true };
+          const [a, b] = await Promise.all([p.start(spec), p.start(spec)]);
+          const batch = p.spawnAll([spec, spec], { concurrency: 2 });
+          await Promise.all([a.stop(), b.stop()]);
+          return (await batch).map(r => r.status);
+        });
+      `,
+    });
+    const done = await run.done;
+    expect(done.status, done.error).toBe("completed");
+    expect(done.result).toEqual(["failed", "failed"]);
+    const refs = readWorkflowRecord(storeDir, run.workflowId)!.phases[0].subagents;
+    expect(refs.map(r => r.status)).toEqual(["stopped", "stopped", "failed", "failed"]);
+    for (const [index, ref] of refs.entries()) {
+      const active = refs.slice(0, index).filter(previous => previous.endedAt! > ref.startedAt);
+      expect(active.length).toBeLessThan(2);
+    }
+  }, 30_000);
+
+  test.each([false, true])("cancels queued dispatches when the phase exits (throws: %s)", async (throws) => {
+    const { caller, storeDir } = await startSession();
+    const run = await submitWorkflow(caller, {
+      name: "phase-queue",
+      maxConcurrency: 1,
+      input: { throws },
+      script: `
+        const spec = { agent: "reader", task: "阅读 README.md", allowFailure: true };
+        let pending;
+        try {
+          await wf.phase("leaving", async (p) => {
+            const seed = await p.spawn(spec);
+            await p.start(spec);
+            pending = Promise.allSettled([
+              p.start(spec), p.startResume(seed.runId), p.spawn(spec),
+              p.resume(seed.runId), p.spawnAll([spec, spec], { concurrency: 1 }),
+            ]);
+            if (wf.input.throws) throw new Error("end phase");
+          });
+        } catch (e) {
+          if (!String(e).includes("end phase")) throw e;
+        }
+        const cancelled = await pending;
+        const result = await wf.phase("next", async (p) => p.spawn(spec));
+        return { errors: cancelled.map(r => String(r.reason)), status: result.status };
+      `,
+    });
+    const done = await run.done;
+    expect(done.status, done.error).toBe("completed");
+    expect(done.result).toEqual({ errors: Array(5).fill(expect.stringContaining("阶段 leaving 已结束")), status: "failed" });
+    expect(done.subagentCount).toBe(3);
+    const phases = readWorkflowRecord(storeDir, run.workflowId)!.phases;
+    expect(phases.map(p => p.subagents.map(r => r.status))).toEqual([["failed", "stopped"], ["failed"]]);
+    expect(phases[0].subagents[1].endedAt).toBeLessThanOrEqual(phases[1].subagents[0].startedAt);
+  }, 30_000);
+});
 
 describe("QuickJS sandbox resource limits and error contracts", () => {
   test("rejects scripts exceeding MAX_SCRIPT_BYTES (64 KiB)", async () => {
@@ -188,6 +362,48 @@ describe("QuickJS sandbox resource limits and error contracts", () => {
 });
 
 describe("Workflow engine timeouts, batching, steering, orphans, duplicate phases, artifacts, and reporter", () => {
+  test("rejects timer overflow on submission and resume, including environment and saved timeouts", async () => {
+    const h = await createHarness();
+    const request = { name: "timer-limit", script: `throw new Error("pause");` };
+    scope.setEnv("BEARBOT_WORKFLOW_TIMEOUT_MS", "2147483648");
+    await expect(h.submit(request)).rejects.toThrow(/BEARBOT_WORKFLOW_TIMEOUT_MS.*2147483647/);
+    await expect(h.callTool("workflow_run", { ...request, timeoutMs: 2_147_483_648 })).rejects.toThrow(/timeoutMs.*2147483647/);
+    expect(listWorkflowRecords(h.storeDir)).toEqual([]);
+
+    const { workflowId } = await (await h.submit({ ...request, timeoutMs: 2_147_483_647 })).done;
+    const record = readWorkflowRecord(h.storeDir, workflowId)!;
+    expect(record).toMatchObject({ status: "failed", timeoutMs: 2_147_483_647, resumeCount: 0 });
+    await expect(h.callTool("workflow_resume", { workflowId, timeoutMs: 2_147_483_648 })).rejects.toThrow(/timeoutMs.*2147483647/);
+    writeWorkflowRecord(h.storeDir, { ...record, timeoutMs: 2_147_483_648 });
+    await expect(h.callTool("workflow_resume", { workflowId })).rejects.toThrow(/timeoutMs.*2147483647/);
+    expect(readWorkflowRecord(h.storeDir, workflowId)?.resumeCount).toBe(0);
+    await h.callTool("workflow_resume", {
+      workflowId,
+      timeoutMs: 2_147_483_647,
+      script: `return await wf.phase("ok", { timeoutMs: 2147483647 }, async () => 42);`,
+    });
+    await waitFor(() => readWorkflowRecord(h.storeDir, workflowId)?.status === "completed", "workflow resume at timer limit");
+    expect(readWorkflowRecord(h.storeDir, workflowId)).toMatchObject({ result: 42, resumeCount: 1, timeoutMs: 2_147_483_647 });
+  }, 30_000);
+
+  test("rejects oversized phase and ask timers before starting the requested operation", async () => {
+    const h = await createHarness();
+    scope.setEnv("BEARBOT_WORKFLOW_TIMEOUT_MS", "invalid");
+    const cases = [
+      [`wf.phase("bad", { timeoutMs: 2147483648 }, async () => 42)`, /阶段 bad 的 timeoutMs.*2147483647/],
+      [`wf.ask({ question: "继续？", timeoutMs: 2147483648, onTimeout: "return" })`, /ask 的 timeoutMs.*2147483647/],
+      [`wf.phase("ask", p => p.ask({ question: "继续？", timeoutMs: 2147483648 }))`, /ask 的 timeoutMs.*2147483647/],
+    ] as const;
+    for (const [expression, error] of cases) {
+      const done = await (await h.submit({ name: "invalid-timer", script: `return await ${expression};` })).done;
+      expect(done.status).toBe("failed");
+      expect(done.error).toMatch(error);
+      const record = readWorkflowRecord(h.storeDir, done.workflowId)!;
+      expect(record).toMatchObject({ timeoutMs: 18_000_000, subagentCount: 0 });
+      expect(record.asks ?? []).toEqual([]);
+    }
+  }, 30_000);
+
   test("enforces workflow-level timeoutMs and phase-level timeoutMs / maxSubagents", async () => {
     const h = await createHarness();
 

@@ -9,6 +9,7 @@ import {
   errorMessage,
   formatTimeout,
   parsePositiveInt,
+  parseTimeoutMs,
 } from "../../shared/runtime-utils.ts";
 import type {
   ScopedSubagentController,
@@ -93,12 +94,8 @@ const MAX_ARTIFACT_READ_BYTES = 128 * 1024;
 const NOTIFY_RESULT_MAX_BYTES = 12_000;
 
 export function resolveWorkflowTimeoutMs(override?: number, envValue: string | undefined = process.env[WORKFLOW_TIMEOUT_ENV]): number {
-  if (override !== undefined) {
-    const parsed = parsePositiveInt(override);
-    if (parsed === null) throw new Error("timeoutMs 必须是正整数（毫秒）");
-    return parsed;
-  }
-  return parsePositiveInt(envValue) ?? DEFAULT_WORKFLOW_TIMEOUT_MS;
+  if (override !== undefined) return parseTimeoutMs(override);
+  return parseTimeoutMs(envValue, WORKFLOW_TIMEOUT_ENV, DEFAULT_WORKFLOW_TIMEOUT_MS);
 }
 
 function parseJsonFromText(text: string): unknown {
@@ -747,10 +744,7 @@ export class WorkflowRun {
     if (name === "") throw new Error("wf.phase 的阶段名称不能为空");
     if (this.activePhase !== null) throw new Error(`不支持在阶段 ${this.activePhase.name} 内部嵌套阶段 ${name}`);
 
-    const phaseTimeoutMs = options?.timeoutMs !== undefined ? parsePositiveInt(options.timeoutMs) : null;
-    if (options?.timeoutMs !== undefined && phaseTimeoutMs === null) {
-      throw new Error(`阶段 ${name} 的 timeoutMs 必须是正整数（毫秒）`);
-    }
+    const phaseTimeoutMs = options?.timeoutMs === undefined ? null : parseTimeoutMs(options.timeoutMs, `阶段 ${name} 的 timeoutMs`);
     const phaseMaxSubagents = options?.maxSubagents !== undefined ? parsePositiveInt(options.maxSubagents) : null;
     if (options?.maxSubagents !== undefined && phaseMaxSubagents === null) {
       throw new Error(`阶段 ${name} 的 maxSubagents 必须是正整数`);
@@ -811,6 +805,8 @@ export class WorkflowRun {
     let phaseActive = true;
     let phaseSubagentsUsed = 0;
     const activePhaseHandles = new Map<string, SubagentBridgeHandle>();
+    const dispatchAbort = new AbortController();
+    const dispatchSignal = AbortSignal.any([phaseSignal, dispatchAbort.signal]);
 
     const withSubagentQuota = async <T>(fn: () => Promise<T>): Promise<T> => {
       if (rec.subagentCount >= rec.maxSubagents) {
@@ -854,12 +850,33 @@ export class WorkflowRun {
       };
     };
 
-    const trackHandle = (
-      handle: SubagentBridgeHandle,
+    const dispatch = async (
+      signal: AbortSignal,
+      start: () => Promise<SubagentBridgeHandle>,
       label: string | undefined,
       allowFailure: boolean,
       memoryStoreName: string,
-    ): SandboxSubagentTaskHandle => {
+    ): Promise<SandboxSubagentTaskHandle> => {
+      await this.concurrencyLimiter.acquire(signal);
+      let handle: SubagentBridgeHandle;
+      try {
+        signal.throwIfAborted();
+        if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
+        handle = await withSubagentQuota(start);
+      } catch (error) {
+        this.concurrencyLimiter.release();
+        throw error;
+      }
+      // 脚本可以不调用 wait()，也可以多次调用。
+      const release = () => {
+        activePhaseHandles.delete(handle.runId);
+        this.concurrencyLimiter.release();
+      };
+      void handle.done.then(release, release);
+      if (signal.aborted) {
+        handle.stop(errorMessage(signal.reason));
+        signal.throwIfAborted();
+      }
       const ref: PhaseSubagentRef = {
         runId: handle.runId,
         agent: handle.agent,
@@ -888,7 +905,6 @@ export class WorkflowRun {
       }));
 
       const settledResult = handle.done.then((completion) => {
-        activePhaseHandles.delete(handle.runId);
         Object.assign(ref, {
           status: completion.status,
           endedAt: Date.now(),
@@ -956,8 +972,7 @@ export class WorkflowRun {
       }),
     });
 
-    const startOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentTaskHandle> => {
-      if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
+    const startOne = async (spec: SpawnSpecInput, signal = dispatchSignal): Promise<SandboxSubagentTaskHandle> => {
       if (typeof spec !== "object" || spec === null) throw new Error("spawn 参数必须是对象：{ agent, task, ... }");
       if (typeof spec.agent !== "string" || spec.agent.trim() === "") throw new Error("spawn 需要非空字符串 agent");
       if (typeof spec.task !== "string" || spec.task.trim() === "") throw new Error("spawn 需要非空字符串 task");
@@ -965,9 +980,9 @@ export class WorkflowRun {
       const label = typeof spec.label === "string" && spec.label.trim() !== "" ? spec.label.trim() : undefined;
       const memStore = spec.memoryStore !== undefined ? this.memory.store(spec.memoryStore) : phaseMemoryStore;
       const injection = buildSubagentInjection(memStore);
-      const combined = batchSignal ? AbortSignal.any([phaseSignal, batchSignal]) : phaseSignal;
-      const handle = await withSubagentQuota(() =>
-        this.scope.spawn({
+      return dispatch(
+        signal,
+        () => this.scope.spawn({
           agent: spec.agent.trim(),
           task: spec.task.trim(),
           phase: key,
@@ -979,15 +994,12 @@ export class WorkflowRun {
           ...(spec.extraTools === undefined ? {} : { extraTools: spec.extraTools }),
           injectedTools: injection.injectedTools,
           promptAppendix: injection.promptAppendix,
-          signal: combined,
+          signal,
         }),
+        label,
+        spec.allowFailure === true,
+        memStore.name,
       );
-      return trackHandle(handle, label, spec.allowFailure === true, memStore.name);
-    };
-
-    const spawnOne = async (spec: SpawnSpecInput, batchSignal?: AbortSignal): Promise<SandboxSubagentResult> => {
-      const combined = batchSignal ? AbortSignal.any([phaseSignal, batchSignal]) : phaseSignal;
-      return await this.concurrencyLimiter.run(combined, async () => (await startOne(spec, batchSignal)).wait());
     };
 
     const parseResumeInput = (promptOrOpts: ResumeInput | undefined): ResumeOptionsInput => {
@@ -1000,14 +1012,14 @@ export class WorkflowRun {
     };
 
     const startResumeOne = async (runId: string, promptOrOpts?: ResumeInput): Promise<SandboxSubagentTaskHandle> => {
-      if (this.stopKind !== null) throw new Error(this.stopReason ?? "工作流已中止");
       const trimmed = runId.trim();
       if (trimmed === "") throw new Error("phase.resume 需要非空 runId");
       const opts = parseResumeInput(promptOrOpts);
       const callModel = parseOptionalModel(opts.model, "phase.resume");
       const injection = buildSubagentInjection(phaseMemoryStore);
-      const handle = await withSubagentQuota(() =>
-        this.scope.resume({
+      return dispatch(
+        dispatchSignal,
+        () => this.scope.resume({
           runId: trimmed,
           phase: key,
           ctx: this.ctx,
@@ -1018,14 +1030,13 @@ export class WorkflowRun {
           ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
           injectedTools: injection.injectedTools,
           promptAppendix: injection.promptAppendix,
-          signal: phaseSignal,
+          signal: dispatchSignal,
         }),
+        `resume:${trimmed}`,
+        opts.allowFailure === true,
+        phaseMemoryStore.name,
       );
-      return trackHandle(handle, `resume:${trimmed}`, opts.allowFailure === true, phaseMemoryStore.name);
     };
-
-    const resumeOne = async (runId: string, promptOrOpts?: ResumeInput): Promise<SandboxSubagentResult> =>
-      await this.concurrencyLimiter.run(phaseSignal, async () => (await startResumeOne(runId, promptOrOpts)).wait());
 
     const spawnAll = async (specs: SpawnSpecInput[], opts?: SpawnAllOptionsInput): Promise<SandboxSubagentResult[]> => {
       if (!Array.isArray(specs)) throw new Error("phase.spawnAll 的第一个参数必须是数组");
@@ -1038,33 +1049,29 @@ export class WorkflowRun {
       }
       const failFast = opts?.failFast === true;
       const batchAbort = new AbortController();
-      const batchSignal = AbortSignal.any([phaseSignal, batchAbort.signal]);
+      const batchSignal = AbortSignal.any([dispatchSignal, batchAbort.signal]);
       const batchLimiter = new ConcurrencyLimiter(batchConcurrency);
       const batchHandles = new Set<SandboxSubagentTaskHandle>();
       const results = new Array<SandboxSubagentResult>(specs.length);
 
       const tasks = specs.map((spec, idx) =>
-        batchLimiter.run(batchSignal, () =>
-          this.concurrencyLimiter.run(batchSignal, async () => {
-            const handle = await startOne(spec, batchAbort.signal);
-            batchHandles.add(handle);
-            try {
-              const res = await handle.wait();
-              results[idx] = res;
-              return res;
-            } catch (error) {
-              if (failFast && !batchAbort.signal.aborted) {
-                batchAbort.abort(error instanceof Error ? error : new Error(String(error)));
-                for (const other of batchHandles) {
-                  if (other.runId !== handle.runId) void other.stop("同批次子代理失败触发 failFast 停止");
-                }
+        batchLimiter.run(batchSignal, async () => {
+          const handle = await startOne(spec, batchSignal);
+          batchHandles.add(handle);
+          try {
+            results[idx] = await handle.wait();
+          } catch (error) {
+            if (failFast && !batchAbort.signal.aborted) {
+              batchAbort.abort(error instanceof Error ? error : new Error(String(error)));
+              for (const other of batchHandles) {
+                if (other.runId !== handle.runId) void other.stop("同批次子代理失败触发 failFast 停止");
               }
-              throw error;
-            } finally {
-              batchHandles.delete(handle);
             }
-          }),
-        ),
+            throw error;
+          } finally {
+            batchHandles.delete(handle);
+          }
+        }),
       );
 
       if (failFast) {
@@ -1092,10 +1099,10 @@ export class WorkflowRun {
       signal: phaseSignal,
       customMethods: this.buildCustomMethodBindings("phase", { info: { name, key, index }, signal: phaseSignal }),
       isActive: () => phaseActive,
-      spawn: (spec) => spawnOne(spec),
+      spawn: async (spec) => (await startOne(spec)).wait(),
       start: (spec) => startOne(spec),
       spawnAll: (specs, opts) => spawnAll(specs, opts),
-      resume: (runId, promptOrOpts) => resumeOne(runId, promptOrOpts),
+      resume: async (runId, promptOrOpts) => (await startResumeOne(runId, promptOrOpts)).wait(),
       startResume: (runId, promptOrOpts) => startResumeOne(runId, promptOrOpts),
       ask: (request) => this.askSupervisor(request, { name, signal: phaseSignal }),
       log: (message, data) => this.appendLog("info", message, data, name),
@@ -1146,6 +1153,7 @@ export class WorkflowRun {
       throw error;
     } finally {
       phaseActive = false;
+      dispatchAbort.abort(new Error(`阶段 ${name} 已结束，取消排队中的子代理`));
       this.activePhase = null;
       this.activePhaseSignal = null;
       if (phaseTimer) clearTimeout(phaseTimer);

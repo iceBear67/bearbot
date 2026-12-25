@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { errorMessage, parsePositiveInt } from "../../shared/runtime-utils.ts";
+import { errorMessage, MAX_TIMEOUT_MS, parsePositiveInt } from "../../shared/runtime-utils.ts";
 import { normalizeModelSpec } from "./model.ts";
 
 /** 定义名只允许小写字母、数字、下划线和短横线，便于作为工具参数与 UI 标识。 */
@@ -259,7 +259,7 @@ function parseDefinitionFile(path: string, fallbackName: string): { def?: Subage
   let timeoutMs: number | null = null;
   if (fm.timeoutMs !== undefined && fm.timeoutMs !== null) {
     timeoutMs = parsePositiveInt(fm.timeoutMs);
-    if (timeoutMs === null) return err("timeoutMs 必须是正整数（毫秒）");
+    if (timeoutMs === null || timeoutMs > MAX_TIMEOUT_MS) return err(`timeoutMs 必须是正整数（毫秒），不能超过 ${MAX_TIMEOUT_MS}`);
   }
 
   return {

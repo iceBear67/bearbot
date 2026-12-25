@@ -19,7 +19,9 @@ import {
   errorDetail,
   errorMessage,
   formatTimeout,
+  MAX_TIMEOUT_MS,
   parsePositiveInt,
+  parseTimeoutMs,
   resolveNotificationOrigin,
   toolResult,
 } from "../shared/runtime-utils.ts";
@@ -308,7 +310,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (task === "") throw new Error("task 不能为空");
     const agentName = params.agent.trim();
     if (agentName === "") throw new Error("agent 不能为空");
-    if (params.timeoutMs !== undefined && parsePositiveInt(params.timeoutMs) === null) throw new Error("timeoutMs 必须是正整数（毫秒）");
+    if (params.timeoutMs !== undefined) parseTimeoutMs(params.timeoutMs);
     const extraTools = normalizeToolSelectors(params.extraTools);
     if (extraTools === null) throw new Error("extraTools 必须是字符串数组");
     const attachedFiles = normalizeAttachedFiles(params.attachedFiles);
@@ -382,7 +384,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
     if (isSubagentSession(ctx.sessionManager.getSessionId())) {
       throw new Error(wf ? "子代理不能再恢复其他子代理" : "子代理不能再恢复其他子代理；需要继续任务请在主会话使用 subagent_resume");
     }
-    if (params.timeoutMs !== undefined && parsePositiveInt(params.timeoutMs) === null) throw new Error("timeoutMs 必须是正整数（毫秒）");
+    if (params.timeoutMs !== undefined) parseTimeoutMs(params.timeoutMs);
     const ref = params.runId.trim();
     if (ref === "") throw new Error("runId 不能为空");
 
@@ -517,7 +519,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       agent: Type.String({ minLength: 1, description: "子代理定义名（见 subagent_list）" }),
       task: Type.String({ minLength: 1, description: "完整、可独立执行的任务说明" }),
       model: Type.Optional(Type.String({ minLength: 1, description: "可选：按次指定 pi 后端模型（<provider>/<modelId> 或唯一 <modelId>），高于定义 model 与主会话当前模型；ACP 后端不支持" })),
-      timeoutMs: Type.Optional(Type.Number({ description: "可选单次运行超时（毫秒，正整数）；默认 5 小时（18000000）" })),
+      timeoutMs: Type.Optional(Type.Number({ maximum: MAX_TIMEOUT_MS, description: "可选单次运行超时（毫秒，正整数）；默认 5 小时（18000000）" })),
       attachedFiles: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         description: "可选：主代理强调的相关文件路径列表；pi 后端写入子代理任务提示，ACP 后端按逗号 join 到环境变量 BEARBOT_SUBAGENT_ATTACHED_FILES（不进提示词）",
       })),
@@ -591,7 +593,7 @@ export default function bearbotSubagent(pi: ExtensionAPI): void {
       runId: Type.String({ minLength: 1, description: "要恢复的 runId（sa-…）、sessionId（subagent-sa-…）或保留的 subagent-*.jsonl 会话路径" }),
       instruction: Type.Optional(Type.String({ description: "后续或补充指令；恢复已完成（completed）的子代理时必填，说明基于原上下文要继续完成的工作；恢复失败/超时/停止的子代理时省略则从上次停下的位置继续" })),
       model: Type.Optional(Type.String({ minLength: 1, description: "可选：指定本次恢复使用的 pi 后端模型（<provider>/<modelId> 或唯一 <modelId>）；ACP 后端不支持" })),
-      timeoutMs: Type.Optional(Type.Number({ description: "可选本次恢复的超时（毫秒，正整数）；默认沿用定义/全局配置（5 小时）" })),
+      timeoutMs: Type.Optional(Type.Number({ maximum: MAX_TIMEOUT_MS, description: "可选本次恢复的超时（毫秒，正整数）；默认沿用定义/全局配置（5 小时）" })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

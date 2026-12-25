@@ -63,9 +63,11 @@ ACP 模式下还会跳过并强制剔除 pi 内建工具：`read`、`write`、`b
 
 ## 超时优先级
 
-1. `subagent` 工具参数 `timeoutMs`
+超时必须是 `1` 至 `2147483647` 之间的整数（毫秒）。定义超限时该文件加载失败；调用参数或生效的环境变量超限时，派发或恢复会立即报错。
+
+1. 派发或恢复时传入的 `timeoutMs`（包括工作流中的子代理）
 2. 定义 `timeoutMs`
-3. `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）
+3. `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（缺失或不符合正整数格式时使用默认值）
 4. 默认 `18000000` ms（5 小时）
 
 超时或停止后保留会话与改动，并通知主会话可以恢复。

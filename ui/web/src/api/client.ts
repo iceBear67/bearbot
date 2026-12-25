@@ -66,6 +66,9 @@ export async function apiRequest<T>(
     if (resp.status === 401 && !isUnauthenticatedAuthPath(path)) {
       unauthorizedListener?.();
     }
+    if (resp.status === 502 && parsed && typeof parsed === "object" && "code" in parsed && parsed.code === "daemon_response_too_large") {
+      throw new ApiError(resp.status, tCurrent("error.daemonResponseTooLarge"));
+    }
     const msg =
       typeof parsed === "object" && parsed !== null && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
         ? (parsed as { error: string }).error

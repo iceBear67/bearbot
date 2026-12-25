@@ -145,9 +145,11 @@ timeoutMs: 7200000
 
 ### 超时优先级
 
+有效范围为 `1` 至 `2147483647` 毫秒。超限的定义文件加载失败；派发或恢复时，调用参数或生效的环境变量超限会立即报错。
+
 1. 单次调用参数 `timeoutMs`（`subagent` 或 `subagent_resume`）
 2. 子代理定义 frontmatter 的 `timeoutMs`
-3. 环境变量 `BEARBOT_SUBAGENT_TIMEOUT_MS`（正整数毫秒，非法值忽略）
+3. 环境变量 `BEARBOT_SUBAGENT_TIMEOUT_MS`（缺失或不符合正整数格式时使用默认值）
 4. 默认 `18000000` 毫秒（5 小时）
 
 ## 6. 外部 ACP 子代理要点

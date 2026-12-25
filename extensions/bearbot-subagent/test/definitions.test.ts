@@ -148,6 +148,10 @@ describe("subagent markdown definitions", () => {
     expect(loadSingleDefinition("slow.md", "---\nname: slow\ndescription: 长任务\ntimeoutMs: 18000000\n---\n").def?.timeoutMs).toBe(18000000);
     expect(loadSingleDefinition("slow2.md", "---\nname: slow2\ndescription: 长任务\ntimeoutMs: \"900000\"\n---\n").def?.timeoutMs).toBe(900000);
     expect(loadSingleDefinition("bad-timeout.md", "---\nname: badtimeout\ndescription: 长任务\ntimeoutMs: -1\n---\n").error).toContain("timeoutMs");
+    expect(loadSingleDefinition("max.md", "---\ndescription: 长任务\ntimeoutMs: 2147483647\n---\n").def?.timeoutMs).toBe(2_147_483_647);
+    const overflow = loadSingleDefinition("overflow.md", "---\ndescription: 长任务\ntimeoutMs: \"2147483648\"\n---\n");
+    expect(overflow.def).toBeUndefined();
+    expect(overflow.error).toMatch(/overflow\.md: timeoutMs.*2147483647/);
   });
 
   test("resolveSubagentToolsDetailed applies defaults, allowlist, denylist, inheritance and blocks recursion", () => {

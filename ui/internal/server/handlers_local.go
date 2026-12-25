@@ -117,7 +117,7 @@ func (s *Server) handleWorkflowDetail() http.HandlerFunc {
 func (s *Server) fetchDaemonObject(w http.ResponseWriter, r *http.Request, daemonPath string) (map[string]any, bool) {
 	status, raw, err := s.ctl.DoRaw(r.Context(), http.MethodGet, daemonPath, nil)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "无法连接 bearbotd："+err.Error())
+		writeDaemonError(w, err)
 		return nil, false
 	}
 	if status != http.StatusOK {

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { formatTimeout, parsePositiveInt } from "../../shared/runtime-utils.ts";
+import { formatTimeout, parseTimeoutMs } from "../../shared/runtime-utils.ts";
 import type {
   WorkflowAskOption,
   WorkflowAskRecord,
@@ -194,12 +194,7 @@ export function normalizeAskRequest(raw: unknown): NormalizedAskRequest {
     throw new Error("ask 将 allowFreeText 设为 false 时必须提供至少一个 options 选项");
   }
 
-  let timeoutMs: number | undefined;
-  if (input.timeoutMs !== undefined) {
-    const parsed = parsePositiveInt(input.timeoutMs);
-    if (parsed === null) throw new Error("ask 的 timeoutMs 必须是正整数（毫秒）");
-    timeoutMs = parsed;
-  }
+  const timeoutMs = input.timeoutMs === undefined ? undefined : parseTimeoutMs(input.timeoutMs, "ask 的 timeoutMs");
 
   const onTimeout: WorkflowAskTimeoutAction = input.onTimeout ?? "fail";
   if (onTimeout !== "fail" && onTimeout !== "default" && onTimeout !== "return") {

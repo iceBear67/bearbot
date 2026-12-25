@@ -27,6 +27,19 @@ export function parsePositiveInt(value: unknown): number | null {
   return null;
 }
 
+// Node.js replaces larger delays with a 1 ms timer.
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+export function parseTimeoutMs(value: unknown, field = "timeoutMs", defaultMs?: number): number {
+  const ms = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  if (typeof ms === "number" && ms > MAX_TIMEOUT_MS) {
+    throw new Error(`${field} 不能超过 ${MAX_TIMEOUT_MS} 毫秒`);
+  }
+  const parsed = parsePositiveInt(ms) ?? defaultMs;
+  if (parsed === undefined) throw new Error(`${field} 必须是正整数（毫秒）`);
+  return parsed;
+}
+
 export function formatTimeout(ms: number): string {
   if (ms % 3_600_000 === 0) return `${ms / 3_600_000} 小时`;
   if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;

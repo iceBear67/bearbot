@@ -64,6 +64,7 @@ flowchart LR
 - `bearbot-ui` 启动时执行 `RLIMIT_CORE = 0` 与 `PR_SET_DUMPABLE = 0`，禁止内存转储。
 - `bearbot-ui` 仅拥有专属目录 `/bearbot/profile/bearbot/ui`（`bearbot-ui:bearbot-ui 0700`，保存 `telemetry.db`）与 `/run/bearbot/ui`（`bearbot-ui:bearbot 02710`，rootless 为 `0700`，内含 `ingest.sock`）；`bearbot-ui` 无法读取 `/bearbot/config/`（包括 `ui-auth.db` 与 `vault.db`）、`/bearbot/profile/bearbot/daemon/`、`/bearbot/workspace/` 与 `/bearbot/profile/agent/`。
 - `bearbot-ui` 监听 `/run/bearbot/ui/ingest.sock`（权限 `0660`，依靠目录 `setgid` 继承 `bearbot` 组），并通过 `SO_PEERCRED` 校验对端 `ucred.Uid == agentUID`（仅接受 `bearbot` 用户上报可观测数据）；全部特权认证、凭据库、日志、快照、诊断、故障与 `recovery` 实时流均通过 `/run/bearbot/ui-ctl.sock` 由 `bearbotd` 执行（`SO_PEERCRED` 校验对端 UID 与当前子进程 PID）。
+- `ui/internal/ctlclient` 的 `DoRaw` 与 `DoRawLong` 均接受最大 32 MiB 的完整响应体。`Content-Length` 表明响应体超过上限时立即返回错误；读取期间一旦收到超出上限的第一个字节，也立即返回错误并丢弃已读取的内容。代理、聚合与认证接口统一返回 HTTP 502，响应包含 `code: "daemon_response_too_large"` 与 `error` 超限说明，浏览器根据 `code` 显示当前语言的提示。事件流和日志流各自按行限制大小。
 - `bearbot-ui` 异常退出时，`bearbotd` 按 1 秒至 60 秒指数退避重启，不影响 `gateway`、`agent` 与 `bearbot-vault`。
 
 ### 2. 配置项（`bearbot.toml`）
@@ -309,7 +310,7 @@ ui/
      - 标签一：**Vault 主机审计**（`vault-audit.db` 滚动记录，含主机名与最近访问时间、搜索排序、审计状态与一键清空）；
      - 标签二：**实时滚动日志**（支持 `vault`、`daemon`、`gateway`、`agent`、`ui`、`recovery:<id>`，通过 WebSocket 实时推送，支持关键字过滤高亮、暂停滚动与行数调整）。
   7. **故障与恢复（Incidents & Recovery）**：上下文敏感的修复（含强制修复）、恢复运行（维护状态直接恢复，修复中先 `steer` 中断 recovery 并进入 `resuming` 中间状态，待其退出后切换为恢复运行）与回滚控制条；左右分栏展示故障列表、详细尝试记录、Recovery Session JSONL 分页增量回放与流式实时活动视图（复用主会话的 `useJsonlLiveSession`、`SessionTimeline`、`useAutoFollowScroll`）、实时恢复日志，通过 `incidents` / `recovery:<incidentId>` 主题实时刷新。
-  8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告列表与详情（列表按每页 10 条分页）、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。
+  8. **诊断与快照（Diagnostics）**：快照列表与交互式统一差异视图（支持快捷回滚）、分类器决策筛选表、Agent 退出记录、历史检查报告列表与详情（列表按每页 10 条分页）、IM 管理员列表与令牌管理、已注册 Passkey 设备列表与撤销。检查请求或历史列表加载失败时，清除旧列表和旧报告，提示请求错误；仅在成功读取空列表后显示“暂无历史检查报告”。检查成功但随后刷新历史列表失败时，仍展示刚返回的报告。
 
 ### 9. 构建与测试方案
 

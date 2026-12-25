@@ -18,6 +18,7 @@ import {
   errorMessage,
   formatTimeout,
   parsePositiveInt,
+  parseTimeoutMs,
   resolveNotificationOrigin as resolveNotifyOriginShared,
 } from "../../shared/runtime-utils.ts";
 import type { SubagentInjectedTool } from "../../shared/subagent-bridge.ts";
@@ -112,13 +113,9 @@ export function resolveTimeoutMs(
   override?: number,
   envValue: string | undefined = process.env[TIMEOUT_ENV],
 ): number {
-  if (override !== undefined) {
-    const parsed = parsePositiveInt(override);
-    if (parsed === null) throw new Error("timeoutMs 必须是正整数（毫秒）");
-    return parsed;
-  }
-  if (def.timeoutMs !== null && def.timeoutMs !== undefined) return def.timeoutMs;
-  return parsePositiveInt(envValue) ?? DEFAULT_TIMEOUT_MS;
+  if (override !== undefined) return parseTimeoutMs(override);
+  if (def.timeoutMs !== null && def.timeoutMs !== undefined) return parseTimeoutMs(def.timeoutMs);
+  return parseTimeoutMs(envValue, TIMEOUT_ENV, DEFAULT_TIMEOUT_MS);
 }
 
 export function resolveNotificationOrigin(

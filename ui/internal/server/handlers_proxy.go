@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"bearbot/ui/internal/ctlclient"
 )
 
 const gzipMinBytes = 1024
@@ -68,6 +71,17 @@ func writeProxyJSON(w http.ResponseWriter, r *http.Request, status int, raw []by
 	writeRawJSON(w, status, raw)
 }
 
+func writeDaemonError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ctlclient.ErrResponseTooLarge) {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"code":  "daemon_response_too_large",
+			"error": ctlclient.ErrResponseTooLarge.Error(),
+		})
+		return
+	}
+	writeJSONError(w, http.StatusBadGateway, "无法连接 bearbotd："+err.Error())
+}
+
 func (s *Server) proxyToDaemon(w http.ResponseWriter, r *http.Request, method, daemonPath string, body io.Reader, noStore bool) {
 	do := s.ctl.DoRaw
 	if isLongOperation(daemonPath) {
@@ -75,7 +89,7 @@ func (s *Server) proxyToDaemon(w http.ResponseWriter, r *http.Request, method, d
 	}
 	status, data, err := do(r.Context(), method, daemonPath, body)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "无法连接 bearbotd："+err.Error())
+		writeDaemonError(w, err)
 		return
 	}
 	writeProxyJSON(w, r, status, data, noStore)

@@ -3,43 +3,110 @@ name: alint-semantic
 on:
   pull_request:
 
+concurrency:
+  group: alint-semantic-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   semantic-review:
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      vars.ALINT_API_ENDPOINT != '' &&
-      vars.ALINT_MODEL != ''
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    outputs:
+      report: ${{ steps.review.outputs.report }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-      - run: npm ci
-      - name: Configure alint provider and run semantic rules on changed files
+      - id: provider
         env:
           ALINT_API_KEY: ${{ secrets.ALINT_API_KEY }}
           ALINT_API_ENDPOINT: ${{ vars.ALINT_API_ENDPOINT }}
           ALINT_MODEL: ${{ vars.ALINT_MODEL }}
-          ALINT_DIFF_BASE: origin/${{ github.base_ref }}
         run: |
-          if [ -z "${ALINT_API_KEY}" ]; then
-            echo "ALINT_API_KEY secret is not configured; skipping semantic review."
+          if [[ -z "$ALINT_API_KEY$ALINT_API_ENDPOINT$ALINT_MODEL" ]]; then
+            echo '::notice::Semantic review disabled: no alint provider configured.'
             exit 0
           fi
+          : "${ALINT_API_ENDPOINT:?Missing ALINT_API_ENDPOINT}" "${ALINT_MODEL:?Missing ALINT_MODEL}" "${ALINT_API_KEY:?Missing ALINT_API_KEY}"
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.provider.outputs.enabled == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.provider.outputs.enabled == 'true'
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+        if: steps.provider.outputs.enabled == 'true'
+      - uses: actions/cache@v4
+        if: steps.provider.outputs.enabled == 'true'
+        env:
+          PREFIX: alint-${{ github.event.pull_request.number }}-${{ hashFiles('package-lock.json', 'alint.config.ts', 'ui/web/alint.config.ts', 'tools/alint-plugin/*.ts') }}-
+        with:
+          path: .alintcache
+          key: ${{ env.PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.PREFIX }}
+      - id: review
+        if: steps.provider.outputs.enabled == 'true'
+        continue-on-error: true
+        env:
+          ALINT_API_KEY: ${{ secrets.ALINT_API_KEY }}
+          ALINT_API_ENDPOINT: ${{ vars.ALINT_API_ENDPOINT }}
+          ALINT_MODEL: ${{ vars.ALINT_MODEL }}
+          ALINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
           npx alint setup -N --local \
-            --provider-endpoint "${ALINT_API_ENDPOINT}" \
+            --provider-endpoint "$ALINT_API_ENDPOINT" \
             --provider-header "Authorization=Bearer \$ALINT_API_KEY" \
-            --provider-model "${ALINT_MODEL}"
-          mapfile -t changed_files < <(git diff --name-only --diff-filter=ACMR "${ALINT_DIFF_BASE}...HEAD")
-          if [ "${#changed_files[@]}" -eq 0 ]; then
-            exit 0
+            --provider-model "$ALINT_MODEL"
+          git diff --name-only --diff-filter=ACMRT -z "${ALINT_DIFF_BASE:?}" HEAD -- > "$RUNNER_TEMP/changed"
+          mapfile -d '' -t files < "$RUNNER_TEMP/changed"
+          # Keep project checks active for deletions without scanning the whole repository.
+          files+=(alint.config.ts)
+          code=0
+          npx alint --lang zh-CN --rule 'bearbot/*' --rule 'js/*' --rule-concurrency 5 \
+            --format sarif "${files[@]/#/.\/}" > "$RUNNER_TEMP/semantic.sarif" || code=$?
+          if (( code > 1 )); then
+            echo '::error::Semantic review incomplete. Check the failed rules before using any partial results.'
+            if jq -e '.version == "2.1.0"' "$RUNNER_TEMP/semantic.sarif" > /dev/null; then
+              echo 'report=incomplete' >> "$GITHUB_OUTPUT"
+            fi
+            exit "$code"
           fi
-          npx alint --lang zh-CN --rule 'bearbot/*' --rule 'js/*' "${changed_files[@]}"
+          jq -r '.runs[].results[] | [.level, .ruleId, .locations[0].physicalLocation.artifactLocation.uri, .message.text] | @tsv' "$RUNNER_TEMP/semantic.sarif"
+          echo 'report=changes' >> "$GITHUB_OUTPUT"
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.review.outputs.report != ''
+        with:
+          name: alint-semantic
+          path: ${{ runner.temp }}/semantic.sarif
+          if-no-files-found: error
+
+  code-scanning:
+    if: >-
+      !cancelled() && needs.semantic-review.outputs.report == 'changes' &&
+      vars.ALINT_CODE_SCANNING != 'false'
+    needs: semantic-review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: alint-semantic
+          path: ${{ runner.temp }}
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/semantic.sarif
+          category: alint-semantic-${{ needs.semantic-review.outputs.report }}

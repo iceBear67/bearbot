@@ -88,7 +88,7 @@ export const DiagnosticsPage: React.FC = () => {
   const [decisionSearch, setDecisionSearch] = useState("");
 
   // Checks
-  const [checks, setChecks] = useState<CheckReport[]>([]);
+  const [checks, setChecks] = useState<CheckReport[] | null>(null);
   const [selectedCheck, setSelectedCheck] = useState<CheckReport | null>(null);
   const [runningCheck, setRunningCheck] = useState(false);
   const [checksPage, setChecksPage] = useState(1);
@@ -122,6 +122,10 @@ export const DiagnosticsPage: React.FC = () => {
         setPasskeys(res.passkeys ?? []);
       }
     } catch (e) {
+      if (subTab === "checks") {
+        setChecks(null);
+        setSelectedCheck(null);
+      }
       setError(errMsg(e));
     }
   }, [subTab, diffRef]);
@@ -152,10 +156,12 @@ export const DiagnosticsPage: React.FC = () => {
     setError(null);
     try {
       const rep = await apiRequest<CheckReport>("/diagnostics/check", { method: "POST" });
-      setSelectedCheck(rep);
       setChecksPage(1);
       await loadCurrent();
+      setSelectedCheck(rep);
     } catch (e) {
+      setChecks(null);
+      setSelectedCheck(null);
       setError(errMsg(e));
     } finally {
       setRunningCheck(false);
@@ -192,7 +198,7 @@ export const DiagnosticsPage: React.FC = () => {
     }
   };
 
-  const checksPageData = useMemo(() => paginate(checks, checksPage, CHECKS_PAGE_SIZE), [checks, checksPage]);
+  const checksPageData = useMemo(() => paginate(checks ?? [], checksPage, CHECKS_PAGE_SIZE), [checks, checksPage]);
 
   useEffect(() => {
     setChecksPage((prev) => Math.min(prev, checksPageData.totalPages));
@@ -400,7 +406,7 @@ export const DiagnosticsPage: React.FC = () => {
             </Button>
           </div>
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <TonalCard tone="low" className="w-full">
+            {checks && <TonalCard tone="low" className="w-full">
               <div className="space-y-1">
                 {checks.length === 0 ? (
                   <div className="p-6 text-center text-xs text-md-on-surface-variant">{t("diag.emptyChecks")}</div>
@@ -429,8 +435,8 @@ export const DiagnosticsPage: React.FC = () => {
                 total={checksPageData.total}
                 onPageChange={setChecksPage}
               />
-            </TonalCard>
-            <TonalCard tone="low" className="w-full lg:col-span-2">
+            </TonalCard>}
+            {(checks || selectedCheck) && <TonalCard tone="low" className={checks ? "w-full lg:col-span-2" : "w-full lg:col-span-3"}>
               {selectedCheck ? (
                 <div className="space-y-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
@@ -573,7 +579,7 @@ export const DiagnosticsPage: React.FC = () => {
               ) : (
                 <div className="py-8 text-center text-xs text-md-on-surface-variant">{t("diag.selectCheck")}</div>
               )}
-            </TonalCard>
+            </TonalCard>}
           </div>
         </div>
       )}

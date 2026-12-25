@@ -28,6 +28,8 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `workflow_cancel` | 取消运行中的工作流（含等待提问答复的工作流）并停止其运行中及排队中的子代理 | `workflowId`、`reason?` |
 | `workflow_resume` | 基于已完成阶段检查点恢复失败、超时或已取消的工作流 | `workflowId`、`script?`（可选修正后的新脚本）、`fromPhase?`（清除该阶段及之后检查点并从该阶段重跑）、`model?`（可选覆盖原工作流默认模型；省略时沿用原记录）、`timeoutMs?` |
 
+工作流、阶段、提问、子代理派发与恢复的 `timeoutMs` 均为 `1` 至 `2147483647` 之间的整数（毫秒），超限立即报错。启动工作流时省略总超时会读取 `BEARBOT_WORKFLOW_TIMEOUT_MS`，超限时报错，缺失或不符合正整数格式时默认 5 小时。恢复工作流时省略总超时会重新校验原记录的值；旧值超限时需显式传入有效的 `timeoutMs`。
+
 子代理会话内禁止调用以上全部工具，不能递归启动或操作工作流。
 
 ## 3. 沙箱运行时与约束
@@ -77,10 +79,10 @@ description: 在 bearbot 主会话中使用 workflow_run 与 workflow_resume 编
 | `p.previousRuns` | 仅在恢复未完成阶段时非空：上次该阶段已运行的子代理快照数组（含 `runId`、`agent`、`label`、`status`、`artifactPath`、`summaryPreview`、`error`、`resumable`、`turns`、`toolCalls`、`totalTokens`、`resumeCount`） |
 | `p.memory` | 本阶段绑定的共享记忆存储句柄（`name`、`read()`、`append(text)`、`write(text)`、`clear()`），优先使用阶段 `options.memoryStore`，否则继承工作流当前默认存储 |
 | `await p.spawn(spec)` | 派发单个子代理并等待结束，返回 `SubagentResult` |
-| `await p.start(spec)` | 非阻塞启动单个子代理，返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`；阶段结束时未等待的句柄会被自动停止 |
+| `await p.start(spec)` | 等待获得并发名额，启动单个子代理后返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`，无需等待任务完成 |
 | `await p.spawnAll(specs, { concurrency?, failFast? })` | 批量派发并按原顺序返回 `SubagentResult[]`；`concurrency` 受工作流 `maxConcurrency` 上限约束；`failFast: true` 时首个失败会中止同批次其余子代理 |
 | `await p.resume(runId, promptOrOpts?)` | 阻塞恢复指定子代理（支持直接传入提示词字符串，或对象 `{ instruction?, model?, timeoutMs?, allowFailure? }`；支持恢复本工作流或其他已结束/失败/超时/停止的子代理，运行中子代理拒绝恢复；`completed` 状态需传非空提示词；自动继承当前阶段共享记忆） |
-| `await p.startResume(runId, promptOrOpts?)` | 非阻塞恢复指定子代理并返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`，阶段结束时未等待的句柄自动停止 |
+| `await p.startResume(runId, promptOrOpts?)` | 等待获得并发名额，恢复指定子代理后返回任务句柄 `{ runId, agent, label?, model?, wait(), steer(msg), stop(reason?) }`，无需等待任务完成 |
 | `await p.ask(request)` | 在当前阶段内向主管提问并等待答复（同 `wf.ask`，自动关联当前阶段并受阶段超时约束，阶段保持 `running` 且不中断已启动子代理） |
 | `p.log(message, data?)` | 写入带阶段名称标记的工作流日志 |
 
@@ -181,8 +183,9 @@ const choice = await p.ask({
 
 ### 并发与配额
 
-- 工作流内部子代理共享 `bearbot-subagent` 的全局并发槽位（默认 `8`，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，硬上限 `32`）。全局槽位满时，工作流子代理会进入先进先出队列等待，并在阶段超时或工作流取消时退出排队。
-- 单个工作流同时运行的子代理受 `maxConcurrency`（默认 `4`）限制，总派发次数受 `maxSubagents`（默认 `32`，硬上限 `64`）限制，单阶段可用 `{ maxSubagents }` 进一步收紧。
+- 工作流内部子代理共享 `bearbot-subagent` 的全局并发名额（默认 `8`，环境变量 `BEARBOT_SUBAGENT_MAX_CONCURRENT` 可配，上限 `32`）。名额用尽时，子代理按请求顺序排队等待。
+- `p.spawn`、`p.start`、`p.spawnAll` 的每个任务、`p.resume` 和 `p.startResume` 共用单个工作流的 `maxConcurrency`（默认 `4`）。每次派发或恢复占用一个名额，启动失败或子代理运行结束时释放。获得任务句柄或调用 `stop()` 后，仍需等到该子代理实际结束才会释放名额，无需调用 `wait()`。
+- 阶段返回、抛出异常、超时或工作流取消时，该阶段仍在排队的请求都会取消，仍在运行的子代理会被停止。总派发次数受 `maxSubagents`（默认 `32`，上限 `64`）限制，单阶段可用 `{ maxSubagents }` 进一步收紧。
 - 主会话同时运行的工作流数量默认上限为 `4`（环境变量 `BEARBOT_WORKFLOW_MAX_RUNS` 可配，硬上限 `16`）。
 
 ## 5. 编排范例
@@ -292,6 +295,8 @@ return { passed: false, rounds: 3, report: lastReport };
 ```
 
 ### 范例 C：使用 `p.start` 并发启动并按需引导或停止
+
+此例需要至少两个可用的并发名额。若 `maxConcurrency` 为 `1`，第二次 `await p.start(...)` 会等到第一个任务结束，此时无法再向第一个任务发送引导消息。
 
 ```js
 return await wf.phase("explore", async (p) => {

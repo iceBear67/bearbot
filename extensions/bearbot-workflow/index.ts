@@ -19,6 +19,7 @@ import {
   createDiagnosticThrottle,
   errorDetail,
   errorMessage,
+  MAX_TIMEOUT_MS,
   parsePositiveInt,
   resolveNotificationOrigin,
   toolResult,
@@ -451,7 +452,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       script: Type.String({ minLength: 1, description: "JavaScript 异步函数体，使用全局 wf 对象编排阶段与子代理" }),
       input: Type.Optional(Type.Unknown({ description: "可选初始输入（可 JSON 序列化），通过 wf.input 传入脚本" })),
       model: Type.Optional(Type.String({ minLength: 1, description: "可选本工作流内 pi 后端子代理的默认模型（<provider>/<modelId> 或唯一 <modelId>），低于单次 spec.model，高于定义 model 与主会话当前模型；ACP 子代理忽略此值" })),
-      timeoutMs: Type.Optional(Type.Number({ description: "可选总超时（毫秒，正整数）；默认 5 小时（18000000）" })),
+      timeoutMs: Type.Optional(Type.Number({ maximum: MAX_TIMEOUT_MS, description: "可选总超时（毫秒，正整数）；默认 5 小时（18000000）" })),
       maxSubagents: Type.Optional(Type.Number({ description: `可选子代理总派发上限（默认 ${DEFAULT_MAX_SUBAGENTS}，硬上限 ${HARD_MAX_SUBAGENTS}）` })),
       maxConcurrency: Type.Optional(Type.Number({ description: `可选本工作流同时运行子代理上限（默认 ${DEFAULT_MAX_CONCURRENCY}）` })),
     }),
@@ -634,7 +635,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
       script: Type.Optional(Type.String({ minLength: 1, description: "可选修正后的新脚本；省略时沿用原脚本" })),
       fromPhase: Type.Optional(Type.String({ minLength: 1, description: "可选阶段名称或键：清除该阶段及之后的检查点并从该阶段重跑" })),
       model: Type.Optional(Type.String({ minLength: 1, description: "可选覆盖本工作流内 pi 后端子代理的默认模型（<provider>/<modelId> 或唯一 <modelId>）；省略时沿用原工作流默认模型" })),
-      timeoutMs: Type.Optional(Type.Number({ description: "可选本次恢复的总超时（毫秒，正整数）" })),
+      timeoutMs: Type.Optional(Type.Number({ maximum: MAX_TIMEOUT_MS, description: "可选本次恢复的总超时（毫秒，正整数）" })),
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -665,7 +666,7 @@ export default function bearbotWorkflow(pi: ExtensionAPI): void {
         if (running.has(id)) throw new Error(`工作流 ${id} 正在运行中，不需要恢复`);
         const cwd = baseRecord.cwd || ctx.cwd;
         if (!existsSync(cwd)) throw new Error(`工作流原工作目录不存在，无法恢复：${cwd}`);
-        const resolvedTimeout = params.timeoutMs !== undefined ? resolveWorkflowTimeoutMs(params.timeoutMs) : baseRecord.timeoutMs;
+        const resolvedTimeout = resolveWorkflowTimeoutMs(params.timeoutMs !== undefined ? params.timeoutMs : baseRecord.timeoutMs);
         const runtime = subagentBridge.getRuntime();
         const resolvedModel = params.model !== undefined ? runtime.resolveModel(params.model, ctx.modelRegistry) : baseRecord.model;
         const nextRun = new WorkflowRun({

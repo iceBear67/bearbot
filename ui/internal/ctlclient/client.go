@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+const maxResponseBytes = 32 << 20
+
+var ErrResponseTooLarge = fmt.Errorf("守护进程响应体超过 %d MiB", maxResponseBytes>>20)
+
 type Event struct {
 	Topic string          `json:"topic"`
 	TS    int64           `json:"ts"`
@@ -83,9 +87,15 @@ func (c *Client) doRaw(client *http.Client, ctx context.Context, method, path st
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if req.Method != http.MethodHead && resp.ContentLength > maxResponseBytes {
+		return 0, nil, ErrResponseTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return 0, nil, err
+	}
+	if len(data) > maxResponseBytes {
+		return 0, nil, ErrResponseTooLarge
 	}
 	return resp.StatusCode, data, nil
 }

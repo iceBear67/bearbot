@@ -9,10 +9,13 @@
   "scripts": {
     "build": "npm run build -w gateway",
     "typecheck:alint": "tsc -p tools/alint-plugin/tsconfig.json --noEmit",
-    "lint:static": "alint --rule 'bearbot-static/*' .",
-    "lint:semantic": "alint --dirty --lang zh-CN --rule 'bearbot/*' --rule 'js/*'"
+    "lint:static": "alint --no-cache --rule 'bearbot-static/*' .",
+    "lint:semantic": "alint --dirty --lang zh-CN --rule 'bearbot/*' --rule 'js/*' --rule-concurrency 5",
+    "lint:semantic:all": "ALINT_FULL=1 alint --lang zh-CN --rule 'bearbot/*' --rule 'js/*' --rule-concurrency 5 .",
+    "lint:sarif": "npm run --silent lint:semantic -- --format sarif"
   },
   "devDependencies": {
+    "@alint-js/agent-apeira": "^0.11.0",
     "@alint-js/cli": "^0.11.0",
     "@alint-js/config": "^0.11.0",
     "@alint-js/core": "^0.11.0",

@@ -799,6 +799,66 @@ func loginTokenOnly(t *testing.T, b *bed, client *http.Client, baseURL string) {
 	}
 }
 
+func TestWebUIDaemonResponseLimit(t *testing.T) {
+	t.Parallel()
+	b, baseURL, _ := startUIBed(t, "127.0.0.1", false)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 2 * time.Minute}
+	loginTokenOnly(t, b, client, baseURL)
+
+	const limit = 32 << 20
+	diagnosticsURL := baseURL + "/ui/api/v1/diagnostics"
+	runCheck := func(extraBytes int) (int, []byte) {
+		t.Helper()
+		// Each '<' takes six bytes in the JSON report (\u003c).
+		b.ext("large-error.ts", fmt.Sprintf(`import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", async () => {
+    throw new Error("trial error" + "<".repeat(%d) + "x".repeat(%d));
+  });
+}
+`, extraBytes/6, extraBytes%6))
+		code, body, _ := uiDo(t, client, baseURL, http.MethodPost, diagnosticsURL+"/check", []byte("{}"))
+		return code, body
+	}
+	code, baseline := runCheck(0)
+	if code != http.StatusOK || !bytes.Contains(baseline, []byte(`"error":"trial error"`)) {
+		t.Fatalf("initial check = %d %s", code, baseline)
+	}
+	code, report := runCheck(limit - len(baseline))
+	if code != http.StatusOK || len(report) != limit {
+		t.Fatalf("check at limit = HTTP %d, %d bytes", code, len(report))
+	}
+	var result struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(report, &result); err != nil || result.ID == "" {
+		t.Fatalf("check report id = %q, err = %v", result.ID, err)
+	}
+	code, saved, _ := uiDo(t, client, baseURL, http.MethodGet, diagnosticsURL+"/checks/"+result.ID, nil)
+	if code != http.StatusOK || !bytes.Equal(saved, report) {
+		t.Fatalf("saved check at limit = HTTP %d, %d bytes", code, len(saved))
+	}
+
+	assertTooLarge := func(code int, body []byte) {
+		t.Helper()
+		var failure struct {
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if code != http.StatusBadGateway || json.Unmarshal(body, &failure) != nil ||
+			failure.Code != "daemon_response_too_large" || failure.Error != "守护进程响应体超过 32 MiB" {
+			t.Fatalf("oversized response = HTTP %d, %.200s", code, body)
+		}
+	}
+	code, body, _ := uiDo(t, client, baseURL, http.MethodGet, diagnosticsURL+"/checks", nil)
+	assertTooLarge(code, body)
+	assertTooLarge(runCheck(limit + 1 - len(baseline)))
+}
+
 func TestWebUILegacyTelemetryMigration(t *testing.T) {
 	t.Parallel()
 	today := time.Now().Local().Format("2006-01-02")

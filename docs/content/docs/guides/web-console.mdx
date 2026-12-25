@@ -69,6 +69,10 @@ docker exec bearbot bearbotd ui passkey revoke <key-id>
 | 故障与恢复 | 故障列表、修复尝试、Recovery Session 回放与修复/恢复/回滚控制 |
 | 诊断与快照 | 快照差异、分类器决策、检查报告（分页列表）、IM 管理员与 Passkey 设备 |
 
+### 检查报告
+
+在“诊断与快照 → 检查报告”中点击“立即运行检查”。单份报告或历史列表的响应超过 32 MiB 时，控制台会显示超限提示。检查报告仍保存在 `/bearbot/profile/bearbot/checks/<检查编号>/report.json`，可以在容器中直接查看。
+
 ### 运行总览
 
 <Screenshot

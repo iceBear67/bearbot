@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { executeCli } from "@alint-js/cli";
@@ -46,9 +47,53 @@ function makeFixtureRepo(): string {
   return dir;
 }
 
+test("rules with no matching Go or TypeScript calls finish without a model", async () => {
+  const result = await runAlint(REPO, [
+    "--no-cache", "--no-stats", "--format", "json", "--rule", "bearbot/valid-timer-range,bearbot/no-silent-truncation",
+    "extensions/shared/record-store.ts", "ui/internal/telemetry/live.go",
+  ]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    execution: { planned: 2, completed: 2, failed: 0 }, diagnostics: [], usage: { records: [], totalTokens: 0 },
+  });
+});
+
+test("an unchanged timer target reuses results until a referenced validator changes", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "bb-alint-cache-"));
+  tempDirs.push(cwd);
+  const target = "extensions/shared/record-store.ts";
+  const validator = "extensions/shared/runtime-utils.ts";
+  for (const path of [target, validator, "extensions/bearbot-workflow/src/ask.ts", "extensions/bearbot-subagent/src/definitions.ts"]) {
+    mkdirSync(resolve(cwd, path, ".."), { recursive: true });
+    copyFileSync(join(REPO, path), join(cwd, path));
+  }
+  const lint = (...flags: string[]) => JSON.parse(execFileSync(join(REPO, "node_modules/.bin/alint"), [
+    "-c", join(REPO, "alint.config.ts"), ...flags, "--no-stats", "--format", "json", "--rule", "bearbot/valid-timer-range", target,
+  ], { cwd, encoding: "utf8" }));
+  expect(lint()).toMatchObject({ execution: { completed: 1 }, usage: { totalTokens: 0 } });
+  expect(lint("--cache-only").execution).toMatchObject({ planned: 1, cached: 1 });
+  const source = readFileSync(join(cwd, validator), "utf8");
+  writeFileSync(join(cwd, validator), `\n${source}`);
+  expect(lint("--cache-only").execution).toMatchObject({ cached: 0, skipped: 1 });
+}, 30_000);
+
+test.each([
+  ["js/no-test-only-production-wrapper", [
+    "ui/web/src/i18n/messages.ts", "ui/web/src/api/client.ts", "extensions/bearbot-subagent/src/runner.ts",
+    "extensions/bearbot-subagent/index.ts", "extensions/bearbot-workflow/index.ts",
+  ]],
+  ["js/no-redundant-catch", ["gateway/src/ctl-server.ts", "extensions/bearbot-workflow/src/engine.ts"]],
+] as const)("%s skips files without a local wrapper or a rethrow", async (rule, paths) => {
+  const result = await runAlint(REPO, ["--no-cache", "--no-stats", "--format", "json", "--rule", rule, ...paths]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    execution: { planned: paths.length, completed: paths.length, failed: 0 }, diagnostics: [], usage: { records: [], totalTokens: 0 },
+  });
+});
+
 describe("bearbot-static alint rules", () => {
   test("passes cleanly against the real repository with zero errors", async () => {
-    const res = await runAlint(REPO, ["--format", "json", "--rule", "bearbot-static/*", "."]);
+    const res = await runAlint(REPO, ["--no-cache", "--format", "json", "--rule", "bearbot-static/*", "."]);
     expect(res.code, res.stdout + res.stderr).toBe(0);
   }, 30_000);
 
@@ -86,6 +131,17 @@ describe("bearbot-static alint rules", () => {
     expect(messages.some((m) => m.startsWith("6:[named-standin-server]"))).toBe(true);
     expect(messages.some((m) => m.startsWith("1:[fake-browser-stub]"))).toBe(true);
     expect(messages.some((m) => m.startsWith("1:[vitest-mock]") || m.startsWith("2:"))).toBe(false);
+
+    const sarif = await runAlint(dir, ["--format", "sarif", "--rule", "bearbot-static/no-forbidden-test-patterns", "."]);
+    expect(sarif.code, sarif.stderr).toBe(1);
+    const report = JSON.parse(sarif.stdout);
+    expect(report.version).toBe("2.1.0");
+    expect(report.runs[0].results).toContainEqual(expect.objectContaining({
+      ruleId: "bearbot-static/no-forbidden-test-patterns", level: "error",
+      locations: [{ physicalLocation: {
+        artifactLocation: { uri: "extensions/bearbot-im/test/bad.test.ts" }, region: { startLine: 3 },
+      } }],
+    }));
   }, 30_000);
 
   test("rejects zero-prod-caller exports and strict single-file test-only exports while allowing constants and cross-file prod exports", async () => {

@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { defineRule } from "@alint-js/plugin";
+import { defineRule, type RuleContext } from "@alint-js/plugin";
 import { parseSync } from "oxc-parser";
+import { isTestFilePath } from "./test-paths.ts";
 
 interface ForbiddenPattern {
   readonly id: string;
@@ -44,15 +45,6 @@ const FORBIDDEN_TEST_PATTERNS: readonly ForbiddenPattern[] = [
   },
 ];
 
-function isTestFilePath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/");
-  return (
-    normalized.endsWith("_test.go") ||
-    normalized.endsWith(".test.ts") ||
-    normalized.endsWith(".test.tsx")
-  );
-}
-
 export function scanForbiddenTestPatterns(relPath: string, text: string): Array<{ line: number; id: string; message: string }> {
   const norm = relPath.replace(/\\/g, "/");
   if (!isTestFilePath(norm)) return [];
@@ -88,7 +80,6 @@ export const noForbiddenTestPatternsRule = defineRule({
   create: (ctx) => ({
     async onTargetFile(target) {
       const rel = relative(ctx.cwd, target.file.path).replace(/\\/g, "/");
-      if (rel.startsWith("tools/alint-plugin/test/")) return;
       const file = await ctx.src.readFile(target.file);
       for (const finding of scanForbiddenTestPatterns(rel, file.text)) {
         ctx.report({
@@ -110,26 +101,16 @@ function walkTsFiles(rootDir: string, out: string[] = []): string[] {
     const full = join(rootDir, entry.name);
     if (entry.isDirectory()) {
       walkTsFiles(full, out);
-    } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) && !entry.name.endsWith(".d.ts")) {
+    } else if (entry.isFile() && /\.(?:tsx?|mjs)$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
       out.push(full);
     }
   }
   return out;
 }
 
-function isTsTestFile(relPath: string): boolean {
-  const norm = relPath.replace(/\\/g, "/");
-  return (
-    norm.endsWith(".test.ts") ||
-    norm.endsWith(".test.tsx") ||
-    norm.includes("/test/") ||
-    norm.startsWith("test/")
-  );
-}
-
 function isStrictNoTestOnlyExportFile(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, "/");
-  if (isTsTestFile(norm)) return false;
+  if (isTestFilePath(norm)) return false;
   if (/^ui\/web\/src\/pages\/.+\.tsx$/.test(norm)) return true;
   if (/^extensions\/bearbot-(?:task-monitor|telemetry|recovery)\/index\.ts$/.test(norm)) return true;
   if (/^extensions\/bearbot-im\/src\/(?:compaction|pipeline|tools)\.ts$/.test(norm)) return true;
@@ -141,7 +122,7 @@ function isStrictNoTestOnlyExportFile(relPath: string): boolean {
 
 function isAnyProdModule(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, "/");
-  if (isTsTestFile(norm)) return false;
+  if (isTestFilePath(norm)) return false;
   if (norm.startsWith("sdk/") || norm.startsWith("extensions/shared/")) return false;
   if (norm.startsWith("gateway/src/db/")) return false;
   return (
@@ -158,13 +139,14 @@ function resolveRelativeImport(fromFile: string, specifier: string): string | nu
     base,
     `${base}.ts`,
     `${base}.tsx`,
+    `${base}.mjs`,
     base.replace(/\.js$/, ".ts"),
     base.replace(/\.js$/, ".tsx"),
     join(base, "index.ts"),
     join(base, "index.tsx"),
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate) && (candidate.endsWith(".ts") || candidate.endsWith(".tsx"))) {
+    if (/\.(?:tsx?|mjs)$/.test(candidate) && existsSync(candidate)) {
       return candidate;
     }
   }
@@ -220,8 +202,17 @@ export interface TestOnlyExportViolation {
   readonly testFiles: readonly string[];
 }
 
-export function findTestOnlyTsExports(repoRoot: string): TestOnlyExportViolation[] {
+const exportAnalyses = new WeakMap<RuleContext["src"], {
+  violations: TestOnlyExportViolation[];
+  wrapperCandidates: Map<string, Set<string>>;
+}>();
+
+export function analyzeTsExports(ctx: RuleContext) {
+  const cached = exportAnalyses.get(ctx.src);
+  if (cached) return cached;
+  const repoRoot = ctx.cwd;
   const roots = [
+    join(repoRoot, "packages"),
     join(repoRoot, "extensions"),
     join(repoRoot, "gateway"),
     join(repoRoot, "sdk"),
@@ -231,19 +222,30 @@ export function findTestOnlyTsExports(repoRoot: string): TestOnlyExportViolation
   const allFiles = roots.flatMap((dir) => walkTsFiles(dir));
   const exportedByFile = new Map<string, { rel: string; text: string; symbols: Map<string, number> }>();
   const usageByTarget = new Map<string, Map<string, ImportUsage>>();
+  const wrapperCandidates = new Map<string, Set<string>>();
 
   for (const filePath of allFiles) {
     const rel = relative(repoRoot, filePath).replace(/\\/g, "/");
     const text = readFileSync(filePath, "utf8");
     const parsed = parseSync(filePath, text);
-    const isTest = isTsTestFile(rel);
+    const isTest = isTestFilePath(rel);
 
+    if (isTest) {
+      for (const { moduleRequest } of parsed.module.dynamicImports) {
+        const literal = text.slice(moduleRequest.start, moduleRequest.end);
+        if (!/^["'`]/.test(literal)) continue;
+        const target = resolveRelativeImport(filePath, literal.slice(1, -1));
+        if (target) wrapperCandidates.set(target, new Set(["*"]));
+      }
+    }
     for (const imp of parsed.module.staticImports) {
       const target = resolveRelativeImport(filePath, imp.moduleRequest.value);
       if (!target || target === filePath) continue;
       for (const entry of imp.entries) {
         if (entry.isType) continue;
-        if (entry.importName.kind === "NamespaceObject") {
+        if (entry.importName.kind === "Default") {
+          recordUsage(usageByTarget, target, "default", filePath, isTest);
+        } else if (entry.importName.kind === "NamespaceObject") {
           recordUsage(usageByTarget, target, "*", filePath, isTest);
         } else if (entry.importName.kind === "Name" && entry.importName.name) {
           recordUsage(usageByTarget, target, entry.importName.name, filePath, isTest);
@@ -251,7 +253,7 @@ export function findTestOnlyTsExports(repoRoot: string): TestOnlyExportViolation
       }
     }
 
-    const trackExports = isAnyProdModule(rel);
+    const trackExports = !rel.endsWith(".mjs") && isAnyProdModule(rel);
     const symbols = trackExports ? new Map<string, number>() : null;
     for (const exp of parsed.module.staticExports) {
       for (const entry of exp.entries) {
@@ -278,6 +280,15 @@ export function findTestOnlyTsExports(repoRoot: string): TestOnlyExportViolation
     }
   }
 
+  for (const [path, symbols] of usageByTarget) {
+    for (const [name, usage] of symbols) {
+      if (!usage.testImporters.size || (name !== "*" && usage.prodImporters.size)) continue;
+      const candidates = wrapperCandidates.get(path) ?? new Set<string>();
+      candidates.add(name);
+      wrapperCandidates.set(path, candidates);
+    }
+  }
+
   const violations: TestOnlyExportViolation[] = [];
   for (const [filePath, info] of exportedByFile) {
     const bySymbol = usageByTarget.get(filePath);
@@ -300,14 +311,17 @@ export function findTestOnlyTsExports(repoRoot: string): TestOnlyExportViolation
       }
     }
   }
-  return violations.sort((a, b) => a.filePath.localeCompare(b.filePath) || a.line - b.line);
+  violations.sort((a, b) => a.filePath.localeCompare(b.filePath) || a.line - b.line);
+  const analysis = { violations, wrapperCandidates };
+  exportAnalyses.set(ctx.src, analysis);
+  return analysis;
 }
 
 export const noTestOnlyTsExportsRule = defineRule({
   cache: false,
   create: (ctx) => ({
-    onTargetProject(target) {
-      for (const v of findTestOnlyTsExports(target.root)) {
+    onTargetProject() {
+      for (const v of analyzeTsExports(ctx).violations) {
         const detail =
           v.reason === "zero-prod-callers"
             ? `导出符号 ${v.symbol} 在全部生产代码中零调用，仅被测试文件引用（${v.testFiles.join(", ")}），禁止保留仅服务测试的生产函数`

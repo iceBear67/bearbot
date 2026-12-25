@@ -3,7 +3,7 @@ import { defineConfig } from "@alint-js/cli";
 export default defineConfig([
   {
     files: [
-      "test/**/*.{ts,tsx}",
+      "test/**/*.{ts,tsx,mjs}",
       "src/pages/**/*.tsx",
     ],
     rules: {

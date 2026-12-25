@@ -35,7 +35,9 @@ docker build -t bearbot .
 
 推送 `v*` 标签（例如 `v1.2.3`）时，GitHub Actions（`.github/workflows/ci.yml`）先运行全部检查与镜像检查，通过后用默认参数构建 `linux/amd64` 与 `linux/arm64` 镜像，发布为 `ghcr.io/<所有者>/<仓库名>`，按语义化版本生成 `1.2.3`、`1.2` 标签；正式版标签（`v<主>.<次>.<修订>`，如 `v1.2.3`）另加 `latest`，nightly 标签（`v<主>.<次>.<修订>-nightly` 或 `v<主>.<次>.<修订>-nightly.<数字>`，如 `v1.2.3-nightly`、`v1.2.3-nightly.20261224`，仅 `-nightly` 后缀不区分大小写，前缀 `v` 必须小写）另加 `latest-nightly` 且不更新 `latest`，其他预发布标签（如 `v1.2.3-rc.1`）不更新 `latest`。`latest` 供默认生产部署使用，`latest-nightly` 用于跟踪 nightly 构建。
 
-发布时，在本地为 `main` 的最新提交创建标签（例如 `git tag v1.2.3 main`），再用 `git push --atomic origin main v1.2.3` 同时推送分支和标签。GitHub Actions 会创建两次工作流运行。`main` 的前置检查发现该提交已有 `v*` 标签时，会跳过重复的测试和镜像检查，由标签工作流执行完整检查和发布。单独推送标签时，已经开始的测试会继续运行。
+发布时，在本地为 `main` 的最新提交创建标签（例如 `git tag v1.2.3 main`），再用 `git push --atomic origin main v1.2.3` 同时推送分支和标签。GitHub Actions 会创建两次工作流运行。`main` 的前置检查发现该提交已有 `v*` 标签时，会跳过重复的测试、镜像和 alint 检查，由标签工作流执行检查和发布。单独推送标签时，已经开始的测试会继续运行。
+
+GitHub Actions 默认执行 alint 静态检查。启用语义检查时，在仓库的 Actions 设置中配置变量 `ALINT_API_ENDPOINT`、`ALINT_MODEL` 和密钥 `ALINT_API_KEY`，选择支持工具调用的模型。模型会收到相关源码和测试内容。语义检查仅在同仓库的非 Dependabot 拉取请求中自动运行，检查该请求变更的文件，结果供审查参考。推送新提交时，Actions 会取消该请求尚未完成的旧检查，并恢复该请求上次保存的 `.alintcache`。推送 `main` 或发布标签时只执行 alint 静态检查。需要完整语义检查时，在本地运行 `npm run lint:semantic:all`。可在 Actions 下载 SARIF 报告。语义报告默认上传 GitHub Code Scanning，未启用该功能的仓库可设置变量 `ALINT_CODE_SCANNING=false`。
 
 ## 快速上手（Getting Started）
 
@@ -326,7 +328,7 @@ timeoutMs: 18000000
 - `tools`、`denyTools` 为逗号分隔字符串或数组，支持精确工具名、`*` 通配与旧 pi-subagents 的 `mcp:<服务器>` / `mcp:<服务器>/<工具>` 前缀别名；`mcp:<服务器>` 按父会话工具注册表展开为实际的 `mcp__<服务器>__*` 工具（含 deferred MCP 工具），未匹配的精确工具名、通配模式与 `mcp:` 选择器都会报错并提示可用形式；
 - `inheritTools: true` 继承主会话当前工具（可用 `tools` 白名单与 `denyTools` 黑名单进一步限制）；`false` 时使用 `tools` 指定列表，未指定则默认只读 `read`、`grep`、`find`、`ls`；
 - 旧 pi-subagents 定义字段（以下仅 `transport: pi` 后端生效，`transport: acp` 会忽略这些字段，只使用 `systemPrompt`/`systemPromptMode`/`timeoutMs`）按原意兼容：`skills`（也接受单数 `skill`，逗号分隔字符串或数组）在加载后把指定技能的 `SKILL.md` 目录注入子代理提示（找不到时告警继续），同时保证有 `read` 可加载技能文件；`thinking`（`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`）覆盖主会话思考等级；`systemPromptMode` 为 `append`（默认，正文追加在默认系统提示后）或 `replace`（定义正文替换默认系统提示）；`inheritProjectContext` 显式决定是否继承标准项目上下文文件（`true` 继承，`false` 不注入），未声明时沿用 `agentsMd`（默认开启，注入工作区 `AGENTS.md`）；`inheritSkills`（默认 `false`）为 `true` 时继承主会话可用技能，否则只注入定义 `skills`；`defaultContext` 只支持 `fresh`（每次独立空上下文），`fork` 会被明确拒绝。未知 frontmatter 字段忽略；
-- 默认单次运行超时为 5 小时（`18000000` ms），优先级为 `subagent` 工具参数 `timeoutMs` > 定义 `timeoutMs` > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS`（非法值忽略）> 默认 `18000000`；超时记为 `timed_out`，保留会话与改动并通知主会话，可恢复继续；
+- 单次运行超时范围为 `1` 至 `2147483647` 毫秒，优先级为派发或恢复参数 `timeoutMs` > 定义 `timeoutMs` > `[agent.env]` 的 `BEARBOT_SUBAGENT_TIMEOUT_MS` > 默认 `18000000`（5 小时）。定义超限时该文件加载失败；调用参数或生效的环境变量超限时立即报错。环境变量格式错误或为零时使用默认值。运行超时记为 `timed_out`，保留会话与改动并通知主会话，可恢复继续；
 - 完成通知的目标 `origin` 来自派发回合或运行记录；没有来源时只在 `[agent.env]` 显式配置 `BEARBOT_SUBAGENT_NOTIFY_ORIGIN` 才发往该目标，未配置时不发往任何个人私聊，结果保留在产物与 Web UI；
 - 无论配置如何，子代理都不能拿到 `subagent`/`subagent_list`/`subagent_resume`/`subagent_stop`/`codemode`/`tool_search`（内建工具由子会话创建，父会话可调用的扩展与 MCP 工具按允许列表继承；`extraTools` 也无法绕过该限制）；子代理会话不加载 `bearbot-im` 等扩展（`noExtensions: true`），使用 pi 默认 compaction 提示，不套用聊天状态快照提示；
 - **恢复与停止**：已完成、失败、超时、停止（`subagent_stop`、会话关闭或进程重启遗留的运行）都会保留持久化会话文件与运行元数据（`<agentDir>/subagent-sessions/` 下的 `*_subagent-<runId>.jsonl` 与 `<runId>.meta.json`；ACP 运行保留只含 session 头的占位 `.jsonl`）。主会话用 `subagent_resume` 传入 `runId`（也支持 `subagent-<runId>` 或保留的 `.jsonl` 路径）即可基于已有上下文与工作目录继续执行，保留已完成改动、不重复已完成工作（继续提示会重述原任务，但不重新发送 `<subagent-task>` 任务块）；恢复已完成的运行时必须传入非空 `instruction` 说明后续要求，恢复失败/超时/停止的运行时 `instruction` 可选，并可用 `timeoutMs` 覆盖本次超时。恢复与停止只能由主会话工具发起（经过 classifier 检查）。

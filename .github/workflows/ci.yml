@@ -64,7 +64,16 @@ jobs:
       - run: npm ci
       - run: npm audit --audit-level=moderate
       - run: npm run typecheck:alint
-      - run: npm run lint:static
+      - name: Run static alint checks
+        id: static
+        shell: bash
+        run: npm run --silent lint:static -- --format sarif | tee "$RUNNER_TEMP/static.sarif"
+      - uses: actions/upload-artifact@v4
+        if: always() && (steps.static.outcome == 'success' || steps.static.outcome == 'failure')
+        with:
+          name: alint-static
+          path: ${{ runner.temp }}/static.sarif
+          if-no-files-found: error
       - run: node_modules/.bin/vitest run tools/alint-plugin/test
       - run: npm run build -w gateway
       - run: npm run typecheck -w gateway
@@ -96,6 +105,7 @@ jobs:
             -w /src/daemon \
             golang:1.27-bookworm \
             /bin/bash -euo pipefail -c '
+              git config --global --add safe.directory /src
               groupadd -g 1000 bearbot
               useradd -m -u 1000 -g bearbot -s /bin/bash bearbot
               useradd -M -u 1001 -U -G bearbot -s /usr/sbin/nologin bearbot-gw
