@@ -58,6 +58,10 @@ func run(ctlSock string) error {
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return fmt.Errorf("设置 PR_SET_DUMPABLE 失败：%w", err)
 	}
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(signals)
+
 	logger := log.New(os.Stderr, "bearbot-vault ", log.LstdFlags)
 	app := newVaultApp(context.Background(), logger)
 	defer app.cancel()
@@ -68,9 +72,6 @@ func run(ctlSock string) error {
 	conn := attachControlConn(app, nc, logger)
 	logger.Printf("控制 socket 已连接，pid %d", os.Getpid())
 
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(signals)
 	select {
 	case sig := <-signals:
 		logger.Printf("收到信号 %s，正在退出", sig)
