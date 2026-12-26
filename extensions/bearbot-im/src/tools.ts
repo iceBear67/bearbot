@@ -224,7 +224,8 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
         action,
         ...(params === undefined ? {} : { params }),
       });
-      return text(JSON.stringify(result, null, 2), { platform, action, result });
+      const formatted = result === undefined ? "（无返回值）" : JSON.stringify(result, null, 2);
+      return text(formatted, { platform, action, result: result ?? null });
     },
   );
 

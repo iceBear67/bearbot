@@ -306,7 +306,7 @@ export class Bridge {
     this.admins = result.admins;
     this.classifierSettings = result.classifier;
     this.self = result.self;
-    this.extensions = result.extensions;
+    this.extensions = result.extensions ?? [];
     if (!this.bindingsKnown || JSON.stringify(result.bindings) !== JSON.stringify(this.bindingList)) this.setBindings(result.bindings);
     this.flushPendingAdminNotices();
     if (!reconnect) {

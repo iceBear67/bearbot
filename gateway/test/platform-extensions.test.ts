@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { z } from "zod";
 import { APP_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND } from "../src/rpc.ts";
 import type { WirePlatformExtension } from "../src/types.ts";
-import { createInProcessGateway, putBinding, RpcPeer, sleep, waitFor } from "./helpers.ts";
+import { createInProcessGateway, putBinding, RpcPeer, waitFor } from "./helpers.ts";
 
 const QQ_PLATFORM = { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } };
 const GROUP_OPENID = "G_MUTE_TEST_1";
@@ -217,6 +217,9 @@ describe("gateway platform extensions protocol & QQ group mute", () => {
       (await peer.requestError("platform.call", { platform: "qq", action: "group.mute.get", params: { target: "telegram:-100" } })).code,
     ).toBe(INVALID_PARAMS);
 
+    const futureExpireA = new Date(Date.now() + 3_600_000).toISOString().replace("Z", "+00:00");
+    const futureExpireB = new Date(Date.now() + 7_200_000).toISOString();
+
     // Parameter validation errors on group.mute.update -> INVALID_PARAMS, zero HTTP requests
     const badUpdateParams: Record<string, unknown>[] = [
       { target: GROUP, members: [] },
@@ -226,7 +229,8 @@ describe("gateway platform extensions protocol & QQ group mute", () => {
       },
       { target: GROUP, members: [{ op: "add", member: "qq:M1" }] },
       { target: GROUP, members: [{ op: "add", member: "qq:M1", muteExpireAt: "2026-12-26 20:00:00" }] },
-      { target: GROUP, members: [{ op: "del", member: "qq:M1", muteExpireAt: "2026-12-26T20:00:00+08:00" }] },
+      { target: GROUP, members: [{ op: "add", member: "qq:M1", muteExpireAt: "2020-01-01T00:00:00Z" }] },
+      { target: GROUP, members: [{ op: "del", member: "qq:M1", muteExpireAt: futureExpireA }] },
       { target: GROUP, members: [{ op: "del", member: "telegram:123" }] },
       { target: GROUP, members: [{ op: "del", member: "qq:" }] },
       { target: GROUP, members: [{ op: "del", member: "qq:group/G1" }] },
@@ -263,8 +267,8 @@ describe("gateway platform extensions protocol & QQ group mute", () => {
       params: {
         target: GROUP,
         members: [
-          { op: "add", member: "qq:MEMBER_A", muteExpireAt: "2026-12-26T20:00:00+08:00" },
-          { op: "update", member: "MEMBER_B", muteExpireAt: "2026-12-26T21:00:00Z" },
+          { op: "add", member: "qq:MEMBER_A", muteExpireAt: futureExpireA },
+          { op: "update", member: "MEMBER_B", muteExpireAt: futureExpireB },
           { op: "del", member: "qq:MEMBER_C" },
         ],
       },
@@ -284,8 +288,8 @@ describe("gateway platform extensions protocol & QQ group mute", () => {
         auth: "QQBot test-access-token",
         body: {
           members: [
-            { member_openid: "MEMBER_A", mute_expire_at: "2026-12-26T20:00:00+08:00", op: "add" },
-            { member_openid: "MEMBER_B", mute_expire_at: "2026-12-26T21:00:00Z", op: "update" },
+            { member_openid: "MEMBER_A", mute_expire_at: futureExpireA, op: "add" },
+            { member_openid: "MEMBER_B", mute_expire_at: futureExpireB, op: "update" },
             { member_openid: "MEMBER_C", op: "del" },
           ],
         },
@@ -343,7 +347,8 @@ describe("gateway platform extensions protocol & QQ group mute", () => {
     const idlePromise = gw.platformExtensions.whenIdle().then(() => {
       idleDone = true;
     });
-    await sleep(30);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(idleDone).toBe(false);
     release();
     await inflightCall;

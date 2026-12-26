@@ -157,6 +157,14 @@ export interface Binding {
   replyMode: "final" | "each";
 }
 
+export interface PlatformExtension {
+  platform: string;
+  action: string;
+  description: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
 export type Unsubscribe = () => void;
 
 export interface BearbotApi {
@@ -183,6 +191,8 @@ export interface BearbotApi {
   avatar(identity: string): Promise<Avatar | null>;
   bindings(): Binding[];
   isAdmin(identity: string): boolean;
+  platformExtensions(platform?: string): PlatformExtension[];
+  platformCall<T = unknown>(platform: string, action: string, params?: Record<string, unknown>): Promise<T>;
   diagnostic(entry: { level: "error" | "warning"; message: string; detail?: string }): void;
 }
 
@@ -240,7 +250,7 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
     - **Slack**：渲染为 Block Kit 卡片与按钮，支持 `bearbot.edit(ref, { card })`。
 - `history(target, {limit?, before?})`：gateway 记录的聊天历史，包括 bot 自己发出的消息。
 - 这些方法都返回 Promise。没有 `await` 的调用要加 `.catch(...)`，并用 `diagnostic()` 报告失败：未处理的 Promise 拒绝会终止 agent 进程。
-- 试运行中 `post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt` 返回被拒绝的 Promise，`bindings`、`isAdmin` 直接抛出错误，错误文本为“试运行中不能调用（<方法名>）”；注册类方法（含 `onAction`）照常工作。启动阶段先检查 `bearbot.trial`，对返回 Promise 的方法使用 `await` 或 `.catch` 处理拒绝。
+- 试运行中 `post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt`、`platformCall` 返回被拒绝的 Promise，`bindings`、`isAdmin`、`platformExtensions` 直接抛出错误，错误文本为“试运行中不能调用（<方法名>）”；注册类方法（含 `onAction`）照常工作。启动阶段先检查 `bearbot.trial`，对返回 Promise 的方法使用 `await` 或 `.catch` 处理拒绝。
 
 ## 8. 示例
 

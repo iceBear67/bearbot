@@ -8,7 +8,8 @@ const qqGroupTargetSchema = nonEmptyString.describe("QQ 群频道或会话串 ID
 const qqMemberSchema = nonEmptyString.describe("QQ 群成员身份（qq:<member_openid>）或 member_openid");
 const qqMuteExpireAtSchema = z.iso
   .datetime({ offset: true })
-  .describe("禁言到期时间，RFC3339 格式（含时区偏移），例如 2026-12-26T20:00:00+08:00");
+  .refine((v) => Date.parse(v) > Date.now(), "禁言到期时间必须晚于当前时间")
+  .describe("禁言到期时间，RFC3339 格式（含时区偏移）且必须晚于当前时间，例如 2026-12-26T20:00:00+08:00");
 
 const qqMuteMemberOpSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("add"), member: qqMemberSchema, muteExpireAt: qqMuteExpireAtSchema }),
