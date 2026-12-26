@@ -5,7 +5,7 @@ import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-ag
 import { type Static, type TSchema, Type } from "typebox";
 import type { CheckReport } from "./agent-client.ts";
 import type { Bridge } from "./bridge.ts";
-import type { TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
+import type { PlatformCallResult, PlatformListResult, TargetsResult, WireAvatar, WireMessage, WireUserInfo } from "./gateway-client.ts";
 import { escapeAttr, escapeText, imageContent, messageFromWire, renderMessage, type SenderIdDisplay } from "./render.ts";
 import { emitBeforeApply } from "../../shared/apply-guard.ts";
 import { textToolResult as text } from "../../shared/runtime-utils.ts";
@@ -74,6 +74,17 @@ const formatTargets = (result: TargetsResult): string =>
       ...result.targets.flatMap((t) => [
         `- ${t.channel}（${t.name === null ? "" : `${t.name}，`}${t.platform}，${t.isDM ? "私聊" : "群"}）`,
         ...t.threads.map((th) => `  会话串 ${th.thread}，最近活动 ${th.lastActiveAt}`),
+      ]),
+    ].join("\n");
+
+const formatPlatformExtensions = (result: PlatformListResult): string =>
+  result.extensions.length === 0
+    ? "没有可用的平台扩展"
+    : [
+      "可用的平台扩展：",
+      ...result.extensions.flatMap((ext) => [
+        `- ${ext.platform}.${ext.action}（${ext.readOnly ? "只读" : "写操作"}）：${ext.description}`,
+        `  参数 schema：${JSON.stringify(ext.inputSchema)}`,
       ]),
     ].join("\n");
 
@@ -183,6 +194,39 @@ export function registerTools(pi: ExtensionAPI, bridge: Bridge): void {
     "列出已绑定的频道",
     EMPTY_PARAMS,
     async () => { const r = await bridge.gateway.request<TargetsResult>("targets", {}); return text(formatTargets(r), r); },
+  );
+
+  add(
+    "im_platform_extensions", "IM 平台扩展列表",
+    "列出 gateway 当前已启用平台支持的扩展协议操作、读写属性、说明和参数 JSON Schema。调用 im_platform_call 前先用它确认操作名与参数格式。",
+    "查看可用的平台扩展协议操作",
+    Type.Object({
+      platform: Type.Optional(Type.String({ minLength: 1, description: "只查看指定平台的扩展，例如 qq；不填时列出全部已启用平台的扩展" })),
+    }),
+    async ({ platform }) => {
+      const r = await bridge.gateway.request<PlatformListResult>("platform.list", platform === undefined ? {} : { platform });
+      return text(formatPlatformExtensions(r), r);
+    },
+  );
+
+  add(
+    "im_platform_call", "IM 平台扩展调用",
+    "调用 gateway 提供的平台专有扩展协议操作（例如 QQ 群禁言查询与设置）。先用 im_platform_extensions 查看当前可用操作与参数 schema；涉及频道或群的操作只允许作用于已绑定的频道，QQ 成员身份须写完整身份或 member_openid。",
+    "调用平台专有扩展协议操作",
+    Type.Object({
+      platform: Type.String({ minLength: 1, description: "平台名，例如 qq" }),
+      action: Type.String({ minLength: 1, description: "扩展操作名，例如 group.mute.get、group.mute.update" }),
+      params: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "操作参数对象，按 im_platform_extensions 返回的 inputSchema 填写" })),
+    }),
+    async ({ platform, action, params }) => {
+      const { result } = await bridge.gateway.request<PlatformCallResult>("platform.call", {
+        platform,
+        action,
+        ...(params === undefined ? {} : { params }),
+      });
+      const formatted = result === undefined ? "（无返回值）" : JSON.stringify(result, null, 2);
+      return text(formatted, { platform, action, result: result ?? null });
+    },
   );
 
   add(

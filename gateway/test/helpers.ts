@@ -16,6 +16,7 @@ import { Ingest } from "../src/ingest.ts";
 import { createLogger, toChatLogger, type PinoLogger } from "../src/log.ts";
 import { MessageLog } from "../src/message-log.ts";
 import { Outbound } from "../src/outbound.ts";
+import { createPlatformExtensions, type PlatformExtensions } from "../src/platform-extensions.ts";
 import { Platforms } from "../src/platforms.ts";
 import { UserProfiles } from "../src/profiles.ts";
 import { platformOf, Repo } from "../src/repo.ts";
@@ -434,6 +435,7 @@ export type InProcessGateway = {
   tokens: Tokens;
   agentState: AgentState;
   outbound: Outbound;
+  platformExtensions: PlatformExtensions;
   profiles: UserProfiles;
   bridge: BridgeServer;
   ctl: CtlServer;
@@ -472,8 +474,9 @@ export async function createInProcessGateway(options: {
   const tokens = new Tokens(db);
   const agentState = new AgentState(repo);
   const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
+  const platformExtensions = createPlatformExtensions({ platforms, repo });
   const profiles = new UserProfiles({ cfg, platforms, log, logger });
-  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
+  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, platformExtensions, profiles, agentState, logger });
   const ctl = new CtlServer({
     cfg,
     repo,
@@ -537,6 +540,7 @@ export async function createInProcessGateway(options: {
     tokens,
     agentState,
     outbound,
+    platformExtensions,
     profiles,
     bridge,
     ctl,

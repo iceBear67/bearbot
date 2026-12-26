@@ -112,6 +112,14 @@ export interface Binding {
   replyMode: "final" | "each";
 }
 
+export interface PlatformExtension {
+  platform: string;
+  action: string;
+  description: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
 export type Unsubscribe = () => void;
 
 export interface BearbotApi {
@@ -138,6 +146,8 @@ export interface BearbotApi {
   avatar(identity: string): Promise<Avatar | null>;
   bindings(): Binding[];
   isAdmin(identity: string): boolean;
+  platformExtensions(platform?: string): PlatformExtension[];
+  platformCall<T = unknown>(platform: string, action: string, params?: Record<string, unknown>): Promise<T>;
   diagnostic(entry: { level: "error" | "warning"; message: string; detail?: string }): void;
 }
 
@@ -353,6 +363,8 @@ export function useBearbot(pi: ExtensionAPI, options: { name: string }): Bearbot
     avatar: async (identity) => connected().avatar(identity),
     bindings: () => connected().bindings(),
     isAdmin: (identity) => connected().isAdmin(identity),
+    platformExtensions: (platform) => connected().platformExtensions(platform),
+    platformCall: async (platform, action, params) => connected().platformCall(platform, action, params),
     diagnostic: (entry) => connected().diagnostic(entry),
   };
 }
