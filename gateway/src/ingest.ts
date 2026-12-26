@@ -112,19 +112,31 @@ function channelNameOf(platform: string, raw: unknown): string | null {
   return platform === "console" ? CONSOLE_CHANNEL_NAME : null;
 }
 
-function qqQuoteIdOf(platform: string, raw: unknown): string | null {
-  if (platform !== "qq") return null;
-  const item = (raw as QQRawMessage).message_scene?.ext?.find((e) => e.startsWith("msg_idx="));
-  return item !== undefined ? item.slice("msg_idx=".length) : null;
+function qqSceneExt(raw: unknown, key: string): string | null {
+  const prefix = `${key}=`;
+  const item = (raw as QQRawMessage).message_scene?.ext?.find((e) => e.startsWith(prefix));
+  return item !== undefined ? item.slice(prefix.length) : null;
 }
 
-function replyTargetOf(platform: string, raw: unknown, replyTo: Message | undefined): CommandContext["replyTarget"] {
+function qqQuoteIdOf(platform: string, raw: unknown): string | null {
+  return platform === "qq" ? qqSceneExt(raw, "msg_idx") : null;
+}
+
+function replyTargetOf(platform: string, threadId: string, raw: unknown, replyTo: Message | undefined, log: MessageLog): CommandContext["replyTarget"] {
   if (platform === "telegram") {
     const message = raw as TelegramMessage;
     if (isTopicRootReply(message)) return null;
     if (message.reply_to_message?.sender_chat) return chatSender(message.reply_to_message.sender_chat);
     const from = message.reply_to_message?.from;
     return from ? { identity: `telegram:${from.id}`, name: [from.first_name, from.last_name].filter(Boolean).join(" ") || null } : null;
+  }
+  if (platform === "qq") {
+    const msgIdx = replyTo?.id || qqSceneExt(raw, "ref_msg_idx");
+    if (!msgIdx) return null;
+    const row = log.findByQuoteId(threadId, msgIdx);
+    if (!row || row.direction !== "in") return null;
+    const { sender } = row.payload as InboundPayload;
+    return { identity: sender.id, name: sender.name };
   }
   return replyTo ? { identity: identityOf(platform, replyTo.author), name: nameOf(replyTo.author) } : null;
 }
@@ -226,10 +238,10 @@ export class Ingest {
       const sender = senderOf(adapter.name, r.author, r.raw);
       return { id: r.id, sender: sender.identity, name: sender.name, text: r.text };
     }
-    const quoted = (message.raw as QQRawMessage)._chat_quoted_message;
-    if (!quoted) return undefined;
-    const text = this.expandQQ(adapter, quoted.content ?? "", message.raw);
-    const row = this.deps.log.findByQuoteId(threadId, quoted.msgIdx);
+    const msgIdx = message.replyTo?.id || qqSceneExt(message.raw, "ref_msg_idx");
+    if (!msgIdx) return undefined;
+    const text = this.expandQQ(adapter, message.replyTo?.text ?? "", message.raw);
+    const row = this.deps.log.findByQuoteId(threadId, msgIdx);
     if (!row) return { id: "", sender: "", name: "", text };
     if (row.direction === "out") return { id: row.messageId, sender: "qq:bot", name: adapter.userName, text };
     const { sender } = row.payload as InboundPayload;
@@ -255,7 +267,7 @@ export class Ingest {
       sender: { identity: sender.identity, name: sender.name },
       args,
       channelName: this.channelNameFor(adapter, threadId, raw),
-      replyTarget: replyTargetOf(adapter.name, raw, replyTo),
+      replyTarget: replyTargetOf(adapter.name, threadId, raw, replyTo, this.deps.log),
     });
   }
 

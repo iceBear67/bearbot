@@ -73,6 +73,7 @@ describe("useBearbot", () => {
       outcome.workspaceBeforeConnect = captureSync(() => bearbot.workspace);
       outcome.bindingsBeforeConnect = captureSync(() => bearbot.bindings());
       outcome.isAdminBeforeConnect = captureSync(() => bearbot.isAdmin("telegram:1"));
+      outcome.platformExtensionsBeforeConnect = captureSync(() => bearbot.platformExtensions());
       outcome.diagnosticBeforeConnect = captureSync(() => bearbot.diagnostic({ level: "warning", message: "early" }));
 
       bearbot.use(late, { order: 20 });
@@ -93,10 +94,16 @@ describe("useBearbot", () => {
         outcome.workspace = bearbot.workspace.dir;
         outcome.post = await bearbot.post("telegram:1", { markdown: "x" }).then(() => "sent", (error: Error) => error.message);
         outcome.prompt = await bearbot.prompt({ text: "x", role: "member" }).then(() => "queued", (error: Error) => error.message);
+        outcome.platformCall = await bearbot.platformCall("qq", "group.mute.get", { target: "qq:group/G1" }).then(() => "ok", (error: Error) => error.message);
         try {
           bearbot.bindings();
         } catch (error) {
           outcome.bindings = (error as Error).message;
+        }
+        try {
+          bearbot.platformExtensions();
+        } catch (error) {
+          outcome.platformExtensions = (error as Error).message;
         }
       });
     };
@@ -114,8 +121,9 @@ describe("useBearbot", () => {
         b.history("t:1").then(() => "ok", (e: Error) => e.message),
         b.user("t:1").then(() => "ok", (e: Error) => e.message),
         b.avatar("t:1").then(() => "ok", (e: Error) => e.message),
-      ]).then(([prompt, post, edit, del, react, history, user, avatar]) => {
-        preConnectAsyncErrors = { prompt, post, edit, del, react, history, user, avatar };
+        b.platformCall("qq", "group.mute.get", { target: "qq:group/G1" }).then(() => "ok", (e: Error) => e.message),
+      ]).then(([prompt, post, edit, del, react, history, user, avatar, platformCall]) => {
+        preConnectAsyncErrors = { prompt, post, edit, del, react, history, user, avatar, platformCall };
       });
     };
 
@@ -134,8 +142,9 @@ describe("useBearbot", () => {
     expect(outcome.workspaceBeforeConnect).toContain("尚未连接");
     expect(outcome.bindingsBeforeConnect).toContain("尚未连接");
     expect(outcome.isAdminBeforeConnect).toContain("尚未连接");
+    expect(outcome.platformExtensionsBeforeConnect).toContain("尚未连接");
     expect(outcome.diagnosticBeforeConnect).toContain("尚未连接");
-    await waitFor(() => Object.keys(preConnectAsyncErrors).length === 8, "pre-connect async rejections");
+    await waitFor(() => Object.keys(preConnectAsyncErrors).length === 9, "pre-connect async rejections");
     for (const [key, msg] of Object.entries(preConnectAsyncErrors)) {
       expect(msg, key).toContain("尚未连接");
     }
@@ -144,7 +153,9 @@ describe("useBearbot", () => {
     expect(outcome.workspace).toBe(workspace);
     expect(outcome.post).toContain("试运行中不能调用");
     expect(outcome.prompt).toContain("试运行中不能调用");
+    expect(outcome.platformCall).toContain("试运行中不能调用");
     expect(outcome.bindings).toContain("试运行中不能调用");
+    expect(outcome.platformExtensions).toContain("试运行中不能调用");
 
     const bridge = getBridge(EXTENSION_DIR);
     expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
@@ -282,6 +293,54 @@ describe("useBearbot", () => {
     bridge.gateway.emit("action", { ...wireAction, actionId: "after_shutdown" });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(received).toHaveLength(1);
+    bridge.close();
+  });
+
+  test("platformExtensions exposes hello extensions with platform filtering and clone isolation", () => {
+    const ownRoot = tempDir("bbim-pext-");
+    const ownWs = join(ownRoot, "workspace");
+    mkdirSync(ownWs, { recursive: true });
+    writeFileSync(join(ownWs, "AGENTS.md"), "# 记忆\n");
+    const bridge = new Bridge(readConfig(agentEnv(ownRoot, ownWs), EXTENSION_DIR));
+    const gen = bridge.attach();
+    bridge.onSessionStart(gen, null as never, null as never);
+    bridge.gateway.close();
+
+    let api: BearbotApi | undefined;
+    bridge.connectExtension(gen, { apiVersion: 1, name: "pext-consumer", resolve: (a: BearbotApi) => { api = a; } });
+    expect(api!.platformExtensions()).toEqual([]);
+
+    bridge.gateway.emit("hello", {
+      bindings: [],
+      admins: [],
+      classifier: { enabled: true, rules: [] },
+      self: { qq: "bearbot" },
+      extensions: [
+        {
+          platform: "qq",
+          action: "group.mute.get",
+          description: "查询群禁言",
+          readOnly: true,
+          inputSchema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+        },
+        {
+          platform: "telegram",
+          action: "chat.pin",
+          description: "置顶消息",
+          readOnly: false,
+          inputSchema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+        },
+      ],
+    }, true);
+
+    const all = api!.platformExtensions();
+    expect(all.map((e) => `${e.platform}.${e.action}`)).toEqual(["qq.group.mute.get", "telegram.chat.pin"]);
+    expect(api!.platformExtensions("qq").map((e) => e.action)).toEqual(["group.mute.get"]);
+    expect(api!.platformExtensions("slack")).toEqual([]);
+
+    // Mutating returned schema must not corrupt Bridge's stored descriptors
+    (all[0]!.inputSchema as Record<string, unknown>).type = "mutated";
+    expect(api!.platformExtensions("qq")[0]!.inputSchema.type).toBe("object");
     bridge.close();
   });
 });

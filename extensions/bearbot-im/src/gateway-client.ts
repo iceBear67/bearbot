@@ -6,6 +6,8 @@ import {
   createLineReader,
   type HelloResult,
   JsonRpcConnection,
+  type PlatformCallResult,
+  type PlatformListResult,
   type PostParams,
   type RpcLogger,
   type TargetsResult,
@@ -15,6 +17,7 @@ import {
   type WireAvatar,
   type WireBinding,
   type WireMessage,
+  type WirePlatformExtension,
   type WireUserInfo,
 } from "../../../packages/protocol/index.mjs";
 import type { AckState } from "./pipeline.ts";
@@ -24,6 +27,8 @@ export type {
   ClassifierRule,
   ClassifierSettings,
   HelloResult,
+  PlatformCallResult,
+  PlatformListResult,
   PostParams,
   TargetsResult,
   TurnNotification,
@@ -32,6 +37,7 @@ export type {
   WireAvatar,
   WireBinding,
   WireMessage,
+  WirePlatformExtension,
   WireUserInfo,
 };
 

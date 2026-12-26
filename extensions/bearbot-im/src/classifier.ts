@@ -21,7 +21,7 @@ import { escapeAttr, escapeText, localIso } from "./render.ts";
 
 export const DECIDE_TOOL_NAME = "decide";
 
-const IM_TOOLS = new Set(["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar"]);
+const IM_TOOLS = new Set(["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar", "im_platform_extensions"]);
 const PREINSTALLED_ALLOW_TOOLS = new Set([
   "subagent",
   "subagent_list",

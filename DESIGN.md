@@ -1270,7 +1270,7 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。`bearbot-im` 的 `GatewayClient` 在 `hello` 响应完成并赋值初始状态前暂存收到的通知，`hello` 完成后按到达顺序重放，避免同一数据块中紧随其后的 `admins.changed`、`bindings.changed`、`classifier.changed` 被旧快照覆盖。已有完成 `hello` 的连接时返回错误（第 3 节） |
+| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}, extensions: WirePlatformExtension[]}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）；`extensions` 列出当前已启用平台注册的平台扩展操作（`{platform, action, description, readOnly, inputSchema}`）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。`bearbot-im` 的 `GatewayClient` 在 `hello` 响应完成并赋值初始状态前暂存收到的通知，`hello` 完成后按到达顺序重放，避免同一数据块中紧随其后的 `admins.changed`、`bindings.changed`、`classifier.changed` 被旧快照覆盖。已有完成 `hello` 的连接时返回错误（第 3 节） |
 | `ack` | `{seq, done?: number[]}` | `{}`。`seq` 是已经连续完成的最大 `seq`（还没有时为 0），`done` 是 `seq` 之后已经完成的 `seq`（每个至少为 1）。在一个事务中：`bridge_cursor = max(bridge_cursor, seq)`，`done` 中大于新的 `bridge_cursor` 的写入 `bridge_done`，`bridge_done` 中不大于它的删除 |
 | `post` | `{target, markdown?, files?: [{path, name?}], card?, replyTo?}` | `{ref}`，`ref = "<会话串id>\|<消息id>"`，为第一条发出的消息。`markdown`、`files`、`card` 至少有一个 |
 | `edit` | `{ref, markdown?, card?}` | `{}`；`markdown`、`card` 至少有一个 |
@@ -1282,6 +1282,8 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 | `avatar` | `{identity}` | `{avatar}`：`{identity, path, mimeType, size}`，`path` 相对工作区目录（`inbox/<日期>/<身份>-avatar.<扩展名>`），没有头像时为 null。图片由 gateway 下载（Telegram 的下载地址带机器人令牌，第 6.2.1 节），按文件头写扩展名，只接受 PNG、JPEG、GIF、WebP。Slack 用严格查询 `users.info` 取 `image_192`（仅确认 `user_not_found` 时返回 null，查询失败记录平台错误并返回 `-32000`），Telegram 的用户用 `getUserProfilePhotos`、`telegram:chat:<id>` 用 `getChat` 的 `photo`，QQ 用 qlogo 地址（第 6.2.2 节）。没有头像时一律为 null，不用占位图代替。控制台没有头像。平台查询或下载失败时返回 `-32000` |
 | `targets` | `{}` | `{targets}`：每个可见的绑定为 `{channel, name, platform, isDM, threads}`，`threads` 为这个频道在 `message_log` 中最近活动的会话串（最多 10 个，从新到旧，每项为 `{thread, lastActiveAt}`） |
 | `origin` | `{requesters: string[] \| null, thread: string \| null}` | `{target}`，系统回合的回复目标：`thread` 属于已绑定频道时返回它；否则 `requesters` 不为 `null` 时返回其中第一个有 `notify_thread` 的管理员的 `notify_thread`，都没有时返回 `null`；`requesters` 为 `null` 时返回管理员列表中第一个有 `notify_thread` 的管理员的（`admin` 表中的管理员排在内置管理员之前） |
+| `platform.list` | `{platform?: string}` | `{extensions}`：列出已启用平台注册的扩展协议操作（可选按 `platform` 过滤），每项为 `{platform, action, description, readOnly, inputSchema}` |
+| `platform.call` | `{platform, action, params?: Record<string, unknown>}` | `{result}`：按 `platform` 与 `action` 路由到已注册的平台扩展操作，先校验平台已启用（否则 `-32000`）、操作已注册（否则 `-32601`）和参数 schema（否则 `-32602`）；频道级操作须经 `assertBoundChannel` 确认目标属于该平台且已绑定（未绑定返回 `-32000`）。首个接入方为 QQ 群禁言：`qq` 平台的 `group.mute.get`（只读）与 `group.mute.update`（写操作，单次 1～10 名普通成员） |
 
 - `target` 是会话串 id 或频道 id。它所属的频道（由对应平台适配器的 `channelIdFromThreadId` 计算）已绑定且可见，或者它等于某个管理员的 `notify_thread` 时才允许，其他目标返回错误“目标 <target> 不是已绑定的频道，也不是管理员的通知会话串”。`edit`、`delete`、`react` 按 `ref` 中的会话串检查。控制台没有启用时，`console:main` 不是有效的目标。
 - `files[].path` 为绝对路径或相对工作区目录的路径。gateway 先用 `realpath` 确认它在工作区目录内，再以 `O_NOFOLLOW|O_NONBLOCK` 打开，从 `/proc/self/fd` 读出实际打开的路径，再次确认它在工作区内并且是普通文件，然后从这个文件描述符读取，作为 `FileUpload` 发送；文件名默认为路径的最后一段，MIME 类型按文件名取得。不满足时返回“文件不在工作区目录内”“不是普通文件”或“无法读取文件”。
@@ -1469,6 +1471,8 @@ gateway 通知 message
 | `im_user` | 参数 `{identity}`，返回 `<user identity="…" user-id="…">` 包住的资料（名字、用户名、是否机器人，有邮箱与头像地址时一并给出），没有资料时说明查不到。调用 gateway 的 `user`（第 6.8 节） |
 | `im_avatar` | 参数 `{identity}`，取得头像并把图片作为 `ImageContent` 交给模型，文本部分说明保存位置、MIME 类型与字节数；没有头像时说明。gateway 把图片保存在工作区 `inbox/` 中，`bearbot-im` 按 `path` 读取（第 6.8 节） |
 | `im_targets` | 参数 `{}`。列出已绑定的频道（名称、平台、私聊或群）与最近活动的会话串 |
+| `im_platform_extensions` | 参数 `{platform?}`。调用 gateway 的 `platform.list` 列出已启用平台的扩展协议操作、读写属性、说明和参数 JSON Schema |
+| `im_platform_call` | 参数 `{platform, action, params?}`。调用 gateway 的 `platform.call` 执行平台专有扩展协议操作（例如 QQ 群禁言 `group.mute.get` / `group.mute.update`）。启用 classifier 时，成员回合中的调用不走内置放行，优先使用管理员规则，未匹配时交给模型判断 |
 | `bearbot_status` | 参数 `{}`。daemon 的状态（`GET /v1/status`）、最近修复的故障、daemon 推送的最近状态与是否已安排重启、gateway 连接与机器人用户名、已确认的 `seq`、绑定、管理员、classifier 的开关、模型与管理员规则、已加载的工具与命令、已注册的中间件、订阅者与回合监听函数、处理中与被扣留的消息、当前回合与派发队列、最近丢弃的消息、待处理的诊断、尚未确认的回滚记录 |
 | `bearbot_logs` | 参数 `{source: "stderr" \| "rpc" \| "exits" \| "diagnostics", n?}`，`n` 为 1～2000（默认 50）。前三种经 `GET /v1/logs?source=agent` 读取，`diagnostics` 读取 `bearbot-im` 保存的诊断记录 |
 | `bearbot_check` | 参数 `{}`，调用 `/v1/check`，返回逐项的报告与报告文件的位置 |
@@ -1843,6 +1847,8 @@ export interface BearbotApi {
   avatar(identity: string): Promise<Avatar | null>;
   bindings(): Binding[];
   isAdmin(identity: string): boolean;
+  platformExtensions(platform?: string): PlatformExtension[];
+  platformCall<T = unknown>(platform: string, action: string, params?: Record<string, unknown>): Promise<T>;
   diagnostic(entry: { level: "error" | "warning"; message: string; detail?: string }): void;
 }
 
