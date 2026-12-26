@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   semantic-review:
-    environment: alint-review
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
