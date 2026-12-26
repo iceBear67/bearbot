@@ -12,6 +12,7 @@ import { Ingest } from "./ingest.ts";
 import { createLogger, toChatLogger, type PinoLogger } from "./log.ts";
 import { MessageLog } from "./message-log.ts";
 import { Outbound } from "./outbound.ts";
+import { createPlatformExtensions } from "./platform-extensions.ts";
 import { Platforms } from "./platforms.ts";
 import { UserProfiles } from "./profiles.ts";
 import { Repo } from "./repo.ts";
@@ -68,8 +69,9 @@ async function main(): Promise<void> {
   const tokens = new Tokens(db);
   const agentState = new AgentState(repo);
   const outbound = new Outbound(platforms, log, repo, logger, cfg.workspaceDir);
+  const platformExtensions = createPlatformExtensions({ platforms, repo });
   const profiles = new UserProfiles({ cfg, platforms, log, logger });
-  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, profiles, agentState, logger });
+  const bridge = new BridgeServer({ cfg, repo, log, outbound, platforms, platformExtensions, profiles, agentState, logger });
   const ctl = new CtlServer({
     cfg,
     repo,
@@ -122,7 +124,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info({ signal }, "shutting down");
     await platforms.stopReceiving();
-    await outbound.whenIdle();
+    await Promise.all([outbound.whenIdle(), platformExtensions.whenIdle()]);
     await bridge.close();
     await ctl.close();
     await bot.shutdown();

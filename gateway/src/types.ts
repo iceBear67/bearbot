@@ -8,6 +8,10 @@ export {
   type ClassifierRule as ClassifierRuleInfo,
   type Interrupt,
   type MessageKind,
+  type PlatformCallParams,
+  type PlatformCallResult,
+  type PlatformListParams,
+  type PlatformListResult,
   type ProfileInfo,
   type ReplyMode,
   type SenderRole as Role,
@@ -19,6 +23,7 @@ export {
   type WireBinding,
   type WireAvatar,
   type WireMessage,
+  type WirePlatformExtension,
   type WireUserInfo,
 } from "../../packages/protocol/index.mjs";
 import type { WireAttachment, WireMessage } from "../../packages/protocol/index.mjs";

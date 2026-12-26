@@ -101,7 +101,7 @@ beforeAll(() => {
 
 describe("built-in rules", () => {
   test("im tools, preinstalled safe tools and tool_search are allowed", () => {
-    for (const name of ["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar", "tool_search"]) {
+    for (const name of ["im_send", "im_edit", "im_history", "im_targets", "im_user", "im_avatar", "im_platform_extensions", "tool_search"]) {
       expect(builtinDecision(name, {}, workspace, workspace, tool(name)).kind).toBe("allow");
     }
     for (const name of [
@@ -170,6 +170,15 @@ describe("built-in rules", () => {
     }
     expect(builtinDecision("codemode", { code: "1" }, workspace, workspace, tool("codemode"))).toMatchObject({ kind: "allow" });
     expect(builtinDecision("im_delete", { ref: "console:main|1" }, workspace, workspace, tool("im_delete")).kind).toBe("model");
+    expect(
+      builtinDecision(
+        "im_platform_call",
+        { platform: "qq", action: "group.mute.update", params: { target: "qq:group/G1", members: [] } },
+        workspace,
+        workspace,
+        tool("im_platform_call"),
+      ).kind,
+    ).toBe("model");
     expect(builtinDecision("bash", {}, workspace, workspace, tool("bash")).kind).toBe("model");
     for (const name of [
       "subagent_steer",

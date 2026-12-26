@@ -6,7 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type {
   ActionEvent, BearbotApi, Binding,
-  InboundMessage, InboundMiddleware, OutboundMiddleware, OutboundReply, UserProfile,
+  InboundMessage, InboundMiddleware, OutboundMiddleware, OutboundReply, PlatformExtension, UserProfile,
 } from "../../../sdk/index.ts";
 import {
   BEARBOT_CLASSIFIER_CONNECT_EVENT,
@@ -19,8 +19,8 @@ import { Classifier } from "./classifier.ts";
 import { Diagnostics, diagnosticsFile, errorDetail, errorMessage, formatAdminNotice, formatDiagnosticsForTurn, type DiagnosticRecord } from "./diagnostics.ts";
 import { Dispatcher, TurnQueue, type SystemTurnSpec, type TurnEndListener, type TurnStartListener } from "./dispatch.ts";
 import {
-  GatewayClient, type ClassifierSettings, type HelloResult, type PostParams,
-  type WireActionEvent, type WireAvatar, type WireBinding, type WireMessage, type WireUserInfo,
+  GatewayClient, type ClassifierSettings, type HelloResult, type PlatformCallResult, type PostParams,
+  type WireActionEvent, type WireAvatar, type WireBinding, type WireMessage, type WirePlatformExtension, type WireUserInfo,
 } from "./gateway-client.ts";
 import { Memory, shouldSteerMemory } from "./memory.ts";
 import {
@@ -146,6 +146,7 @@ export class Bridge {
   private readonly pendingAdminNotices: DiagnosticRecord[] = [];
   private classifierSettings: ClassifierSettings = { enabled: true, rules: [] };
   private self: Record<string, string> = {};
+  private extensions: WirePlatformExtension[] = [];
   private lastIncident: IncidentNotice | null = null;
   private lastProblem: string | null = null;
   private readonly bearbotTemplate: string;
@@ -305,6 +306,7 @@ export class Bridge {
     this.admins = result.admins;
     this.classifierSettings = result.classifier;
     this.self = result.self;
+    this.extensions = result.extensions ?? [];
     if (!this.bindingsKnown || JSON.stringify(result.bindings) !== JSON.stringify(this.bindingList)) this.setBindings(result.bindings);
     this.flushPendingAdminNotices();
     if (!reconnect) {
@@ -608,6 +610,20 @@ export class Bridge {
       },
       bindings: () => { guard("bindings"); return this.bindingList.map(toBinding); },
       isAdmin: (identity) => { guard("isAdmin"); return this.admins?.includes(identity) ?? false; },
+      platformExtensions: (platform): PlatformExtension[] => {
+        guard("platformExtensions");
+        const list = platform === undefined ? this.extensions : this.extensions.filter((e) => e.platform === platform);
+        return list.map((e) => structuredClone(e));
+      },
+      platformCall: async <T = unknown>(platform: string, action: string, params?: Record<string, unknown>): Promise<T> => {
+        guard("platformCall");
+        const { result } = await this.gateway.request<PlatformCallResult>("platform.call", {
+          platform,
+          action,
+          ...(params === undefined ? {} : { params }),
+        });
+        return result as T;
+      },
       diagnostic: (entry) => {
         live();
         if (entry?.level !== "error" && entry?.level !== "warning") throw new Error("diagnostic 的 level 只能是 error 或 warning");
@@ -639,6 +655,7 @@ export class Bridge {
       `维护状态：${status.maintenance ? `${status.maintenance.reason}（自 ${status.maintenance.since}）` : "无"}`,
       `daemon 推送的最近状态：${this.daemonState ?? "无"}${this.daemonReason ? `（${this.daemonReason}）` : ""}${this.restartPending ? "；已安排本轮结束后重启" : ""}`,
       `gateway：${this.gateway.connected ? "已连接" : "未连接"}${selfNames ? `；bot 用户名 ${selfNames}` : ""}；已确认到 seq ${this.ack.acked ?? "无"}`,
+      `平台扩展：${this.extensions.map((e) => `${e.platform}.${e.action}`).join("、") || "无"}`,
       `绑定的频道：${this.bindingList.map((b) => `${b.channel}（${b.trigger}，${b.replyMode}，${b.interrupt}）`).join("、") || "无"}`,
       `管理员：${(this.admins ?? []).join("、") || "无"}`,
       `classifier：${this.classifierSettings.enabled ? "开启" : "关闭"}，模型 ${this.config.classifierModel.provider}/${this.config.classifierModel.modelId}，管理员规则 ${rules}`,

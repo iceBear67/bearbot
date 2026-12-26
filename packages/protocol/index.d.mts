@@ -115,11 +115,38 @@ export type TurnNotification =
   | { active: false };
 export type TurnInfo = TurnNotification;
 
+export type WirePlatformExtension = {
+  platform: string;
+  action: string;
+  description: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+};
+
+export type PlatformListParams = {
+  platform?: string;
+};
+
+export type PlatformListResult = {
+  extensions: WirePlatformExtension[];
+};
+
+export type PlatformCallParams = {
+  platform: string;
+  action: string;
+  params?: Record<string, unknown>;
+};
+
+export type PlatformCallResult = {
+  result: unknown;
+};
+
 export type HelloResult = {
   bindings: WireBinding[];
   admins: string[];
   classifier: ClassifierSettings;
   self: Record<string, string>;
+  extensions: WirePlatformExtension[];
 };
 
 export type PostParams = {

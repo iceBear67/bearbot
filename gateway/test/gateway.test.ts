@@ -69,6 +69,7 @@ describe("hello, agent.state and console messages", () => {
       admins: ["console:operator"],
       classifier: { enabled: true, rules: [] },
       self: { console: "bearbot" },
+      extensions: [],
     });
 
     gw.type("hello world");
@@ -1272,7 +1273,7 @@ describe("console disabled", () => {
     const ctl = track(await connectDaemon(env));
     const { peer, hello } = await connectBridge(env);
     track(peer);
-    expect(hello).toEqual({ bindings: [], admins: [], classifier: { enabled: true, rules: [] }, self: {} });
+    expect(hello).toEqual({ bindings: [], admins: [], classifier: { enabled: true, rules: [] }, self: {}, extensions: [] });
     expect((await peer.requestError("post", { target: "console:main", markdown: "x" })).message).toMatch(/不是已绑定的频道/);
     expect((await peer.request("targets", {})).targets).toEqual([]);
     expect(await ctl.request("admin.list", {})).toEqual({ admins: [] });

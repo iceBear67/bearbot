@@ -51,7 +51,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 
 ### 0.3 实现约束
 
-- 使用的版本：Go 1.27、Node.js 24、`@earendil-works/pi-coding-agent` 1.10.0、`chat` 与 `@chat-adapter/*` 4.49.0、`@amatsuka/chat-adapter-qq` 0.3.1、TypeScript 7.1.2（gateway 的编译与第 5.6 节的类型检查）、Python 3.14（给 agent 使用）、uv 0.13.6。企业微信适配器计划使用 `@wecom/aibot-node-sdk` 1.0.7。
+- 使用的版本：Go 1.27、Node.js 24、`@earendil-works/pi-coding-agent` 1.10.0、`chat` 与 `@chat-adapter/*` 4.49.0、`@amatsuka/chat-adapter-qq` 0.4.1、TypeScript 7.1.2（gateway 的编译与第 5.6 节的类型检查）、Python 3.14（给 agent 使用）、uv 0.13.6。企业微信适配器计划使用 `@wecom/aibot-node-sdk` 1.0.7。
 - 出错时就地报错退出，不做静默的降级处理。
 - 测试全部使用真实组件，不使用 mock（第 16 节）。
 - 仓库中已有实现：Go 编写的 `bearbotd` 与 `bearbot-vault`（`daemon/`）、gateway（`gateway/`）、`bearbot-im` 扩展、bearbot SDK、recovery 扩展、四个技能、recovery profile 模板、示例配置与 Dockerfile（目录见第 14 节）。企业微信适配器（第 6.2.4 节，`packages/chat-adapter-wecom`）还没有实现：配置校验拒绝 `[platforms.wecom] enabled = true`，gateway 中也没有引用它的代码。
@@ -162,7 +162,7 @@ bearbot 是一个能自我演进的 IM 机器人。它把 pi coding agent（`@ea
 | 平台 | 使用的包 | 接入方式 | 斜杠命令 | 说明 |
 |---|---|---|---|---|
 | Telegram | `@chat-adapter/telegram` 4.49.0（官方） | 长轮询（`mode: "polling"`），不需要公网地址。轮询启动时调用 `deleteWebhook`，它失败时 `initialize()` 拒绝；轮询开始之后的请求错误由适配器自己按退避一直重试 | 支持：消息以 `bot_command` 实体开头时作为 `onSlashCommand` 事件发出，**不会**进入消息处理器；没有注册处理器时被丢弃（实测）。没有这个实体的纯文本 `/bb help` 不是命令 | 会话串 id：私聊 `telegram:<userId>`，群 `telegram:<chatId>`，论坛话题 `telegram:<chatId>:<topicId>`。群内要收到普通消息，需要在 BotFather 中用 `/setprivacy` 关闭隐私模式，或把机器人设为群管理员。适配器创建时不传 `userName`，由 `getMe` 取得机器人真实的用户名（传入 `userName` 会使提及判断失效，实测）。超过 4096 字符的文本被截断并加上 `...`，不分段，文件的说明文字截断到 1024 字符，所以长文本由 gateway 分段（第 6.8 节）。以群组或频道名义发送的消息的发送者见第 6.5 节 |
-| QQ 官方机器人 | `@amatsuka/chat-adapter-qq` 0.3.1（社区） | WebSocket（`mode: "socket"`），不需要公网地址。首次连接（取得 token、请求 `/gateway/bot`、打开 WebSocket）失败时 `initialize()` 拒绝，适配器不重试（实测），由 gateway 重试（第 6.1 节） | 支持：`/help` 与 `@bot /help` 都进入 `onSlashCommand` | 设置 `isDM`、`isMention`；支持群消息（`GROUP_AT_MESSAGE_CREATE`，开通后还有 `GROUP_MESSAGE_CREATE`）、单聊、文件发送与接收、按钮。会话串 id：`qq:c2c/<openid>`、`qq:group/<group_openid>`。`message.text` 去掉了 markdown 标记，原始文本在 `raw.content` 中；附件只有 URL，没有 `fetchData`；markdown 消息（`msg_type` 2）需要平台单独开通的权限；被回复的消息只给出它的文本与引用索引，没有发送者；`postQQMessage` 的 `messageReference` 原样映射为发送请求中的 `message_reference`（引用回复）。单个维护者，固定版本使用，已在真实 QQ 服务上验证 |
+| QQ 官方机器人 | `@amatsuka/chat-adapter-qq` 0.4.1（社区） | WebSocket（`mode: "socket"`），不需要公网地址。首次连接（取得 token、请求 `/gateway/bot`、打开 WebSocket）失败时 `initialize()` 拒绝，适配器不重试（实测），由 gateway 重试（第 6.1 节） | 支持：`/help` 与 `@bot /help` 都进入 `onSlashCommand` | 设置 `isDM`、`isMention`；支持群消息（`GROUP_AT_MESSAGE_CREATE`，开通后还有 `GROUP_MESSAGE_CREATE`）、单聊、文件发送与接收、按钮。会话串 id：`qq:c2c/<openid>`、`qq:group/<group_openid>`。`message.text` 去掉了 markdown 标记，原始文本在 `raw.content` 中；附件只有 URL，没有 `fetchData`；markdown 消息（`msg_type` 2）需要平台单独开通的权限；被回复的消息只给出它的文本与引用索引，没有发送者；`postQQMessage` 的 `messageReference` 原样映射为发送请求中的 `message_reference`（引用回复）；提供群禁言等 `*QQ*` 平台专有管理方法。单个维护者，固定版本使用，已在真实 QQ 服务上验证 |
 | Slack | `@chat-adapter/slack` 4.49.0（官方） | Socket Mode（`mode: "socket"`），不需要公网地址。`initialize()` 在收到 `hello` 帧之后才返回，首次连接失败时拒绝，由 gateway 重试（第 6.1 节）；连接断开后 `@slack/socket-mode` 自己重连 | 不依赖平台注册的斜杠命令：Slack 不会把消息文本里的 `/bb` 当作命令，gateway 用 `raw.text` 识别（第 6.2.3 节）。应用在 Slack 中注册的斜杠命令进入 `onSlashCommand` | 设置 `isDM`（频道 id 以 `D` 开头）；支持群频道、私聊与线程、文件发送与接收、表情、按钮。会话串 id：`slack:<channelId>:<threadTs>`，私聊中顶层消息的 `threadTs` 为空（`slack:<channelId>:`），线程回复使用线程根消息的 `threadTs`。消息事件不带频道名称，由适配器在后台用 `conversations.info` 查询并缓存；机器人的用户 id 由 gateway 在连接前用 `auth.test` 取得，否则无法区分机器人自己的消息。令牌：`[platforms.slack] bot_token`（`xoxb-…`）与 `app_token`（`xapp-…`，需要 `connections:write`） |
 
 QQ 平台的身份说明：QQ 开放平台在群内给出的是 `member_openid`，在单聊中给出的是 `user_openid`，两者不同。所以同一个人在 QQ 群和 QQ 单聊中是两个身份，要成为管理员需要分别领取令牌，或由已有管理员用 `/bb admin add` 添加。
@@ -980,7 +980,7 @@ daemon 在启动顺序第 5 步（第 5.2 节）判断控制台是否启用：`[
 
 ## 6. gateway
 
-TypeScript（ESM），Node 24，用 TypeScript 7.1.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.49.0）、`@amatsuka/chat-adapter-qq`（0.3.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
+TypeScript（ESM），Node 24，用 TypeScript 7.1.2 编译（`rootDir` 为 `src`，输出 `dist/main.js`），代码位于 `/opt/bearbot/gateway`。运行时依赖：`chat`、`@chat-adapter/telegram`、`@chat-adapter/shared`（4.49.0）、`@amatsuka/chat-adapter-qq`（0.4.1）、`better-sqlite3`、`drizzle-orm`（迁移用 `drizzle-kit` 生成，放在 `gateway/drizzle/`，启动时用 `drizzle-orm/better-sqlite3/migrator` 执行，目录按模块自身的位置找到）、`pino`、`string-argv` 与 `yargs-parser`（`/bb` 参数解析）、`@scure/base`（令牌的 base32 编码）、`mime`（按文件名取得 MIME 类型）。开发依赖：`typescript`、`@types/node`、`@types/better-sqlite3`、`@types/yargs-parser`、`drizzle-kit`、`vitest`、`@chat-adapter/state-memory`（只用于对比测试）。
 
 进程：`<node> dist/main.js --config <gateway.json>`，命令行只接受 `--config`。`gateway.json`（第 5.2 节）按字段严格校验，`platforms` 中只能有 `telegram`、`qq`、`slack`，`logLevel` 只能是 `debug`、`info`、`warn`、`error`，出错时退出。日志为 pino 的 JSON 行，写到 stdout（daemon 写入 `gateway.log`），每行带 `component: "gateway"`，chat-sdk 的子日志另带 `scope`。
 
@@ -1042,7 +1042,7 @@ await bot.initialize();
 - 提及：QQ 入站事件正文中的 `<@openid>` 与 `<qqbot-at-user id="openid" />` 由 gateway 展开为 `@用户名<openid>`（查不到昵称时为 `@<openid>`，入站展开时清理昵称中的换行与 `<`、`>`；`<@all>` 与 `<qqbot-at-everyone />` 展开为 `@全体成员`）。用户名依次取自本次事件的 `raw.mentions`（优先 `member_nickname`，其次 `username`、`nickname`、`nick`，`is_you` 为真时取机器人名）、`GatewayQQAdapter` 的内存缓存与 `message_log` 中该发送者最近一次发言的显示名。出站发往 QQ 群聊且使用 markdown 消息（`[platforms.qq] markdown = true` 且不带 `replyTo` 引用）时，gateway 跳过代码块与行内代码，以末尾 `<openid>`（校验合法 QQ 成员 id）为依据将 `@用户名<openid>`、`@<openid>`、`@openid`、`<@openid>` 转换为 `<qqbot-at-user id="openid" />`（不要求昵称与当前缓存一致）；以纯文本发送（`markdown = false` 或带 `replyTo` 引用）或私聊时，将上述形式与 `<qqbot-at-user .../>` 整理为 `@用户名`（优先取缓存中的当前昵称，其次取标记中的昵称），避免在纯文本中直接显示原始标记。
 - 附件只有 URL，gateway 用 `@chat-adapter/shared` 的 `downloadAttachment` 下载（第 6.5 节第 7 步）。
 - 引用：QQ 用引用索引（`REFIDX_…`）标识可以被引用的消息。入站消息自己的索引在 `message_scene.ext` 的 `msg_idx=` 项中，gateway 把它写入 `message_log.quote_id`（`kind` 为 `message` 与 `command` 的行）；QQ 没有给出时为空。机器人发出的消息的索引在发送响应的 `ext_info.ref_idx` 中，同样写入这一列。
-- 回复其他消息时，QQ 只给出被引用消息的引用索引（`ref_msg_idx`）与文本，没有发送者。gateway 在同一会话串中按 `quote_id` 查找这条消息：找到入站消息时 `replyTo` 为 `{id: <它的消息 id>, sender: <它的发送者身份>, name: <它的发送者名字>, text}`；找到机器人发出的消息时 `sender` 为 `qq:bot`、`name` 为机器人用户名；找不到时（绑定之前的消息、超过保留期被清理的消息）`id`、`sender`、`name` 都为空字符串。`text` 总是取 QQ 给出的文本。QQ 适配器 0.3.1 会把 `msg_elements` 的文本追加到 `message.text`，其中包含被引用消息；`GatewayQQAdapter.parseMessage` 从用于计算正文的 `msg_elements` 中删除 `msg_idx` 等于这个引用索引的元素，`message.text` 只保留外层消息的正文，引用文本只通过 `replyTo.text` 提供，附件与 `raw` 仍取完整消息。
+- 回复其他消息时，QQ 只给出被引用消息的引用索引（`ref_msg_idx`）与文本，没有发送者。`@amatsuka/chat-adapter-qq` 0.4.1 在 `toInboundMessage` 中将 `ref_msg_idx` 对应的元素从 `msg_elements` 剔除并写入标准 `message.replyTo`（`id` 为 `msg_idx`，`text` 为引用文本），`message.text` 只保留外层消息的正文。gateway 优先读取 `message.replyTo`（当 `msg_elements` 未携带引用元素时从 `message_scene.ext` 读取 `ref_msg_idx`），再在同一会话串中按 `quote_id` 查找这条消息：找到入站消息时 `replyTo` 为 `{id: <它的消息 id>, sender: <它的发送者身份>, name: <它的发送者名字>, text}`；找到机器人发出的消息时 `sender` 为 `qq:bot`、`name` 为机器人用户名；找不到时（绑定之前的消息、超过保留期被清理的消息）`id`、`sender`、`name` 都为空字符串。`/bb` 命令引用 QQ 消息时同样按 `quote_id` 反查已记录的入站发送者作为 `replyTarget`（未命中或为出站消息时为 `null`）。
 - 发送时带 `replyTo`：见第 6.8 节。发送请求中的 `message_reference` 与被动回复用的 `msg_id` 互不影响，两者同时带上。
 - 频道名称：QQ 入站事件本身不带群名。`GatewayQQAdapter` 对群聊通过 `getQQGroupInfo`（`GET /v2/groups/{group_openid}/info`）查询 `group_name`，对私聊优先使用入站消息缓存的发送者昵称并通过 `getQQUserInfo`（`GET /v2/users/{user_openid}/info`）查询 `username`，按频道键缓存（并发请求复用，失败带冷却时间以免平台权限限制下反复请求）；查询成功后写回尚未命名的 `binding.channel_name`。`/bb attach` 与 Web UI 查询讨论串列表或消息时会补查缺失的 QQ/Slack 频道名称，管理员也可以在 Web UI 讨论串页面通过 `threads.rename`（`PUT /ui/api/v1/threads/{id}/name`）手动修改绑定频道的名称。
 - 用户资料与头像（第 6.8 节的 `user`、`avatar`）：QQ 开放平台没有查询用户资料的接口，事件中的 author 也没有头像。资料取 `message_log` 中这个身份最新一条入站消息的名字与是否机器人。头像用腾讯的头像地址 `https://q.qlogo.cn/qqapp/<AppID>/<openid>/640`，下载后按文件头确认是 PNG、JPEG、GIF 或 WebP。这个地址在没有头像或 openid 无效时也返回 200，正文是固定的 40×40 占位图，真实内容由响应头 `X-Info` 说明：以 `notexist` 开头时按没有头像处理，占位图不读取、不保存。
@@ -1270,7 +1270,7 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 
 | 方法 | 参数 | 返回 |
 |---|---|---|
-| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。`bearbot-im` 的 `GatewayClient` 在 `hello` 响应完成并赋值初始状态前暂存收到的通知，`hello` 完成后按到达顺序重放，避免同一数据块中紧随其后的 `admins.changed`、`bindings.changed`、`classifier.changed` 被旧快照覆盖。已有完成 `hello` 的连接时返回错误（第 3 节） |
+| `hello` | `{ackedSeq?, done?: number[]}`（还没有确认过任何消息时不带 `ackedSeq`；`done` 见 `ack`） | `{bindings, admins: string[], classifier: {enabled, rules}, self: {<平台>: <机器人用户名>}, extensions: WirePlatformExtension[]}`。`bindings` 的每项为 `{channel, name, platform, trigger, prefix, replyMode, interrupt}`；`admins` 按管理员列表的顺序，控制台的内置管理员排在最后；`self` 包含每个启用的适配器（Telegram 在第一次连接成功之前为配置的用户名）；`extensions` 列出当前已启用平台注册的平台扩展操作（`{platform, action, description, readOnly, inputSchema}`）。`bridge_cursor` 与 `bridge_done` 按 `ack` 的规则更新，然后从 `bridge_cursor` 之后开始发送消息。`bearbot-im` 的 `GatewayClient` 在 `hello` 响应完成并赋值初始状态前暂存收到的通知，`hello` 完成后按到达顺序重放，避免同一数据块中紧随其后的 `admins.changed`、`bindings.changed`、`classifier.changed` 被旧快照覆盖。已有完成 `hello` 的连接时返回错误（第 3 节） |
 | `ack` | `{seq, done?: number[]}` | `{}`。`seq` 是已经连续完成的最大 `seq`（还没有时为 0），`done` 是 `seq` 之后已经完成的 `seq`（每个至少为 1）。在一个事务中：`bridge_cursor = max(bridge_cursor, seq)`，`done` 中大于新的 `bridge_cursor` 的写入 `bridge_done`，`bridge_done` 中不大于它的删除 |
 | `post` | `{target, markdown?, files?: [{path, name?}], card?, replyTo?}` | `{ref}`，`ref = "<会话串id>\|<消息id>"`，为第一条发出的消息。`markdown`、`files`、`card` 至少有一个 |
 | `edit` | `{ref, markdown?, card?}` | `{}`；`markdown`、`card` 至少有一个 |
@@ -1282,6 +1282,8 @@ QQ 事件的发送者：QQ 适配器在事件中找不到任何 openid 时把用
 | `avatar` | `{identity}` | `{avatar}`：`{identity, path, mimeType, size}`，`path` 相对工作区目录（`inbox/<日期>/<身份>-avatar.<扩展名>`），没有头像时为 null。图片由 gateway 下载（Telegram 的下载地址带机器人令牌，第 6.2.1 节），按文件头写扩展名，只接受 PNG、JPEG、GIF、WebP。Slack 用严格查询 `users.info` 取 `image_192`（仅确认 `user_not_found` 时返回 null，查询失败记录平台错误并返回 `-32000`），Telegram 的用户用 `getUserProfilePhotos`、`telegram:chat:<id>` 用 `getChat` 的 `photo`，QQ 用 qlogo 地址（第 6.2.2 节）。没有头像时一律为 null，不用占位图代替。控制台没有头像。平台查询或下载失败时返回 `-32000` |
 | `targets` | `{}` | `{targets}`：每个可见的绑定为 `{channel, name, platform, isDM, threads}`，`threads` 为这个频道在 `message_log` 中最近活动的会话串（最多 10 个，从新到旧，每项为 `{thread, lastActiveAt}`） |
 | `origin` | `{requesters: string[] \| null, thread: string \| null}` | `{target}`，系统回合的回复目标：`thread` 属于已绑定频道时返回它；否则 `requesters` 不为 `null` 时返回其中第一个有 `notify_thread` 的管理员的 `notify_thread`，都没有时返回 `null`；`requesters` 为 `null` 时返回管理员列表中第一个有 `notify_thread` 的管理员的（`admin` 表中的管理员排在内置管理员之前） |
+| `platform.list` | `{platform?: string}` | `{extensions}`：列出已启用平台注册的扩展协议操作（可选按 `platform` 过滤），每项为 `{platform, action, description, readOnly, inputSchema}` |
+| `platform.call` | `{platform, action, params?: Record<string, unknown>}` | `{result}`：按 `platform` 与 `action` 路由到已注册的平台扩展操作，先校验平台已启用（否则 `-32000`）、操作已注册（否则 `-32601`）和参数 schema（否则 `-32602`）；频道级操作须经 `assertBoundChannel` 确认目标属于该平台且已绑定（未绑定返回 `-32000`）。首个接入方为 QQ 群禁言：`qq` 平台的 `group.mute.get`（只读）与 `group.mute.update`（写操作，单次 1～10 名普通成员） |
 
 - `target` 是会话串 id 或频道 id。它所属的频道（由对应平台适配器的 `channelIdFromThreadId` 计算）已绑定且可见，或者它等于某个管理员的 `notify_thread` 时才允许，其他目标返回错误“目标 <target> 不是已绑定的频道，也不是管理员的通知会话串”。`edit`、`delete`、`react` 按 `ref` 中的会话串检查。控制台没有启用时，`console:main` 不是有效的目标。
 - `files[].path` 为绝对路径或相对工作区目录的路径。gateway 先用 `realpath` 确认它在工作区目录内，再以 `O_NOFOLLOW|O_NONBLOCK` 打开，从 `/proc/self/fd` 读出实际打开的路径，再次确认它在工作区内并且是普通文件，然后从这个文件描述符读取，作为 `FileUpload` 发送；文件名默认为路径的最后一段，MIME 类型按文件名取得。不满足时返回“文件不在工作区目录内”“不是普通文件”或“无法读取文件”。
@@ -1469,6 +1471,8 @@ gateway 通知 message
 | `im_user` | 参数 `{identity}`，返回 `<user identity="…" user-id="…">` 包住的资料（名字、用户名、是否机器人，有邮箱与头像地址时一并给出），没有资料时说明查不到。调用 gateway 的 `user`（第 6.8 节） |
 | `im_avatar` | 参数 `{identity}`，取得头像并把图片作为 `ImageContent` 交给模型，文本部分说明保存位置、MIME 类型与字节数；没有头像时说明。gateway 把图片保存在工作区 `inbox/` 中，`bearbot-im` 按 `path` 读取（第 6.8 节） |
 | `im_targets` | 参数 `{}`。列出已绑定的频道（名称、平台、私聊或群）与最近活动的会话串 |
+| `im_platform_extensions` | 参数 `{platform?}`。调用 gateway 的 `platform.list` 列出已启用平台的扩展协议操作、读写属性、说明和参数 JSON Schema |
+| `im_platform_call` | 参数 `{platform, action, params?}`。调用 gateway 的 `platform.call` 执行平台专有扩展协议操作（例如 QQ 群禁言 `group.mute.get` / `group.mute.update`）。启用 classifier 时，成员回合中的调用不走内置放行，优先使用管理员规则，未匹配时交给模型判断 |
 | `bearbot_status` | 参数 `{}`。daemon 的状态（`GET /v1/status`）、最近修复的故障、daemon 推送的最近状态与是否已安排重启、gateway 连接与机器人用户名、已确认的 `seq`、绑定、管理员、classifier 的开关、模型与管理员规则、已加载的工具与命令、已注册的中间件、订阅者与回合监听函数、处理中与被扣留的消息、当前回合与派发队列、最近丢弃的消息、待处理的诊断、尚未确认的回滚记录 |
 | `bearbot_logs` | 参数 `{source: "stderr" \| "rpc" \| "exits" \| "diagnostics", n?}`，`n` 为 1～2000（默认 50）。前三种经 `GET /v1/logs?source=agent` 读取，`diagnostics` 读取 `bearbot-im` 保存的诊断记录 |
 | `bearbot_check` | 参数 `{}`，调用 `/v1/check`，返回逐项的报告与报告文件的位置 |
@@ -1503,7 +1507,7 @@ gateway 通知 message
 
 - 不连接 gateway，不调用 `agent.sock` 的任何接口，不派发任何回合，所以不执行工具，也不调用 classifier。不读写 `.bearbot/diagnostics.jsonl`。
 - 第 7.1 节列出的环境变量同样必须全部存在（试运行的环境变量为 agent 进程的环境变量加 `BEARBOT_TRIAL=1`）。
-- 其他扩展取得的 API 中 `trial` 为 `true`，`workspace.dir` 照常提供。注册类方法（`onMessage`、`use` 等）照常工作；需要 gateway 的方法中，`post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt` 返回被拒绝的 Promise，`bindings`、`isAdmin` 直接抛出错误，错误为“试运行中不能调用（<方法名>）”；`diagnostic()` 以 `[bearbot 诊断 <等级>] extension:<扩展名>：<内容>` 的格式写到 stderr，进入检查报告。扩展在启动时有发送消息、启动 HTTP 服务、安排定时任务等对外动作的，先检查 `trial`。
+- 其他扩展取得的 API 中 `trial` 为 `true`，`workspace.dir` 照常提供。注册类方法（`onMessage`、`use` 等）照常工作；需要 gateway 的方法中，`post`、`edit`、`delete`、`react`、`history`、`user`、`avatar`、`prompt`、`platformCall` 返回被拒绝的 Promise，`bindings`、`isAdmin`、`platformExtensions` 直接抛出错误，错误为“试运行中不能调用（<方法名>）”；`diagnostic()` 以 `[bearbot 诊断 <等级>] extension:<扩展名>：<内容>` 的格式写到 stderr，进入检查报告。扩展在启动时有发送消息、启动 HTTP 服务、安排定时任务等对外动作的，先检查 `trial`。
 
 ### 7.10 工具调用检查（classifier）
 
@@ -1548,13 +1552,13 @@ gateway 通知 message
 
    | 工具 | 结果 |
    |---|---|
-   | `im_send`、`im_edit`、`im_history`、`im_user`、`im_avatar`、`im_targets` | 放行 |
+   | `im_send`、`im_edit`、`im_history`、`im_user`、`im_avatar`、`im_targets`、`im_platform_extensions` | 放行 |
    | `subagent`、`subagent_list`、`subagent_resume`、`subagent_stop`、`task_list`、`task_output`、`workflow_list`、`workflow_status` | 放行（预装扩展的只读查询工具与继承回合权限的 `subagent` 工具；`subagent_steer`、`task_run`、`task_kill`、`workflow_run`、`workflow_cancel`、`workflow_resume` 仍交给模型判断） |
    | `tool_search` | pi 自己的工具（`sourceInfo.path` 为 `builtin:tool-search`）时放行 |
    | `read`、`grep`、`find`、`ls` | pi 自己的工具（`builtin:<名称>`）时，参数 `path`（缺省为 `.`）按 pi 的规则解析（Unicode 空格、开头的 `@`、`~`、`file://`，相对路径按 cwd），经 `realpath` 后位于工作区目录内时放行，否则拒绝；`realpath` 失败（例如路径不存在）时拒绝 |
    | `write`、`edit`、`bearbot_*` | 拒绝（按名称判断） |
    | `codemode` | pi 自己的工具（`builtin:codemode`）时放行；脚本中的每个嵌套调用单独检查 |
-   | 其他工具（`bash`、`im_delete`、`subagent_steer`、`task_run`、`task_kill`、`workflow_run`、`workflow_cancel`、`workflow_resume`、其他扩展工具、MCP 工具，以及扩展注册的与上面同名的工具） | 交给模型判断 |
+   | 其他工具（`bash`、`im_delete`、`im_platform_call`、`subagent_steer`、`task_run`、`task_kill`、`workflow_run`、`workflow_cancel`、`workflow_resume`、其他扩展工具、MCP 工具，以及扩展注册的与上面同名的工具） | 交给模型判断 |
 
 3. **补充规则的状态**：回合开始时 `CLASSIFIER.md` 不是普通文件或超过大小上限的，交给模型判断的调用一律拒绝（依据记为 `rules-file`），这个 `warning` 诊断每轮只记一次。
 4. **模型判断**，见下文。
@@ -1817,6 +1821,14 @@ export interface Binding {
   replyMode: "final" | "each";
 }
 
+export interface PlatformExtension {
+  platform: string;
+  action: string;
+  description: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
 export type Unsubscribe = () => void;
 
 export interface BearbotApi {
@@ -1843,6 +1855,8 @@ export interface BearbotApi {
   avatar(identity: string): Promise<Avatar | null>;
   bindings(): Binding[];
   isAdmin(identity: string): boolean;
+  platformExtensions(platform?: string): PlatformExtension[];
+  platformCall<T = unknown>(platform: string, action: string, params?: Record<string, unknown>): Promise<T>;
   diagnostic(entry: { level: "error" | "warning"; message: string; detail?: string }): void;
 }
 

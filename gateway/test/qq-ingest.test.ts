@@ -7,7 +7,7 @@ import { createLogger, toChatLogger } from "../src/log.ts";
 import type { InboundRow } from "../src/message-log.ts";
 import { Outbound } from "../src/outbound.ts";
 import { Platforms } from "../src/platforms.ts";
-import { createInProcessGateway, makeTestConfig, putBinding, sleep, type InProcessGateway } from "./helpers.ts";
+import { createInProcessGateway, makeTestConfig, putBinding, sleep, waitFor, type InProcessGateway } from "./helpers.ts";
 
 const GROUP = "qq:group/G_BEARBOT_TEST";
 const QQ_TEST_PLATFORM = { qq: { appId: "102000000", clientSecret: "not-a-real-secret", sandbox: true, markdown: true } };
@@ -582,6 +582,36 @@ test("QQ outbound converts unmatched, renamed, @-containing, and long nicknames 
   } finally {
     await server.close();
   }
+});
+
+test("QQ /bb admin add quoting an inbound message resolves the quoted member without failing on unknown author", async () => {
+  gw.repo.addAdmin({ identity: "qq:M_OWNER", displayName: "Owner", addedBy: "test" });
+  await feed({ id: "ROBOT1.0_target", member: "M_CANDIDATE", memberNickname: "候选人", content: "大家好", ext: ["msg_idx=REFIDX_candidate"] });
+
+  const tasks: Promise<unknown>[] = [];
+  const s = frame++;
+  await gw.platforms.qq!.handleSocketModePayload(
+    {
+      op: 0,
+      s,
+      t: "GROUP_MESSAGE_CREATE",
+      id: `GROUP_MESSAGE_CREATE:${s}`,
+      d: {
+        id: "ROBOT1.0_bb_quote",
+        content: "/bb admin add",
+        timestamp: new Date().toISOString(),
+        group_openid: GROUP.slice("qq:group/".length),
+        author: { member_openid: "M_OWNER", member_nickname: "Owner" },
+        message_scene: { source: "default", ext: ["msg_idx=REFIDX_bb_quote", "ref_msg_idx=REFIDX_candidate"] },
+        message_type: 103,
+        msg_elements: [{ msg_idx: "REFIDX_candidate", content: "大家好", message_type: 0 }],
+      },
+    },
+    { waitUntil: (task) => tasks.push(task) },
+  );
+  await Promise.all(tasks);
+  await waitFor("quoted QQ member added as admin", () => (gw.repo.isAdmin("qq:M_CANDIDATE") ? true : undefined));
+  expect(gw.repo.isAdmin("qq:M_CANDIDATE")).toBe(true);
 });
 
 test("QQ channel names resolve via group/user info APIs, persist to binding, and threads.rename clears failure cooldown", async () => {

@@ -1,5 +1,9 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   DefaultResourceLoader,
   type ExtensionAPI,
@@ -18,7 +22,7 @@ import { createTestScope, startExtensionSession, waitFor } from "../../shared/te
 import bearbotIm from "../index.ts";
 import { Bridge, getBridge, readConfig } from "../src/bridge.ts";
 import type { WireActionEvent } from "../src/gateway-client.ts";
-import { agentEnv, EXTENSION_DIR, removeTempDirs, tempDir } from "./helpers.ts";
+import { agentEnv, EXTENSION_DIR, removeTempDirs, REPO, tempDir } from "./helpers.ts";
 
 const scope = createTestScope();
 afterEach(() => scope.cleanup());
@@ -73,6 +77,7 @@ describe("useBearbot", () => {
       outcome.workspaceBeforeConnect = captureSync(() => bearbot.workspace);
       outcome.bindingsBeforeConnect = captureSync(() => bearbot.bindings());
       outcome.isAdminBeforeConnect = captureSync(() => bearbot.isAdmin("telegram:1"));
+      outcome.platformExtensionsBeforeConnect = captureSync(() => bearbot.platformExtensions());
       outcome.diagnosticBeforeConnect = captureSync(() => bearbot.diagnostic({ level: "warning", message: "early" }));
 
       bearbot.use(late, { order: 20 });
@@ -93,10 +98,16 @@ describe("useBearbot", () => {
         outcome.workspace = bearbot.workspace.dir;
         outcome.post = await bearbot.post("telegram:1", { markdown: "x" }).then(() => "sent", (error: Error) => error.message);
         outcome.prompt = await bearbot.prompt({ text: "x", role: "member" }).then(() => "queued", (error: Error) => error.message);
+        outcome.platformCall = await bearbot.platformCall("qq", "group.mute.get", { target: "qq:group/G1" }).then(() => "ok", (error: Error) => error.message);
         try {
           bearbot.bindings();
         } catch (error) {
           outcome.bindings = (error as Error).message;
+        }
+        try {
+          bearbot.platformExtensions();
+        } catch (error) {
+          outcome.platformExtensions = (error as Error).message;
         }
       });
     };
@@ -114,8 +125,9 @@ describe("useBearbot", () => {
         b.history("t:1").then(() => "ok", (e: Error) => e.message),
         b.user("t:1").then(() => "ok", (e: Error) => e.message),
         b.avatar("t:1").then(() => "ok", (e: Error) => e.message),
-      ]).then(([prompt, post, edit, del, react, history, user, avatar]) => {
-        preConnectAsyncErrors = { prompt, post, edit, del, react, history, user, avatar };
+        b.platformCall("qq", "group.mute.get", { target: "qq:group/G1" }).then(() => "ok", (e: Error) => e.message),
+      ]).then(([prompt, post, edit, del, react, history, user, avatar, platformCall]) => {
+        preConnectAsyncErrors = { prompt, post, edit, del, react, history, user, avatar, platformCall };
       });
     };
 
@@ -134,8 +146,9 @@ describe("useBearbot", () => {
     expect(outcome.workspaceBeforeConnect).toContain("尚未连接");
     expect(outcome.bindingsBeforeConnect).toContain("尚未连接");
     expect(outcome.isAdminBeforeConnect).toContain("尚未连接");
+    expect(outcome.platformExtensionsBeforeConnect).toContain("尚未连接");
     expect(outcome.diagnosticBeforeConnect).toContain("尚未连接");
-    await waitFor(() => Object.keys(preConnectAsyncErrors).length === 8, "pre-connect async rejections");
+    await waitFor(() => Object.keys(preConnectAsyncErrors).length === 9, "pre-connect async rejections");
     for (const [key, msg] of Object.entries(preConnectAsyncErrors)) {
       expect(msg, key).toContain("尚未连接");
     }
@@ -144,7 +157,9 @@ describe("useBearbot", () => {
     expect(outcome.workspace).toBe(workspace);
     expect(outcome.post).toContain("试运行中不能调用");
     expect(outcome.prompt).toContain("试运行中不能调用");
+    expect(outcome.platformCall).toContain("试运行中不能调用");
     expect(outcome.bindings).toContain("试运行中不能调用");
+    expect(outcome.platformExtensions).toContain("试运行中不能调用");
 
     const bridge = getBridge(EXTENSION_DIR);
     expect(process.env.BEARBOT_AGENT_SOCKET).toBeUndefined();
@@ -284,4 +299,229 @@ describe("useBearbot", () => {
     expect(received).toHaveLength(1);
     bridge.close();
   });
+
+  test("platformExtensions exposes hello extensions with platform filtering and clone isolation", () => {
+    const ownRoot = tempDir("bbim-pext-");
+    const ownWs = join(ownRoot, "workspace");
+    mkdirSync(ownWs, { recursive: true });
+    writeFileSync(join(ownWs, "AGENTS.md"), "# 记忆\n");
+    const bridge = new Bridge(readConfig(agentEnv(ownRoot, ownWs), EXTENSION_DIR));
+    const gen = bridge.attach();
+    bridge.onSessionStart(gen, null as never, null as never);
+    bridge.gateway.close();
+
+    let api: BearbotApi | undefined;
+    bridge.connectExtension(gen, { apiVersion: 1, name: "pext-consumer", resolve: (a: BearbotApi) => { api = a; } });
+    expect(api!.platformExtensions()).toEqual([]);
+
+    bridge.gateway.emit("hello", {
+      bindings: [],
+      admins: [],
+      classifier: { enabled: true, rules: [] },
+      self: { qq: "bearbot" },
+      extensions: [
+        {
+          platform: "qq",
+          action: "group.mute.get",
+          description: "查询群禁言",
+          readOnly: true,
+          inputSchema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+        },
+        {
+          platform: "telegram",
+          action: "chat.pin",
+          description: "置顶消息",
+          readOnly: false,
+          inputSchema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+        },
+      ],
+    }, true);
+
+    const all = api!.platformExtensions();
+    expect(all.map((e) => `${e.platform}.${e.action}`)).toEqual(["qq.group.mute.get", "telegram.chat.pin"]);
+    expect(api!.platformExtensions("qq").map((e) => e.action)).toEqual(["group.mute.get"]);
+    expect(api!.platformExtensions("slack")).toEqual([]);
+
+    // Mutating returned schema must not corrupt Bridge's stored descriptors
+    (all[0]!.inputSchema as Record<string, unknown>).type = "mutated";
+    expect(api!.platformExtensions("qq")[0]!.inputSchema.type).toBe("object");
+    bridge.close();
+  });
+
+  test("cross-process bearbot-im SDK and tools execute QQ group mute against real gateway process", async () => {
+    const root = scope.tempDir("bbim-xproc-", true);
+    const workspace = join(root, "workspace");
+    const agentDir = join(root, "agent");
+    const consoleFilesDir = join(root, "console-files");
+    const dbPath = join(root, "gateway.db");
+    const gwSock = join(root, "gateway.sock");
+    const ctlSock = join(root, "gateway-ctl.sock");
+    const gwConfigPath = join(root, "gateway.json");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(consoleFilesDir, { recursive: true });
+    writeFileSync(join(workspace, "AGENTS.md"), "# 记忆\n");
+
+    const qqRequests: Array<{ method: string; url: string; body: unknown }> = [];
+    const qqServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        if (req.url === "/app/getAppAccessToken") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ access_token: "xproc-token", expires_in: 7200 }));
+          return;
+        }
+        if (req.url === "/gateway/bot") {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "unavailable in test" }));
+          return;
+        }
+        const parsed = raw === "" ? null : JSON.parse(raw);
+        qqRequests.push({ method: req.method ?? "GET", url: req.url ?? "", body: parsed });
+        if (req.method === "GET" && req.url === "/v2/groups/G_XPROC/restrict_chat_setting") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ global_rule: { mode: "none" }, members: [{ member_openid: "M_1", mute_expire_at: "2099-01-01T00:00:00Z" }] }));
+          return;
+        }
+        if (req.method === "POST" && req.url === "/v2/groups/G_XPROC/restrict_chat_setting") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "not found" }));
+      });
+    });
+    await new Promise<void>((resolve) => qqServer.listen(0, "127.0.0.1", resolve));
+    scope.addCleanup(() => new Promise<void>((resolve) => qqServer.close(() => resolve())));
+    const { port } = qqServer.address() as AddressInfo;
+    const qqBase = `http://127.0.0.1:${port}`;
+
+    writeFileSync(
+      gwConfigPath,
+      JSON.stringify({
+        logLevel: "error",
+        userName: "bearbot",
+        gatewaySocket: gwSock,
+        ctlSocket: ctlSock,
+        socketGroupGid: process.getgid!(),
+        database: dbPath,
+        consoleFilesDir,
+        workspaceDir: workspace,
+        tokenTtlMs: 600_000,
+        replayWindowMs: 300_000,
+        messageRetentionMs: 86_400_000,
+        attachmentTimeoutMs: 5_000,
+        imageMaxBytes: 1_048_576,
+        maintenanceNotice: "维护中",
+        classifierEnabledDefault: true,
+        platforms: { qq: { appId: "102000000", clientSecret: "test-secret", sandbox: true, markdown: true } },
+      }),
+    );
+
+    const gwProc = spawn(process.execPath, [join(REPO, "gateway", "dist", "main.js"), "--config", gwConfigPath], {
+      env: { ...process.env, QQ_API_BASE_URL: qqBase, QQ_TOKEN_URL: `${qqBase}/app/getAppAccessToken` },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    scope.addCleanup(async () => {
+      if (gwProc.exitCode === null) {
+        gwProc.kill("SIGTERM");
+        await new Promise<void>((resolve) => gwProc.once("exit", () => resolve()));
+      }
+    });
+
+    await waitFor(() => existsSync(gwSock), "gateway.sock ready", 10_000);
+    const db = new DatabaseSync(dbPath);
+    db.prepare(
+      "INSERT INTO binding (channel_id, platform, channel_name, trigger, prefix, reply_mode, interrupt, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run("qq:group/G_XPROC", "qq", "联调群", "mention", null, "final", "queue", "test", Date.now());
+    db.close();
+
+    scope.setEnvs(agentEnv(root, workspace, {
+      BEARBOT_GATEWAY_SOCKET: gwSock,
+      BEARBOT_UI_INGEST_SOCKET: join(root, "ui-ingest.sock"),
+    }));
+    scope.addCleanup(() => {
+      const store = globalThis as unknown as Record<symbol, Bridge | undefined>;
+      store[BRIDGE_SYMBOL]?.close();
+      delete store[BRIDGE_SYMBOL];
+    });
+
+    let api: BearbotApi | undefined;
+    const consumer: ExtensionFactory = (pi: ExtensionAPI) => {
+      const b = useBearbot(pi, { name: "xproc-consumer" });
+      pi.on("session_start", () => { api = b; });
+    };
+
+    const { session, errors } = await startExtensionSession({
+      cwd: workspace,
+      agentDir,
+      scope,
+      extensionFactories: [
+        { name: "bearbot-im", factory: bearbotIm },
+        { name: "xproc-consumer", factory: consumer },
+      ],
+    });
+    expect(errors).toEqual([]);
+    const bridge = getBridge(EXTENSION_DIR);
+    await waitFor(() => bridge.gateway.connected, "bearbot-im connected to real gateway", 10_000);
+
+    // 1. BearbotApi.platformExtensions() + platformCall() positive paths
+    expect(api!.platformExtensions("qq").map((e) => [e.action, e.readOnly])).toEqual([
+      ["group.mute.get", true],
+      ["group.mute.update", false],
+    ]);
+    const muteState = await api!.platformCall<{ global_rule: { mode: string }; members: unknown[] }>("qq", "group.mute.get", {
+      target: "qq:group/G_XPROC",
+    });
+    expect(muteState.global_rule.mode).toBe("none");
+
+    const futureExpire = new Date(Date.now() + 3_600_000).toISOString();
+    const updateResp = await api!.platformCall<{ ok: boolean }>("qq", "group.mute.update", {
+      target: "qq:group/G_XPROC",
+      members: [{ op: "add", member: "qq:MEM_1", muteExpireAt: futureExpire }],
+    });
+    expect(updateResp).toEqual({ ok: true });
+
+    // 2. Registered pi tools im_platform_extensions & im_platform_call positive & negative paths
+    const tools = new Map(session.extensionRunner!.getAllRegisteredTools().map((t) => [t.definition.name, t.definition]));
+    const listTool = tools.get("im_platform_extensions")!;
+    const callTool = tools.get("im_platform_call")!;
+
+    const listed = await listTool.execute("tc-list", { platform: "qq" } as never, undefined, undefined, {} as never);
+    const listedText = (listed.content[0] as { text: string }).text;
+    expect(listedText).toContain("qq.group.mute.get（只读）");
+    expect(listedText).toContain("qq.group.mute.update（写操作）");
+
+    const called = await callTool.execute(
+      "tc-call",
+      { platform: "qq", action: "group.mute.get", params: { target: "qq:group/G_XPROC" } } as never,
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect((called.content[0] as { text: string }).text).toContain('"member_openid": "M_1"');
+
+    await expect(
+      callTool.execute(
+        "tc-unbound",
+        { platform: "qq", action: "group.mute.get", params: { target: "qq:group/G_UNBOUND" } } as never,
+        undefined,
+        undefined,
+        {} as never,
+      ),
+    ).rejects.toThrow(/不是已绑定的频道/);
+
+    expect(qqRequests).toEqual([
+      { method: "GET", url: "/v2/groups/G_XPROC/restrict_chat_setting", body: null },
+      {
+        method: "POST",
+        url: "/v2/groups/G_XPROC/restrict_chat_setting",
+        body: { members: [{ member_openid: "MEM_1", mute_expire_at: futureExpire, op: "add" }] },
+      },
+      { method: "GET", url: "/v2/groups/G_XPROC/restrict_chat_setting", body: null },
+    ]);
+  }, 30_000);
 });

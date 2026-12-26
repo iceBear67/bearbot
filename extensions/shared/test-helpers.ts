@@ -395,6 +395,8 @@ export function createBearbotHarness(options: {
     avatar: async () => null,
     bindings: () => [],
     isAdmin: () => (options.isAdmin ? options.isAdmin() : true),
+    platformExtensions: () => [],
+    platformCall: async () => { throw new Error("platformCall is not configured in createBearbotHarness"); },
     diagnostic: (entry) => { diagnostics.push(entry); },
   };
 

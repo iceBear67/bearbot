@@ -6,7 +6,7 @@ import { agentArgs, agentEnv, EXTENSION_DIR, type PiLayout, piLayout as layout, 
 afterAll(removeTempDirs);
 
 
-const BEARBOT_TOOLS = ["im_send", "im_edit", "im_delete", "im_history", "im_user", "im_avatar", "im_targets", "bearbot_status", "bearbot_logs", "bearbot_check", "bearbot_apply", "bearbot_snapshot"];
+const BEARBOT_TOOLS = ["im_send", "im_edit", "im_delete", "im_history", "im_user", "im_avatar", "im_targets", "im_platform_extensions", "im_platform_call", "bearbot_status", "bearbot_logs", "bearbot_check", "bearbot_apply", "bearbot_snapshot"];
 
 const PROBE = `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { useBearbot } from ${JSON.stringify(SDK_FILE)};

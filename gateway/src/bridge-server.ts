@@ -11,6 +11,7 @@ import type { Delivery } from "./ingest.ts";
 import { errorText, type PinoLogger } from "./log.ts";
 import type { InboundRow, MessageLog, MessageRow } from "./message-log.ts";
 import { OutboundError, parseRef, type LoadedFile, type Outbound } from "./outbound.ts";
+import type { PlatformExtensions } from "./platform-extensions.ts";
 import type { Platforms } from "./platforms.ts";
 import type { UserProfiles } from "./profiles.ts";
 import type { Repo } from "./repo.ts";
@@ -45,6 +46,7 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       log: MessageLog;
       outbound: Outbound;
       platforms: Platforms;
+      platformExtensions: PlatformExtensions;
       profiles: UserProfiles;
       agentState: AgentState;
       logger: PinoLogger;
@@ -177,7 +179,7 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
   }
 
   private handlers(): Record<string, RequestHandler> {
-    const { repo, outbound, platforms, logger } = this.deps;
+    const { repo, outbound, platforms, platformExtensions, logger } = this.deps;
     const send = <T>(fn: () => Promise<T>) => this.wrapRpc("发送", "platform send failed", fn);
     const active =
       <S extends z.ZodType>(schema: S, fn: (p: z.infer<S>) => unknown): RequestHandler =>
@@ -203,6 +205,7 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
           admins: repo.adminIdentities(),
           classifier: repo.classifier(),
           self: platforms.selfNames(),
+          extensions: platformExtensions.list(),
         };
       },
 
@@ -304,6 +307,23 @@ export class BridgeServer implements Delivery, ChangeNotifier, BtwAsker {
       origin: active(z.object({ requesters: z.array(z.string()).nullish(), thread: z.string().nullish() }), ({ requesters, thread }) => ({
         target: this.origin(requesters ?? null, thread ?? null),
       })),
+
+      "platform.list": active(z.object({ platform: nonEmptyString.nullish() }), ({ platform }) => ({
+        extensions: platformExtensions.list(platform ?? undefined),
+      })),
+
+      "platform.call": active(
+        z.object({
+          platform: nonEmptyString,
+          action: nonEmptyString,
+          params: z.record(z.string(), z.unknown()).nullish(),
+        }),
+        async ({ platform, action, params }) => ({
+          result: await this.wrapRpc("平台扩展调用", "platform extension call failed", () =>
+            platformExtensions.call(platform, action, params ?? {}),
+          ),
+        }),
+      ),
     };
   }
 

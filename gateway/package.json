@@ -10,7 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@amatsuka/chat-adapter-qq": "0.3.1",
+    "@amatsuka/chat-adapter-qq": "0.4.1",
     "@chat-adapter/shared": "4.49.0",
     "@chat-adapter/slack": "4.49.0",
     "@chat-adapter/telegram": "4.49.0",

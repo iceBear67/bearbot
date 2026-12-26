@@ -614,6 +614,21 @@ export default function (pi: ExtensionAPI) {
     }
     next(reply);
   }, { order: 10 });
+  let probedPlatform = false;
+  bearbot.onTurnStart(() => {
+    if (probedPlatform) return;
+    probedPlatform = true;
+    const exts = bearbot.platformExtensions();
+    void bearbot.platformCall("qq", "group.mute.get", { target: "qq:group/G1" }).then(
+      () => "ok",
+      (err: Error) => err.message,
+    ).then((callError) => {
+      writeFileSync(
+        join(bearbot.workspace.dir, "sdk-platform-probe.json"),
+        JSON.stringify({ exts, callError }),
+      );
+    });
+  });
   pi.on("session_start", (_e, ctx) => {
     if (bearbot.trial) return;
     writeFileSync(
@@ -631,6 +646,8 @@ export default function (pi: ExtensionAPI) {
 
     const toolSteps: Array<{ id: string; name: string; args: Record<string, unknown>; before?: () => void }> = [
       { id: "t-targets", name: "im_targets", args: {} },
+      { id: "t-pext-list", name: "im_platform_extensions", args: {} },
+      { id: "t-pext-call-disabled", name: "im_platform_call", args: { platform: "qq", action: "group.mute.get", params: { target: "qq:group/G1" } } },
       { id: "t-user-ok", name: "im_user", args: { identity: "console:operator" } },
       { id: "t-user-miss", name: "im_user", args: { identity: "console:nobody" } },
       { id: "t-avatar-none", name: "im_avatar", args: { identity: "console:operator" } },
@@ -744,6 +761,14 @@ export default function (pi: ExtensionAPI) {
     await d.waitReady(2, 60_000);
 
     expect(toolResults.get("t-targets")).toContain("console:main");
+    expect(toolResults.get("t-pext-list")).toBe("没有可用的平台扩展");
+    expect(toolResults.get("t-pext-call-disabled")).toContain("平台 qq 没有启用");
+    const sdkPlatformProbe = JSON.parse(readFileSync(join(env.workspace, "sdk-platform-probe.json"), "utf8")) as {
+      exts: unknown[];
+      callError: string;
+    };
+    expect(sdkPlatformProbe.exts).toEqual([]);
+    expect(sdkPlatformProbe.callError).toContain("平台 qq 没有启用");
     expect(toolResults.get("t-user-ok")).toContain('<user identity="console:operator" user-id="operator">');
     expect(toolResults.get("t-user-miss")).toBe("查询不到 console:nobody 的资料");
     expect(toolResults.get("t-avatar-none")).toBe("console:operator 没有头像");
