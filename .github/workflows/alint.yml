@@ -21,8 +21,8 @@ jobs:
       - id: provider
         env:
           ALINT_API_KEY: ${{ secrets.ALINT_API_KEY }}
-          ALINT_API_ENDPOINT: ${{ vars.ALINT_API_ENDPOINT }}
-          ALINT_MODEL: ${{ vars.ALINT_MODEL }}
+          ALINT_API_ENDPOINT: ${{ secrets.ALINT_API_ENDPOINT }}
+          ALINT_MODEL: ${{ secrets.ALINT_MODEL }}
         run: |
           if [[ -z "$ALINT_API_KEY$ALINT_API_ENDPOINT$ALINT_MODEL" ]]; then
             echo '::notice::Semantic review disabled: no alint provider configured.'
@@ -55,8 +55,8 @@ jobs:
         continue-on-error: true
         env:
           ALINT_API_KEY: ${{ secrets.ALINT_API_KEY }}
-          ALINT_API_ENDPOINT: ${{ vars.ALINT_API_ENDPOINT }}
-          ALINT_MODEL: ${{ vars.ALINT_MODEL }}
+          ALINT_API_ENDPOINT: ${{ secrets.ALINT_API_ENDPOINT }}
+          ALINT_MODEL: ${{ secrets.ALINT_MODEL }}
           ALINT_DIFF_BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
