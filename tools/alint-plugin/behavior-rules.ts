@@ -8,7 +8,7 @@ import { testFileGlobs as testFiles } from "./test-paths.ts";
 
 const scriptFiles = [
   "extensions/**/*.{ts,mjs}", "gateway/src/**/*.ts", "ui/web/src/**/*.{ts,tsx}",
-  "sdk/**/*.ts", "packages/**/*.{ts,mjs}",
+  "ui/packages/client/src/**/*.ts", "sdk/**/*.ts", "packages/**/*.{ts,mjs}",
 ];
 
 interface Check {
@@ -27,7 +27,7 @@ const asyncFiles = [
   "packages/protocol/index.mjs", "gateway/src/{bridge-server,ctl-server,console-adapter}.ts",
   "extensions/**/src/{acp,runner,engine,sandbox,dispatch,bridge,gateway-client}.ts",
   "extensions/shared/{runtime-utils,daemon-socket}.ts", "daemon/internal/{pirpc,proc,gateway,agent,ui}/*.go",
-  "ui/internal/{ctlclient,server}/*.go", "ui/web/src/{api/ws,hooks/useRunDetailStream}.ts",
+  "ui/internal/{ctlclient,server}/*.go", "ui/web/src/{api/ws,hooks/useRunDetailStream}.ts", "ui/packages/client/src/ws.ts",
 ];
 const stores = [
   "extensions/shared/record-store.ts", "extensions/**/src/{engine,store,runner,resume,memory}.ts",

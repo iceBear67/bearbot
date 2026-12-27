@@ -1,0 +1,65 @@
+{
+  "name": "@bearbot/ui-client",
+  "version": "0.0.0-dev",
+  "description": "HTTP API and WebSocket client for the bearbot Web UI backend (/ui/api/v1).",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "homepage": "https://github.com/iceBear67/bearbot#readme",
+  "bugs": {
+    "url": "https://github.com/iceBear67/bearbot/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iceBear67/bearbot.git",
+    "directory": "ui/packages/client"
+  },
+  "keywords": [
+    "bearbot",
+    "bearbot-ui",
+    "api-client",
+    "websocket",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    "./ws": {
+      "types": "./dist/ws.d.ts",
+      "import": "./dist/ws.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "import": "./dist/types.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
+    "test": "node ../../../node_modules/.bin/vitest run test",
+    "verify:pack": "node ./scripts/verify-pack.mjs",
+    "prepare:publish": "node ./scripts/prepare-publish.mjs"
+  }
+}

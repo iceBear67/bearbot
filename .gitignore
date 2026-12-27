@@ -1,6 +1,8 @@
 .env
 node_modules/
 gateway/dist/
+ui/packages/client/dist/
+examples/custom-ui/dist/
 ui/internal/server/dist/*
 !ui/internal/server/dist/.gitkeep
 daemon/bin/

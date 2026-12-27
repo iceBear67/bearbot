@@ -265,9 +265,18 @@ ui/
 │       ├── ws.go                 # 多路复用 WebSocket Hub、主题订阅与会话撤销断连
 │       ├── static.go             # //go:embed dist/* 托管 /ui 前端静态资源
 │       └── dist/                 # 前端构建产物（Vite base: "/ui/"）
+├── package.json                  # UI 前端 npm workspaces（packages/client、web）与统一锁文件
+├── packages/client/              # 独立发布的 @bearbot/ui-client（框架无关 HTTP API 与 WebSocket 客户端及协议类型，零运行时依赖）
+│   ├── src/
+│   │   ├── index.ts              # 聚合公开入口（.）
+│   │   ├── http.ts               # createBearbotClient、ApiError、isUnauthenticatedAuthPath（./http）
+│   │   ├── ws.ts                 # WSManager、createWSManager、wsTopics（./ws）
+│   │   └── types.ts              # /ui/api/v1 全部请求/响应与实时事件类型（./types）
+│   ├── scripts/                  # 发布版本解析与 tarball 独立构建验证脚本
+│   └── test/                     # 真实 HTTP/WS 服务器集成测试、导出面与类型检查测试
 └── web/                          # React 19 + TypeScript + Vite + material (Material Design 3) + Tailwind CSS v4 + Recharts + Lucide + @simplewebauthn/browser
     └── src/
-        ├── api/                  # REST 客户端（/ui/api/v1）+ WebSocket 实时订阅 Hook（/ui/api/v1/ws）
+        ├── api/                  # 消费 @bearbot/ui-client 的薄适配层（附加 i18n 错误文案、展示格式化工具与 React WS Hooks）
         ├── i18n/                 # 简体中文 / 英文双语词典、语言偏好持久化与 React Context
         ├── theme/                # 基于 material/theme/2025 的 Material Design 3 动态色阶（跟随系统 / 浅色 / 深色）与图表色板
         ├── components/           # 基于 material/react 的自适应导航框架、主题与语言切换器、图表组件、状态徽章、差异对比视图、对话框与会话组件
@@ -315,7 +324,7 @@ ui/
 ### 9. 构建与测试方案
 
 - **构建**：
-  1. `ui/web`：`npm ci && npm run typecheck && npm run build` 输出至 `ui/internal/server/dist`。
+  1. `ui/` workspaces：`npm --prefix ui ci && npm --prefix ui run build -w @bearbot/ui-client && npm --prefix ui run typecheck -w @bearbot/ui-client && npm --prefix ui run typecheck:test -w @bearbot/ui-client && npm --prefix ui run typecheck -w bearbot-ui-web && npm --prefix ui run typecheck:test -w bearbot-ui-web && npm --prefix ui run build -w bearbot-ui-web` 输出至 `ui/internal/server/dist`；`npm --prefix ui run verify:pack -w @bearbot/ui-client` 通过 `npm pack` 验证 `examples/custom-ui` 独立构建。
   2. `ui/`：`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bearbot-ui ./cmd/bearbot-ui`。
   3. `extensions/`：`node_modules/.bin/tsc -p extensions/tsconfig.json` 覆盖 `bearbot-telemetry` 类型检查。
   4. `Dockerfile` 同步集成上述步骤与 `bearbot-ui` 用户。

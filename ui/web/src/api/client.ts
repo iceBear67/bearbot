@@ -1,81 +1,26 @@
+import { ApiError, createBearbotClient, type RequestOptions } from "@bearbot/ui-client/http";
 import { getCurrentLocale, tCurrent, type Locale } from "../i18n";
 
-export class ApiError extends Error {
-  constructor(
-    public readonly status: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ApiError";
-  }
-}
+export { ApiError };
 
-let unauthorizedListener: (() => void) | null = null;
+const client = createBearbotClient({
+  formatError({ status, code, serverMessage }) {
+    if (status === 502 && code === "daemon_response_too_large") {
+      return tCurrent("error.daemonResponseTooLarge");
+    }
+    if (serverMessage) {
+      return serverMessage;
+    }
+    return tCurrent("error.http", { status });
+  },
+});
 
 export function onUnauthorized(fn: () => void): void {
-  unauthorizedListener = fn;
+  client.setUnauthorizedHandler(fn);
 }
 
-function isUnauthenticatedAuthPath(path: string): boolean {
-  const pathname = path.split("?")[0];
-  return (
-    pathname === "/auth/config" ||
-    pathname === "/auth/me" ||
-    pathname === "/auth/logout" ||
-    pathname.startsWith("/auth/token/") ||
-    pathname.startsWith("/auth/challenges/") ||
-    pathname.startsWith("/auth/passkey/")
-  );
-}
-
-export async function apiRequest<T>(
-  path: string,
-  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
-): Promise<T> {
-  const method = options.method ?? "GET";
-  const headers: Record<string, string> = {};
-  if (method !== "GET" && method !== "HEAD") {
-    headers["X-Bearbot-UI"] = "1";
-  }
-  let body: string | undefined;
-  if (options.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    body = JSON.stringify(options.body);
-  }
-  const base =
-    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
-      ? window.location.origin
-      : "";
-  const resp = await fetch(`${base}/ui/api/v1${path}`, {
-    method,
-    headers,
-    body,
-    credentials: "same-origin",
-    signal: options.signal,
-  });
-  const text = await resp.text();
-  let parsed: unknown = null;
-  if (text.trim() !== "") {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { error: text };
-    }
-  }
-  if (!resp.ok) {
-    if (resp.status === 401 && !isUnauthenticatedAuthPath(path)) {
-      unauthorizedListener?.();
-    }
-    if (resp.status === 502 && parsed && typeof parsed === "object" && "code" in parsed && parsed.code === "daemon_response_too_large") {
-      throw new ApiError(resp.status, tCurrent("error.daemonResponseTooLarge"));
-    }
-    const msg =
-      typeof parsed === "object" && parsed !== null && "error" in parsed && typeof (parsed as { error?: unknown }).error === "string"
-        ? (parsed as { error: string }).error
-        : tCurrent("error.http", { status: resp.status });
-    throw new ApiError(resp.status, msg);
-  }
-  return parsed as T;
+export function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return client.request<T>(path, options);
 }
 
 export function formatNumber(n: number, locale: Locale = getCurrentLocale()): string {

@@ -115,6 +115,8 @@ export default defineConfig([
       ...ignorePatternsAIAgents,
       "docs/**",
       "ui/internal/server/dist/**",
+      "ui/packages/client/dist/**",
+      "examples/custom-ui/dist/**",
       "gateway/dist/**",
       "gateway/drizzle/**",
       "tools/alint-plugin/test/**",
@@ -158,7 +160,7 @@ export default defineConfig([
     // Production TypeScript modules checked against test-only wrapper proliferation.
     files: [
       "extensions/**/*.{ts,mjs}", "sdk/**/*.ts", "packages/**/*.{ts,mjs}",
-      "gateway/src/**/*.ts", "ui/web/src/**/*.{ts,tsx}",
+      "gateway/src/**/*.ts", "ui/web/src/**/*.{ts,tsx}", "ui/packages/client/src/**/*.ts",
     ],
     ignores: testFileGlobs,
     rules: { "js/no-test-only-production-wrapper": "warn" },
@@ -173,7 +175,7 @@ export default defineConfig([
     rules: { "js/no-redundant-catch": "warn" },
   },
   {
-    files: ["gateway/src/{config,rpc}.ts", "extensions/**/src/{definitions,ask}.ts", "ui/web/src/api/*.ts"],
+    files: ["gateway/src/{config,rpc}.ts", "extensions/**/src/{definitions,ask}.ts", "ui/web/src/api/*.ts", "ui/packages/client/src/*.ts"],
     rules: { "js/no-private-schema-toolkit": "warn" },
   },
   ...behaviorConfig,
