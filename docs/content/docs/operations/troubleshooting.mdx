@@ -68,7 +68,7 @@ docker compose up -d --force-recreate
 | `npm run build -w gateway` | 编译 gateway |
 | `npm run typecheck -w gateway` | gateway 类型检查 |
 | `npm test -w gateway` | gateway 测试 |
-| `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI |
+| `npm --prefix ui ci && npm --prefix ui run build:client && npm --prefix ui run typecheck && npm --prefix ui run build:web` | 构建 Web UI |
 | `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 测试 |
 | `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | 扩展类型检查 |
 | `node_modules/.bin/vitest run extensions` | 扩展测试 |

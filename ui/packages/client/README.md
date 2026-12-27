@@ -69,6 +69,7 @@ For a complete standalone project, see `examples/custom-ui` in the [bearbot repo
 
 ## Versioning Policy
 
-- Package versions track bearbot release tags: tag `vX.Y.Z` publishes `@bearbot/ui-client@X.Y.Z` under `latest`; prerelease tags such as `vX.Y.Z-nightly` publish under their prerelease dist-tag (`nightly`).
+- In-repository `ui/packages/client/package.json` keeps a placeholder version (`0.0.0-dev`) for local workspace development; CI rewrites it automatically from the git release tag (or manual workflow input) during publishing.
+- Published package versions track bearbot release tags one-to-one: tag `vX.Y.Z` publishes `@bearbot/ui-client@X.Y.Z` under `latest`; prerelease tags such as `v1.1.0-nightly` publish under their prerelease dist-tag (`nightly`).
 - Breaking changes to exported symbols, TypeScript payload contracts, or `/ui/api/v1` wire compatibility increment the SemVer major version and are documented in GitHub Releases.
-- Custom UIs should depend on a caret range matching their bearbot deployment's major version (for example `^0.15.0`).
+- Custom UIs should pin or use a caret range matching their bearbot deployment version (or install `@bearbot/ui-client@nightly` when tracking nightly builds).

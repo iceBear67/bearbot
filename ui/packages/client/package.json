@@ -1,6 +1,6 @@
 {
   "name": "@bearbot/ui-client",
-  "version": "0.15.0",
+  "version": "0.0.0-dev",
   "description": "HTTP API and WebSocket client for the bearbot Web UI backend (/ui/api/v1).",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE.md",

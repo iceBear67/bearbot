@@ -492,10 +492,10 @@ npm ci
 npm run build -w gateway
 ```
 
-Web UI 需要单独安装 `ui/web` 依赖并构建静态资源（`go test ./...` 在 `ui` 模块中也需要 `ui/internal/server/dist/index.html`）：
+Web UI 需要单独安装 `ui/` workspace 依赖并构建静态资源（`go test ./...` 在 `ui` 模块中也需要 `ui/internal/server/dist/index.html`）：
 
 ```sh
-cd ui/web && npm ci && npm run typecheck && npm run build
+npm --prefix ui ci && npm --prefix ui run build:client && npm --prefix ui run typecheck && npm --prefix ui run build:web
 cd ui && go vet ./... && go test -count=1 ./...
 ```
 
@@ -534,7 +534,7 @@ bin/bearbotd --root /tmp/bbroot --rootless status     # 在另一个终端中执
 | `npm run build -w gateway` | 编译 gateway，daemon 的端到端测试需要它 |
 | `npm run typecheck -w gateway` | gateway 与它的测试的类型检查 |
 | `npm test -w gateway` | gateway 的测试 |
-| `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI 静态资源；`ui` 模块测试与 daemon 的 UI 端到端测试需要它 |
+| `npm --prefix ui ci && npm --prefix ui run build:client && npm --prefix ui run typecheck && npm --prefix ui run build:web` | 构建 `@bearbot/ui-client` 与 Web UI 静态资源；`ui` 模块测试与 daemon 的 UI 端到端测试需要它 |
 | `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 的单元测试 |
 | `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、`bearbot-subagent`、SDK 与 recovery 扩展的类型检查 |
 | `node_modules/.bin/vitest run extensions` | `bearbot-im`、`bearbot-subagent` 与 recovery 扩展的测试 |

@@ -2686,7 +2686,7 @@ bearbot/
 |---|---|
 | `npm run build -w gateway` | 编译 gateway；daemon 的端到端测试需要 `gateway/dist/main.js`，缺少时测试失败并提示执行这条命令 |
 | `npm run typecheck -w gateway` | gateway 与它的测试的类型检查 |
-| `npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` | 构建 Web UI 静态资源到 `ui/internal/server/dist`（CI 也执行） |
+| `npm --prefix ui ci && npm --prefix ui run build:client && npm --prefix ui run typecheck && npm --prefix ui run build:web` | 构建 `@bearbot/ui-client` 与 Web UI 静态资源到 `ui/internal/server/dist`（CI 也执行） |
 | `cd ui && go vet ./... && go test -count=1 ./...` | `bearbot-ui` 模块的 vet 与单元测试；需要先构建前端资源以覆盖静态页面测试 |
 | `npm test -w gateway` | gateway 的 vitest 测试：真实的 gateway 进程、SQLite state 与 `@chat-adapter/state-memory` 的对比、控制台交互模式（需要 util-linux 的 `script` 与 `tmux`，缺少时测试失败）、Telegram 分段与入站解析、令牌 |
 | `node_modules/.bin/tsc -p extensions/tsconfig.json`、`node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json` | `bearbot-im`、SDK 与 recovery 扩展的类型检查 |
@@ -2851,4 +2851,4 @@ Web UI 的详细设计在 `UI_DESIGN.md`，本节概括当前实现与集成约�
 - `bearbot-ui` 经 `ui-ctl.sock` 读取的非流式响应体上限为 32 MiB。恰好达到上限时完整返回；超过上限时立即停止读取，返回 HTTP 502 和错误代码 `daemon_response_too_large`，不转发截断的内容。控制台按当前语言提示响应超限。
 - `/run/bearbot/ui/ingest.sock`（`0660`，依赖目录 `setgid` 继承 `bearbot` 组，并通过 `SO_PEERCRED` 校验对端 UID 为 `bearbot`）由 `bearbot-ui` 监听，直接接收主 agent 扩展（`bearbot-telemetry`、`bearbot-subagent`、`bearbot-workflow`）发送的 `POST /v1/telemetry/usage`、`POST /v1/telemetry/turn`、`POST /v1/telemetry/live`、`POST /v1/subagents/event` 与 `POST /v1/workflows/event`。`bearbot-ui` 本地维护 `/bearbot/profile/bearbot/ui/telemetry.db`、`LiveState`、`subagent.Store` 与 `workflow.Store`，并将上报事件与来自 `ui-ctl.sock` 的守护进程事件统一通过浏览器 WebSocket 广播，订阅主题包括 `overview`、`session`、`subagents`、`subagent:<id>`、`workflows`、`workflow:<id>`、`threads`、`thread:<id>`、`vault`、`incidents`、`recovery:<id>` 与 `logs:<target>`；当收到守护进程 `agent_state` 离开 `running`/`draining` 时，`bearbot-ui` 重置本地 `LiveState` 并向 `session` 主题发送状态更新。`daemon` 在 `[ui] enabled = true` 时打开 `ui-auth.db`，启动 `sysmon` 每 2 秒采样服务器与进程资源，并通过 `AgentEnv` 注入 `BEARBOT_UI_INGEST_SOCKET`；UI 未启用时不设置该变量，相关扩展自动跳过上报。gateway 只有在 `gateway.json` 的 `uiThreadEvents = true`（来自 `[ui] enabled`）时才为消息写入注册 `ui.threadEvent` 通知。
 - `ui/internal/telemetry` 使用 SQLite 保存 90 天的 `usage_events` 与 `turn_metrics`，提供今日/累计/14 天趋势、费用、Token 构成与最近 200 个回合的阶段耗时 p50/p90；`daemon/internal/sysmon` 直接读取 `/proc`、cgroup v2 与 `statfs` 采集内存、磁盘、CPU 与进程信息。
-- 测试命令与既有 Go 测试一致：`cd ui && go vet ./... && go test -count=1 ./...`；`npm --prefix ui/web ci && npm --prefix ui/web run typecheck && npm --prefix ui/web run build` 生成前端产物；`daemon/e2e` 在 `--rootless` 下验证真实 `bearbotd`、gateway、`bearbot-ui` 与 agent 的认证、遥测、讨论串、日志和故障接口。
+- 测试命令与既有 Go 测试一致：`cd ui && go vet ./... && go test -count=1 ./...`；`npm --prefix ui ci && npm --prefix ui run build:client && npm --prefix ui run typecheck && npm --prefix ui run build:web` 生成前端产物；`daemon/e2e` 在 `--rootless` 下验证真实 `bearbotd`、gateway、`bearbot-ui` 与 agent 的认证、遥测、讨论串、日志和故障接口。

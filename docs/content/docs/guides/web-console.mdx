@@ -120,4 +120,4 @@ if (me.authenticated) {
 
 - `bearbot-ui` 要求浏览器会话 Cookie、写请求 `Origin` 以及 WebSocket `Origin` 与 `[ui].base_url` 同源。
 - 开发期在前端开发服务器将 `/ui/api`（含 WebSocket）代理到 `bearbot-ui` 的 `listen` 地址；生产环境通过反向代理将 `/ui/api/` 转发到 `bearbot-ui`，并在同一域名下托管定制界面的静态产物（例如 `/ui/`）。
-- `@bearbot/ui-client` 的版本号与 bearbot 的发布标签一一对应（如 `v0.15.0` 对应 `@bearbot/ui-client@0.15.0`，`v1.1.0-nightly` 对应 `nightly` dist-tag）。完整的独立最小项目见仓库中的 `examples/custom-ui`。
+- `@bearbot/ui-client` 的发布版本号由 CI 在发布标签时自动写入，与 bearbot 的发布标签一一对应（如 `vX.Y.Z` 对应 `latest` dist-tag，`v1.1.0-nightly` 对应 `nightly` dist-tag；仓库源码中的 `0.0.0-dev` 仅为开发占位版本）。完整的独立最小项目见仓库中的 `examples/custom-ui`。

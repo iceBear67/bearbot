@@ -9,7 +9,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "@bearbot/ui-client": "^0.15.0"
+    "@bearbot/ui-client": "latest"
   },
   "devDependencies": {
     "typescript": "^5.8.3",
