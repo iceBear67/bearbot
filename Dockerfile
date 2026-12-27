@@ -20,11 +20,16 @@ RUN npm run build -w gateway \
  && npm prune --omit=dev
 
 FROM node:24-bookworm-slim AS ui-web
-WORKDIR /src/ui/web
-COPY ui/web/package.json ui/web/package-lock.json ./
+WORKDIR /src/ui
+COPY ui/package.json ui/package-lock.json ./
+COPY ui/packages/client/package.json packages/client/
+COPY ui/web/package.json web/
 RUN npm ci
-COPY ui/web/ ./
-RUN npm run typecheck && npm run build
+COPY ui/packages/client/ packages/client/
+COPY ui/web/ web/
+RUN npm run build -w @bearbot/ui-client \
+ && npm run typecheck -w bearbot-ui-web \
+ && npm run build -w bearbot-ui-web
 
 FROM golang:1.27-bookworm AS ui-bin
 WORKDIR /src

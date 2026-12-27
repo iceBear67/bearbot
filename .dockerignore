@@ -4,6 +4,8 @@
 .git
 **/node_modules
 gateway/dist
+ui/packages/client/dist
+examples/custom-ui/dist
 ui/internal/server/dist
 daemon/bin
 **/*.log

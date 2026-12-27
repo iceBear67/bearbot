@@ -1,0 +1,74 @@
+name: publish-ui-client
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version or git tag (e.g. 0.15.0, v0.15.0, 1.1.0-nightly)"
+        required: true
+        type: string
+      dist_tag:
+        description: "Optional npm dist-tag override (defaults to latest or prerelease identifier)"
+        required: false
+        type: string
+      dry_run:
+        description: "Validate build, tests, and npm pack without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - run: npm ci
+      - run: npm --prefix ui ci
+      - name: Resolve version and dist-tag
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          args=(--version "${INPUT_VERSION}" --write --github-output "${GITHUB_OUTPUT}")
+          if [[ -n "${INPUT_DIST_TAG}" ]]; then
+            args+=(--dist-tag "${INPUT_DIST_TAG}")
+          fi
+          node ui/packages/client/scripts/prepare-publish.mjs "${args[@]}"
+      - run: npm --prefix ui run build -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck:test -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck -w bearbot-ui-web
+      - run: npm --prefix ui run build -w bearbot-ui-web
+      - run: node_modules/.bin/vitest run ui/packages/client/test ui/web/test --sequence.shuffle
+      - run: npm --prefix ui run verify:pack -w @bearbot/ui-client
+      - run: node ui/packages/client/scripts/prepare-publish.mjs --check-dist
+      - name: Publish @bearbot/ui-client
+        working-directory: ui/packages/client
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLISH_VERSION: ${{ steps.meta.outputs.version }}
+          PUBLISH_DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            npm publish --dry-run --access public --tag "${PUBLISH_DIST_TAG}"
+            exit 0
+          fi
+          if npm view "@bearbot/ui-client@${PUBLISH_VERSION}" version >/dev/null 2>&1; then
+            echo "@bearbot/ui-client@${PUBLISH_VERSION} is already published; skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public --tag "${PUBLISH_DIST_TAG}"

@@ -81,11 +81,15 @@ jobs:
       - run: node_modules/.bin/tsc -p extensions/tsconfig.json
       - run: node_modules/.bin/tsc -p extensions/bearbot-recovery/tsconfig.json
       - run: node_modules/.bin/vitest run extensions
-      - run: npm --prefix ui/web ci
-      - run: npm --prefix ui/web run typecheck
-      - run: npm --prefix ui/web run typecheck:test
-      - run: npm --prefix ui/web run build
-      - run: node_modules/.bin/vitest run ui/web/test --sequence.shuffle
+      - run: npm --prefix ui ci
+      - run: npm --prefix ui run build -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck:test -w @bearbot/ui-client
+      - run: npm --prefix ui run typecheck -w bearbot-ui-web
+      - run: npm --prefix ui run typecheck:test -w bearbot-ui-web
+      - run: npm --prefix ui run build -w bearbot-ui-web
+      - run: node_modules/.bin/vitest run ui/packages/client/test ui/web/test --sequence.shuffle
+      - run: npm --prefix ui run verify:pack -w @bearbot/ui-client
       - run: cd ui && go vet ./... && go test -race -count=1 ./...
       - run: cd daemon && go vet ./...
       - run: cd daemon && go test -race -count=1 -timeout 20m ./cmd/... ./internal/...
@@ -238,3 +242,45 @@ jobs:
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-ui-client:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - test
+      - privileged-tests
+      - image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm --prefix ui ci
+      - name: Resolve release version from tag
+        id: meta
+        run: |
+          node ui/packages/client/scripts/prepare-publish.mjs \
+            --tag "${GITHUB_REF}" \
+            --write \
+            --github-output "${GITHUB_OUTPUT}"
+      - run: npm --prefix ui run build -w @bearbot/ui-client
+      - run: node ui/packages/client/scripts/prepare-publish.mjs --check-dist
+      - name: Publish @bearbot/ui-client to npm
+        working-directory: ui/packages/client
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLISH_VERSION: ${{ steps.meta.outputs.version }}
+          PUBLISH_DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          if npm view "@bearbot/ui-client@${PUBLISH_VERSION}" version >/dev/null 2>&1; then
+            echo "@bearbot/ui-client@${PUBLISH_VERSION} is already published; skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public --tag "${PUBLISH_DIST_TAG}"

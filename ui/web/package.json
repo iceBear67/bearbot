@@ -11,6 +11,7 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@bearbot/ui-client": "*",
     "@simplewebauthn/browser": "^13.1.0",
     "lucide-react": "^0.511.0",
     "material": "^3.22.0",
